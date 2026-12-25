@@ -1,8 +1,10 @@
 use core::error::Error;
 use core::net::SocketAddr;
+use std::collections::HashSet;
 use std::io::{self, Read};
 use std::sync::Arc;
 
+use futures::future::join_all;
 use hyper::Method;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, MediaType};
@@ -66,10 +68,10 @@ async fn a_publish_outlasts_a_lost_answer_and_one_killed_at_any_write_leaves_a_w
         let (relay, _wire) = relayed(server, line).await?;
         let published = line.until_killed(client().publish(&new, &named(&relay, &repository, "current"))).await;
         assert!(published.as_ref().is_none_or(Result::is_ok), "{published:?} after {line}");
-        let found = direct.inspect(&tag).await?;
-        let content = if found.image.digest == *old.digest() { "old" } else { "new" };
+        let (found, _) = direct.resolve(&tag).await?;
+        let (layout, content) = if found.digest == *old.digest() { (&old, "old") } else { (&new, "new") };
         for platform in BOTH.iter().filter_map(|name| platforms::parse(name)) {
-            let image = found.image.with_digest(found.variant(&platform)?.manifest.clone())?;
+            let image = found.with_digest(layout.variant(&platform)?.manifest.clone())?;
             assert_eq!(program(&direct, &image).await?, content, "{image} after {line}");
         }
         assert_eq!(direct.publish(&new, &tag).await?.digest, *new.digest(), "the next publish after {line}");
@@ -86,11 +88,11 @@ async fn a_publish_outlasts_a_lost_answer_and_one_killed_at_any_write_leaves_a_w
 async fn a_copy_keeps_the_digest_the_content_and_what_refers_to_each_part_of_the_image() -> Outcome<()> {
     const KIND: &str = "application/x.capture+json";
     let (client, [from, to]) = (client(), [registry(None)?, registry(None)?]);
-    let image = client.publish(&packed(images(&BOTH), "relay").await?, &named(&from, "apps/relay", "built")).await?;
+    let layout = packed(images(&BOTH), "relay").await?;
+    let image = client.publish(&layout, &named(&from, "apps/relay", "built")).await?;
     let artifact = packed([Kind::Artifact(MediaType::from(KIND), b"{}".to_vec())], "source").await?;
     let artifact = client.publish(&artifact, &named(&from, "apps/relay", "source")).await?;
-    let inspected = client.inspect(&image.reference.parse()?).await?;
-    let part = image.with_digest(inspected.variant(&platforms::parse("linux/arm64").unwrap_or_default())?.manifest.clone())?;
+    let part = image.with_digest(layout.variant(&platforms::parse("linux/arm64").unwrap_or_default())?.manifest.clone())?;
     let statement = client.attach(&image, &artifact).await?;
     let signature = client.attach(&statement, &artifact).await?;
     let inventory = client.attach(&part, &artifact).await?;
@@ -105,5 +107,19 @@ async fn a_copy_keeps_the_digest_the_content_and_what_refers_to_each_part_of_the
             assert_eq!(referrers.iter().map(Descriptor::digest).collect::<Vec<_>>(), [&attached.digest], "what refers to {subject} in {target}");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn writers_that_claim_one_tag_together_agree_on_the_image_it_names() -> Outcome<()> {
+    let (host, writers) = (registry(None)?, (0..8).map(|writer| writer.to_string()).collect::<Vec<_>>());
+    let shared = named(&host, "apps", "shared");
+    let written = join_all(writers.iter().map(async |writer| client().publish(&packed(images(&["linux/arm64"]), writer).await?, &named(&host, "apps", writer)).await))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    let claimed = join_all(written.iter().map(async |image| client().claim(image, &shared).await)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let held = client().find(&shared).await?;
+    assert_eq!(claimed.iter().map(|image| &image.digest).collect::<HashSet<_>>(), held.iter().map(|image| &image.digest).collect(), "what each writer was told and what {shared} names");
     Ok(())
 }

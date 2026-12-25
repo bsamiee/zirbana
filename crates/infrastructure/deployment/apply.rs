@@ -2,11 +2,13 @@ pub(crate) mod graph;
 mod hosts;
 mod releases;
 
+use core::fmt;
 use core::future::pending;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 
 use futures::future::{OptionFuture, join_all};
 use itertools::{Either, Itertools};
@@ -33,6 +35,7 @@ use self::hosts::Host;
 use self::releases::AppRelease;
 use crate::DeploymentError;
 use crate::changes::{change, protected};
+use crate::disclosure::Kept;
 use crate::host::Run;
 use crate::ingress::{Ingress, dns};
 use crate::inventory::{Stays, ssh};
@@ -96,11 +99,11 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
 
 // --- [APPLICATION]
 
-pub(crate) async fn apply(run: &Run, plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
+pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
     let Planner { operator, named, apps, .. } = &deployment.assignment.planner;
     let target = named.id.name();
     let command = format_args!("apply {target}{}", apps.iter().format_with("", |app, out| out(&format_args!(" {app}")))).to_string();
-    let graph = plan.changes.clone().ok_or_else(|| DeploymentError::Unplanned { name: target.clone() })?;
+    let graph = plan.graph.take().map(|Kept(graph)| graph).ok_or_else(|| DeploymentError::Unplanned { name: target.clone() })?;
     let applying = operator.claimed(run, deployment.scope.clone(), command, async |claim| {
         if let Some(expected) = promotion.and_then(|promotion| promotion.expected) {
             claim.require_basis(expected).await?;
@@ -167,7 +170,7 @@ pub(crate) async fn execute(
 ) -> (Execution<Address, DeploymentError>, Option<DeploymentError>) {
     let (stop, abandoned) = (CancellationToken::new(), CancellationToken::new());
     let events = |address: &Address, event: Event<'_, Address, DeploymentError>| {
-        reported(address, &event);
+         reported(run, address, &event);
         if matches!(event, Event::Failed(failure) if failure.is_superseded()) {
             stop.cancel();
         }
@@ -190,7 +193,7 @@ pub(crate) async fn execute(
     let hurrying = async {
         tokio::select! {
             () = sleep(Duration::from(Stop::within())) => (),
-            _ = run.signalled() => (),
+            () = run.signalled() => (),
         }
         abandoned.cancel();
         pending().await
@@ -202,14 +205,20 @@ pub(crate) async fn execute(
     (applied, ended)
 }
 
-pub(crate) fn reported(address: &Address, event: &Event<'_, Address, DeploymentError>) {
+fn reported(run: &Run, address: &Address, event: &Event<'_, Address, DeploymentError>) {
+    let step = fmt::from_fn(|out| match event {
+        Event::Started { .. } => out.write_str("started"),
+        Event::Submitted { object: Some(object) } => write!(out, "ordered as {object}"),
+        Event::Submitted { object: None } => out.write_str("ordered"),
+        Event::Completed(_) => out.write_str("completed"),
+        Event::Failed(failure) => write!(out, "failed: {}", Report::new(failure)),
+        Event::Withheld { needs } => write!(out, "waits for {}", needs.iter().format(", ")),
+    });
     match event {
-        Event::Started { .. } => tracing::info!(%address, "started"),
-        Event::Submitted { object } => tracing::info!(%address, object, "ordered"),
-        Event::Completed(_) => tracing::info!(%address, "completed"),
-        Event::Failed(failure) => tracing::warn!(%address, error = %std::error::Report::new(failure), "failed"),
-        Event::Withheld { needs } => tracing::info!(%address, needs = %needs.iter().format(", "), "withheld"),
+        Event::Failed(_) => tracing::warn!(%address, "{step}"),
+        Event::Started { .. } | Event::Submitted { .. } | Event::Completed(_) | Event::Withheld { .. } => tracing::info!(%address, "{step}"),
     }
+    run.advanced(format_args!("{address} {step}"));
 }
 
 // --- [CHANGES]
@@ -289,12 +298,13 @@ impl Deploying<'_> {
 
     async fn conclude(&self, unfinished: &BTreeSet<Address>, covered: &BTreeSet<Address>, workloads: &BTreeMap<Address, BTreeSet<String>>) -> Result<(), DeploymentError> {
         let within = Some(Duration::from(Ready::within()));
-        let listing = self.hosts.iter().filter_map(|(&name, host)| Some((name, host.runtime.get()?))).map(async |(name, runtime)| {
-            match runtime.docker(within).project_containers(&self.operator.project).await {
-                Ok(listed) => Either::Left(listed),
-                Err(error) => Either::Right(DeploymentError::from(error).at(Segment::Machine(name.clone()))),
-            }
-        });
+        let listing =
+            self.hosts.iter().filter_map(|(&name, host)| Some((name, host.runtime.get()?))).map(async |(name, runtime)| {
+                match runtime.docker(within).project_containers(&self.operator.project).await {
+                    Ok(listed) => Either::Left(listed),
+                    Err(error) => Either::Right(DeploymentError::from(error).at(Segment::Machine(name.clone()))),
+                }
+            });
         let (listed, unanswered): (Vec<_>, Vec<_>) = join_all(listing).await.into_iter().partition_map(|answer| answer);
         let running =
             listed.iter().flat_map(|containers| ssh::current(&self.operator.project, containers)).filter_map(|(name, held)| Some((name.into_owned(), held.id.clone()?))).collect::<BTreeMap<_, _>>();

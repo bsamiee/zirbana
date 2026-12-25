@@ -155,6 +155,15 @@ pub(super) fn service(error: &ServiceError) -> FailureClass {
     }
 }
 
+pub(super) const fn route(error: &RouteError) -> FailureClass {
+    match error {
+        RouteError::Path { .. } | RouteError::Duplicate { .. } | RouteError::Upstream(_) => FailureClass::Refused,
+        RouteError::Encode(_) => FailureClass::Defect,
+        RouteError::Unanswered { .. } => FailureClass::Retry,
+        RouteError::Decode(_) | RouteError::Answer(_) | RouteError::Unloaded { .. } | RouteError::Uncertified { .. } => FailureClass::Unavailable,
+    }
+}
+
 pub(super) fn lima(error: &LimaError) -> FailureClass {
     match error {
         LimaError::Io(source) | LimaError::Download(DownloadError::Io(source)) => source.into(),
@@ -210,15 +219,6 @@ fn dns(error: &DnsError) -> FailureClass {
     }
 }
 
-pub(super) const fn route(error: &RouteError) -> FailureClass {
-    match error {
-        RouteError::Path { .. } | RouteError::Duplicate { .. } => FailureClass::Refused,
-        RouteError::Unanswered { .. } => FailureClass::Retry,
-        RouteError::Encode(_) => FailureClass::Defect,
-        _ => FailureClass::Unavailable,
-    }
-}
-
 pub(super) fn delivery(error: &ReconcileError) -> FailureClass {
     match error {
         ReconcileError::RevisionAdvanced | ReconcileError::Expired(_) | ReconcileError::Changed(_) => FailureClass::Retry,
@@ -261,13 +261,9 @@ pub(super) fn ssh(error: &SshError) -> FailureClass {
 pub(super) fn registry(error: &RegistryError) -> FailureClass {
     match error {
         RegistryError::Io(source) => source.into(),
-        RegistryError::Shared(shared) => registry(shared),
-        RegistryError::Credential { .. } => FailureClass::Forbidden,
-        RegistryError::Reference { .. } | RegistryError::Platform { .. } | RegistryError::Repeated { .. } | RegistryError::Unrunnable { .. } | RegistryError::Index { .. } => FailureClass::Refused,
-        _ if error.is_unauthorized() => FailureClass::Forbidden,
-        _ if error.is_rate_limited() => FailureClass::Retry,
-        _ if error.is_missing() => FailureClass::Refused,
-        _ => FailureClass::Unavailable,
+        RegistryError::Credential(_) => FailureClass::Forbidden,
+        RegistryError::Reference { .. } | RegistryError::Platform { .. } | RegistryError::Artifact { .. } => FailureClass::Refused,
+        _ => error.status().into(),
     }
 }
 
