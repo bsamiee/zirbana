@@ -15,10 +15,11 @@ use zirbana_provisioning::record::Request;
 use zirbana_state::records::Revision;
 
 use crate::accounts::requirements::Scope;
+use crate::disclosure::Kept;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::plan::{Apps, Executable, Proposal, Review};
-use crate::release::{Contents, Running, tasks, without_apps};
+use crate::release::{Contents, Running, without_apps};
 use crate::report::Plan;
 use crate::rollout::{Applied, Promotion};
 use crate::services::postgres::schemas::applied;
@@ -34,8 +35,8 @@ pub struct Rollback {
     pub(crate) environment: Name,
     release: Option<Revision>,
     apps: BTreeMap<Name, Restored>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reviewed: Option<Box<Executable>>,
+    #[serde(skip)]
+    pub(crate) reviewed: Kept<Option<Box<Executable>>>,
     #[serde(skip)]
     plan: Option<Box<Plan>>,
 }
@@ -92,10 +93,10 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
     let (release, chosen) = chosen(&state, requested)?;
     let running = state.running();
     let apps = running.keys().chain(chosen.keys()).map(|app| (app.clone(), Restored { from: running.get(app).copied(), to: chosen.get(app).copied() })).collect();
-    let moving = moving(&state, release, &apps);
-    let (selected, (restored, contents)) = (selected(&moving)?, declared(document, environment, &state, (&chosen, &moving))?);
+    let selected = selected(&state, release, &apps)?;
+    let (restored, contents) = declared(document, environment, &state, (&chosen, &selected))?;
     let mut plan = Proposal::restoring(run, &restored, environment, host, &contents, &selected, Review::Capture).await?.into_report();
-    Ok(Rollback { backend: document.backend.clone(), environment: environment.clone(), release, apps, reviewed: plan.executable.take(), plan: Some(Box::new(plan)) })
+    Ok(Rollback { backend: document.backend.clone(), environment: environment.clone(), release, apps, reviewed: Kept(plan.executable.take().map(|Kept(executable)| executable)), plan: Some(Box::new(plan)) })
 }
 
 impl Rollback {
@@ -103,12 +104,12 @@ impl Rollback {
     pub fn partial(&self) -> bool { self.plan.as_ref().is_some_and(|plan| plan.partial()) }
 
     pub async fn restore(self, run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
-        let Self { backend, environment, release, apps, reviewed, plan } = self;
+        let Self { backend, environment, release, apps, reviewed: Kept(reviewed), plan } = self;
         (backend == document.backend).ok_or_else(|| RestoreError::Changed(environment.clone()))?;
         let state = recorded(run, document, &environment, host).await?;
-        let moving = moving(&state, release, &apps);
+        let selected = reviewed.as_ref().map_or_else(|| selected(&state, release, &apps), |saved| Ok(saved.apps.clone()))?;
         let chosen = apps.iter().filter_map(|(name, app)| Some((name.clone(), app.to?))).collect();
-        let (selected, (document, contents)) = (selected(&moving)?, declared(document, &environment, &state, (&chosen, &moving))?);
+        let (document, contents) = declared(document, &environment, &state, (&chosen, &selected))?;
         let source = release.and_then(|revision| state.history().find(|committed| committed.release.revision == revision)?.release.source);
         let promotion = Some(Promotion { source, expected: None });
         match (reviewed, plan) {
@@ -154,14 +155,11 @@ fn chosen(state: &Snapshot, requested: Option<Uuid>) -> Result<(Option<Revision>
     Ok((Some(committed.release.revision), committed.apps))
 }
 
-fn moving<'apps>(state: &Snapshot, release: Option<Revision>, apps: &'apps BTreeMap<Name, Restored>) -> BTreeMap<&'apps Name, Restored> {
+fn selected(state: &Snapshot, release: Option<Revision>, apps: &BTreeMap<Name, Restored>) -> Result<Apps, DeploymentError> {
     let is_open = |app: &Name| state.record(&Address::from(Segment::App(app.clone())).child(Segment::Release)).is_some_and(|record| record.open().is_some());
-    apps.iter().filter(|(app, Restored { from, to })| from != to || release.is_some() && is_open(app)).map(|(app, restored)| (app, *restored)).collect()
-}
-
-fn selected(moving: &BTreeMap<&Name, Restored>) -> Result<Apps, DeploymentError> {
-    let returning = moving.iter().map(|(&app, Restored { to, .. })| to.map(|_| Id::try_from(app.clone())).transpose()).collect::<Result<Option<Apps>, _>>()?;
-    Ok(returning.unwrap_or_default())
+    let moved = apps.iter().filter(|(app, Restored { from, to })| from != to || release.is_some() && is_open(app));
+    let moved = moved.map(|(app, Restored { to, .. })| to.map(|_| Id::try_from(app.clone())).transpose()).collect::<Result<Option<Apps>, _>>()?;
+    Ok(moved.unwrap_or_default())
 }
 
 fn requests(state: &Snapshot) -> impl Iterator<Item = (&Name, &Request<Address>)> {
@@ -171,19 +169,15 @@ fn requests(state: &Snapshot) -> impl Iterator<Item = (&Name, &Request<Address>)
 
 // --- [DEFINITION]
 
-fn declared(
-    document: &Document,
-    environment: &Name,
-    state: &Snapshot,
-    (chosen, moving): (&BTreeMap<Name, Uuid>, &BTreeMap<&Name, Restored>),
-) -> Result<(Document, BTreeMap<Name, (Contents, Running)>), DeploymentError> {
+fn declared(document: &Document, environment: &Name, state: &Snapshot, (chosen, selected): (&BTreeMap<Name, Uuid>, &Apps)) -> Result<(Document, BTreeMap<Name, (Contents, Running)>), DeploymentError> {
     let is_held = |address: &Address| state.record(address).is_some_and(|record| record.standing.is_some());
+    let is_covered = |app: &Name| selected.is_empty() || selected.iter().any(|moved| moved.name() == app);
     let held = chosen.iter().map(|(app, id)| {
         let (_, request) = requests(state).find(|(held, request)| *held == app && request.id == *id).ok_or(RestoreError::Unknown(*id))?;
         let (contents, running) = (Contents::read(request)?, Running::read(request)?.ok_or(RestoreError::Unknown(*id))?);
-        let ran_since = if moving.contains_key(app) { tasks(state, app)?.into_iter().find(|(task, run)| running.tasks.get(task) != Some(run)) } else { None };
-        ran_since.map_or(Ok(()), |(task, _)| Err(RestoreError::UnresolvedEffects(Box::new(Address::from(Segment::App(app.clone())).child(Segment::Process(task))))))?;
-        let databases = contents.app.resources.keys().filter(|_| moving.contains_key(app)).filter_map(|key| contents.app.address(key));
+        let ran_since = state.runs_of(app).into_iter().find(|(task, run)| is_covered(app) && running.last_runs.get(task) != Some(run));
+        ran_since.map_or(Ok(()), |(task, _)| Err(RestoreError::UnresolvedEffects(Box::new(task))))?;
+        let databases = contents.app.resources.keys().filter(|_| is_covered(app)).filter_map(|key| contents.app.address(key));
         let earlier = |owner: &Address| contents.schemas.iter().find(|schema| schema.owner == *owner).map(|schema| schema.digest.as_str());
         let changed = databases.filter(|address| address.kind() == Kind::Database && is_held(address)).find(|owner| earlier(owner) != applied(state, owner));
         changed.map_or(Ok(()), |owner| Err(RestoreError::Schema(Box::new(owner))))?;

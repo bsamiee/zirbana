@@ -2,10 +2,9 @@ use core::pin::pin;
 use std::error::Report;
 
 use bollard::container::LogOutput;
-use bollard::errors::Error;
 use bollard::models::ExecConfig;
 use bollard::query_parameters::ResizeExecOptions;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use zirbana_docker::containers::exec::Attached;
 use zirbana_docker::{Docker, DockerError};
@@ -26,24 +25,15 @@ enum Mode {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn print(messages: impl Stream<Item = Result<LogOutput, Error>>, Streams { stdout, stderr }: Streams<'_>) -> Result<(), DeploymentError> {
+pub(super) async fn print(messages: impl Stream<Item = Result<LogOutput, DeploymentError>>, Streams { stdout, stderr }: Streams<'_>) -> Result<(), DeploymentError> {
     relay(messages, &mut OutputStreams::new(stdout, stderr), Mode::Logs).await
 }
 
-pub(super) fn attributed(source: Option<&str>, line: LogOutput) -> LogOutput {
-    let Some(source) = source else { return line };
-    let marked = |message: &[u8]| {
-        let ending: &[u8] = if message.ends_with(b"\n") { b"" } else { b"\n" };
-        [source.as_bytes(), b" ", message, ending].concat().into()
-    };
-    match line {
-        LogOutput::StdErr { message } => LogOutput::StdErr { message: marked(&message) },
-        LogOutput::StdOut { message } | LogOutput::Console { message } => LogOutput::StdOut { message: marked(&message) },
-        input @ LogOutput::StdIn { .. } => input,
-    }
-}
-
-async fn relay(messages: impl Stream<Item = Result<LogOutput, Error>>, output: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>, mode: Mode) -> Result<(), DeploymentError> {
+async fn relay(
+    messages: impl Stream<Item = Result<LogOutput, DeploymentError>>,
+    output: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
+    mode: Mode,
+) -> Result<(), DeploymentError> {
     let mut messages = pin!(messages);
     while let Some(frame) = messages.next().await {
         let written = match frame? {
@@ -86,7 +76,7 @@ pub(super) async fn attached(
     console
         .interact(
             input,
-            async |streams| relay(output, streams, Mode::Exec { tty }).await,
+            async |streams| relay(output.map_err(DeploymentError::from), streams, Mode::Exec { tty }).await,
             async |window| {
                 let options = ResizeExecOptions { w: window.ws_col.into(), h: window.ws_row.into() };
                 if let Err(error) = docker.api().resize_exec(&id, options).await {

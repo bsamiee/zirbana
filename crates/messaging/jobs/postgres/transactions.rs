@@ -1,14 +1,13 @@
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use backon::{ConstantBuilder, Retryable};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::to_raw_value;
 use sqlx::{AssertSqlSafe, PgConnection, Transaction};
-use tokio::time::timeout;
+use zirbana_postgres::errors::Cause;
 
-use super::{Postgres, REQUEST_LIMIT, ask, bounded, timed_out};
+use super::{Postgres, REQUEST_LIMIT, ask, bounded, until_answered, within};
 use crate::errors::{ErrorCode, JobsError, StepError};
 use crate::job::{Lease, Outcome};
 use crate::workflow::Delivery;
@@ -23,7 +22,7 @@ impl Delivery<'_> {
             let result = effect(&mut transaction).await.map_err(StepError::Handler)?;
             let text = to_raw_value(&result).map_err(JobsError::from)?;
             bounded(postgres.schema().step(&mut *transaction, lease, name, Some(&text))).await?;
-            let committed = commit(transaction).await;
+            let committed = within(REQUEST_LIMIT, transaction.commit()).await;
             let recorded = self.worker.step(lease, name, None).await;
             confirmed(committed, recorded.map(|recorded| recorded.is_some()))?;
             Ok(result)
@@ -32,13 +31,17 @@ impl Delivery<'_> {
     }
 
     pub async fn complete_in_transaction<E>(&self, effect: impl AsyncFnOnce(&mut PgConnection) -> Result<(), E>) -> Result<(), StepError<E>> {
-        let _turn = self.turn.lock().await;
         let lease = &self.envelope.lease;
+        let turn = self.turn.lock().await;
+        let _turn = match turn.clone() {
+            Some(step) => Err(JobsError::UnfinishedStep { id: lease.id, step }),
+            None => Ok(turn),
+        }?;
         let (postgres, mut transaction) = self.begin().await?;
         effect(&mut transaction).await.map_err(StepError::Handler)?;
         match bounded(postgres.schema().complete(&mut *transaction, lease)).await {
             Ok(true) => {
-                let committed = commit(transaction).await;
+                let committed = within(REQUEST_LIMIT, transaction.commit()).await;
                 let completed = match committed {
                     Ok(()) => Ok(true),
                     Err(_) => postgres.has_completed(lease).await,
@@ -47,7 +50,6 @@ impl Delivery<'_> {
             }
             Ok(false) => Ok(()),
             Err(error) if error.code() == Some(ErrorCode::NonDeterministic) => {
-                bounded(transaction.rollback()).await?;
                 self.released.store(true, Ordering::Relaxed);
                 self.worker.complete(lease.completion(Outcome::Diverged)).await?;
                 Err(JobsError::UnreadSteps { id: lease.id }.into())
@@ -67,22 +69,20 @@ impl Delivery<'_> {
 
 impl Postgres {
     async fn has_completed(&self, lease: &Lease) -> Result<bool, JobsError> {
+        let settled = "SELECT coalesce(settled = $2 AND outcome = 'done', false) FROM jobs.job WHERE id = $1 FOR SHARE";
         let asking = async || {
-            let settled = sqlx::query_scalar(self.schema().sql("SELECT coalesce(settled = $2 AND outcome = 'done', false) FROM jobs.job WHERE id = $1 FOR SHARE"));
-            ask(self.leases(), REQUEST_LIMIT, async |connection| settled.bind(lease.id).bind(lease.delivery).fetch_one(connection).await).await
+            let settled = sqlx::query_scalar(self.schema().sql(settled)).bind(lease.id).bind(lease.delivery);
+            ask(self.leases(), REQUEST_LIMIT, async |connection| settled.fetch_one(connection).await).await
         };
-        asking.retry(ConstantBuilder::new().without_max_times()).when(JobsError::is_transient).await
+        until_answered(asking).await
     }
 }
 
-async fn commit(transaction: Transaction<'_, sqlx::Postgres>) -> Result<(), sqlx::Error> { timeout(REQUEST_LIMIT, transaction.commit()).await.map_err(timed_out).flatten() }
-
 fn confirmed(committed: Result<(), sqlx::Error>, is_stored: Result<bool, JobsError>) -> Result<(), JobsError> {
     match (committed, is_stored) {
-        (_, Ok(true)) => Ok(()),
-        (Err(cause), Ok(false)) => Err(cause.into()),
-        (Err(cause), Err(_)) => Err(JobsError::CommitUnknown { cause: Arc::new(cause) }),
-        (Ok(()), Ok(false)) => Err(JobsError::UnexpectedReply),
-        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), is_stored) => is_stored.map(drop),
+        (Err(_), Ok(true)) => Ok(()),
+        (Err(cause), Err(_)) if Cause::from(&cause) == Cause::Unreachable => Err(JobsError::CommitUnknown { cause: Arc::new(cause) }),
+        (Err(cause), _) => Err(cause.into()),
     }
 }

@@ -30,7 +30,7 @@ Paths start at the folder of the definition, which has to hold the lockfile too.
 |  [05]   | `files`  | None, or that of the project which produces them                 | None                                 |
 |  [06]   | `image`  | None                                                             | Digest in the reference              |
 
-Node and .NET SDK versions come from the [images pinned in the engine](../../crates/containers/build/images.toml), and a range that none of them satisfies is refused. Without a range the newest one is taken, which can be a prerelease, so state `engines.node`. The engine installs the Python version and the Rust toolchain a project asks for. pnpm, Bun and Yarn need their exact version in `packageManager`, or a `.yarnrc.yml` that names a checked-in Yarn. Yarn 1 is refused.
+Node and .NET SDK versions come from the [images pinned in the engine](../../crates/containers/build/images.toml), and a range that none of them satisfies is refused. Without a range the newest one is taken, which can be a prerelease, so state `engines.node`. The engine installs the Python version and the Rust toolchain a project asks for. pnpm, Bun and Yarn need their exact version in `packageManager`. Yarn 1 is refused.
 
 By default, the build runs the `build` script of a Node project and of each workspace package it uses, `uv sync`, `dotnet publish` or `cargo install`. On top of a pinned base image, the app's image holds:
 
@@ -58,14 +58,14 @@ Builds read a capture, a copy of the files taken once per command. Edits made wh
 
 Captures hold the project, the workspace packages it depends on, and the manifests and configuration at the workspace root. Another file, such as one in a shared `assets` folder at the root, is missing during the build. State `build` to capture the whole checkout, after which every change in the repository builds the app again.
 
-Each capture has a digest that names its build, and `plan` prints it. It covers the files with their paths and modes, `env`, `build`, `cache` and `bin`, the name of the app, the steps and base images of the engine, and the platforms of its machines. Another commit with the same files builds nothing. These changes build again:
+Each capture has a digest that names its build, and `plan` prints it. It covers the files with their paths and modes, `env`, `build`, `cache` and `bin`, the steps and base images of the engine, and the platforms of its machines. Another commit with the same files builds nothing. These changes build again:
 - Edits in the project or in a package it uses, and new keys in `resources` or `settings`. New values of settings build nothing
 - Machines that add a platform to the app
 - Engine releases with other base images or steps
 
 Without `packages.lock.json`, repeated builds of one .NET capture can restore different package versions, as the digest covers the files alone.
 
-Python, .NET and Rust projects are read by their own tools while planning, in a temporary container on a machine of the environment, which downloads the builder image for it. When no machine answers, the Docker of this computer does the work. Without either, the plan binds the app to the whole checkout. Any edit then makes a saved plan stale, and a runner needs the same files to apply it.
+.NET and Rust projects are read by their own tools while planning, in a temporary container on a machine of the environment, which downloads the builder image for it. When no machine answers, the Docker of this computer does the work. Without either, the plan binds the app to the whole checkout. Any edit then makes a saved plan stale, and a runner needs the same files to apply it.
 
 ## [03]-[BUILD]
 
@@ -75,7 +75,7 @@ Each platform is built on a machine that runs the app and has that platform, the
 
 Dependencies install without credentials. Definitions have no field for the token of a private package registry, and variables of your shell do not reach the build. Packages from folders and archives in the checkout work. Tokens committed in `.npmrc` or `NuGet.Config` work as well, but they are part of the capture, which a `registry` publishes.
 
-Repeated builds reuse the steps whose files did not change, and share downloaded packages. `cache` keeps folders between builds of one environment, such as `apps/web/.next/cache`, with one build at a time writing to them. Their content is not part of the image, so never name the output folder. Docker holds all of this in its build cache and removes old entries by its own rules. Zirbana does not clear it.
+Repeated builds reuse the steps whose files did not change, and share downloaded packages. `cache` keeps folders between builds of the app, such as `apps/web/.next/cache`, with one build at a time writing to them. Their content is not part of the image, so never name the output folder. Docker holds all of this in its build cache and removes old entries by its own rules. Zirbana does not clear it.
 
 ## [04]-[DELIVERY]
 
@@ -89,7 +89,7 @@ Repeated builds reuse the steps whose files did not change, and share downloaded
 
 `<digest>` is that of the capture. Whoever can pull the image can also read the source it was built from, so keep the repository private for closed code. `plan --out` uploads the captures before anyone approves the plan. Another runner then applies it without your source files, and builds the images that do not exist yet.
 
-Images that the repository holds are not built again. Environments with one repository and the same platforms share it, so production gets the image that staging ran. Rust apps and apps with `cache` are built for each environment, as their build cache belongs to one. After a change of `registry`, or when someone deleted the image, the next `apply` publishes it again. To build an unchanged app anew, delete its tags.
+Images that the repository holds are not built again. Environments with one repository and the same platforms share it, so production gets the image that staging ran. After a change of `registry`, or when someone deleted the image, the next `apply` publishes it again. To build an unchanged app anew, delete its tags.
 
 Zirbana deletes nothing from a registry. Cleanup rules there must keep the images of the releases you want to go back to.
 

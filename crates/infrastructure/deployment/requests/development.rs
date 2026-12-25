@@ -9,7 +9,8 @@ use zirbana::project::Document;
 
 use super::{Reply, declared, defined};
 use crate::DeploymentError;
-use crate::development::Session;
+use crate::development::{Session, cleanup};
+use crate::host::paths::EngineHome;
 use crate::host::{Host, Run};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -28,6 +29,14 @@ pub struct Config {
 #[expect(clippy::empty_structs_with_brackets, reason = "Tool arguments decode from a JSON object, which a unit struct refuses")]
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 pub struct Generate {}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Prune {
+    #[arg(long, help = "Prune the engine's system folder instead of the user's")]
+    #[serde(default)]
+    pub system: bool,
+}
 
 #[derive(Debug, Serialize, derive_more::Display)]
 #[serde(transparent)]
@@ -69,6 +78,14 @@ pub(super) async fn config(Config { schema }: Config, lifetime: &Run, host: &Hos
 }
 
 pub(super) async fn generate(_: Generate, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-    declared(lifetime, host, None, async |run, document| reply.send(&GeneratedFiles { files: run.bounded(async || crate::configuration::write(&document.backend, &document.apps, host).await).await? }))
-        .await
+    declared(lifetime, host, None, async |run, document| {
+        let files = run.bounded(async || crate::configuration::write(&document.backend, &document.apps, host, run.parallel).await).await?;
+        reply.send(&GeneratedFiles { files })
+    })
+    .await
+}
+
+pub(super) async fn prune(Prune { system }: Prune, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    let home = if system { EngineHome::System } else { EngineHome::User(&host.home) };
+    reply.send_partial(run.bounded(async || cleanup::collect(home).await).await?, |removed| removed.failures)
 }

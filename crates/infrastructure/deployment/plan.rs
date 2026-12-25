@@ -35,6 +35,7 @@ use crate::accounts::requirements::Scope;
 use crate::application::image::Builds;
 use crate::apply::graph::{Assignment, Planning, Proposed};
 use crate::development::{Lifetime, LocalEnvironment};
+use crate::disclosure::Kept;
 use crate::host::{Host, Run, SYSTEM};
 use crate::inventory::supervision::supervised;
 use crate::inventory::{Inventory, Observed, Reached, Stays, unread};
@@ -314,7 +315,7 @@ impl<'project> Planner<'project> {
         inventory.failures.extend(unread_schemas.into_iter().map(|(share, error)| error.at(share)).chain(unresolved).chain(unavailable));
         inventory.platforms = platforms;
         let (repository, project) = (document.registry(self.named).map(AsRef::as_ref), operator.project.clone());
-        let builds = Builds { registry, repository, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
+        let builds = Builds { registry, repository, backend: &document.backend, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
         Ok((inventory, Artifacts { builds, images, schemas }, observed))
     }
 
@@ -376,7 +377,7 @@ impl<'project> Planner<'project> {
         let basis = state.parts(&scope)?;
         match review {
             Review::Execute(saved) if !plan.partial() => saved.compare(&graph, &basis, state)?,
-            Review::Capture if !plan.partial() => plan.executable = Some(Box::new(Executable::capture(&assignment, &graph, &basis, state, key.clone()).await?)),
+            Review::Capture if !plan.partial() => plan.executable = Some(Kept(Box::new(Executable::capture(&assignment, &graph, &basis, state, key.clone()).await?))),
             Review::Direct | Review::Capture | Review::Execute(_) => (),
         }
         plan.propose(selection, graph);
