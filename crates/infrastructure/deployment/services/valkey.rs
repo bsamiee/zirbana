@@ -30,6 +30,10 @@ async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOnce(Server) 
     target.docker.with_loopback(target.stored.port(PORT)?, connecting).await
 }
 
+pub(super) async fn others(target: ServiceTarget<'_>, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, DeploymentError> {
+    connected(target, async |server| Ok(server.other_data(known).await?)).await
+}
+
 pub(crate) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> { connected(target, async |server| Ok(server.clear(name).await?)).await }
 
 pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>]) -> Result<Vec<DeploymentError>, DeploymentError> {
