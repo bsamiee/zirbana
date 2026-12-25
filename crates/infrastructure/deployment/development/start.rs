@@ -20,7 +20,7 @@ use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_machine::Machine;
 use zirbana_provisioning::execution::{Execution, Outputs, Step};
 
-use super::{Lifetime, LocalEnvironment, Session, cleanup, guest};
+use super::{Lifetime, LocalEnvironment, Session, cleanup, durable, guest};
 use crate::DeploymentError;
 use crate::application::configuration::{self, Configuration, inherited};
 use crate::application::container::{Mode, Workload, gpu_request, process_name};
@@ -172,8 +172,6 @@ impl<'run> Starting<'run> {
         });
         binding.await?;
         let runs_apps = *lifetime == Lifetime::Session && !document.apps.is_empty();
-        let ends_together = resources.containers.iter().all(|container| matches!(container.lifetime, container::Lifetime::Ephemeral));
-        let network = if ends_together { &self.project } else { project }.network();
         let observed = docker.observe_project(project, *bound).await?;
         let observed = if runs_apps && !observed.replacing(project).is_empty() {
             docker.recover_replacements(&self.project, |_| true).await?;
@@ -181,6 +179,8 @@ impl<'run> Starting<'run> {
         } else {
             observed
         };
+        let ends_together = resources.containers.iter().all(|container| matches!(container.lifetime, container::Lifetime::Ephemeral)) && durable(&observed).next().is_none();
+        let network = if ends_together { &self.project } else { project }.network();
         let is_absent = runs_apps && observed.networks.iter().all(|held| held.name.as_ref() != Some(&network.name));
         let created = OptionFuture::from(is_absent.then(|| docker.ensure_network(&project.namespace, network.clone()))).await.transpose()?;
         let joined = created.map(|id| Network { id: Some(id), name: Some(network.name), labels: network.labels, ..Network::default() });
