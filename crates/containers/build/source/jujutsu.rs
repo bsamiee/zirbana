@@ -64,6 +64,6 @@ fn workspace(folder: &Path) -> Result<Option<&Path>, SourceError> {
 async fn ask(root: &Path, arguments: &[&str]) -> Result<Vec<u8>, SourceError> {
     let mut command = Command::new("jj");
     command.arg("--repository").arg(root).args(arguments);
-    let name = line(iter::once(command.as_std().get_program()).chain(command.as_std().get_args()));
-    Process::spawn(&mut command, name, SourceError::from, SourceError::from)?.success(empty()).await
+    let output = Process::spawn(&mut command)?.output(empty()).await?;
+    Ok(output.success(|| line(iter::once(command.as_std().get_program()).chain(command.as_std().get_args())))?)
 }

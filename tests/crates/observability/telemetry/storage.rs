@@ -20,7 +20,7 @@ use zirbana_telemetry::export::Destination;
 use zirbana_telemetry::storage::Query;
 use zirbana_telemetry::{Batch, OtlpExporter, Protocol, Signal, TelemetryStore};
 
-use crate::fixtures::{Failure, at, attributes, history, line, logs, served};
+use crate::fixtures::{Failure, at, attributes, emptied, history, line, logs, served};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -73,7 +73,7 @@ fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps(
         };
         let (endpoint, _serving) = served(Router::new().route("/v1/logs", post(answer)).with_state(Arc::clone(&arrived))).await?;
         let exporter = OtlpExporter::new(&Destination { endpoint: endpoint.parse()?, protocol: None }.into(), [])?;
-        let (_folder, store) = history()?;
+        let store = emptied().await?;
         store.retain(Signal::Logs, Duration::from_secs(AGE), at(0)).await?;
         let (mut now, mut held, mut named) = (NOW, Vec::<Held>::new(), BTreeMap::new());
         for (turn, step) in steps.iter().enumerate() {

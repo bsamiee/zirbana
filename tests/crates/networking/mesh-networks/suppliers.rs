@@ -20,7 +20,9 @@ use zirbana_mesh_networks::{netbird, tailscale};
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn answer(request: &Request<Bytes>) -> Option<Value> {
-    let peer = json!({ "id": "chacbco6lnnbn6cg5s90", "name": "stage-host-1", "ip": "10.64.0.1", "ipv6": "", "connected": true });
+    let peer = json!({ "id": "chacbco6lnnbn6cg5s90", "name": "stage-host-1", "ip": "10.64.0.1", "connected": true, "approval_required": false, "disapproval_reason": "", "groups": null });
+    let name = format!("web-{}", Uuid::nil().simple());
+    let key = |id: &str| json!({ "id": id, "name": name, "description": name, "keyType": "auth", "expires": "2027-01-01T00:00:00Z", "valid": true });
     let routes = json!(["10.0.0.0/16"]);
     let device = json!({ "id": "92960230385", "nodeId": "n292kg92CNTRL", "hostname": "pangolin", "addresses": ["100.87.74.78"], "connectedToControl": true, "enabledRoutes": routes, "advertisedRoutes": routes });
     match request.uri().path() {
@@ -30,8 +32,8 @@ fn answer(request: &Request<Bytes>) -> Option<Value> {
         "/api/v2/tailnet/shop/devices" => Some(json!({ "devices": [device] })),
         "/api/v2/device/n292kg92CNTRL" => Some(device),
         "/api/v2/device/n292kg92CNTRL/routes" => Some(json!({})),
-        "/api/setup-keys" if request.method() == "GET" => Some(json!([])),
-        "/api/v2/tailnet/shop/keys" if request.method() == "GET" => Some(json!({ "keys": [] })),
+        "/api/setup-keys" if request.method() == "GET" => Some(json!([key("k1"), key("k2")])),
+        "/api/v2/tailnet/shop/keys" if request.method() == "GET" => Some(json!({ "keys": [key("k1"), key("k2"), { "id": "k3", "keyType": "client" }] })),
         "/api/setup-keys" | "/api/v2/tailnet/shop/keys" => Some(json!({ "id": "k123456CNTRL", "expires": "2027-01-01T00:00:00Z", "key": "tskey-auth" })),
         _ => None,
     }
@@ -52,10 +54,16 @@ async fn keeps_its_peers(internet: &Internet, peers: &dyn Peers, id: &str) -> Ou
         .await?;
         swept(fault, async |line| {
             internet.written();
-            let work = async { [supplier.remove(&held, Uuid::new_v4()).await.map(drop), peers.create_enrollment_key(&key).await.map(drop)] };
+            let work = async {
+                [
+                    (supplier.remove(&held, Uuid::new_v4()).await.map(drop), internet.written()),
+                    (peers.create_enrollment_key(&key).await.map(drop), internet.written()),
+                    (peers.delete_enrollment_keys(Uuid::nil()).await.map(drop), internet.written()),
+                ]
+            };
             let answers = internet.losing_writes(line, loss, work).await;
-            let told = answers.iter().filter(|answer| !answer.as_ref().is_err_and(ProviderError::rejected)).count();
-            assert!(told >= internet.written(), "{line} {loss}: a write that reached the control plane counts as refused: {answers:?}");
+            let is_hidden = answers.iter().any(|(answer, written)| *written > 0 && answer.as_ref().is_err_and(ProviderError::rejected));
+            assert!(!is_hidden, "{line} {loss}: a write that reached the control plane counts as refused: {answers:?}");
             Ok(())
         })
         .await?;
@@ -77,19 +85,10 @@ fn netbird_keeps_its_peers() -> Outcome {
 }
 
 #[test]
-fn tailscale_keeps_its_peers_and_writes_routes_that_differ() -> Outcome {
+fn tailscale_keeps_its_peers() -> Outcome {
     online(Answers(answer), async |internet| {
         let peers = tailscale::Client::connect(tailscale::Credential::AccessToken("token"))?.tailnet("shop");
-        keeps_its_peers(internet, &peers, "n292kg92CNTRL").await?;
-        let supplier: &dyn Supplier<Peer> = &peers;
-        let found = supplier.read(Lookup::Id("n292kg92CNTRL")).await?.ok_or("the tailnet lost its device")?;
-        let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()) };
-        internet.written();
-        supplier.change(&held, &BTreeMap::from([("10.0.3.7/16".parse()?, true)]), Uuid::new_v4()).await?;
-        assert_eq!(internet.written(), 0, "a range that is enabled is not written again");
-        supplier.change(&held, &BTreeMap::from([("10.0.0.0/16".parse()?, false)]), Uuid::new_v4()).await?;
-        assert_eq!(internet.written(), 1);
-        Ok(())
+        keeps_its_peers(internet, &peers, "n292kg92CNTRL").await
     })
 }
 
@@ -175,13 +174,17 @@ fn an_enrollment_survives_a_lost_answer_and_an_ended_grant() -> Outcome {
 
 #[test]
 fn routes_and_approval_of_others_stay() -> Outcome {
-    online(ControlPlane::default(), async |_| {
+    online(ControlPlane::default(), async |internet| {
         let peers = tailscale::Client::connect(tailscale::Credential::AccessToken("token"))?.tailnet("shop");
         let supplier: &dyn Supplier<Peer> = &peers;
         let found = supplier.read(Lookup::Id("n1")).await?.ok_or("the tailnet lost its device")?;
         assert_eq!((found.ready, found.observed.connected), (false, Some(true)), "a device that nobody approved is connected and not ready");
         let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()) };
-        supplier.change(&held, &BTreeMap::from([("10.0.0.0/16".parse()?, true)]), Uuid::new_v4()).await?;
+        internet.written();
+        for _ in 0..2 {
+            supplier.change(&held, &BTreeMap::from([("10.0.3.7/16".parse()?, true)]), Uuid::new_v4()).await?;
+        }
+        assert_eq!(internet.written(), 1, "a range that is enabled is not written again");
         let enabled = supplier.require(&held).await?.observed.routes.ok_or("the device lost its routes")?.enabled;
         assert_eq!(enabled, BTreeSet::from(["0.0.0.0/0".parse()?, "10.0.0.0/16".parse()?]), "the exit route somebody else enabled stays");
         Ok(())

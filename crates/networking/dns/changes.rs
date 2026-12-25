@@ -102,6 +102,14 @@ impl RecordChange {
     }
 
     #[must_use]
+    pub const fn previous(&self) -> Option<&RecordSet> {
+        match self {
+            Self::Delete(set) | Self::Update { previous: set, .. } => Some(set),
+            Self::Create(_) => None,
+        }
+    }
+
+    #[must_use]
     pub const fn desired(&self) -> Option<&RecordSet> {
         match self {
             Self::Create(set) | Self::Update { desired: set, .. } => Some(set),
@@ -150,27 +158,34 @@ impl RecordPlan {
 impl Publication {
     fn keys(&self) -> BTreeSet<RecordKey> { iter::chain(&self.previous, &self.desired).map(RecordSet::key).cloned().collect() }
 
-    fn remaining(&self, capabilities: Capabilities, rows: &[Observation<Record>], accepted: &[Observation<Record>], resumed: bool) -> Result<Vec<RecordChange>, DnsError> {
+    fn remaining<'key>(
+        &self,
+        keys: impl IntoIterator<Item = &'key RecordKey>,
+        capabilities: Capabilities,
+        rows: &[Observation<Record>],
+        accepted: &[Observation<Record>],
+        resumed: bool,
+    ) -> Result<Vec<RecordChange>, DnsError> {
         let [previous, desired] = [&self.previous, &self.desired].map(|sets| sets.iter().map(|set| (set.key(), set)).collect::<BTreeMap<_, _>>());
         let rows = rows.iter().into_group_map_by(|row| &row.observed.key);
         let is_part = |found: &RecordSet, set: Option<&RecordSet>| set.is_some_and(|set| found.is_part_of(set));
-        let change = |key: RecordKey| {
-            let (before, after) = (previous.get(&key).copied(), desired.get(&key).copied());
-            let own = rows.get(&key).into_iter().flatten().map(|row| {
+        let change = |key: &RecordKey| {
+            let (before, after) = (previous.get(key).copied(), desired.get(key).copied());
+            let own = rows.get(key).into_iter().flatten().map(|row| {
                 let (found, is_marked) = (readable(row)?, row.is_owned_by(self.owner));
                 let is_accepted = row.owner.is_none() || is_marked || accepted.iter().any(|earlier| earlier.owner == row.owner);
                 let is_written = is_part(found, after) && (is_marked || resumed && !capabilities.marks_records);
-                (is_accepted && (is_written || is_part(found, before))).then_some(found).ok_or_else(|| foreign(&key))
+                (is_accepted && (is_written || is_part(found, before))).then_some(found).ok_or_else(|| foreign(key))
             });
             let found = own.collect::<Result<Vec<_>, _>>()?;
             let holds = |set: &RecordSet| found.iter().all(|part| part.is_part_of(set)) && found.iter().flat_map(|part| part.values()).sorted().eq(set.values());
             match after {
                 Some(set) if holds(set) => Ok(None),
                 _ if resumed || found.is_empty() || before.is_some_and(holds) => Ok(RecordChange::between(whole(found.iter().copied().sorted_by_key(|part| is_part(part, after))), after.cloned())),
-                _ => Err(foreign(&key)),
+                _ => Err(foreign(key)),
             }
         };
-        let changes = self.keys().into_iter().filter_map(|key| change(key).transpose()).collect::<Result<Vec<_>, _>>()?;
+        let changes = keys.into_iter().filter_map(|key| change(key).transpose()).collect::<Result<Vec<_>, _>>()?;
         Ok(changes.iter().sorted_by_key(|each| each.turn(&changes)).cloned().collect())
     }
 }
@@ -181,7 +196,7 @@ impl ZoneClient {
         let Some(provider) = &self.provider else { return Ok(RecordPlan { publication: publication.clone(), expected: Vec::new(), changes: Vec::new() }) };
         let (expected, capabilities) = (self.surveyed(publication).await?, provider.capabilities());
         capabilities.fit(publication, &expected)?;
-        let changes = publication.remaining(capabilities, &expected, &[], resumed)?;
+        let changes = publication.remaining(&publication.keys(), capabilities, &expected, &[], resumed)?;
         Ok(RecordPlan { publication: publication.clone(), expected, changes })
     }
 
@@ -205,9 +220,12 @@ impl ZoneClient {
         now.retain(|row| !others.contains(row));
         let Some(moved) = moved(&claimed, &now) else { return Err(failure) };
         let (operations, source) = if let DnsError::Partial { operations, source, .. } = failure { (operations, source) } else { (Vec::new(), Box::new(failure)) };
-        match publication.remaining(provider.capabilities(), &now, &claimed, true) {
+        match publication.remaining(changes.iter().map(RecordChange::key), provider.capabilities(), &now, &claimed, true) {
             Ok(left) if left.is_empty() => Ok(operations),
-            Ok(left) if left != *changes => Err(DnsError::Partial { completed: changes.len() - left.len(), operations, source }),
+            Ok(left) if left != *changes => {
+                let standing = changes.iter().map(RecordChange::key).filter(|key| !left.iter().any(|other| other.key() == *key)).cloned().collect();
+                Err(DnsError::Partial { standing, operations, source })
+            }
             _ => Err(DnsError::Stale(moved.to_string())),
         }
     }
@@ -303,11 +321,10 @@ pub(crate) async fn sequence(requests: Vec<impl Future<Output = Result<Option<Op
 #[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
 pub(crate) fn concluded(outcomes: Vec<Result<Option<Operation>, DnsError>>) -> Result<Vec<Operation>, DnsError> {
     let (made, failures): (Vec<_>, Vec<_>) = outcomes.into_iter().partition_result();
-    let (completed, operations) = (made.len(), made.into_iter().flatten().collect());
     match failures.into_iter().next() {
-        None => Ok(operations),
-        Some(source) if completed == 0 => Err(source),
-        Some(source) => Err(DnsError::Partial { completed, operations, source: Box::new(source) }),
+        Some(source) if made.is_empty() => Err(source),
+        Some(source) => Err(DnsError::Partial { standing: Vec::new(), operations: made.into_iter().flatten().collect(), source: Box::new(source) }),
+        None => Ok(made.into_iter().flatten().collect()),
     }
 }
 

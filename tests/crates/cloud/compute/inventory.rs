@@ -42,13 +42,13 @@ fn account(run: impl AsyncFnOnce(&Internet, &Team) -> Outcome) -> Outcome {
         objects.stock("snapshots", "snapshots/nightly", &json!({ "id": "nightly" }));
         objects.stock("snapshots", "snapshots/golden", &json!({ "id": "golden", "resource_type": "droplet" }));
         ["192.0.2.1", "192.0.2.2"].into_iter().for_each(|ip| objects.stock("reserved_ips", &format!("reserved_ips/{ip}"), &json!({ "ip": ip })));
-        objects.stock("reserved_ipv6", "reserved_ipv6/2001:db8::1", &json!({ "ip": "2001:db8::1", "region_slug": "nyc1" }));
+        objects.stock("reserved_ipv6", "reserved_ipv6/2001:db8::1", &json!({ "ip": "2001:db8::1", "region_slug": "nyc1", "reserved_at": "2026-06-01T00:00:00Z" }));
     });
     online(shelf, async |internet| run(internet, &Team::new(Client::connect("token")?, Some("nyc1".to_owned()))).await)
 }
 
 async fn surveyed(compute: &dyn Compute) -> [Kind; 5] {
-    let recorded = [("1", "1", Some(Uuid::from_u128(1))), ("192.0.2.1", "192.0.2.1@shop", None), ("192.0.2.2", "192.0.2.2@sold", None)];
+    let recorded = [("1", "1", Some(Uuid::from_u128(1))), ("192.0.2.1", "192.0.2.1", None), ("2001:db8::1", "2001:db8::1@2025-06-01T00:00:00Z", None)];
     let objects = recorded.map(|(id, immutable, owner)| Recorded { identity: Identity { id: id.to_owned(), immutable: immutable.to_owned() }, owner });
     let (size, web) = (Size::Named("s-2vcpu-2gb".to_owned()), Attachment { machine: "1".to_owned(), interface: None });
     let wanted = Declared {

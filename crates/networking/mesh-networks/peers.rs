@@ -16,7 +16,7 @@ use zirbana_accounts::{Observation, Owner, Provider, ProviderError, Refusal, Res
 
 // --- [PEERS]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Routes {
     pub advertised: BTreeSet<IpNet>,
     pub enabled: BTreeSet<IpNet>,
@@ -98,6 +98,10 @@ pub trait Peers: Supplier<Peer> {
     async fn delete_enrollment_keys(&self, request: Uuid) -> Result<Vec<EnrollmentKey>, ProviderError> {
         let mark = request.simple().to_string();
         let held = self.enrollment_keys().await?.into_iter().filter(|key| key.name.ends_with(&mark)).collect::<Vec<_>>();
-        join_all(held.iter().map(|key| self.revoke_key(&key.id))).await.into_iter().collect::<Result<(), _>>().map(|()| held)
+        let revoked = join_all(held.iter().map(|key| self.revoke_key(&key.id))).await.into_iter().collect::<Result<(), _>>();
+        match revoked {
+            Err(error) if held.len() > 1 => Err(error.unconfirmed()),
+            revoked => revoked.map(|()| held),
+        }
     }
 }

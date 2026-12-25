@@ -14,10 +14,10 @@ use rstest::rstest;
 use zirbana_machine::files::Entry;
 use zirbana_service_manager::plan::{Action, Plan};
 use zirbana_service_manager::supervision::{Attempts, Check, Limits, Logs, Restart, Scope, Signal, Start, Stop};
-use zirbana_service_manager::{ActiveState, Field, FileKind, Manager, Observation, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus};
+use zirbana_service_manager::{ActiveState, Field, FileKind, Manager, Observation, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus, Timing};
 use zirbana_terminal::process::ExitStatus;
 
-use super::fixtures::{PREFIX, first, home, service, services, sync};
+use super::fixtures::{HOURLY, PREFIX, first, home, service, services, sync};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -30,6 +30,8 @@ const UNRELATED: [&str; 3] = ["/Users/dev/.example/services/example.web.env", "/
 const SOURCE: &str = "/src/run";
 
 const PERIOD: Duration = Duration::from_secs(90);
+
+const SCHEDULE: Schedule = Schedule { timing: Timing::Interval(HOURLY), within: PERIOD };
 
 const TRAITS: usize = 8;
 
@@ -124,7 +126,7 @@ impl Scene {
             logs: (has_limits && self.manager == Manager::Launchd).then(Logs::default),
             after: earlier.map(|(other, _)| other.name.to_owned()).collect(),
             start: if is_manual { Start::Manual } else { Start::Login },
-            schedule: is_scheduled.then_some(Schedule::Interval(PERIOD)),
+            schedule: is_scheduled.then_some(SCHEDULE),
             readiness: (is_checked && !is_scheduled).then_some(Readiness::Check { check: Check::Tcp(NonZero::<u16>::MAX), within: PERIOD, runner }),
             ..sync()
         }
@@ -193,7 +195,7 @@ fn each_service_gets_the_change_its_state_calls_for_and_other_owners_get_none(#[
         let is_settled = !is_sent && unit.files == files && (is_manual || is_offline || (is_loaded && unit.found != Found::Disabled));
 
         let changes = plan.stages().flatten().filter(|change| change.service == service.id).collect_vec();
-        let last = changes.last().ok_or_else(|| TestCaseError::fail(format!("{} is left out", service.id)))?;
+        let last = changes.iter().copied().exactly_one().map_err(|changes| TestCaseError::fail(format!("{} has {} changes", service.id, changes.len())))?;
         let (is_due, written) = match &last.action {
             Action::Unchanged => (is_settled, None),
             Action::Start(written) => (!is_settled && !is_manual && !is_offline, Some(written)),
@@ -203,11 +205,10 @@ fn each_service_gets_the_change_its_state_calls_for_and_other_owners_get_none(#[
         };
         prop_assert!(is_due && written.is_none_or(|written| *written == files), "{:?} for {:?}", changes, unit);
 
-        let left = changes.iter().filter_map(|change| if let Action::Remove(paths) = &change.action { Some(paths) } else { None }).flatten().collect_vec();
-        let is_stopped = changes.len() > 1 || matches!(last.action, Action::Restart(_));
+        let is_stopped = !last.removed.is_empty() || matches!(last.action, Action::Restart(_));
         prop_assert!(!is_loaded || is_stopped != is_current, "a process ends for what it reads alone: {:?} for {:?}", changes, unit);
         let folder = services.folders(service.id.scope).programs.join(&service.id.name);
-        prop_assert_eq!(left.contains(&&folder), unit.copy.is_some() && unit.copy != copy, "a program leaves with its last reader: {:?} for {:?}", changes, unit);
+        prop_assert_eq!(last.removed.contains(&folder), unit.copy.is_some() && unit.copy != copy, "a program leaves with its last reader: {:?} for {:?}", changes, unit);
         prop_assert_eq!(&last.upload, &copy.filter(|_| is_sent).zip(service.upload.clone()));
         let is_inside = files.values().any(|entry| matches!(entry, Entry::File(text) if text.windows(14).any(|part| part == b"ExecStartPost=")));
         let is_left = !is_inside && matches!(last.action, Action::Start(_) | Action::Restart(_));
@@ -235,16 +236,17 @@ fn a_service_starts_right_after_its_dependencies_and_the_one_it_replaces(#[strat
 #[test]
 fn an_owner_declares_and_recovers_the_names_of_its_prefix_alone() -> Result<(), ServiceError> {
     let services = supervisor(Manager::Systemd);
-    let wanted = NAMES.map(|name| Service { id: ServiceId::new(name.to_owned(), Scope::User), ..sync() });
+    let wanted = iter::chain(NAMES, ["../../etc/web"]).map(|name| Service { id: ServiceId::new(name.to_owned(), Scope::User), ..sync() }).collect_vec();
     let journals = NAMES.map(|name| (services.user.state.join(format!("{name}.journal")), Entry::File(Vec::new())));
     let interrupted = Observation { files: journals.into(), ..Observation::default() };
-    for (prefix, owned) in OWNED {
+    for (prefix, owned) in iter::chain(OWNED, [("../../etc/web", &[][..])]) {
         let refusals = services.plan(prefix, &wanted, &Observation::default()).err().into_iter().flatten();
         let refused = refusals.filter_map(|refusal| if let ServiceError::Unowned { service, .. } = refusal { Some(service) } else { None }).collect::<BTreeSet<_>>();
-        let declared = NAMES.into_iter().filter(|name| !refused.contains(*name)).collect_vec();
+        let declared = wanted.iter().map(|service| service.id.name.as_str()).filter(|name| !refused.contains(*name)).collect::<BTreeSet<_>>();
         let plan = services.plan(prefix, &[], &interrupted).map_err(first)?;
-        let recovered = plan.interrupted().filter_map(|journal| journal.file_stem()?.to_str()).collect_vec();
-        assert_eq!((declared.as_slice(), recovered.as_slice()), (owned, owned), "`{prefix}`");
+        let recovered = plan.interrupted().map(|service| service.name.as_str()).collect::<BTreeSet<_>>();
+        let owned = owned.iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!((&declared, &recovered), (&owned, &owned), "`{prefix}`");
     }
     Ok(())
 }
@@ -295,7 +297,7 @@ fn a_unit_another_file_overrides_is_left_alone_beside_the_others(#[case] path: &
 #[case::open_files_of_a_whole_mac(Manager::Launchd, opening(Scope::System, 4_096), &[Field::OpenFiles])]
 #[case::variables_no_program_can_read(Manager::Launchd, reading(&[("", "a"), ("1ST", "b"), ("LOG-LEVEL", "c"), ("REGION", "we\0st"), ("_ZONE2", "d")]), &[Field::Environment; 4])]
 #[case::supervision_of_a_timer(
-    Manager::Systemd, Service { schedule: Some(Schedule::Interval(PERIOD)), restart: Restart::Always, ..confined() }, &[Field::Attempts, Field::Readiness, Field::Restart]
+    Manager::Systemd, Service { schedule: Some(SCHEDULE), restart: Restart::Always, ..confined() }, &[Field::Attempts, Field::Readiness, Field::Restart]
 )]
 fn every_setting_its_manager_cannot_keep_is_refused_at_once(#[case] manager: Manager, #[case] stated: Service, #[case] want: &[Field]) {
     let observed = Observation { open_file_limit: Some(524_288), ..Observation::default() };

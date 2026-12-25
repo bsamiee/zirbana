@@ -22,7 +22,7 @@ use zirbana_costs::prices::{Measure, Period, Price};
 
 const CUSTOM: &str = "custom-2-16384-ext";
 
-const METERS: [(&str, &str, &str, u64); 20] = [
+const METERS: [(&str, &str, &str, u64); 22] = [
     ("CPU", "E2 Instance Core", "h", 21_811_590),
     ("RAM", "E2 Instance Ram", "GiBy.h", 2_923_530),
     ("CPU", "E2 Custom Instance Core", "h", 22_902_170),
@@ -40,6 +40,8 @@ const METERS: [(&str, &str, &str, u64); 20] = [
     ("F1Micro", "Micro Instance with burstable CPU", "h", 7_600_000),
     ("CPU", "C4D Instance Core", "h", 32_703_500),
     ("RAM", "C4D Instance Ram", "GBy.h", 3_495_578),
+    ("CPU", "M4 Instance Core", "h", 18_278_400),
+    ("RAM", "M4 Instance Ram", "GiBy.h", 4_570_000),
     ("CPU", "M4 Sole Tenancy Instance Core", "h", 20_106_240),
     ("RAM", "M4Ultramem224 Instance Ram", "GiBy.h", 6_000_000),
     ("CPU", "M4Ultramem224 Instance Core", "h", 24_000_000),

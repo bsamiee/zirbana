@@ -19,16 +19,16 @@ use zirbana_machine::Machine;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::files::Entry;
 use zirbana_service_manager::supervision::{Attempts, Check, Limits, Restart, Scope, Signal, Stop};
-use zirbana_service_manager::{Manager, Readiness, Schedule, Service, ServiceId};
+use zirbana_service_manager::{Manager, Readiness, Schedule, Service, ServiceId, Timing};
 use zirbana_ssh_tests::Container;
 
-use super::fixtures::{PARALLEL, PREFIX, first, manager, sleeper};
+use super::fixtures::{HOURLY, PARALLEL, PREFIX, first, manager, sleeper};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const USER: &str = "Type=exec\nRestart=no\nStartLimitIntervalUSec=0\nTimeoutStartUSec=1min 50s\nTimeoutStopUSec=10s\nUnitFileState=enabled";
 
-const SYSTEM: &str = "User=trial\nMemoryMax=1073741824\nCPUQuotaPerSecUSec=2s\nLimitNOFILE=4096\nNice=1\nIOSchedulingClass=3\nWants=network-online.target\nKillSignal=1\nTimeoutStartUSec=1min 40s
+const SYSTEM: &str = "User=trial\nMemoryMax=1073741824\nCPUQuotaPerSecUSec=2s\nLimitNOFILE=4096\nNice=1\nIOSchedulingClass=3\nWants=network-online.target\nKillSignal=1\nTimeoutStartUSec=1min 50s
 TimeoutStopUSec=1us\nRestart=always\nRestartUSec=1s\nRestartSteps=5\nRestartMaxDelayUSec=32s\nStartLimitBurst=5\nStartLimitIntervalUSec=infinity";
 
 fn started() -> impl Strategy<Value = Service> {
@@ -121,7 +121,7 @@ async fn a_timer_elapses_at_the_times_its_patterns_state() -> Result<(), Box<dyn
         let from = base.to_zoned_datetime(zone.clone().unwrap_or(TimeZone::UTC));
         let stated = crons.iter().flat_map(|cron| cron.iter_after(from.clone()).take(TIMES)).map(|time| time.timestamp()).sorted().dedup().take(TIMES).collect::<Vec<_>>();
 
-        let schedule = Schedule::Calendar { patterns: NEVec::try_from_vec(crons).ok_or("a calendar has a pattern")?, zone };
+        let schedule = Schedule { timing: Timing::Calendar { patterns: NEVec::try_from_vec(crons).ok_or("a calendar has a pattern")?, zone }, ..HOURLY };
         let export = Service { schedule: Some(schedule), restart: Restart::Never, ..sleeper("export", Scope::System, "0") };
         let files = services.files(&export)?;
         let Some(Entry::File(timer)) = files.get(&services.unit_path(&export.id, export.start).with_extension("timer")) else { return Err("a scheduled service has a timer".into()) };
