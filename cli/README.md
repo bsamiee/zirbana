@@ -144,7 +144,7 @@ zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 zirbana apply production
 ```
 
-The same command makes a failed `seed` task run again. [Tasks](../docs/design/processes.md#04-tasks) explains both.
+To run a failed `seed` task again, use the same command. [Tasks](../docs/design/processes.md#04-tasks) explains both.
 
 ### [04.2]-[ANOTHER_RUN_HOLDS_AN_ADDRESS]
 
