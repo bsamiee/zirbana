@@ -15,6 +15,7 @@ use zirbana::app::process::Ready;
 use zirbana_deployment::host::Engine;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, session};
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::containers::ports::published;
@@ -103,6 +104,8 @@ impl Shared {
     pub(crate) async fn dump(&self, database: &str, schema: &str) -> Result<String, Box<dyn Error>> {
         self.output(database, &["pg_dump", "--schema-only", "--restrict-key=tests", "--schema", schema]).await
     }
+
+    pub(crate) async fn log(&self) -> Result<String, Box<dyn Error>> { Ok(self.docker.tail_logs(&self.project.container_name("postgres"), 100_000, Limits { bytes: 1 << 26, .. }).await?) }
 
     pub(crate) async fn dropped(&self, pool: &PgPool) -> Result<(), sqlx::Error> {
         self.administered(format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", pool.connect_options().get_database().unwrap_or_default())).await

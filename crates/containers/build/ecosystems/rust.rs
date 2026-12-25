@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use cargo_lock::Lockfile;
+use itertools::Itertools;
 use url::Url;
 
 use crate::definition::{Steps, copy, exec_form, packaged};
@@ -59,7 +60,7 @@ fn steps(application: &Application, folder: &str, binary: Option<&str>, pinned: 
     const OUT: &str = "/out";
     const TARGET: &str = "/target";
     const HOME: &str = "/cargo";
-    const INCREMENTAL: &str = r#"built=$CARGO_BUILD_BUILD_DIR/sources
+    const INCREMENTAL: &str = r#"built=/target/sources
 touch "$built"
 find /repo -xdev -type f -exec sha256sum {} + > /tmp/files
 state=$({ find /repo -xdev ! -type d -exec stat -c '%a %N' {} +; grep -v '^[^\\].*\.rs$' /tmp/files; } | sort | sha256sum)
@@ -83,7 +84,7 @@ cp /tmp/sources "$built""#;
         outputs: &[TARGET],
         build: Some(exec_form(["sh", "-ec", INCREMENTAL, "sh"].into_iter().chain(words))),
         output: folder.to_owned(),
-        runtime: format!("COPY --from=build [\"/etc/ss[l]/certs/ca-certificates.crt\",\"/etc/ssl/certs/\"]\n{runtime}"),
+        runtime: iter::chain(application.trusted("/etc/ssl/certs/ca-certificates.crt"), [runtime]).join("\n"),
         ..
     }
 }

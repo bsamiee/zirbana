@@ -174,7 +174,7 @@ impl<'definition> AssetWork<'definition> {
             (_, Some(Size(bytes))) => step.change(self.provider.storage::<Disk>()?, &held, disks::Change::Grow(bytes), None).await?.map(AssetDetails::from),
             (_, None) => found,
         };
-        Ok(state::object(&held, origin)?.with("observed", &found.observed)?)
+        Ok(state::object(step, &held, origin)?.with("observed", &found.observed)?)
     }
 
     async fn obtained<T: Native + Stocked>(
@@ -185,13 +185,12 @@ impl<'definition> AssetWork<'definition> {
     where
         AssetDetails: From<T>,
     {
-        let (held, found) = obtain(self.provider.storage::<T>()?, &self.asset.address(), self.asset.origin(), self.held.clone(), step, create).await?;
+        let (held, found) = obtain(self.provider.storage::<T>()?, self.asset.origin(), self.held.clone(), step, create).await?;
         Ok((held, found.map(AssetDetails::from)))
     }
 
     pub(crate) async fn attach(&self, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let (held, location) = (self.object()?, self.target_machine());
-        (self.accounts.prefix() == location.capacity.credential_scope()).ok_or_else(|| self.refuse("the asset and its attachment target belong to different accounts"))?;
         let holder = self.holder.as_ref().ok_or_else(|| self.refuse("the attachment target has no verified provider allocation"))?;
         let machine = self.machine(location, holder).await?;
         let slot = interface(self.asset);
@@ -239,11 +238,8 @@ impl<'definition> AssetWork<'definition> {
     }
 
     pub(crate) async fn remove(&self, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let (held, is_adopted) = (self.object()?, self.asset.origin().id().is_some());
-        supplied!(self, supplier => {
-            (!is_adopted || supplier.marks()).ok_or_else(|| self.refuse("the provider records no owner on it, so it stays with the account it was borrowed from"))?;
-            step.remove(supplier, held).await?;
-        });
+        let held = self.object()?;
+        supplied!(self, supplier => step.remove(supplier, held).await?);
         Ok(Outputs::default())
     }
 

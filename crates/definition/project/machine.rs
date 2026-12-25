@@ -114,7 +114,8 @@ impl Ssh {
 #[record(Default)]
 #[schemars(rename = "MachineConnection", description = "SSH authentication, host verification, and connection settings.")]
 pub struct Connection {
-    #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script.")]
+    #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, \
+                              which Hostinger creates only by a post-install script.")]
     pub user: Option<UserName> = None,
     #[schemars(description = "SSH port on a provider's server. Defaults to 22.")]
     pub port: Option<NonZero<u16>> = None,
@@ -253,6 +254,9 @@ impl Capacity {
 
     #[must_use]
     pub fn credential_scope(&self) -> Option<&VariableName> { self.provider_scope()?.credential }
+
+    #[must_use]
+    pub fn security_groups(&self) -> &[ProviderName] { if let Self::Aws(aws::Ec2 { launch: Some(launch), .. }) = self { &launch.security_groups } else { &[] } }
 
     #[must_use]
     pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.offering().map(|offering| offering.scope) }

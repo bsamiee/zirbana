@@ -8,8 +8,8 @@ use futures::future::{OptionFuture, join_all};
 use oci_spec::image::Digest;
 use tokio::sync::{Mutex, OnceCell, Semaphore};
 use zirbana::container::Container;
-use zirbana::daemon::{Daemon, OUTBOX_RELAY};
-use zirbana::machine::{Capacity, Machine};
+use zirbana::daemon::{BACKUP, Daemon, OUTBOX_RELAY};
+use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
@@ -40,7 +40,7 @@ use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
 use crate::machines::bootstrap::{Destination, destination, install_remote};
 use crate::machines::connections::enrolled;
-use crate::machines::daemons::{located, manager, supervise};
+use crate::machines::daemons::{located, manager, service, service_prefix, supervise};
 use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
 use crate::ownership::units;
@@ -49,6 +49,7 @@ use crate::release::{Running, kept};
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, settle, start};
+use crate::services::postgres::Reconciled;
 use crate::storage::refused;
 use crate::suppliers::Identities;
 use crate::worker::Routes;
@@ -60,8 +61,7 @@ pub(super) struct Host<'run> {
     pub machine: &'run Machine,
     pub target: Target,
     pub runtime: OnceCell<Runtime>,
-    planned: Option<&'run Reached>,
-    provision: Option<Provision>,
+    pub standing: Option<&'run Reached>,
     facts: Option<&'run ssh::Observation>,
     login: OnceCell<zirbana_ssh::Client>,
     relays: OnceCell<(Routes, BTreeSet<Name>)>,
@@ -90,12 +90,11 @@ impl<'run> Host<'run> {
         let is_accepted = |id: Address| !refusals.contains_key(&id) && planning.includes(&id);
         let containers = resources.containers.iter().filter(|container| container.on == machine.id && is_accepted((&container.id).into()));
         let target = Target { instances: instances.collect(), containers: containers.map(|container| Container { on: (), ..container.clone() }).collect() };
-        let (name, known) = (machine.id.name(), planning.inventory.machines.get(machine.id.name()));
+        let (name, observed) = (machine.id.name(), &planning.inventory.machines);
+        let is_reconnecting = planning.way(name).filter_map(|step| observed.get(step)?.provision).any(Provision::is_reconnecting);
         let (runtime, login, relays, proxies) = Default::default();
-        Self { machine, target, runtime, planned: assignment.machines.get(name), provision: known.and_then(|held| held.provision), facts: known.and_then(|held| held.host.as_ref()), login, relays, proxies }
+        Self { machine, target, runtime, standing: assignment.machines.get(name).filter(|_| !is_reconnecting), facts: observed.get(name).and_then(|held| held.host.as_ref()), login, relays, proxies }
     }
-
-    pub(super) fn standing(&self) -> Option<&'run Reached> { self.planned.filter(|_| !self.provision.is_some_and(Provision::is_reconnecting)) }
 
     fn facts(&self) -> Option<&ssh::Observation> { self.runtime.get().and_then(|runtime| runtime.facts.as_ref()).or(self.facts) }
 
@@ -123,10 +122,9 @@ impl<'run> Deploying<'run> {
     // --- [CONNECTIONS]
 
     pub(super) async fn login(&self, host: &'run Host<'run>, step: &Step<'_, Address, DeploymentError>) -> Result<&'run zirbana_ssh::Client, DeploymentError> {
-        let opened = host.login.get_or_try_init(async || match (host.standing(), &host.machine.capacity) {
-            (Some(planned), _) => Ok(planned.connection.clone()),
-            (None, Capacity::Ssh(_)) => Err(servers::unsupported(host.machine, "the SSH connection was not resolved")),
-            (None, _) => Box::pin(servers::first_login(&self.connections, host.machine, Identities::of(self.state, step))).await,
+        let opened = host.login.get_or_try_init(async || match host.standing {
+            Some(planned) => Ok(planned.connection.clone()),
+            None => Box::pin(servers::first_login(&self.connections, host.machine, Identities::of(self.state, step))).await,
         });
         opened.await
     }
@@ -153,7 +151,7 @@ impl<'run> Deploying<'run> {
             servers::record_host(self.claim, name, trusted).await?;
         }
         let workloads = GpuWorkloads::from_runs(project, self.placement.runs_on(id).filter(|(placed, _)| placed.gpus.is_some()));
-        let standing = host.standing().filter(|planned| !planned.connection.is_closed()).and_then(|planned| planned.engine.as_ref());
+        let standing = host.standing.filter(|planned| !planned.connection.is_closed()).and_then(|planned| planned.engine.as_ref());
         let (connection, (docker, daemon, observed), facts) = match standing {
             Some(engine) => (connection, engine.clone(), None),
             None => {
@@ -195,7 +193,9 @@ impl<'run> Deploying<'run> {
         let (joined, placed) = tokio::join!(Box::pin(settling), Box::pin(installing));
         let (current, installed) = both(joined, placed.transpose().map(Option::flatten))?;
         let ready = kept(&state)?.iter().flat_map(|running| running.on(name)).map(str::to_owned).collect();
-        let settled = Observation { ready, ..launching(current.clone(), retained_backends(&state)?.remove(name).unwrap_or_default()) };
+        let released = state.releasing().filter(|request| request.outcome.is_some()).filter_map(|request| Running::read(request).transpose()).collect::<Result<Vec<_>, _>>()?;
+        let serving = released.iter().flat_map(|running| running.on(name)).map(str::to_owned).chain(retained_backends(&state)?.remove(name).unwrap_or_default()).collect();
+        let settled = Observation { ready, ..launching(current.clone(), serving) };
         let builds = Semaphore::new(daemon.info.ncpu.and_then(|count| usize::try_from(count).ok()).unwrap_or(1).max(1));
         drop(host.runtime.set(Runtime { connection, docker, daemon, devices, builds, settled, facts, installed, observed: current }));
         Ok(())
@@ -279,7 +279,7 @@ impl<'run> Deploying<'run> {
         services.changes(&machine, &record, refused, observed, image).await
     }
 
-    async fn contents(&self, on: &Name, instance: &Name, retires: bool, settled: impl Fn(&Address, Result<(), DeploymentError>)) -> Result<(), DeploymentError> {
+    async fn contents(&self, on: &Name, instance: &Name, retires: bool, settled: impl Fn(&Address, Result<(), DeploymentError>)) -> Result<bool, DeploymentError> {
         let host = self.host(on)?;
         let (services, refused) = self.resolved(host);
         refused.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
@@ -293,24 +293,27 @@ impl<'run> Deploying<'run> {
         let instance = self.placement.instance(address).ok_or_else(|| refused(address, "is no longer declared"))?;
         let name = instance.name();
         let settled = |owner: &Address, result: Result<(), DeploymentError>| step.settle_part(owner, result.map(|()| Outputs::default()));
+        let left = |leaves: bool| self.leaving.lock().extend(leaves.then(|| address.clone()));
         if let Hosting::Machine { on, .. } = &instance.placed.hosting {
-            return Box::pin(self.contents(on.name(), name, false, settled)).await;
+            return Box::pin(self.contents(on.name(), name, false, settled)).await.map(left);
         }
         let change = self.inventory.managed.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
-        let taken = Identities::of(self.state, step).taken(&address.child(Segment::Runtime))?;
-        let Shared { endpoint, databases, failures } = Box::pin(share((change, taken), instance, &self.operator, self.claim, &|owner| self.includes(owner), false, self.bound)).await?;
+        let taken = Identities::of(self.state, step).held(&address.child(Segment::Runtime))?;
+        let Shared { endpoint, databases, reconciled: Reconciled { leaves_databases, failures } } = Box::pin(share((change, taken), instance, &self.operator, self.claim, &|owner| self.includes(owner), false, self.bound)).await?;
         self.databases.get(name).into_iter().for_each(|cell| drop(cell.set(endpoint.clone())));
         databases.into_iter().for_each(|(owner, result)| settled(&owner, result));
-        DeploymentError::all(failures)
+        DeploymentError::all(failures).map(|()| left(leaves_databases))
     }
 
     pub(super) async fn release_shares(&self, address: &Address) -> Result<(), DeploymentError> {
         let instance = self.placement.instance(address).ok_or_else(|| refused(address, "is no longer declared"))?;
+        let (unclaimed, leaves) = (unclaimed(instance, &self.claim.state()), self.leaving.lock().contains(&instance.address()));
         match (&instance.placed.hosting, self.inventory.managed.get(instance.name())) {
-            (Hosting::Machine { on, .. }, _) => self.contents(on.name(), instance.name(), true, |_, _| ()).await,
+            _ if unclaimed.is_empty() && !leaves => Ok(()),
+            (Hosting::Machine { on, .. }, _) => self.contents(on.name(), instance.name(), true, |_, _| ()).await.map(drop),
             (Hosting::Provider(_), Some(change)) if change.held.is_some() => {
-                let Shared { failures, .. } = Box::pin(share((change, None), instance, &self.operator, self.claim, &|owner| self.includes(owner), true, self.bound)).await?;
-                let released = release_pools(change, &unclaimed(instance, &self.claim.state()), &self.operator.accounts).await;
+                let Shared { reconciled: Reconciled { failures, .. }, .. } = Box::pin(share((change, None), instance, &self.operator, self.claim, &|owner| self.includes(owner), true, self.bound)).await?;
+                let released = release_pools(change, &unclaimed, &self.operator.accounts).await;
                 both(DeploymentError::all(failures), released).map(drop)
             }
             (Hosting::Provider(_), _) => Ok(()),
@@ -329,19 +332,24 @@ impl<'run> Deploying<'run> {
                 None => destination(&machine, name).await,
             }
         };
-        let (destination, relays) = tokio::join!(locating, self.relays(host));
-        let (destination, (relays, _)) = both(destination, relays)?;
-        let relay = runtime.installed.as_ref().map(|(_, version)| relays.daemon(&host.machine.id, &state.services, version)).transpose()?.flatten();
-        let wanted = self.placement.resources.daemons.iter().cloned().chain(relay).filter(|daemon| daemon.on == host.machine.id).map(|daemon| Daemon { on: (), ..daemon }).collect();
-        let is_included = |daemon: &Id<{ Kind::Daemon }>| daemon.name().as_ref() == OUTBOX_RELAY || self.includes(&daemon.into()) && !self.keeps(&daemon.into());
-        let supervising = async {
-            let wanted = located(&machine, Manager::Systemd.default_path().as_ref(), wanted, Some(target), self.bound).await?;
-            supervise(&manager(machine.clone(), &destination.home), &self.host.root, project, Some(target), &wanted, &is_included, self.bound).await
+        let relaying = async {
+            let (relays, _) = self.relays(host).await?;
+            Ok(runtime.installed.as_ref().map(|(_, version)| relays.daemon(&state.services, version)).transpose()?.flatten())
         };
-        let (instances, secrets) = (&host.target.instances, &self.operator.held.names);
-        let scheduling = continuity::schedule::schedule(&machine, &destination.home, &self.operator.document.backend, self.named, instances, &state.services, secrets);
-        let (supervised, scheduled) = tokio::join!(Box::pin(supervising), scheduling);
-        both(supervised, scheduled).map(drop)
+        let (destination, relay) = tokio::join!(locating, Box::pin(relaying));
+        let (destination, (relay, unrelayed)) = (destination?, parted(relay));
+        let here = self.placement.resources.daemons.iter().filter(|daemon| daemon.on == host.machine.id).cloned().map(|daemon| Daemon { on: (), ..daemon }).collect();
+        let (here, unlocated) = parted(located(&machine, Manager::Systemd.default_path().as_ref(), here, Some(target), self.bound).await);
+        let (archive, unscheduled) = parted(continuity::schedule::service(&self.operator, self.named, &host.target.instances, &state.services));
+        let is_included = |daemon: &Id<{ Kind::Daemon }>| match daemon.name().as_ref() {
+            BACKUP => unscheduled.is_none(),
+            OUTBOX_RELAY => unrelayed.is_none(),
+            _ => unlocated.is_none() && self.includes(&daemon.into()) && !self.keeps(&daemon.into()),
+        };
+        let prefix = service_prefix(project);
+        let services = here.iter().chain(&relay).map(|daemon| service(&prefix, daemon, &destination.home, &self.host.root)).chain(archive).collect::<Vec<_>>();
+        let supervised = supervise(&manager(machine, &destination.home), &prefix, Some(target), &services, &is_included, self.bound).await;
+        DeploymentError::all([unrelayed, unlocated, supervised.err(), unscheduled].into_iter().flatten())
     }
 
     async fn relays(&self, host: &'run Host<'run>) -> Result<&'run (Routes, BTreeSet<Name>), DeploymentError> {
@@ -395,3 +403,5 @@ impl<'run> Deploying<'run> {
         Ok(())
     }
 }
+
+fn parted<Read: Default>(read: Result<Read, DeploymentError>) -> (Read, Option<DeploymentError>) { read.map_or_else(|error| (Read::default(), Some(error)), |held| (held, None)) }

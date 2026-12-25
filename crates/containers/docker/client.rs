@@ -12,6 +12,7 @@ use futures::future;
 use futures::future::BoxFuture;
 use oci_spec::image::Platform;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::runtime::Handle;
 use tokio::time::timeout;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
@@ -40,15 +41,16 @@ pub struct Daemon {
 pub struct Docker {
     api: bollard::Docker,
     dialer: Dialer,
-    terms: Terms,
+    terms: Arc<Terms>,
     effects: TaskTracker,
+    releases: TaskTracker,
 }
 
 impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
-        let (dialer, effects) = (Dialer::new(host), TaskTracker::new());
-        effects.close();
-        Ok(Self { api: transport::connect(dialer.clone())?, dialer, terms: Terms::default(), effects })
+        let (dialer, effects, releases) = (Dialer::new(host), TaskTracker::new(), TaskTracker::new());
+        [&effects, &releases].into_iter().for_each(|tracker| _ = tracker.close());
+        Ok(Self { api: transport::connect(dialer.clone())?, dialer, terms: Arc::default(), effects, releases })
     }
 
     #[must_use]
@@ -72,9 +74,10 @@ impl Docker {
     }
 
     fn on(self, terms: Terms) -> Self {
-        let sent = terms.clone();
+        let terms = Arc::new(terms);
+        let sent = Arc::clone(&terms);
         let api = self.api.with_request_modifier(move |mut request| {
-            request.extensions_mut().insert(sent.clone());
+            request.extensions_mut().insert(Arc::clone(&sent));
             request
         });
         Self { api, terms, ..self }
@@ -88,7 +91,19 @@ impl Docker {
         joined(self.effects.spawn(effect.in_current_span()).await)?
     }
 
-    pub async fn finished(&self) { self.effects.wait().await; }
+    pub fn release_later(&self, runtime: &Handle, release: impl Future<Output = ()> + Send + 'static) {
+        let effects = self.effects.clone();
+        let releasing = async move {
+            effects.wait().await;
+            release.await;
+        };
+        drop(self.releases.spawn_on(releasing.in_current_span(), runtime));
+    }
+
+    pub async fn finished(&self) {
+        self.effects.wait().await;
+        self.releases.wait().await;
+    }
 
     pub async fn open_stream(&self) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> { Ok(self.dialer.dial().await?) }
 

@@ -39,7 +39,7 @@ One copy runs unless `place` states `replicas`. `replicas: 'each'` runs one copy
 
 With a route, requests from outside come through the proxy alone. Without one, a process that states a `port` is reached at `127.0.0.1:<port>` on its machine, where its first copy answers.
 
-In a named environment, a path that the image declares as `VOLUME` is kept in a Docker volume for each copy. The next version of that copy finds the files again, also after a rename of its app through `aliases`, and so does a copy that was taken away and comes back to its machine. A process under another name starts with empty volumes, and the former ones stay. `plan` refuses to move a copy to another machine, as its files stay behind. To start empty there, `apply` once without that copy, then declare it on the new machine.
+In a named environment, a path that the image declares as `VOLUME` is kept in a Docker volume for each copy. The next version of that copy finds the files again, also after a rename of its app through `aliases`, and so does a copy that was taken away and comes back to its machine. A process under another name starts with empty volumes, and the former ones stay. Give no machine the name of a retired one that ran the same copy, or a renamed app can start with empty volumes there. `plan` refuses to move a copy to another machine, as its files stay behind. To start empty there, `apply` once without that copy, then declare it on the new machine.
 
 ## [02]-[READINESS]
 
@@ -101,7 +101,9 @@ Tasks that run longer than their `timeout` are killed and count as failed. Witho
 
 `apply` does not repeat a failed task, which can have done half of its work. Its container stays with its output until the app's next release. After a success, both are removed at once. To run the same task again from its beginning, or after its container is gone, look at what it did and [settle its open request](../../cli/README.md#041-apply_stopped).
 
-Failed seeds hold back every release of their app, also after you corrected them. Once the request is settled, the app is released without that seed, and you load the rows yourself. The next `up` does run a failed task or seed again.
+Failed seeds hold back every release of their app, also after you corrected them. Settle the request, and the next `apply` runs the seed as it is declared then. To load the rows yourself, take the seed out of the definition. The next `up` runs a failed task or seed again by itself. To turn a failed task into a process that serves, settle its request first.
+
+When the app moved to another machine, `apply` looks for the earlier task on the machine where it started, and waits there if it still runs. If that machine does not answer and nobody knows how the task ended, `apply` refuses. Settle a task only after its container has ended, because the next one does not wait for it.
 
 ## [05]-[HOST_SUPERVISORS]
 
@@ -117,6 +119,8 @@ One daemon runs on one machine. In a named environment it runs as `root`, unless
 Daemons have no second copy during a change. A new unit, variable or uploaded program stops the running one and starts the new one, and `plan` prints `interruption: service`. When the new one does not start or become ready in time, the previous unit and program return and start again. Daemons named in `after` start first, and one that fails holds back those that name it. Apps do not wait for daemons. HTTP checks of a daemon state their port, as in `:7000/health`, and ask `localhost`.
 
 When files of others override a unit, as `systemctl edit` writes them, the plan names those files and `apply` leaves that daemon alone. After you update a program that the host itself supplies, run [`daemon restart`](../../cli/README.md), as no plan notices the update.
+
+Named environments reserve the names `outbox-relay` and `backup` for the outbox relay and the backup timer of a machine. `daemon status` takes them too.
 
 When nothing declares a daemon any more, `apply` removes it with its uploaded program. Files it wrote stay.
 
@@ -136,7 +140,7 @@ When a machine restarts, Docker starts everything at once. No task runs, no chec
 
 Routes lead to the address each copy had when it was released. When a container starts again, Docker can give it another address, or another port if the proxy is on a different machine. If a route fails after a crash or a reboot, run `apply`, which reads the addresses again. `plan` does not show the difference.
 
-Declared containers are replaced like processes, but their old version is removed. With `lifetime: 'ephemeral'` or `keep: { start: 'manual' }`, Zirbana creates the container and leaves its start to you. Restart `on-failure` needs `manual`, as Docker does not start such a container after a reboot.
+Declared containers are replaced like processes, but their old version is removed. What the image keeps under `VOLUME` stays through new versions and a rename through `aliases`. It is deleted when the container leaves the definition or moves to another machine. With `lifetime: 'ephemeral'` or `keep: { start: 'manual' }`, Zirbana creates the container and leaves its start to you. Restart `on-failure` needs `manual`, as Docker does not start such a container after a reboot.
 
 ## [07]-[NOT_BUILT]
 

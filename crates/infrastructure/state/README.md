@@ -89,6 +89,8 @@ Nothing tells a holder that it lost its claim. It learns so from `StateFailure::
 
 `set` returns once the value is stored and the claim still stands. `update` stores all changes of its closure or none of them. Equal values are not written again.
 
+An `update` that changes nothing asks the store nothing, so it succeeds even after the claim ended. When you act on what you read inside it, call `require_current` on the draft.
+
 If `set` returns `StateFailure::Store`, the store did not answer or refused, and the value may be stored or not. The claim keeps it and sends it again before anything else, at your next write or at `release`. Repeat the call until it succeeds. If you want another value there by now, set that one: it is written after the first.
 
 ## [03]-[STORES]
@@ -143,7 +145,7 @@ Values, their addresses and releases are encrypted. Everybody who can read the s
 - Public keys of the readers, and the store that the state moved to
 
 Rules for keys:
-- State that began without a key is encrypted by the first `claim` that brings one. That claim is refused with `Held` while another one stands, and from then on every program needs a key
+- State that began without a key is encrypted by the first `claim` that brings one. That claim is refused with `Held` while another one stands, and from then on every program needs a key. `readers` names those who will read it. Backups and old versions in the bucket keep the plain text, so change the passwords in it
 - `share(&readers, &holder)` replaces the list of public keys and writes the state again under a new data key. No other claim can stand meanwhile
 - Lists without your own key are refused, so that you cannot lock yourself out
 - Removed readers can open nothing written from then on. Old versions in the bucket stay open to them, so change the passwords in it

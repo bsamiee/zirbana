@@ -147,6 +147,68 @@ async fn a_protected_database_outlasts_its_app_and_a_backup_until_an_apply_lifts
     Ok(())
 }
 
+#[tokio::test]
+async fn protected_data_of_a_lost_machine_is_given_up_by_name_and_its_app_starts_on_the_next_one() -> Result<(), Box<dyn Error>> {
+    const DATA: [&str; 1] = ["app:web/database:db"];
+    let machine = Machine::start("lost").await?;
+    let declare = |id: &str, protect: bool| machine.define(&json!([holding("web", &json!({ "db": { "postgres": { "protect": protect } } }))]), &json!({ "machines": [machine.named(id)] }));
+    declare("machine:web", true)?;
+    machine.converge().await?;
+    for unit in machine.running().await?.keys() {
+        machine.docker.remove(unit).await?;
+    }
+    for volume in &machine.volumes().await? {
+        native(&["volume", "rm", volume], "")?;
+    }
+
+    declare("machine:edge", true)?;
+    let refused = removal(&machine, &DATA).output().await?;
+    assert_eq!((refused.status.success(), machine.state().await?.volumes.len()), (false, 1), "{}", printed(&refused));
+    declare("machine:edge", false)?;
+    let given_up = removal(&machine, &DATA).output().await?;
+    assert!(given_up.status.success() && printed(&given_up).contains("forgot app:web/database:db"), "{}", printed(&given_up));
+    machine.converge().await?;
+    let state = machine.state().await?;
+    let on = [state.hosts.keys().collect::<Vec<_>>(), state.volumes.values().collect()].map(|names| names.into_iter().map(ToString::to_string).collect::<Vec<_>>());
+    assert_eq!((on, machine.volumes().await?.len()), ([vec!["edge".to_owned()], vec!["edge".to_owned()]], 1), "the app has an empty database on the next machine, and the lost one is forgotten");
+    succeeded(removal(&machine, &[]).output().await?)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn archives_of_a_protected_database_stay_also_where_an_app_only_reads_it() -> Result<(), Box<dyn Error>> {
+    const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
+    let (machine, endpoint) = (Machine::start("archived").await?, store(Store::Seaweedfs, KEY.id, KEY.secret)?);
+    let run = async |arguments: &[&str]| machine.engine(arguments).envs([("S3_ACCESS_KEY_ID", KEY.id), ("S3_SECRET_ACCESS_KEY", KEY.secret)]).output().await;
+    let declare = |names: &[&str], overrides: &Value| {
+        let apps = names.iter().map(|name| holding(name, &json!({ "db": { "postgres": { "protect": true } } }))).collect::<Vec<_>>();
+        let backup = json!({ "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": "us-east-1" } } });
+        machine.define(&json!(apps), &json!({ "instances": [sharing("postgres", "instance:rows", &apps)], "backup": backup, "overrides": overrides }))
+    };
+    let storage = ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path);
+    storage.s3().create_bucket().bucket("archives").send().await?;
+
+    declare(&["blog"], &json!([]))?;
+    machine.converge().await?;
+    sqlx::query("CREATE DATABASE ledger").execute(&mut machine.postgres("postgres").await?).await?;
+    declare(&["blog", "web"], &json!([{ "app": "app:web", "resources": { "db": { "existing": "ledger" } } }]))?;
+    machine.converge().await?;
+    let saved = succeeded(run(&["backup", "create", "--json", "production"]).await?)?.parse::<Value>()?;
+    let archives = saved.pointer("/archives").and_then(Value::as_array).ok_or("a backup lists its archives")?;
+
+    let mut refused = BTreeSet::new();
+    for archive in archives {
+        let part = |path: &str| archive.pointer(path).and_then(Value::as_str).ok_or("an archive names its database and ID");
+        let (service, database) = (part("/subject/service")?, part("/subject/name")?);
+        let removal = run(&["backup", "remove", "production", service, database, part("/id")?, "--apply"]).await?;
+        let owner = ["app:blog/database:db is protected", "app:web/database:db is protected"].into_iter().find(|owner| String::from_utf8_lossy(&removal.stderr).contains(owner));
+        refused.insert((database.to_owned(), removal.status.code(), owner));
+    }
+    assert_eq!(refused, BTreeSet::from([("blog_db".to_owned(), Some(65), Some("app:blog/database:db is protected")), ("ledger".to_owned(), Some(65), Some("app:web/database:db is protected"))]));
+    assert_eq!(storage.s3().list_objects_v2().bucket("archives").send().await?.contents().len(), archives.len());
+    Ok(())
+}
+
 // --- [CONTENT]
 
 #[rstest]
@@ -288,10 +350,10 @@ async fn a_removal_killed_after_any_deletion_is_finished_by_the_same_command_and
 #[tokio::test]
 async fn an_app_reads_a_database_made_elsewhere_and_then_takes_it_over_with_its_rows() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("adopted").await?;
-    let declare = |names: &[&str], origin: Option<&str>| {
+    let declare = |names: &[&str], origins: &[(&str, &str)]| {
         let source = json!({ "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } } });
         let apps = names.iter().map(|name| with(holding(name, &json!({ "db": { "postgres": {} } })), &source)).collect::<Vec<_>>();
-        let overrides = origin.map(|origin| json!({ "app": "app:web", "resources": { "db": { origin: "ledger" } } })).into_iter().collect::<Vec<_>>();
+        let overrides = origins.iter().map(|&(name, origin)| json!({ "app": format!("app:{name}"), "resources": { "db": { origin: "ledger" } } })).collect::<Vec<_>>();
         machine.define(&json!(apps), &json!({ "instances": [sharing("postgres", "instance:rows", &apps)], "overrides": overrides }))
     };
     let asked = |sql: &str| -> io::Result<String> {
@@ -311,7 +373,7 @@ async fn an_app_reads_a_database_made_elsewhere_and_then_takes_it_over_with_its_
     };
     let warns = async || -> Result<bool, Box<dyn Error>> { Ok(succeeded(machine.engine(&["plan", "production"]).output().await?)?.contains("login `ledger` a new password")) };
 
-    declare(&["blog"], None)?;
+    declare(&["blog"], &[])?;
     machine.converge().await?;
     let mut server = machine.postgres("postgres").await?;
     for statement in ["CREATE ROLE ledger LOGIN PASSWORD 'before'", "CREATE DATABASE ledger OWNER ledger"] {
@@ -319,25 +381,31 @@ async fn an_app_reads_a_database_made_elsewhere_and_then_takes_it_over_with_its_
     }
     sqlx::raw_sql("CREATE TABLE entry (n int); INSERT INTO entry VALUES (1)").execute(&mut machine.postgres("ledger").await?).await?;
 
-    declare(&["blog", "web"], Some("existing"))?;
+    let entering = async || -> Result<Vec<String>, Box<dyn Error>> {
+        let held = "SELECT rolname::text FROM pg_roles WHERE rolname IN ('web_db', 'desk_db') AND has_database_privilege(rolname, 'ledger', 'CONNECT') ORDER BY 1";
+        Ok(sqlx::query_scalar(held).fetch_all(&mut machine.postgres("postgres").await?).await?)
+    };
+    declare(&["blog", "web", "desk"], &[("web", "existing"), ("desk", "existing")])?;
     machine.converge().await?;
+    assert_eq!(entering().await?, ["desk_db", "web_db"], "two apps read one database, each with its own login");
     asked("INSERT INTO entry VALUES (2)")?;
     let refused = asked("CREATE TABLE mine (n int)").err().map_or_default(|error| error.to_string());
     assert!(refused.contains("42501"), "`existing` gives the app the rows and nothing to define: {refused}");
     assert_eq!((owners().await?, logins().await?), (("ledger".to_owned(), "postgres".to_owned()), (None, true)), "`existing` leaves the database and its login to their owner");
 
-    declare(&["blog", "web"], Some("adopt"))?;
+    declare(&["blog", "web", "desk"], &[("web", "adopt")])?;
     assert!(warns().await?, "the plan says that others lose the login");
     machine.converge().await?;
     assert!(!warns().await?, "the login keeps its password from then on");
     asked("ALTER TABLE entry ADD COLUMN at timestamptz")?;
     assert_eq!((owners().await?, logins().await?), (("ledger".to_owned(), "ledger".to_owned()), (Some("28P01".to_owned()), false)), "the former password and the app's earlier login are closed");
+    assert_eq!(entering().await?, [""; 0], "logins that still enter the database their app no longer reads through them");
 
-    declare(&["blog", "web"], None)?;
+    declare(&["blog", "web", "desk"], &[])?;
     machine.converge().await?;
     assert_eq!(asked("SELECT array_agg(n ORDER BY n) FROM entry")?, "{1,2}", "the app keeps the database once `adopt` is gone");
     let databases: Vec<String> = sqlx::query_scalar(DATABASES).fetch_all(&mut machine.postgres("postgres").await?).await?;
-    assert_eq!(databases, ["blog_db", "ledger"]);
+    assert_eq!(databases, ["blog_db", "desk_db", "ledger"]);
     Ok(())
 }
 

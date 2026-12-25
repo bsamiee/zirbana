@@ -42,10 +42,11 @@ use crate::changes::acquisition;
 use crate::operator::Operator;
 use crate::plan::Planner;
 use crate::record::{CredentialKind, InstanceRecord, draw_credentials};
-use crate::services::postgres::{self, DatabaseRequest};
+use crate::services::postgres::{self, DatabaseRequest, Reconciled};
 use crate::state::{Claim, Snapshot, object};
 use crate::storage::refused;
 use crate::suppliers::{obtain, unsupported_by};
+use crate::worker::Transfers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -126,6 +127,16 @@ impl Change {
         };
         Ok(Self { configuration, held, observed, action })
     }
+
+    pub(crate) fn openness(&self) -> Option<String> {
+        let seen = || self.observed.as_ref().map_or_else(|| Some([Source::EVERYONE].into()), |server| server.observed.sources.clone());
+        let advice = match self.configuration.origin {
+            Origin::Existing(_) => "Trusted sources set at DigitalOcean restrict it. The first one shuts out every other address, that of this computer included",
+            Origin::Create | Origin::Adopt(_) => "State the ranges that can connect as `operators`, with the machines of its apps and this computer among them",
+        };
+        let is_open = admitted(&self.configuration.provider).or_else(seen)?.iter().any(Source::is_everyone);
+        is_open.then(|| format!("connections from every address, with its password and TLS as the only protection. {advice}"))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -146,7 +157,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
     let configuration = serde_path_to_error::deserialize::<_, Configuration>(&step.request.work)?;
     let team = configuration.account(accounts)?;
     let (servers, version, capacity) = (&team as &dyn Supplier<Server>, configuration.major.to_string(), configuration.capacity());
-    let (address, origin, sources) = (&step.change.address.clone(), &configuration.origin, admitted(&configuration.provider));
+    let (address, origin, sources) = (&step.change.address, &configuration.origin, admitted(&configuration.provider));
     let create = async |ordering: &mut Step<'_, Address, DeploymentError>| {
         let wanted = servers::Request {
             name: &configuration.resource,
@@ -158,18 +169,18 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
         };
         Ok(ordering.create(servers, wanted).await?)
     };
-    let (held, _) = obtain(servers, address, origin, state.acquired(address, origin)?, step, create).await?;
+    let (held, _) = obtain(servers, origin, state.acquired(address, origin)?, step, create).await?;
     if held.owner.is_some() {
         step.change(servers, &held, servers::Change::Resize(&capacity), None).await?;
         OptionFuture::from(sources.as_ref().map(|wanted| step.change(servers, &held, servers::Change::Admit(wanted), None))).await.transpose()?;
     }
-    Ok(object(&held, origin)?)
+    object(step, &held, origin)
 }
 
 pub(crate) struct Shared {
     pub(crate) endpoint: HostedEndpoint,
     pub(crate) databases: Vec<(Address, Result<(), DeploymentError>)>,
-    pub(crate) failures: Vec<DeploymentError>,
+    pub(crate) reconciled: Reconciled,
 }
 
 pub(crate) async fn share(
@@ -223,9 +234,9 @@ pub(crate) async fn share(
     };
     let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
     let settled = |database: &Address, result| databases.lock().push((database.clone(), result));
-    let failures = postgres::reconcile(&postgres::server(endpoints, bound), stored, &requests, None, created, pooled, settled).await?;
+    let reconciled = postgres::reconcile(&postgres::server(endpoints, bound), stored, &requests, (&Transfers::default(), retires), created, pooled, settled).await?;
     let (pool, tls) = (Some(PostgresPool::Named(named.into_inner())), access.authority.clone().map_or(Tls::Require, |authority| Tls::Verified { authority }));
-    Ok(Shared { endpoint: HostedEndpoint { host, port, pool, reader: None, region: cluster.location.region.clone(), tls }, databases: databases.into_inner(), failures })
+    Ok(Shared { endpoint: HostedEndpoint { host, port, pool, reader: None, region: cluster.location.region.clone(), tls }, databases: databases.into_inner(), reconciled })
 }
 
 pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {
@@ -246,6 +257,10 @@ async fn close_pools(team: &Team, server: &str, databases: impl IntoIterator<Ite
     join_all(held.map(async |(holder, pool)| supplier.delete(&pool, holder).await)).await.into_iter().try_for_each(|closed| closed.map(drop))
 }
 
+fn admitted(provider: &Postgres) -> Option<BTreeSet<Source>> {
+    (!provider.operators.is_empty()).then(|| provider.operators.iter().copied().map(Source::Network).collect())
+}
+
 pub(crate) const fn managed<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<&Postgres> {
     if let Hosting::Provider(HostedService::DigitaloceanPostgres(provider)) = &instance.placed.hosting { Some(provider) } else { None }
 }
@@ -263,10 +278,6 @@ pub(crate) async fn survey(accounts: &Accounts, name: &Name, provider: &Postgres
     let (team, capacity, sources) = (accounts.database_account(name.as_ref(), provider)?, capacity(provider), admitted(provider));
     let changes = iter::chain([servers::Change::Resize(&capacity)], sources.as_ref().map(servers::Change::Admit)).collect();
     Ok((&team as &dyn Supplier<Server>).survey(records, &[Declaration { id, changes }]).await)
-}
-
-fn admitted(provider: &Postgres) -> Option<BTreeSet<Source>> {
-    (!provider.operators.is_empty()).then(|| provider.operators.iter().copied().map(Source::Network).collect())
 }
 
 fn capacity(provider: &Postgres) -> Capacity { Capacity { size: provider.size.to_string(), nodes: None, storage_bytes: None } }
@@ -326,7 +337,7 @@ pub(crate) async fn dispose(instance: &Address, database: &str, accounts: &Accou
 }
 
 pub(crate) async fn remove(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     let (configuration, held) = configuration(state, address)?.zip(state.held(address)?).ok_or_else(|| refused(address, "has no recorded database"))?;
     step.remove(&configuration.account(accounts)? as &dyn Supplier<Server>, &held).await?;
     Ok(Outputs::default())

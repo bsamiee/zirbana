@@ -2,10 +2,9 @@ use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use jiff::SignedDuration;
-
-use self::configuration::{ForwardingTimeouts, LoadBalancer, RespondingTimeouts, Router, Server, Service, Timeout, Tls, Transport, host_name, host_rule, routing_path, segment_rule};
 use sha2::{Digest, Sha256};
+
+use self::configuration::{ForwardingTimeouts, LoadBalancer, RespondingTimeouts, Router, Server, Service, Tls, Transport, host_name, host_rule, routing_path, segment_rule};
 use crate::routes::{Listener, Route, RouteError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -65,8 +64,7 @@ impl Routes {
             let (name, compared) = (host_name(host), routing_path(path));
             let identified = |content: &[u8]| format!("{entry_point}_{name}_{}", hex::encode(Sha256::digest(content)));
             let limit = response_timeout.filter(|limit| !limit.is_zero()).and_then(|limit| i64::try_from(limit.as_nanos()).ok());
-            let response_header = limit.map(|nanos| Timeout(SignedDuration::from_nanos(nanos)));
-            let limits = ForwardingTimeouts { response_header, idle_connection: Some(Timeout(SignedDuration::from_secs(1))) };
+            let limits = ForwardingTimeouts { response_header: limit.map(|nanos| format!("{nanos}ns")), idle_connection: Some("1000000000ns".to_owned()) };
             let transport = Transport { max_idle_conns_per_host: u16::MAX.into(), forwarding_timeouts: Some(limits) };
             let (id, transport_id) = (identified(&compared), identified(toml::to_string(&transport)?.as_bytes()));
             let specificity = 2 * name.trim_start_matches('*').len() + usize::from(name.starts_with("*."));
@@ -77,7 +75,7 @@ impl Routes {
                 service: id.clone(),
                 middlewares: Vec::new(),
                 tls,
-                responding_timeouts: Some(RespondingTimeouts { read_timeout: Some(Timeout(SignedDuration::ZERO)) }),
+                responding_timeouts: Some(RespondingTimeouts { read_timeout: Some("0ns".to_owned()) }),
             });
             earlier.is_none().ok_or_else(|| RouteError::Duplicate { host: host.to_owned(), path: path.to_owned(), entry_point: entry_point.to_owned() })?;
             let servers = backends.iter().map(|endpoint| Server { url: format!("http://{endpoint}") }).collect();

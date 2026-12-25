@@ -7,6 +7,8 @@ use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
 use zirbana::reference::LOCAL;
+use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
+use zirbana_filesystem::locks::{Access, Lock};
 
 use super::{Answer, Lifeline, Project, parsed, released};
 
@@ -16,6 +18,8 @@ const HOLDING: &str = r#"apps: [
     { id: "app:web", source: { node: { path: "./web" } }, resources: { db: { postgres: {} } } },
     { id: "app:site", source: { node: { path: "./site" } } },
 ]"#;
+
+const MACHINE: &str = r#"environments: [{ id: "environment:production", machines: [{ id: "machine:web", capacity: { ssh: { host: "127.0.0.1", port: 1 } } }] }]"#;
 
 fn send(engine: &Child, signal: Signal) -> io::Result<()> { Ok(kill_process(Pid::from_child(engine), signal)?) }
 
@@ -54,6 +58,24 @@ fn a_command_past_its_time_stops_waiting_on_docker(#[values(&["up"], &["plan"], 
     Ok(())
 }
 
+#[test]
+fn a_command_past_its_time_stops_waiting_for_the_readers_of_its_file() -> io::Result<()> {
+    let project = Project::declaring("")?;
+    let _readers = Lifeline::new(project.folder.path())?;
+    let answer = Answer::of(&mut project.engine(&["--timeout", "2s", "state", "share", "alive"]))?;
+    assert_eq!((answer.status, answer.stdout.as_str()), (Some(75), ""), "{}", answer.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_command_past_its_time_stops_waiting_to_claim_an_address() -> io::Result<()> {
+    let project = Project::declaring(MACHINE)?;
+    let _writing = Lock::acquire(&EngineHome::User(project.home.path()).path(Location::Directory(Directory::Store)).join("~lock"), Access::Exclusive)?;
+    let answer = Answer::of(&mut project.engine(&["--timeout", "2s", "state", "adopt", "production", "machine:web"]))?;
+    assert_eq!((answer.status, answer.stdout.as_str(), answer.stderr.contains("`state adopt`")), (Some(75), "", true), "{}", answer.stderr);
+    Ok(())
+}
+
 #[rstest]
 fn a_definition_ends_with_the_command_that_evaluates_it(#[values(Signal::INT, Signal::TERM)] signal: Signal) -> io::Result<()> {
     let source = format!(r#"import {{ spawnSync }} from "node:child_process"; spawnSync("sh", ["-c", "{}"]); export default {{ schema: "<version>", backend: "tools" }};"#, Lifeline::HOLDING);
@@ -71,7 +93,7 @@ fn a_definition_ends_with_the_command_that_evaluates_it(#[values(Signal::INT, Si
 }
 
 #[rstest]
-#[case::environment(r#"environments: [{ id: "environment:production", machines: [{ id: "machine:web", capacity: { ssh: { host: "127.0.0.1", port: 1 } } }] }]"#, &["state", "adopt", "production", "machine:web"], "production")]
+#[case::environment(MACHINE, &["state", "adopt", "production", "machine:web"], "production")]
 fn the_command_a_refused_claim_advises_names_its_holder_and_ends_nothing(#[case] definition: &str, #[case] claiming: &[&str], #[case] environment: &str) -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(definition)?;
     project.claim(environment)?;
@@ -110,7 +132,7 @@ fn the_claim_of_a_checkout_is_named_and_ended_as_local() -> Result<(), Box<dyn E
 #[rstest]
 fn a_command_ends_with_the_exec_that_started_it(#[values(Signal::TERM, Signal::HUP)] signal: Signal) -> io::Result<()> {
     let project = Project::declaring(HOLDING)?;
-    let lifeline = Lifeline::new(project.folder.path())?;
+    let lifeline = Lifeline::new(&project.path("site"))?;
     let engine = project.engine(&["exec", "app:site", "--", "sh", "-c", "exec 3>alive; echo holding >&3; exec sleep 600"]).spawn()?;
     let holders = lifeline.held()?;
     send(&engine, signal)?;

@@ -18,6 +18,8 @@ On AWS, Azure and Google Cloud, the boot disk, public address and traffic are bi
 
 `apply` waits up to 15 minutes until a new server runs, and up to 15 more until it accepts the key, finishes cloud-init and has Docker. When a step fails or runs out of time, the server stays, and it costs money. Your next `apply` continues with it and orders no second one, as it does after a [lost reply](providers.md#04-lost_replies).
 
+- Orders wait while the catalog does not answer or no location offers the size
+- A quota or reservation that the supplier does not report is a note, so the supplier can still refuse the order
 - Hostinger can hold an order until you pay it, or until you finish a failed setup in hPanel. Do that, then run `apply` again
 - Hostinger orders that are refunded or cancelled bring nothing, and the next `apply` buys again
 - Google Cloud organizations that enforce OS Login refuse the server, as the engine logs in with a key in its metadata
@@ -73,13 +75,14 @@ Processes and daemons reserve the memory and processors they state, and each ser
 
 ## [07]-[LOSS]
 
-When a supplier no longer holds a server, `plan` says that it does not exist. Credentials of another account give the same answer, so check them first. On AWS, Azure and Google Cloud, look for the boot disk too, as it can outlive its server with every volume on it. No single command replaces the server:
-1. State [`retireMachine`](#08-retirement) in place of the machine and run `destroy production --apply`, which forgets the server
-2. Declare the machine again under the same name, without the apps and instances that had data on it, and apply
-3. Run `destroy production --delete app:shop/database:db --apply` for each database, bucket and key-value store that is lost
-4. Declare the apps and instances again and apply. Their databases are empty until you [load an archive](backup-and-movement.md#05-recovery)
+When a supplier no longer holds a server, `plan` says that it does not exist. Credentials of another account give the same answer, so check them first. On AWS, Azure and Google Cloud, look for the boot disk too, as it can outlive its server with every volume on it. To replace the server:
+1. Declare the new machine under another name, and state [`retireMachine`](#08-retirement) for the lost one. A server you own only has to leave the definition
+2. Run `destroy production --apply` with `--delete app:shop/database:db` for each database, bucket and key-value store that is lost. State forgets the server and this data. Nothing is deleted on a machine that left the definition, so a volume stays there if the machine still exists
+3. Run `apply`. The apps start on the new machine, and their databases are empty until you [load an archive](backup-and-movement.md#05-recovery)
 
-After you reinstall a server you own, it presents a new host key. State it in `connection.host` and start at step 2.
+Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
+
+After you reinstall a server you own, it presents a new host key, and its volumes are gone. Give it another name in the definition and follow the same steps.
 
 ## [08]-[RETIREMENT]
 
@@ -104,12 +107,14 @@ Run `apply` first, which moves the apps. `destroy production` then shows the rem
 
 After `destroy`, suppliers still bill these objects. Find them in the supplier's console by their [mark](providers.md#03-ownership).
 
-| [INDEX] | [OBJECT]                             | [TO_END_IT]                                                          |
-| :-----: | :----------------------------------- | :------------------------------------------------------------------- |
-|  [01]   | Boot disk of a retired server        | Delete it at the supplier, as state holds no record of it            |
-|  [02]   | Disk, snapshot or image              | Name it, as in `--delete disk:data`                                  |
-|  [03]   | Snapshots behind a deleted EC2 image | Delete them at AWS                                                   |
-|  [04]   | Address on a server that stays       | State `detached: true` and apply, then take it out and run `destroy` |
+| [INDEX] | [OBJECT]                             | [TO_END_IT]                                                     |
+| :-----: | :----------------------------------- | :-------------------------------------------------------------- |
+|  [01]   | Boot disk of a retired server        | Delete it at the supplier, as state holds no record of it       |
+|  [02]   | Disk, snapshot or image              | Name it, as in `--delete disk:data`                             |
+|  [03]   | Snapshots behind a deleted EC2 image | Delete them at AWS                                              |
+|  [04]   | Address on a server that stays       | Unassign it at the supplier, then take it out and run `destroy` |
+
+`detached: true` keeps a new disk or address from being attached. It takes none off a server that has it.
 
 ## [09]-[NOT_BUILT]
 
