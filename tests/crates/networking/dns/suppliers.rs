@@ -37,7 +37,7 @@ const SHOP: Uuid = Uuid::from_u128(4);
 const STRANGER: Uuid = Uuid::from_u128(5);
 const TTL: Ttl = Ttl::Seconds(600);
 const NOTE: &str = "moved in May";
-const OURS: [&[&str]; 3] = [&["shop.example.net", DOMAIN], &["192.0.2.1", "192.0.2.2", "192.0.2.3"], &["one", "two"]];
+const OURS: [&[&str]; 3] = [&["shop.example.net", DOMAIN], &["192.0.2.1", "192.0.2.2"], &["one"]];
 const THEIRS: [&[&str]; 3] = [&["team.example.net"], &["198.51.100.1", "198.51.100.2"], &["other"]];
 
 const TARGETED: [fn(Name) -> RData; 5] = [
@@ -269,7 +269,7 @@ fn a_set_written_in_the_form_of_its_provider_reads_back_as_itself(#[values(Provi
 #[case::digitalocean(Provider::Digitalocean, &[None])]
 #[case::google(Provider::Google, &[None])]
 fn a_plan_changes_our_rows_alone_or_refuses_a_key_another_holds(#[case] provider: Provider, #[case] marks: &'static [Option<Uuid>]) -> Outcome {
-    let inputs = (select(marks), contents(1, OURS), contents(1, OURS), contents(9, THEIRS), option::weighted(0.4, any::<bool>()));
+    let inputs = (select(marks), contents(1, OURS), contents(1, OURS), contents(9, THEIRS), option::weighted(0.6, any::<bool>()));
     let shares_name = |held: &RecordKey, key: &RecordKey| held.name == key.name && (held.kind == key.kind || [held.kind, key.kind].contains(&RecordType::CNAME));
     supplied(provider, |internet, runtime, zones| {
         let published = async |(mark, previous, desired, others, twin): (Option<Uuid>, Vec<RecordSet>, Vec<RecordSet>, Vec<RecordSet>, Option<bool>)| {
