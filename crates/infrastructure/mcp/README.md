@@ -42,7 +42,7 @@ Each tool carries a hint, by which a client can decide whether to ask you:
 |  [02]   | Destructive | `apply`, `delivery`, `backup-create`, `connect`, `exec`, `daemon-restart`, `prune`, `telemetry-retention`, and `state-unlock`, `-move` and `-share` |
 |  [03]   | Neither     | All others, such as `plan`, `rollback`, `destroy`, `up`, `down`, `generate` and `state-repair`                                                      |
 
-`rollback` and `destroy` only plan here, and refuse `apply: true`. To carry one out, the agent saves its plan with `out: "rollback.json"` and passes that file to `apply` as `plan`, without `environment` or `apps`. Your client can ask you at that call. `plan` saves in the same way, and passing its file again resumes an unfinished deployment. `out` takes a new or empty file, or one that holds a saved plan, and refuses any other.
+`rollback` and `destroy` only plan here, and refuse `apply: true`. To carry one out, the agent saves its plan with `out: "rollback.json"` and passes that file to `apply` as `plan`, without `environment` or `apps`. Your client can ask you at that call. `plan` saves in the same way, and passing its file again resumes an unfinished deployment. `out` takes a new or empty file, or one that holds a saved plan, and refuses any other before it plans.
 
 These hints guide a client and confine nobody:
 - `exec` and `connect` run any command, so an agent that may call them without a question can do everything else as well

@@ -1,7 +1,7 @@
 use itertools::Itertools;
 use nonempty_collections::nev;
 use rstest::rstest;
-use serde_json::json;
+use serde_json::{Value, json};
 use zirbana::errors::Site;
 use zirbana::machine::ProviderLocation::{Aws, Azure, Digitalocean, Google, Incus};
 use zirbana::machine::{ProviderLocation, ProviderScope, Reach, ServerConnection};
@@ -108,6 +108,20 @@ fn a_disk_moves_within_its_zone_and_a_snapshot_within_its_region(#[case] from: P
     let [from, to] = [from, to].map(|location| ProviderScope { credential: None, location });
     let moves = document.environments.iter().flat_map(Environment::assets).map(|asset| [asset.compatible_with(from, to), asset.compatible_with(to, from)]);
     assert_eq!(moves.collect_vec(), want.map(|allowed| [allowed; 2]), "a disk, then a snapshot, in both directions");
+    Ok(())
+}
+
+#[rstest]
+#[case::by_the_network(json!([]), &[22], &[80])]
+#[case::by_its_own_groups(json!(["sg-1"]), &[], &[])]
+fn a_network_opens_ports_for_the_machines_its_rules_reach(#[case] groups: Value, #[case] logins: &[u16], #[case] public: &[u16]) -> Result<(), Failure> {
+    let web = json!({ "id": "machine:web", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "launch": { "ami": "ami-1", "securityGroups": groups } } }, "connection": { "user": "ubuntu" } });
+    let network = json!({ "id": "network:main", "provider": { "aws.vpc": { "region": "us-east-1" } }, "blocks": ["10.0.0.0/16"], "operators": ["203.0.113.7/32"], "subnets": [{ "cidr": "10.0.0.0/24", "machines": ["machine:web"] }] });
+    let document = decode(&production(&format!(r#""machines":[{web}],"networks":[{network}],"ingress":{{"machine":"machine:web"}}"#)))?;
+    let environment = document.environments.first().ok_or("the environment")?;
+    let vpc = environment.networks.first().ok_or("the network")?;
+    let opened = environment.public_ssh(vpc).map(|(_, port)| port.get()).collect_vec();
+    assert_eq!((opened.as_slice(), environment.ingress_ports(vpc, environment.ingress.as_ref()).collect_vec().as_slice()), (logins, public));
     Ok(())
 }
 

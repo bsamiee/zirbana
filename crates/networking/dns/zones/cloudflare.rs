@@ -40,7 +40,14 @@ pub struct Zones {
 impl Scope for Zones {
     fn provider(&self) -> Provider { PROVIDER }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(self.account.clone()) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> {
+        match &self.account {
+            Some(stated) => Ok(Some(stated.clone())),
+            None => Ok(self.client.accounts().await?.into_iter().exactly_one().ok().map(|account| account.id.simple().to_string())),
+        }
+    }
+
+    async fn reaches(&self, account: &str) -> Result<bool, ProviderError> { Ok(self.client.accounts().await?.into_iter().any(|reached| reached.id.simple().to_string() == account)) }
 }
 
 #[derive(Deserialize)]
@@ -177,9 +184,9 @@ impl ZoneProvider for Zones {
         });
         let requests = batched(rows.collect::<Result<Vec<_>, DnsError>>()?, |batch, group| batch.len() + group.len() <= BATCH_CHANGES).map(async |batch| {
             let request = self.client.request(Method::POST, ["zones", &zone.identity.id, "dns_records", "batch"])?.json(&batch.into_iter().into_group_map());
-            Ok(self.client.write::<IgnoredAny>(request).await.map(|_| None)?)
+            self.client.write::<IgnoredAny>(request).await.map(|_| None)
         });
-        sequence(requests.collect()).await
+        sequence(vec![requests.collect()]).await
     }
 }
 

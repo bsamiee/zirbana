@@ -76,7 +76,7 @@ impl<T: Resource + Clone> Cloud<T> {
         let mut held = self.held();
         let id = format!("object-{}", held.objects.len() + 1);
         let found = Observation::new(id.clone(), format!("{id}-first"), owner, true, observed);
-        let recorded = Recorded { identity: found.identity.clone(), owner: found.owning_request() };
+        let recorded = Recorded { identity: found.identity.clone(), owner: found.owning_request(), account: None };
         held.objects.insert(id, (found, Instant::now()));
         recorded
     }

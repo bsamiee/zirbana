@@ -2,6 +2,8 @@ packages:
   - examples/*
   - sdks/typescript/*
 minimumReleaseAge: 0
+access: public
+gitChecks: false
 catalog:
   "@opentelemetry/api": 1.10.0
   "@types/node": 26.6.12

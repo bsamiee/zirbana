@@ -49,12 +49,12 @@ When a database fails, its former archives stay and the run continues with the n
 
 ```sh
 zirbana backup list production
-zirbana connect machine:web production -- sudo journalctl --unit zirbana.backup-shop.production.service --lines 50
+zirbana connect machine:web production -- sudo journalctl --unit zirbana.shop.production.backup.service --lines 50
 ```
 
-Its unit name ends in `<backend>.<environment>`.
+Its unit is `zirbana.<backend>.<environment>.backup`, and `zirbana daemon status daemon:backup production` prints its state.
 
-After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones.
+After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones. When you lower `keep`, the plan says `data: deleted`.
 
 Archives that cannot be read, for example after a copy without their metadata, count as none of them and are not deleted. `backup list` names them, and each run reports a failure until you delete them at the store.
 

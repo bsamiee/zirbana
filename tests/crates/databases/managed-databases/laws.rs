@@ -52,7 +52,7 @@ pub(crate) async fn changes_what_is_stated_alone(
     let adopted = async || {
         stage().await?;
         let found = census(servers).await?.into_iter().next().ok_or("the account holds no server")?;
-        let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()) };
+        let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()), account: None };
         servers.adopt(&held).await?;
         Ok(held)
     };
@@ -96,7 +96,7 @@ pub(crate) async fn changes_what_is_stated_alone(
 pub(crate) async fn leaves_one_copy(internet: &Internet, servers: &dyn Access, order: &Order, copy: &str) -> Outcome {
     let opened = async || {
         let owner = Uuid::new_v4();
-        Ok(Recorded { identity: bought::<Server>(servers, order.request(), owner).await?.identity, owner: Some(owner) })
+        Ok(Recorded { identity: bought::<Server>(servers, order.request(), owner).await?.identity, owner: Some(owner), account: None })
     };
     let supplier: &dyn Supplier<Server> = servers;
     let left = async |_: &Recorded| {
