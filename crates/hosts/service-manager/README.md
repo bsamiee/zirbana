@@ -142,12 +142,14 @@ fn export() -> Result<Service, Box<dyn std::error::Error>> {
 ```
 
 - Without a `zone`, the clock of the host counts. Times that it skips are skipped, and systemd runs a repeated one once
-- `Timing::Interval` takes a `Period`, which divides a day into whole minutes or a week into whole hours. Its times are fixed and derive from the name of the service
+- `Timing::Interval` takes a `Period`, which divides a day into whole minutes or a week into whole hours
+- Times of an interval are fixed and derive from the name of the service
 - Other intervals, such as 36 hours, have no `Period`, as neither manager counts them across a restart
 - Under launchd, every `background` service also runs at each load
 - Missed calendar times are made up by one run: under systemd at the next boot, under launchd after sleep alone
 - Times that come during a run start no second one. `within` ends a run that takes longer, so one that hangs holds no later run back
-- systemd ends a run as `stop` states. launchd has no limit for a run, so the program starts through `/usr/bin/perl`, whose alarm sends it `ALRM`. It has to leave that signal alone, and launchd ends what it started
+- Under systemd, `stop` states how a run past `within` is ended
+- Under launchd, the program starts through `/usr/bin/perl`, whose alarm sends `ALRM`. It has to leave that signal alone
 - `Restart::OnFailure` repeats a failed run until it succeeds. `readiness`, `Restart::Always` and counted attempts are refused
 - launchd knows whole minutes, and patterns it cannot follow exactly are refused
 
