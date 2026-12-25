@@ -1,12 +1,14 @@
-use core::error::Error;
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use axum::Router;
+use axum::body::Body;
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use futures::stream;
 use itertools::Itertools;
 use jiff::Timestamp;
 use proptest::array::uniform4;
@@ -16,14 +18,17 @@ use proptest::sample::{select, subsequence};
 use proptest::{option, property_test};
 use rstest::rstest;
 use serde_json::{Value, json};
+use tokio::net::UnixListener;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::{Uuid, uuid};
 use zirbana::decoding::read;
 use zirbana::environment::Environment;
+use zirbana::errors::Subject;
 use zirbana::literal;
 use zirbana::machine::Retirement;
 use zirbana::project::{Document, DocumentError, Project};
-use zirbana::reference::{Address, Id, Segment};
+use zirbana::reference::{Address, Id};
+use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::plan::Proposal;
@@ -35,19 +40,14 @@ use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Record;
 
 use crate::environments::{Checkout, runtime};
-use crate::incus::{found, refused, serve, submitted};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CREATED: Timestamp = Timestamp::constant(1_795_592_607, 0);
-
-const RECREATED: Timestamp = Timestamp::constant(1_795_593_018, 0);
-
-const LEDGER: &str = "storage-pools/fast/volumes/custom/ledger";
-
-const ORIGINAL: Uuid = uuid!("6d1f0c52-93b7-4e08-a5c4-27e81b90d3f6");
+const VOLUMES: &str = "/1.0/storage-pools/fast/volumes/custom?project=studio";
 
 const ELSEWHERE: Uuid = uuid!("9ef941d1-8d13-4a98-94b7-4e58ea3c86bb");
+
+const ORIGINAL: Uuid = uuid!("6d1f0c52-93b7-4e08-a5c4-27e81b90d3f6");
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -60,12 +60,12 @@ enum Unknown {
     Silent,
 }
 
-impl Unknown {
-    fn response(self) -> Response {
+impl IntoResponse for Unknown {
+    fn into_response(self) -> Response {
         match self {
-            Self::Forbidden => refused(StatusCode::FORBIDDEN, "Forbidden"),
-            Self::NoRoute => (StatusCode::NOT_FOUND, json!({"message": "Route not found"}).to_string()).into_response(),
-            Self::Silent => submitted(None),
+            Self::Forbidden => StatusCode::FORBIDDEN.into_response(),
+            Self::NoRoute => (StatusCode::NOT_FOUND, "{}").into_response(),
+            Self::Silent => Body::from_stream(stream::iter([Err::<Bytes, _>(io::Error::from(io::ErrorKind::ConnectionReset))])).into_response(),
         }
     }
 }
@@ -78,64 +78,47 @@ enum Answer {
     Replaced,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Loss {
+    has_receipt: bool,
+    then: Answer,
+}
+
 #[derive(Debug, Default)]
 struct Incus {
-    objects: BTreeMap<String, Value>,
     answers: BTreeMap<String, Answer>,
-    loss: Option<(Option<Uuid>, Answer)>,
+    loss: Option<Loss>,
     removed: Vec<String>,
 }
 
 impl Incus {
-    fn is_gone(&self, path: &str) -> bool { self.removed.iter().any(|removed| removed == path) }
-
-    fn read(&self, path: &str, lists_objects: bool) -> Response {
-        let inside = |folder: &str| self.objects.iter().filter(|(held, _)| !self.is_gone(held) && held.rsplit_once('/').is_some_and(|(parent, _)| parent == folder)).collect::<Vec<_>>();
-        let (subject, lists_names) = path.strip_suffix("/snapshots").map_or((path, false), |holder| (holder, true));
-        match (self.answers.get(subject), self.objects.get(subject)) {
-            _ if path == "resources" => found(&json!({"cpu": {"architecture": "x86_64", "total": 8}, "memory": {"total": 34_359_738_368_u64, "used": 1_073_741_824}})),
-            _ if path == "projects/studio/state" => found(&json!({"resources": {}})),
-            _ if lists_objects => found(&inside(path).into_iter().map(|(_, held)| held.clone()).collect()),
-            (Some(Answer::Unread(unknown)), _) => unknown.response(),
-            (Some(Answer::Unlisted(unknown)), _) if lists_names => unknown.response(),
-            (Some(Answer::Holds), _) if lists_names => found(&json!(["by-hand"])),
-            _ if lists_names => found(&inside(path).into_iter().map(|(held, _)| held.clone()).collect()),
-            (Some(Answer::Replaced), Some(held)) => {
-                let config = joined(held.get("config").unwrap_or(&Value::Null), &json!({"volatile.uuid": ELSEWHERE}));
-                found(&joined(held, &json!({"created_at": RECREATED, "config": config})))
+    fn said(&mut self, method: &Method, uri: &Uri) -> Option<Response> {
+        let path = uri.path().trim_start_matches("/1.0/");
+        let subject = path.strip_suffix("/snapshots").unwrap_or(path);
+        let answer = self.answers.get(subject).copied();
+        let is_expired = self.loss.is_some() && (path.starts_with("operations/") || answer.is_none() && self.removed.iter().any(|removed| removed == subject));
+        match (method, answer) {
+            _ if uri.query().is_none_or(|query| query.split('&').all(|pair| pair != "project=studio")) => Some(Unknown::Forbidden.into_response()),
+            (&Method::GET, Some(Answer::Unread(unknown))) => Some(unknown.into_response()),
+            (&Method::GET, Some(Answer::Unlisted(unknown))) if subject != path => Some(unknown.into_response()),
+            (&Method::GET, Some(Answer::Holds)) if subject != path => Some(json!({"metadata": ["by-hand"]}).to_string().into_response()),
+            (&Method::GET, _) if is_expired => Some((StatusCode::NOT_FOUND, json!({"type": "error", "error_code": 404, "error": "Not Found"}).to_string()).into_response()),
+            (&Method::DELETE, _) => {
+                self.removed.push(path.to_owned());
+                let Loss { has_receipt, then } = self.loss?;
+                self.answers.insert(path.to_owned(), then);
+                let accepted = json!({"metadata": {"id": ORIGINAL, "status_code": 103, "err": ""}}).to_string();
+                Some((StatusCode::ACCEPTED, if has_receipt { accepted.into_response() } else { Unknown::Silent.into_response() }).into_response())
             }
-            (_, Some(held)) if !self.is_gone(subject) => found(held),
-            _ => refused(StatusCode::NOT_FOUND, "Not found"),
+            _ => None,
         }
     }
 
-    fn answer(&mut self, method: &Method, uri: &Uri, body: &[u8]) -> Response {
-        let (path, query) = (uri.path().trim_start_matches("/1.0/"), uri.query().unwrap_or_default());
-        let stated = read::<Value>(body).unwrap_or_default();
-        match *method {
-            _ if query.split('&').all(|pair| pair != "project=studio") => refused(StatusCode::FORBIDDEN, "Forbidden"),
-            Method::GET => self.read(path, query.ends_with("recursion=2")),
-            Method::DELETE => {
-                self.removed.push(path.to_owned());
-                self.loss.map_or_else(
-                    || found(&Value::Null),
-                    |(receipt, unknown)| {
-                        self.answers.insert(path.to_owned(), unknown);
-                        submitted(receipt)
-                    },
-                )
-            }
-            Method::PUT => {
-                self.objects.entry(path.to_owned()).and_modify(|held| *held = joined(held, &stated));
-                found(&Value::Null)
-            }
-            _ => {
-                let source = path.strip_suffix("/snapshots").and_then(|holder| self.objects.get(holder)).cloned();
-                let made = joined(&source.unwrap_or_else(|| json!({"created_at": CREATED, "description": ""})), &stated);
-                self.objects.insert(format!("{path}/{}", made.get("name").and_then(Value::as_str).unwrap_or_default()), made);
-                found(&Value::Null)
-            }
-        }
+    fn shown(&self, uri: &Uri, answer: Response<Bytes>) -> Response {
+        let is_replaced = matches!(self.answers.get(uri.path().trim_start_matches("/1.0/")), Some(Answer::Replaced));
+        answer
+            .map(|body| if is_replaced { String::from_utf8_lossy(&body).replace("2026-12-24", "2026-12-25").replace(&ORIGINAL.to_string(), &ELSEWHERE.to_string()).into() } else { body })
+            .map(Body::from)
     }
 }
 
@@ -160,15 +143,16 @@ impl Object {
         }
     }
 
-    fn address(self, is_renamed: bool) -> String {
-        let name = match self {
+    const fn name(self) -> &'static str {
+        match self {
             Self::Restored => "disk:restored",
             Self::Snapshot => "snapshot:daily",
             Self::Source => "disk:data",
             Self::Ledger => "disk:ledger",
-        };
-        format!("{name}{}", if is_renamed { "-renamed" } else { "" })
+        }
     }
+
+    fn at(address: &str) -> Option<Self> { Self::ALL.into_iter().find(|object| object.name() == address.trim_end_matches("-renamed")) }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -185,7 +169,7 @@ struct Stated {
 }
 
 impl Stated {
-    fn address(&self, object: Object) -> String { object.address(self.renamed.contains(&object)) }
+    fn address(&self, object: Object, is_former: bool) -> String { format!("{}{}", object.name(), if self.renamed.contains(&object) == is_former { "" } else { "-renamed" }) }
 
     fn states(&self, object: Object) -> bool { self.declared.contains(&object) && (object != Object::Snapshot || self.declared.contains(&Object::Source)) }
 
@@ -194,10 +178,10 @@ impl Stated {
     fn document(&self, home: &Path, ledger: Ledger) -> Result<Document, DocumentError> {
         let placed = json!({"on": "machine:web", "detached": true});
         let row = |object: Object| {
-            let common = json!({"id": self.address(object), "aliases": [object.address(!self.renamed.contains(&object))], "protect": self.protected.contains(&object)});
+            let common = json!({"id": self.address(object, false), "aliases": [self.address(object, true)], "protect": self.protected.contains(&object)});
             let own = match object {
-                Object::Restored => joined(&placed, &json!({"size": "20GiB", "snapshot": self.needs(object).map(|needed| self.address(needed))})),
-                Object::Snapshot => json!({"source": self.address(Object::Source)}),
+                Object::Restored => joined(&placed, &json!({"size": "20GiB", "snapshot": self.needs(object).map(|needed| self.address(needed, false))})),
+                Object::Snapshot => json!({"source": self.address(Object::Source, false)}),
                 Object::Source => joined(&placed, &json!({"size": "20GiB"})),
                 Object::Ledger => joined(&placed, &json!({(if ledger.is_adopted { "adopt" } else { "existing" }): "fast/ledger"})),
             };
@@ -228,7 +212,6 @@ struct Round {
 
 #[derive(Debug)]
 struct Held {
-    address: String,
     is_ours: bool,
     is_protected: bool,
     needs: Option<Object>,
@@ -237,17 +220,18 @@ struct Held {
 #[derive(Debug, Default)]
 struct Model {
     held: BTreeMap<Object, Held>,
-    removed: BTreeSet<String>,
+    removed: Vec<String>,
 }
 
 impl Model {
-    fn apply(&mut self, stated: &Stated, ledger: Ledger) {
-        let is_foreign = ledger.is_adopted && ledger.owner.is_some();
-        let applied = Object::ALL.into_iter().filter(|object| stated.states(*object) && (*object != Object::Ledger || !is_foreign && !self.removed.contains(LEDGER)));
-        self.held.extend(applied.map(|object| {
+    fn apply(&mut self, stated: &Stated, ledger: Ledger) -> Option<Object> {
+        let is_gone = self.removed.iter().any(|path| path.ends_with("/ledger"));
+        let refused = Some(Object::Ledger).filter(|object| stated.states(*object) && (is_gone || ledger.is_adopted && ledger.owner.is_some()));
+        self.held.extend(Object::ALL.into_iter().filter(|object| stated.states(*object) && refused != Some(*object)).map(|object| {
             let is_ours = object != Object::Ledger || ledger.is_adopted;
-            (object, Held { address: stated.address(object), is_ours, is_protected: stated.protected.contains(&object), needs: stated.needs(object) })
+            (object, Held { is_ours, is_protected: stated.protected.contains(&object), needs: stated.needs(object) })
         }));
+        refused
     }
 
     fn leaving(&self, Round { stated, named, answers, .. }: &Round) -> BTreeSet<Object> {
@@ -271,51 +255,81 @@ struct Account {
 }
 
 impl Account {
-    fn open(ledger: Ledger) -> io::Result<Self> {
+    async fn open(ledger: Ledger) -> Outcome<Self> {
         let checkout = Checkout::of(Document::new(literal!(Name, "tools")))?;
+        let shelf = Arc::new(Shelf::incus(|objects| {
+            objects.stock("resources", "resources", &json!({"cpu": {"architecture": "x86_64", "total": 8}, "memory": {"total": 34_359_738_368_u64, "used": 1_073_741_824}}));
+            objects.stock("state", "projects/studio/state", &json!({"resources": {}}));
+            objects.stock("instances", "instances/build-03", &json!({"name": "build-03", "config": {"user.owning-request": ELSEWHERE, "volatile.uuid": ORIGINAL}}));
+        }));
+        shelf.reset().await?;
         let mark = ledger.owner.map_or(Value::Null, |owner| json!({"user.owning-request": owner}));
-        let volume = json!({"name": "ledger", "content_type": "block", "config": joined(&json!({"size": "20GiB"}), &mark), "created_at": CREATED, "description": ""});
-        let incus = Arc::new(Mutex::new(Incus { objects: BTreeMap::from([(LEDGER.to_owned(), volume)]), ..Incus::default() }));
+        let volume = json!({"name": "ledger", "content_type": "block", "config": joined(&json!({"size": "20GiB"}), &mark)});
+        assert_eq!(shelf.answer(Request::post(VOLUMES).body(volume.to_string().into())?).await.status(), StatusCode::ACCEPTED, "the ledger exists before the project does");
+        let incus = Arc::<Mutex<Incus>>::default();
         let peer = Arc::clone(&incus);
-        let server = serve(&checkout.host.home.join("incus.sock"), move |method, uri, body| peer.lock().unwrap_or_else(PoisonError::into_inner).answer(&method, &uri, &body))?;
-        Ok(Self { checkout, incus, _server: server })
+        let router = Router::new().fallback(async move |method: Method, uri: Uri, body: Bytes| {
+            let said = peer.lock().unwrap_or_else(PoisonError::into_inner).said(&method, &uri);
+            let mut request = Request::new(body);
+            (*request.method_mut(), *request.uri_mut()) = (method, uri.clone());
+            match said {
+                Some(said) => said,
+                None => {
+                    let answer = shelf.answer(request).await;
+                    peer.lock().unwrap_or_else(PoisonError::into_inner).shown(&uri, answer)
+                }
+            }
+        });
+        let served = axum::serve(UnixListener::bind(checkout.host.home.join("incus.sock"))?, router).into_future();
+        Ok(Self { checkout, incus, _server: AbortOnDropHandle::new(tokio::spawn(served)) })
     }
 
     fn peer(&self) -> MutexGuard<'_, Incus> { self.incus.lock().unwrap_or_else(PoisonError::into_inner) }
 
-    async fn apply(&self, document: &Document) -> Result<(), Box<dyn Error>> {
+    async fn apply(&self, document: &Document, refused: Option<Object>) -> Outcome {
         let Checkout { environment, host, .. } = &self.checkout;
         let proposal = Proposal::prepare(&Run::new("plan", Timestamp::now()), document, environment, &BTreeSet::new(), host).await?;
-        drop(Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()), None)).await?);
+        let failures = Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()), None)).await?.outcome.failures;
+        let failed = failures.iter().map(|failure| match failure {
+            DeploymentError::At { subject: Subject::Declared(address), .. } => address.to_string(),
+            DeploymentError::Change(error) => error.address.to_string(),
+            other => other.to_string(),
+        });
+        let failed = failed.map(|address| Object::at(&address).map_or(address, |object| object.name().to_owned())).collect::<BTreeSet<_>>();
+        assert_eq!(failed, refused.map(Object::name).into_iter().chain(["machine:web"]).map(str::to_owned).collect(), "{failures:#?}");
         let whole = BTreeSet::from(["release".parse::<Address>()?]);
         Ok(self.checkout.update(|state| state.commit_release(&whole).map(drop)).await??)
     }
 
-    async fn destroy(&self, document: &Document, data: &BTreeSet<String>, answers: [&BTreeMap<String, Answer>; 2]) -> Result<(bool, Option<BTreeSet<String>>), DeploymentError> {
-        let (Checkout { environment, host, .. }, [reviewed, applied]) = (&self.checkout, answers);
-        let run = Run::new("destroy", Timestamp::now());
+    async fn destroy(&self, document: &Document, data: &BTreeSet<String>, answers: [&BTreeMap<String, Answer>; 2]) -> Result<Option<BTreeSet<String>>, DeploymentError> {
+        let (Checkout { environment, host, .. }, [reviewed, applied], run) = (&self.checkout, answers, Run::new("destroy", Timestamp::now()));
         self.peer().answers.clone_from(reviewed);
         let planned = Box::pin(plan(&run, document, environment, host, Selection::Obsolete { data: data.clone() })).await;
-        let is_opened = planned.is_ok();
         self.peer().answers.clone_from(applied);
         let settled = match planned {
             Ok(planned) => Box::pin(planned.apply(&run, document, host)).await,
             Err(error) => Err(error),
         };
+        self.peer().answers.clear();
         match settled {
-            Ok(settled) => {
-                let left = settled.outcomes.into_iter().filter(|outcome| matches!(outcome.settlement, Settlement::Removed | Settlement::Absent));
-                Ok((is_opened, Some(left.map(|outcome| outcome.target.to_string()).collect())))
+            Err(DeploymentError::Destination { .. }) => Ok(None),
+            settled => {
+                let left = settled?.outcomes.into_iter().filter(|outcome| matches!(outcome.settlement, Settlement::Removed | Settlement::Absent));
+                Ok(Some(left.map(|outcome| outcome.target.to_string()).collect()))
             }
-            Err(DeploymentError::Destination { .. }) => Ok((is_opened, None)),
-            Err(error) => Err(error),
         }
+    }
+
+    async fn recorded(&self) -> Outcome<Vec<(Object, String, bool)>> {
+        let state = self.checkout.state().await?;
+        let held = state.records.iter().filter_map(|(address, record)| Some((Object::at(&address.to_string())?, address.to_string(), record.standing.as_ref()?.protected)));
+        Ok(held.sorted().collect())
     }
 }
 
 fn joined(left: &Value, right: &Value) -> Value { [left, right].into_iter().filter_map(Value::as_object).flatten().map(|(field, held)| (field.clone(), held.clone())).collect() }
 
-fn native(state: &Snapshot, address: &str) -> Result<String, Box<dyn Error>> {
+fn native(state: &Snapshot, address: &str) -> Outcome<String> {
     let id = state.held(&address.parse()?)?.ok_or_else(|| format!("{address} is not recorded"))?.identity.id;
     Ok(match id.split('/').collect::<Vec<_>>().as_slice() {
         [pool, volume] => format!("storage-pools/{pool}/volumes/custom/{volume}"),
@@ -350,38 +364,34 @@ fn rounds() -> impl Strategy<Value = Vec<Round>> {
     vec(round, 1..6)
 }
 
-async fn follows(ledger: Ledger, rounds: &[Round]) -> Result<(), Box<dyn Error>> {
-    let (account, mut model, healthy) = (Account::open(ledger)?, Model::default(), BTreeMap::new());
+async fn follows(ledger: Ledger, rounds: &[Round]) -> Outcome {
+    let (account, mut model, healthy) = (Account::open(ledger).await?, Model::default(), BTreeMap::new());
     let first = Round { stated: Stated { declared: Object::ALL.to_vec(), ..Stated::default() }, is_applied: true, ..Round::default() };
     for round in iter::once(&first).chain(rounds) {
         let document = round.stated.document(&account.checkout.host.home, ledger)?;
         if round.is_applied {
-            account.apply(&document).await?;
-            model.apply(&round.stated, ledger);
+            account.apply(&document, model.apply(&round.stated, ledger)).await?;
         }
-        let before = account.checkout.state().await?;
-        let paths = model.held.iter().map(|(object, held)| Ok((*object, native(&before, &held.address)?))).collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()?;
+        let (before, recorded) = (account.checkout.state().await?, account.recorded().await?);
+        let paths = recorded.iter().map(|(object, address, _)| Ok((*object, native(&before, address)?))).collect::<Outcome<BTreeMap<_, _>>>()?;
         let answers = round.answers.iter().filter_map(|(object, answer)| Some((paths.get(object)?.clone(), *answer))).collect::<BTreeMap<_, _>>();
-        let (leaving, addressed) = (model.leaving(round), |object: &Object| Some(model.held.get(object)?.address.clone()));
-        let (named, expected) = (round.named.iter().filter_map(addressed).collect::<BTreeSet<_>>(), leaving.iter().filter_map(addressed).collect::<BTreeSet<_>>());
-        let (is_opened, reported) = account.destroy(&document, &named, [if round.is_late { &healthy } else { &answers }, &answers]).await?;
-        match reported {
+        let leaving = model.leaving(round);
+        let named = recorded.into_iter().filter(|(object, ..)| round.named.contains(object)).map(|(_, address, _)| address).collect::<BTreeSet<_>>();
+
+        match account.destroy(&document, &named, [if round.is_late { &healthy } else { &answers }, &answers]).await? {
             Some(reported) => {
-                assert_eq!(reported, expected, "reported as gone after {round:?} from {model:?}");
+                let reported = reported.iter().filter_map(|address| Object::at(address)).collect::<BTreeSet<_>>();
+                assert_eq!(reported, leaving, "reported as gone after {round:?} from {model:?}");
                 model.held.retain(|object, _| !leaving.contains(object));
                 model.removed.extend(leaving.iter().filter_map(|object| paths.get(object)).cloned());
             }
-            None => assert!(!named.is_subset(&expected), "{named:?} may go, and was refused after {round:?} from {model:?}"),
+            None => assert!(round.named.iter().any(|object| model.held.contains_key(object) && !leaving.contains(object)), "{named:?} may go, and was refused after {round:?} from {model:?}"),
         }
-        let renamed = model.held.iter_mut().filter(|(object, _)| is_opened && round.stated.states(**object));
-        renamed.for_each(|(object, held)| held.address = round.stated.address(*object));
 
-        let after = account.checkout.state().await?;
-        let records = after.records.iter().filter(|(address, _)| matches!(address.segments(), [Segment::Disk(_) | Segment::Snapshot(_)]));
-        let recorded = records.filter_map(|(address, record)| Some((address.to_string(), record.standing.as_ref()?.protected))).collect::<BTreeMap<_, _>>();
-        let held = model.held.values().map(|held| (held.address.clone(), held.is_protected)).collect::<BTreeMap<_, _>>();
+        let kept = account.recorded().await?.into_iter().map(|(object, _, is_protected)| (object, is_protected)).collect::<Vec<_>>();
+        let held = model.held.iter().map(|(object, held)| (*object, held.is_protected)).collect::<Vec<_>>();
         let removed = account.peer().removed.iter().cloned().sorted().collect::<Vec<_>>();
-        assert_eq!((removed, recorded), (model.removed.iter().cloned().collect(), held), "deletions sent and records kept after {round:?}");
+        assert_eq!((removed, kept), (model.removed.iter().cloned().sorted().collect(), held), "deletions sent and records kept after {round:?}");
     }
     Ok(())
 }
@@ -400,11 +410,11 @@ fn a_removal_deletes_what_was_named_and_nothing_else(#[strategy = ledgers()] led
 #[tokio::test]
 async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_be_gone(
     #[case] target: Option<Object>,
-    #[values(None, Some(uuid!("5ccce042-e8d3-4432-9dca-9c9ce03f0ff4")))] receipt: Option<Uuid>,
+    #[values(false, true)] has_receipt: bool,
     #[values(Answer::Unread(Unknown::Forbidden), Answer::Unread(Unknown::NoRoute), Answer::Unread(Unknown::Silent), Answer::Replaced)] unknown: Answer,
-) -> Result<(), Box<dyn Error>> {
+) -> Outcome {
     let ledger = Ledger { owner: None, is_adopted: false };
-    let account = Account::open(ledger)?;
+    let account = Account::open(ledger).await?;
     let retired = [("worker", "studio"), ("spare", "reserve")].into_iter().map(|(name, project)| {
         let capacity = json!({"incus.machine": {"endpoint": {"unix": account.checkout.host.home.join("incus.sock")}, "project": project}});
         read::<Retirement>(json!({"machine": format!("machine:{name}"), "capacity": capacity, "providerId": "build-03", "storage": "delete"}).to_string().as_bytes())
@@ -413,8 +423,8 @@ async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_
     let recording = account.checkout.update(|state| {
         for Retirement { machine, capacity, provider_id, .. } in &retired {
             let record = state.records.entry(machine.into()).or_default();
-            let owner = record.intend(Action::Create, Value::Null, Value::Null);
-            let object = json!({"identity": {"id": provider_id, "immutable": ORIGINAL}, "owner": owner});
+            _ = record.intend(Action::Create, Value::Null, Value::Null);
+            let object = json!({"identity": {"id": provider_id, "immutable": ORIGINAL}, "owner": ELSEWHERE});
             record.complete(Outputs::default().with("object", &object)?.with("scope", &capacity.provider_scope())?);
             state.hosts.insert(machine.name().clone(), format!("host key of {machine}"));
         }
@@ -422,30 +432,21 @@ async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_
     });
     recording.await??;
     let stated = Stated { declared: target.into_iter().chain([Object::Source]).collect(), ..Stated::default() };
-    account.apply(&stated.document(&account.checkout.host.home, ledger)?).await?;
+    account.apply(&stated.document(&account.checkout.host.home, ledger)?, None).await?;
     let owned = account.checkout.state().await?;
-    let owner = owned.held(&"machine:worker".parse()?)?.and_then(|held| held.owner);
-    let root = json!({"root": {"type": "disk", "path": "/", "pool": "default"}});
-    let instance = json!({
-        "name": "build-03", "location": "none", "status": "Stopped", "status_code": 102, "type": "virtual-machine", "architecture": "x86_64",
-        "config": {"user.owning-request": owner, "volatile.uuid": ORIGINAL}, "devices": root, "expanded_devices": root,
-        "description": "", "ephemeral": false, "profiles": ["default"], "stateful": false
-    });
-    account.peer().objects.insert(native(&owned, "machine:worker")?, instance);
-
-    let address = target.map_or_else(|| "machine:worker".to_owned(), |object| object.address(false));
+    let address = target.map_or_else(|| "machine:worker".to_owned(), |object| object.name().to_owned());
     let (path, data) = (native(&owned, &address)?, target.map(|_| address.clone()).into_iter().collect::<BTreeSet<_>>());
     let production = Environment { retire_machines: if target.is_none() { retired } else { Vec::new() }, ..Environment::new(Id::parse_name("production")?) };
     let document = Document { environments: vec![production], ..Document::new(literal!(Name, "tools")) };
     let (plain, hidden) = (BTreeMap::new(), BTreeMap::from([(path.clone(), unknown)]));
-    account.peer().loss = Some((receipt, unknown));
-    let (_, first) = account.destroy(&document, &data, [&plain, &plain]).await?;
+    account.peer().loss = Some(Loss { has_receipt, then: unknown });
+    let first = account.destroy(&document, &data, [&plain, &plain]).await?;
     assert_eq!((first, account.peer().removed.as_slice()), (Some(BTreeSet::new()), [path.clone()].as_slice()), "{address} was asked to go and nobody knows whether it did");
     let pending = account.checkout.state().await?;
     let request = pending.record(&address.parse()?).and_then(Record::open).ok_or("the deletion left no open request")?.id;
 
     for reviewed in [&hidden, &plain] {
-        let (_, repeated) = account.destroy(&document, &data, [reviewed, &hidden]).await?;
+        let repeated = account.destroy(&document, &data, [reviewed, &hidden]).await?;
         assert_eq!(
             (repeated.unwrap_or_default(), account.checkout.state().await?.basis()?),
             (BTreeSet::new(), pending.basis()?),
@@ -453,7 +454,7 @@ async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_
         );
     }
 
-    let (_, confirmed) = account.destroy(&document, &data, [&plain, &plain]).await?;
+    let confirmed = account.destroy(&document, &data, [&plain, &plain]).await?;
     let after = account.checkout.state().await?;
     let removal = after.record(&address.parse()?).ok_or("the deletion left no record")?;
     let settled = removal.latest.as_ref().map(|latest| (latest.id, latest.action, matches!(latest.outcome, Some(Ok(_)))));

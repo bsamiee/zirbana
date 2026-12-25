@@ -15,8 +15,8 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep};
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zirbana::decoding::read;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{Document, DocumentError, Project, Version};
@@ -48,18 +48,10 @@ const LOGIN: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub(super) enum Answer {
-    Forbidden,
-    Shown(fn(Value) -> Option<Value>),
-    Stopping(CancellationToken),
-}
-
 #[derive(Debug, Default)]
 struct Held {
-    answers: BTreeMap<String, Answer>,
-    is_garbling: bool,
-    writes: Vec<String>,
+    hidden: Option<&'static str>,
+    sent: Vec<String>,
     began: Option<Instant>,
     version: u64,
     records: BTreeMap<String, (u64, Timestamp, Bytes)>,
@@ -79,7 +71,7 @@ impl Cloud for Supplier {
             _ if path.contains("/manifests/") => reply(StatusCode::OK, IMAGE),
             _ if path == "state" => self.recorded("", &request),
             Some(("state", key)) => self.recorded(key, &request),
-            _ if *request.method() == Method::GET => self.read(&path, request).await,
+            _ if *request.method() == Method::GET => self.show(&path, request).await,
             _ => self.change(&path, request).await,
         }
     }
@@ -95,72 +87,56 @@ impl Cloud for Supplier {
 // --- [OBJECTS]
 
 impl Supplier {
-    pub(super) async fn put(&self, kind: &str, stated: &Value) -> String {
-        let made = self.ask(Method::POST, kind, stated).await.unwrap_or_default();
-        made.as_object().and_then(|answer| answer.values().next()).map_or_default(id)
+    pub(super) async fn put(&self, kind: &str, stated: &Value) {
+        assert!(self.ask(Method::POST, kind, stated).await.is_some(), "{kind} takes {stated}");
     }
 
-    pub(super) async fn edit(&self, place: &str, stated: &Value) -> Option<Value> { self.ask(Method::PATCH, place, stated).await }
+    pub(super) async fn edit(&self, place: &str, stated: &Value) -> bool { self.ask(Method::PATCH, place, stated).await.is_some() }
 
     pub(super) async fn all(&self, kind: &str) -> Vec<Value> {
         let listed = self.ask(Method::GET, kind, &Value::Null).await.unwrap_or_default();
-        listed[kind].as_array().cloned().unwrap_or_default()
+        listed.get(kind).and_then(Value::as_array).cloned().unwrap_or_default()
     }
 
     async fn ask(&self, method: Method, place: &str, stated: &Value) -> Option<Value> {
         let request = Request::builder().method(method).uri(format!("/v2/{place}")).body(stated.to_string().into()).ok()?;
         let answer = self.shelf.answer(request).await;
-        answer.status().is_success().then(|| serde_json::from_slice(answer.body()).unwrap_or_default())
+        answer.status().is_success().then(|| read(answer.body()).unwrap_or_default())
     }
 
     // --- [ANSWERS]
 
-    pub(super) fn hide(&self, part: &str, answer: Answer) { drop(self.held().answers.insert(part.to_owned(), answer)); }
+    pub(super) fn hide(&self, part: Option<&'static str>) { self.held().hidden = part; }
 
-    pub(super) fn garble(&self, is_garbling: bool) { self.held().is_garbling = is_garbling; }
-
-    pub(super) fn show(&self) { self.held().answers.clear(); }
-
-    pub(super) fn writes(&self) -> Vec<String> { self.held().writes.clone() }
+    pub(super) fn sent(&self) -> Vec<String> { self.held().sent.clone() }
 
     fn held(&self) -> MutexGuard<'_, Held> { self.held.lock().unwrap_or_else(PoisonError::into_inner) }
 
-    async fn read(&self, path: &str, request: Request<Bytes>) -> Reply {
-        let truth = match path.rsplit_once("/actions/").and_then(|(_, action)| action.parse::<u64>().ok()) {
-            Some(action) => reply(StatusCode::OK, json!({ "action": { "id": action, "status": "completed" } }).to_string()),
+    async fn show(&self, path: &str, request: Request<Bytes>) -> Reply {
+        let is_hidden = self.held().hidden.is_some_and(|part| path.contains(part));
+        match path.rsplit_once("/actions/") {
+            _ if is_hidden => reply(StatusCode::FORBIDDEN, "{}"),
+            Some(_) => completed(),
             None => self.shelf.answer(request).await,
-        };
-        let answer = self.held().answers.iter().find(|(part, _)| path.contains(part.as_str())).map(|(_, answer)| answer.clone());
-        match answer {
-            None => truth,
-            Some(Answer::Forbidden) => reply(StatusCode::FORBIDDEN, "{}"),
-            Some(Answer::Shown(show)) => shown(&truth, show),
-            Some(Answer::Stopping(run)) => {
-                run.cancel();
-                truth
-            }
         }
     }
 
     async fn change(&self, path: &str, request: Request<Bytes>) -> Reply {
-        let stated = serde_json::from_slice::<Value>(request.body()).unwrap_or_default();
+        let stated = read::<Value>(request.body()).unwrap_or_default();
         let (verb, kind, place) = match path.split('/').collect::<Vec<_>>().as_slice() {
-            [_, kind, id, "actions"] => (text(&stated["type"]), (*kind).to_owned(), format!("{kind}/{id}")),
+            [_, kind, native, "actions"] => (text(at(&stated, "/type")), (*kind).to_owned(), format!("{kind}/{native}")),
             [.., kind] if *request.method() == Method::POST => ("POST".to_owned(), (*kind).to_owned(), String::new()),
-            [.., kind, id] => (request.method().to_string(), (*kind).to_owned(), (*id).to_owned()),
+            [.., kind, native] => (request.method().to_string(), (*kind).to_owned(), (*native).to_owned()),
             _ => <(String, String, String)>::default(),
         };
-        let is_joined = verb == "DELETE" && kind == "vpcs" && self.all("vpc_peerings").await.iter().any(|peering| named(&peering["vpc_ids"]).contains(&place));
-        self.held().writes.push(format!("{verb} {kind}"));
-        let answer = match effect(&stated) {
+        let is_joined = verb == "DELETE" && kind == "vpcs" && self.all("vpc_peerings").await.iter().any(|peering| named(at(peering, "/vpc_ids")).contains(&place));
+        self.held().sent.push(format!("{verb} {kind}"));
+        match effect(&stated) {
             _ if is_joined => reply(StatusCode::FORBIDDEN, "{}"),
-            Some(effect) => match self.edit(&place, &effect).await {
-                Some(_) => reply(StatusCode::CREATED, json!({ "action": { "id": 1, "status": "completed" } }).to_string()),
-                None => reply(StatusCode::NOT_FOUND, "{}"),
-            },
+            Some(effect) if self.edit(&place, &effect).await => completed(),
+            Some(_) => reply(StatusCode::NOT_FOUND, "{}"),
             None => self.shelf.answer(request).await,
-        };
-        if self.held().is_garbling { reply(StatusCode::CREATED, "<html>") } else { answer }
+        }
     }
 
     // --- [RECORDS]
@@ -171,11 +147,11 @@ impl Supplier {
         let asked = request.headers().get(IF_MATCH).and_then(|version| version.to_str().ok()).map(str::to_owned);
         let is_current = asked == known.as_ref().map(|(version, ..)| version.to_string());
         let query = request.uri().query().unwrap_or_default();
-        let listed = query.split('&').find_map(|part| part.strip_prefix("prefix=")).map(|prefix| prefix.replace("%2F", "/"));
-        match (request.method().as_str(), listed) {
+        let prefix = query.split('&').find_map(|part| part.strip_prefix("prefix=")).map(|prefix| prefix.replace("%2F", "/"));
+        match (request.method().as_str(), prefix) {
             ("GET", Some(prefix)) => {
-                let keys = held.records.keys().filter(|key| key.starts_with(&prefix));
-                let rows = keys.map(|key| format!("<Contents><Key>{key}</Key><Size>1</Size><LastModified>1970-01-01T00:00:00Z</LastModified></Contents>")).join("");
+                let keys = held.records.keys().filter(|listed| listed.starts_with(&prefix));
+                let rows = keys.map(|listed| format!("<Contents><Key>{listed}</Key><Size>1</Size><LastModified>1970-01-01T00:00:00Z</LastModified></Contents>")).join("");
                 reply(StatusCode::OK, format!("<ListBucketResult>{rows}</ListBucketResult>"))
             }
             ("GET", None) => known.map_or_else(|| reply(StatusCode::NOT_FOUND, ""), |(version, modified, bytes)| versioned(reply(StatusCode::OK, bytes), version, &modified)),
@@ -190,8 +166,8 @@ impl Supplier {
             _ => {
                 let body = String::from_utf8_lossy(request.body());
                 let keys = body.split("<Key>").skip(1).filter_map(|part| Some(part.split_once("</Key>")?.0)).collect::<Vec<_>>();
-                keys.iter().for_each(|key| drop(held.records.remove(*key)));
-                let rows = keys.iter().map(|key| format!("<Deleted><Key>{key}</Key></Deleted>")).join("");
+                keys.iter().for_each(|removed| drop(held.records.remove(*removed)));
+                let rows = keys.iter().map(|removed| format!("<Deleted><Key>{removed}</Key></Deleted>")).join("");
                 reply(StatusCode::OK, format!("<DeleteResult>{rows}</DeleteResult>"))
             }
         }
@@ -204,25 +180,16 @@ fn versioned(mut answer: Reply, version: u64, modified: &Timestamp) -> Reply {
     answer
 }
 
-fn shown(truth: &Reply, show: fn(Value) -> Option<Value>) -> Reply {
-    let fields = serde_json::from_slice::<Map<String, Value>>(truth.body()).unwrap_or_default().into_iter().map(|(name, field)| {
-        let field = match field {
-            Value::Array(rows) => rows.into_iter().filter_map(show).collect(),
-            field if matches!(name.as_str(), "links" | "meta") => field,
-            field => show(field)?,
-        };
-        Some((name, field))
-    });
-    fields.collect::<Option<Value>>().map_or_else(|| reply(StatusCode::NOT_FOUND, "{}"), |body| reply(truth.status(), body.to_string()))
-}
+fn completed() -> Reply { reply(StatusCode::CREATED, json!({ "action": { "id": 1, "status": "completed" } }).to_string()) }
 
 fn effect(stated: &Value) -> Option<Value> {
-    match stated["type"].as_str()? {
-        "attach" => Some(json!({ "droplet_ids": [stated["droplet_id"]] })),
+    let (droplet, size) = (at(stated, "/droplet_id"), at(stated, "/size"));
+    match at(stated, "/type").as_str()? {
+        "attach" => Some(json!({ "droplet_ids": [droplet] })),
         "detach" => Some(json!({ "droplet_ids": [] })),
-        "assign" => Some(json!({ "droplet": { "id": stated["droplet_id"] } })),
-        "resize" if stated["size"].is_string() => Some(json!({ "size_slug": stated["size"] })),
-        "resize" => Some(json!({ "size_gigabytes": stated["size_gigabytes"] })),
+        "assign" => Some(json!({ "droplet": { "id": droplet } })),
+        "resize" if size.is_string() => Some(json!({ "size_slug": size })),
+        "resize" => Some(json!({ "size_gigabytes": at(stated, "/size_gigabytes") })),
         "power_on" => Some(json!({ "status": "active" })),
         "shutdown" | "power_off" => Some(json!({ "status": "off" })),
         _ => None,
@@ -231,7 +198,9 @@ fn effect(stated: &Value) -> Option<Value> {
 
 fn text(value: &Value) -> String { value.as_str().map_or_else(|| value.to_string(), str::to_owned) }
 
-pub(super) fn id(object: &Value) -> String { text(if object["ip"].is_null() { &object["id"] } else { &object["ip"] }) }
+pub(super) fn at<'value>(value: &'value Value, pointer: &str) -> &'value Value { value.pointer(pointer).unwrap_or(&Value::Null) }
+
+pub(super) fn id(object: &Value) -> String { text(object.get("ip").unwrap_or_else(|| at(object, "/id"))) }
 
 pub(super) fn named(references: &Value) -> Vec<String> {
     references.as_array().map_or_else(|| Vec::from_iter((!references.is_null()).then(|| text(references))), |many| many.iter().map(text).collect())
@@ -247,27 +216,28 @@ pub(super) fn joined(held: Value, stated: Value) -> Value {
 pub(super) struct Studio<'internet> {
     pub(super) supplier: Supplier,
     pub(super) internet: &'internet Internet,
-    pub(super) environment: Name,
-    pub(super) host: Host,
+    environment: Name,
+    host: Host,
     store: ClaimStore,
     _home: TempDir,
 }
 
-pub(super) fn digitalocean() -> Shelf {
+fn digitalocean() -> Shelf {
     Shelf::digitalocean(|objects| {
         for size in ["s-1vcpu-1gb", "s-2vcpu-2gb"] {
             let sold = json!({ "slug": size, "available": true, "regions": ["fra1"], "vcpus": 1, "memory": 1024, "disk": 25, "architecture": "x86_64" });
             objects.stock("sizes", &format!("sizes/{size}"), &sold);
         }
+        objects.publish("droplets", &json!({ "status": "off" }));
         objects.stock("regions", "regions/fra1", &json!({ "slug": "fra1", "available": true, "sizes": ["s-1vcpu-1gb", "s-2vcpu-2gb"] }));
         objects.stock("limits", "account/resource_limits", &json!([{ "resource": "droplet_count", "limit": 25 }]));
     })
 }
 
-pub(super) fn supplied(shelf: Shelf, run: impl AsyncFnOnce(&Studio<'_>) -> Outcome) -> Outcome {
-    let (supplier, key) = (Supplier { shelf: Arc::new(shelf), held: Arc::default() }, StateKey::generate());
-    let logins = ["ZIRBANA_MACHINE_OLD_KEY", "ZIRBANA_MACHINE_SPARE_KEY", "ZIRBANA_MACHINE_WEB_KEY"].map(|name| (name, Some(LOGIN)));
-    let tokens = ["AZURE_ACCESS_TOKEN", "DIGITALOCEAN_TOKEN", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"].map(|name| (name, Some("token")));
+pub(super) fn supplied(run: impl AsyncFnOnce(&Studio<'_>) -> Outcome) -> Outcome {
+    let (supplier, key) = (Supplier { shelf: Arc::new(digitalocean()), held: Arc::default() }, StateKey::generate());
+    let logins = ["ZIRBANA_MACHINE_SPARE_KEY", "ZIRBANA_MACHINE_WEB_KEY"].map(|name| (name, Some(LOGIN)));
+    let tokens = ["DIGITALOCEAN_TOKEN", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"].map(|name| (name, Some("token")));
     let variables = logins.into_iter().chain(tokens).chain([("ZIRBANA_ROOT_KEY", Some(key.expose_secret()))]).collect::<Vec<_>>();
     temp_env::with_vars(variables, || online(supplier.clone(), async |internet: &Internet| run(&Studio::open(internet, supplier, &key)?).await))
 }
@@ -303,8 +273,6 @@ impl<'internet> Studio<'internet> {
         let document = json!({ "schema": Version::VERSION, "backend": "tools", "state": state, "apps": apps, "environments": [production] });
         Project::from_json(document.to_string().as_bytes()).map(Project::into_document)
     }
-
-    pub(super) fn empty(&self) -> Result<Document, DocumentError> { self.declared(&json!([]), json!({})) }
 
     // --- [RUNS]
 

@@ -184,7 +184,8 @@ async fn what_was_named_goes_and_its_volume_only_with_the_last_of_its_content(#[
         for (unit, held) in used {
             let image = held.config.and_then(|config| config.image).ok_or("the server names no image")?;
             let folder = held.mounts.into_iter().flatten().find(|mount| mount.name.as_ref() == Some(unit)).and_then(|mount| mount.destination).ok_or("the server mounts no volume")?;
-            let script = "alone() { postgres --single -D \"$PGDATA\" postgres; }; echo 'CREATE DATABASE late' | alone; case $(echo 'SELECT datname FROM pg_database' | alone) in *late*) ;; *) exit 1 ;; esac";
+            let script =
+                "alone() { postgres --single -D \"$PGDATA\" postgres; }; echo 'CREATE DATABASE late' | alone; case $(echo 'SELECT datname FROM pg_database' | alone) in *late*) ;; *) exit 1 ;; esac";
             native(&["run", "--rm", "--user=postgres", "--entrypoint=sh", &format!("--volume={unit}:{folder}"), &image, "-ec", script], "").await?;
         }
         let named = servers.iter().map(|(index, server, _)| format!("app:w{index}/{}", server.request().1)).collect::<Vec<_>>();
@@ -215,10 +216,10 @@ async fn what_was_named_goes_and_its_volume_only_with_the_last_of_its_content(#[
 }
 
 #[tokio::test]
-async fn protection_outlasts_a_backup() -> Result<(), Box<dyn Error>> {
-    let guarded = json!({ "id": "app:shop", "source": source(), "resources": { "db": { "postgres": { "protect": true } } }, "processes": { "serve": { "entry": ENTRY } } });
+async fn protection_added_later_outlasts_a_backup() -> Result<(), Box<dyn Error>> {
+    let shop = |protect: bool| json!({ "id": "app:shop", "source": source(), "resources": { "db": { "postgres": { "protect": protect } } }, "processes": { "serve": { "entry": ENTRY } } });
     let neighbor = json!({ "id": "app:web", "source": source(), "processes": { "serve": { "entry": ENTRY } } });
-    Box::pin(prepared("remove-backup", (json!([neighbor, guarded]), json!([]), None), async |trial| {
+    Box::pin(prepared("remove-backup", (json!([neighbor, shop(false)]), json!([]), None), async |trial| {
         let archives = unique("remove-archives");
         own(&trial.docker, &[Object::Named(&archives)])?;
         let image = ServiceEngine::Seaweedfs.image().to_string();
@@ -233,6 +234,8 @@ async fn protection_outlasts_a_backup() -> Result<(), Box<dyn Error>> {
         let store = json!({ "store": { "s3Compatible": { "bucket": "archives", "endpoint": format!("http://127.0.0.1:{port}"), "region": "us-east-1" } } });
         fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace(r#""id":"environment:production""#, &format!(r#""id":"environment:production","backup":{store}"#)))?;
 
+        trial.converge().await?;
+        trial.define(&[neighbor.clone(), shop(true)], &[], &[])?;
         trial.converge().await?;
         succeeded(trial.run(&["backup", "create", trial.environment.as_ref()]).await?)?;
         let plan = String::from_utf8(succeeded(trial.run(&["plan", trial.environment.as_ref()]).await?)?)?;

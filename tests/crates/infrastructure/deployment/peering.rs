@@ -90,7 +90,7 @@ fn a_network_goes_after_the_peerings_that_may_stand_and_a_peering_once_neither_s
     #[strategy = subsequence(NETWORKS.to_vec(), 0..=NETWORKS.len())] kept: Vec<&'static str>,
     #[strategy = uniform6(option::of((select(REQUESTS.to_vec()), any::<bool>())))] drawn: [Option<(Request, bool)>; 6],
 ) {
-    let drawn = NETWORKS.into_iter().tuple_combinations::<(_, _)>().zip(drawn).filter_map(|(pair, drawn)| Some((pair, drawn?))).collect_vec();
+    let drawn = NETWORKS.into_iter().array_combinations().map(<(_, _)>::from).zip(drawn).filter_map(|(pair, drawn)| Some((pair, drawn?))).collect_vec();
     let is_declared = |(from, to): (&str, &str), is_stated: bool| is_stated && kept.contains(&from) && kept.contains(&to);
     let stated = drawn.iter().filter(|(pair, (_, is_stated))| is_declared(*pair, *is_stated)).map(|(pair, _)| *pair).collect_vec();
     let recorded = drawn.iter().map(|(pair, (request, _))| (*pair, *request)).collect_vec();

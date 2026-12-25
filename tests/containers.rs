@@ -5,7 +5,7 @@ use core::net::Ipv4Addr;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use bollard::models::{ContainerConfig, ContainerInspectResponse};
+use bollard::models::{ContainerConfig, ContainerInspectResponse, RestartPolicyNameEnum};
 use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
 use zirbana::literal;
@@ -69,5 +69,15 @@ fn a_container_ends_when_the_one_it_replaces_would_have(
     let records = record.map(decoded).into_iter().collect::<Result<BTreeMap<_, _>, _>>()?;
     let ends = specified(fields, at(0), &[held], &records)?.labels()?.remove("zirbana.deadline");
     assert_eq!(ends, want.map(|hours| at(hours).to_string()));
+    Ok(())
+}
+
+#[rstest]
+#[case::three_starts(3, RestartPolicyNameEnum::ON_FAILURE, 2)]
+#[case::one_start(1, RestartPolicyNameEnum::NO, 0)]
+fn a_container_that_fails_starts_as_often_as_it_declares(#[case] attempts: u32, #[case] policy: RestartPolicyNameEnum, #[case] again: i64) -> Result<(), Box<dyn Error>> {
+    let spec = specified(&format!(r#","keep":{{"restart":"on-failure","attempts":{attempts}}}"#), at(0), &[], &BTreeMap::new())?;
+    let restart = spec.body.host_config.and_then(|host| host.restart_policy).ok_or("the container states no restart policy")?;
+    assert_eq!((restart.name, restart.maximum_retry_count), (Some(policy), Some(again)));
     Ok(())
 }

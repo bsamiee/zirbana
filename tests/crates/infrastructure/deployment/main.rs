@@ -31,11 +31,8 @@ use zirbana_state::StateFailure;
 
 mod environments;
 mod incus;
-mod peering;
-mod provisioning;
 mod releases;
 mod retirement;
-mod supplier;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
