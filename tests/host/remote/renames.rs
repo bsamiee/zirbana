@@ -8,7 +8,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_placement::catalog::ServiceEngine;
 
-use crate::support::machine::{Machine, answering, app, routed, with};
+use crate::support::machine::{Machine, answering, app, with};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -46,7 +46,7 @@ async fn a_rename_keeps_the_data_the_containers_the_route_and_the_history_of_an_
         let shop = with(app("shop", &database, &json!({ "serve": answering("second") })), &from("app:web"));
         let servers = serving("instance:main", "app:shop").into_iter().map(|server| with(server, &from("instance:shared"))).collect::<Vec<_>>();
         let edge = json!({ "machines": [with(machine.named("machine:edge"), &from("machine:web"))], "ingress": { "machine": "machine:edge" }, "instances": servers });
-        machine.define(&json!([shop]), &with(with(routed("app:shop/process:serve"), &placed("shop", "machine:edge")), &edge))
+        machine.define(&json!([shop]), &with(with(machine.routed("app:shop/process:serve"), &placed("shop", "machine:edge")), &edge))
     };
     let services = async || -> Result<BTreeSet<String>, Box<dyn Error>> { Ok(machine.running().await?.into_iter().filter(|(unit, _)| !unit.starts_with("app.")).map(|(_, id)| id).collect()) };
     let stored = async || -> Result<(String, Vec<String>), Box<dyn Error>> {
@@ -55,7 +55,7 @@ async fn a_rename_keeps_the_data_the_containers_the_route_and_the_history_of_an_
     };
 
     let web = app("web", &json!({ "db": { "postgres": {} } }), &json!({ "serve": answering("first") }));
-    machine.define(&json!([web]), &with(routed("app:web/process:serve"), &json!({ "instances": serving("instance:shared", "app:web") })))?;
+    machine.define(&json!([web]), &with(machine.routed("app:web/process:serve"), &json!({ "instances": serving("instance:shared", "app:web") })))?;
     machine.converge().await?;
     sqlx::query("CREATE TABLE kept AS SELECT 'kept' AS word").execute(&mut machine.postgres("web_db").await?).await?;
     let held = (services().await?, stored().await?);
