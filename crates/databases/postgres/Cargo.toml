@@ -32,7 +32,6 @@ fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 hmac.workspace = true
-hmac-sha256.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections.workspace = true
