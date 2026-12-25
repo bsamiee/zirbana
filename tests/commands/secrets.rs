@@ -141,11 +141,13 @@ fn supplied(peer: SocketAddr) -> impl Iterator<Item = (&'static str, String)> {
     let plain = [("AWS_ACCESS_KEY_ID", "trial"), ("S3_ACCESS_KEY_ID", "trial"), ("ZIRBANA_LOG", "trace")].map(|(name, value)| (name, value.to_owned()));
     let secrets = [
         ("AWS_SECRET_ACCESS_KEY", "aws"),
+        ("AWS_SESSION_TOKEN", "aws-session"),
         ("DIGITALOCEAN_TOKEN", "digitalocean"),
         ("GITHUB_TOKEN", "github"),
         ("HOSTINGER_API_TOKEN", "hostinger\n"),
         ("PGPASSWORD", "store"),
         ("S3_SECRET_ACCESS_KEY", "archives"),
+        ("S3_SESSION_TOKEN", "archives-session"),
         ("TAILSCALE_API_KEY", "tailscale"),
         ("ZIRBANA_APP_WEB__STRIPE_KEY", "stripe"),
         ("ZIRBANA_MACHINE_WEB_KEY", "machine"),
@@ -234,6 +236,34 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
     Ok(())
 }
 
+#[rstest]
+fn a_store_that_repeats_a_refused_token_is_quoted_without_it_under_every_directive(
+    #[values(&["state", "inspect", "production"], &["backup", "list", "production"])] arguments: &[&str],
+    #[values("trace", "[try_attempt]=trace", "aws_smithy_runtime::client::orchestrator::http[{response}]=trace")] directives: &str,
+) -> io::Result<()> {
+    let peer = answering("400 Bad Request")?;
+    let is_shared = arguments.first() == Some(&"state");
+    let project = Project::declaring(&format!("...{}", declared(peer, &is_shared.into())))?;
+    let answer = Answer::of(project.engine(arguments).envs(supplied(peer)).env("ZIRBANA_LOG", directives))?;
+    let is_explained = ["BadRequest", "The request is refused."].iter().all(|stated| answer.stderr.contains(stated));
+    assert_eq!((is_explained, marked(answer.stderr.as_bytes())), (true, BTreeSet::new()), "{}", answer.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_refused_role_login_repeats_no_token_at_the_level_a_person_starts_with() -> io::Result<()> {
+    let peer = answering("403 Forbidden")?;
+    let project = Project::declaring(r#"state: { "aws.s3": { bucket: "studio", region: "us-west-2" } }"#)?;
+    let login = format!(
+        "[default]\nrole_arn = arn:aws:iam::123456789012:role/trial\nsource_profile = base\n[profile base]\naws_access_key_id = trial\naws_secret_access_key = {MARK}source\naws_session_token = {MARK}source-session\n"
+    );
+    fs_err::create_dir_all(project.home.path().join(".aws"))?;
+    fs_err::write(project.home.path().join(".aws/config"), login)?;
+    let answer = Answer::of(project.engine(&["state", "inspect", "production"]).envs([("AWS_ENDPOINT_URL_STS", format!("http://{peer}")), ("ZIRBANA_ROOT_KEY", root_key().to_owned())]))?;
+    assert_eq!((answer.status, marked(answer.stderr.as_bytes())), (Some(77), BTreeSet::new()), "{}", answer.stderr);
+    Ok(())
+}
+
 #[test]
 fn every_tool_is_asked_with_secrets() -> io::Result<()> {
     let listed = Client::start(&Project::declaring("")?)?.request("tools/list", &json!({}))?;
@@ -265,6 +295,19 @@ fn one_secret_in_two_checkouts_has_no_digest_in_common() -> io::Result<()> {
         work.map(Value::to_string).ok_or_else(|| io::Error::other(planned.stdout.clone()))
     };
     assert_ne!(digests()?, digests()?, "whoever reads a report can try each value until its digest fits");
+    Ok(())
+}
+
+#[test]
+fn two_saved_plans_of_one_definition_have_no_digest_of_it_in_common() -> io::Result<()> {
+    let digest = || {
+        let local = r#"local: { containers: [{ id: "container:cache", image: "busybox:1.37.0", env: { TOKEN: "guess" } }] }"#;
+        let project = Project::declaring(&format!(r#"{local}, environments: [{{ id: "environment:production" }}]"#))?;
+        let planned = Answer::of(&mut project.engine(&["plan", "production", "--out", "release.json"]))?;
+        let saved = parsed(&fs_err::read_to_string(project.path("release.json"))?)?;
+        saved.pointer("/deployment/definition").cloned().ok_or_else(|| io::Error::other(planned.stderr))
+    };
+    assert_ne!(digest()?, digest()?, "whoever knows the rest of the definition can try each value until the digest fits");
     Ok(())
 }
 

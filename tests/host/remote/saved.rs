@@ -104,6 +104,8 @@ async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it
     let replicas = ["app.web.serve.1", "app.web.serve.2"].map(|name| running.remove(name).is_some());
     let kept: String = sqlx::query_scalar("SELECT word FROM kept").fetch_one(&mut machine.postgres("web_db").await?).await?;
     assert_eq!((replicas, running, kept.as_str()), ([true; 2], services, "kept"), "each replica runs once beside the original services and rows");
+    let (repeated, changed) = machine.changes(async { Report::read(&machine.replayed().await?) }).await?;
+    assert_eq!((repeated.release, changed), (resumed.release, Vec::new()), "the finished plan repeats without a change");
     Ok(())
 }
 

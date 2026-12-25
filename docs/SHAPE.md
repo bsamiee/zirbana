@@ -103,27 +103,28 @@ Rust builds the same [document](../crates/definition/project/README.md) with its
 
 ## [02]-[UNSUPPORTED_CHOICES]
 
-Definitions accept these choices, and a deployment does not carry them out. `plan` gives the reason. Where the environment is held back, `apply` changes nothing, also when you name single apps. Otherwise it withholds what uses the choice and deploys the rest.
+Definitions accept these choices, and a deployment does not carry them out. `plan` gives the reason. Where the environment is held back, `apply` changes nothing, also when you name single apps. Otherwise it withholds what uses the choice and deploys the rest. Apps that left the definition keep running until nothing is withheld.
 
-| [INDEX] | [CHOICE]                                                     | [REASON]                                               | [HELD_BACK]      |
-| :-----: | :----------------------------------------------------------- | :----------------------------------------------------- | :--------------- |
-|  [01]   | `identity()`, `route('identity')`                            | No identity provider runs. `up` refuses it too         | Environment      |
-|  [02]   | `volume(...)`, `volume` of an instance                       | Services get volumes of their own. `up` refuses it too | Environment      |
-|  [03]   | `existing`, `adopt` of a container or daemon                 | Neither can be taken over. `up` refuses it too         | Environment      |
-|  [04]   | `existing`, `adopt` of an instance on a machine              | Runs in a container. Works for a hosted server         | Environment      |
-|  [05]   | `existing` of a Cloudflare tunnel                            | Engine writes its routes. Use `adopt`                  | Environment      |
-|  [06]   | `selfHosted: ['rustfs']` with a bucket                       | Machines run SeaweedFS                                 | Environment      |
-|  [07]   | `major` of an instance on a machine                          | One version is pinned, 19 for PostgreSQL               | Environment      |
-|  [08]   | `logs` of a daemon                                           | `systemd` has no such limit                            | Environment      |
-|  [09]   | `aws.rds`, `azure.flexibleServer`, `google.cloudSql`         | Prices only                                            | Apps that use it |
-|  [10]   | `objectStorage` of AWS and Cloudflare, `digitalocean.spaces` | No bucket is created                                   | Apps that use it |
-|  [11]   | `digitalocean.postgres` with `structure`, queue or stream    | Plain databases only                                   | Apps that use it |
-|  [12]   | New `digitalocean.postgres` server with extensions           | Its extensions are unknown before the order            | Apps that use it |
-|  [13]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                            | What runs there  |
-|  [14]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                                  | That network     |
-|  [15]   | Private route, ingress machine in no `vpc` subnet or mesh    | Nobody could reach it                                  | Its app          |
-|  [16]   | Backups of buckets, `kv` and hosted databases                | Left out, and the plan lists them                      | Nothing          |
-|  [17]   | `retireMachine` of a Hostinger server                        | Cancel it at Hostinger                                 | Its removal      |
+| [INDEX] | [CHOICE]                                                     | [REASON]                                        | [HELD_BACK]      |
+| :-----: | :----------------------------------------------------------- | :---------------------------------------------- | :--------------- |
+|  [01]   | `identity()`                                                 | No identity provider runs                       | Apps that use it |
+|  [02]   | `route('identity')`                                          | No identity provider answers                    | Nothing          |
+|  [03]   | `existing`, `adopt` of a container                           | Docker cannot hand it over. `up` refuses it too | That container   |
+|  [04]   | `existing`, `adopt` of a daemon                              | Cannot be taken over. `up` refuses it too       | Environment      |
+|  [05]   | `existing`, `adopt` of an instance on a machine              | Runs in a container. Works for a hosted server  | Environment      |
+|  [06]   | `existing` of a Cloudflare tunnel                            | Engine writes its routes. Use `adopt`           | Environment      |
+|  [07]   | `selfHosted: ['rustfs']` with a bucket                       | Machines run SeaweedFS                          | Apps that use it |
+|  [08]   | `major` of an instance on a machine                          | One version is pinned, 19 for PostgreSQL        | Environment      |
+|  [09]   | `logs` of a daemon                                           | `systemd` has no such limit                     | Environment      |
+|  [10]   | `aws.rds`, `azure.flexibleServer`, `google.cloudSql`         | Prices only                                     | Apps that use it |
+|  [11]   | `objectStorage` of AWS and Cloudflare, `digitalocean.spaces` | No bucket is created                            | Apps that use it |
+|  [12]   | `digitalocean.postgres` with `structure`, queue or stream    | Plain databases only                            | Apps that use it |
+|  [13]   | New `digitalocean.postgres` server with extensions           | Its extensions are unknown before the order     | Apps that use it |
+|  [14]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                     | What runs there  |
+|  [15]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                           | That network     |
+|  [16]   | Private route, ingress machine in no `vpc` subnet or mesh    | Nobody could reach it                           | Its app          |
+|  [17]   | Backups of buckets, `kv` and hosted databases                | Left out, and the plan lists them               | Nothing          |
+|  [18]   | `retireMachine` of a Hostinger server                        | Cancel it at Hostinger                          | Its removal      |
 
 On a Mac, `up` refuses the daemon settings `launchd` lacks: `attempts`, `ready: 'notify'`, a stop signal other than `TERM`, `after`, and limits of `memory` and `cpus`.
 

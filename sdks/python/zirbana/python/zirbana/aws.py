@@ -35,7 +35,7 @@ class Launch(TypedDict):
     ami: str
     """The Amazon Machine Image to launch."""
     publicIp: NotRequired[bool]
-    """Assign a public IPv4 address. Omit to inherit the subnet setting."""
+    """Assign a public IPv4 address. Defaults to `True`. With `private: true` on the machine, the subnet decides."""
     securityGroups: NotRequired[ListOf[str]]
     """IDs of existing security groups. Omit to use the default group of the network."""
     sshKey: NotRequired[str]

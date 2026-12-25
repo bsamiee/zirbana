@@ -33,7 +33,7 @@ After an `apply`, these programs listen on a machine:
 |  [06]   | Database or other service         | `127.0.0.1`, and the private address if an app on another machine uses it |
 |  [07]   | Daemon                            | What the program itself opens                                             |
 
-SSH stays as the host has it. Zirbana writes no firewall rules on the machine itself. `ufw` there does not guard ports 80 and 443, as Docker opens them ahead of its rules. Outside a created network, whoever reaches the machine reaches its SSH port and its daemons.
+SSH stays as the host has it. Zirbana writes no firewall rules on the machine itself, except that `firewalld` of a new server lets in its `connection.port`. `ufw` there does not guard ports 80 and 443, as Docker opens them ahead of its rules. Outside a created network, whoever reaches the machine reaches its SSH port and its daemons.
 
 ## [02]-[SSH_ACCESS]
 

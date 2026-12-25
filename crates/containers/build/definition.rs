@@ -91,7 +91,7 @@ pub(crate) struct Steps {
     pub(crate) prepare: Option<String> = None,
     pub(crate) stores: &'static [&'static str] = &[],
     pub(crate) outputs: &'static [&'static str] = &[],
-    pub(crate) build: Option<String> = None,
+    pub(crate) build: String,
     pub(crate) package: Option<String> = None,
     pub(crate) output: String,
     pub(crate) runtime: String,
@@ -133,7 +133,7 @@ impl Recipe {
             .chain(steps.prepare.map(|step| run(&step, &[])))
             .chain(application.arguments.keys().map(|name| format!("ARG {name}")))
             .chain(targets)
-            .chain(steps.build.as_ref().map(|step| run(step, &outputs)))
+            .chain([run(&steps.build, &outputs)])
             .chain(package.map(|step| run(&step, &[])))
             .chain([last]);
         let dockerfile = format!("{}\n", instructions.format("\n"));

@@ -1,6 +1,5 @@
 use core::error;
 use std::path::Path;
-use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
@@ -11,13 +10,9 @@ use aws_config::web_identity_token::{self, StaticConfiguration};
 use aws_sdk_sts::config::{Credentials, Region, SharedCredentialsProvider};
 use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_async::future::pagination_stream::PaginationStream;
-use aws_smithy_http_client::proxy::ProxyConfig;
-use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
-use aws_smithy_http_client::{Connector, tls};
-use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpClient, SharedHttpConnector, http_client_fn};
+use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpClient, SharedHttpConnector, http_client_fn};
 use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
 use aws_smithy_runtime_api::client::result::ConnectorError;
-use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_types_convert::stream::PaginationStreamExt;
 use aws_types::SdkConfig;
 use futures::{Stream, TryStreamExt};
@@ -65,7 +60,7 @@ pub struct Account {
 impl Account {
     #[must_use]
     pub fn new(config: &SdkConfig, location: Location) -> Self {
-        let transport = config.http_client().unwrap_or_else(pooled);
+        let transport = config.http_client().unwrap_or_else(transport);
         Self { config: within(config, &location).into_builder().http_client(transport).build(), location, cache: Cache::default() }
     }
 
@@ -131,13 +126,13 @@ impl HttpConnector for Looking {
 
 pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkConfig {
     let region = RegionProviderChain::first_try(region.map(|region| Region::new(region.to_owned()))).or_default_provider();
-    let config = aws_config::defaults(BehaviorVersion::latest()).region(region).http_client(pooled()).load().await;
+    let config = aws_config::defaults(BehaviorVersion::latest()).region(region).http_client(transport()).load().await;
     let credentials = match credential {
         Credential::Environment => return config,
         Credential::Key { id, secret, session_token } => SharedCredentialsProvider::new(Credentials::new(id, secret, session_token.map(str::to_owned), None, "configured")),
         Credential::WebIdentity { role, token_file } => {
             let identity = StaticConfiguration { web_identity_token_file: token_file.to_path_buf(), role_arn: role.to_owned(), session_name: SESSION.to_owned() };
-            let settings = ProviderConfig::default().with_region(config.region().cloned()).with_http_client(pooled());
+            let settings = ProviderConfig::default().with_region(config.region().cloned()).with_http_client(transport());
             SharedCredentialsProvider::new(web_identity_token::Builder::default().configure(&settings).static_configuration(identity).build())
         }
         Credential::AssumeRole { role, external_id } => {
@@ -152,19 +147,9 @@ pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkCon
     config.into_builder().credentials_provider(credentials).build()
 }
 
-fn pooled() -> SharedHttpClient {
-    static CLIENT: OnceLock<SharedHttpClient> = OnceLock::new();
-    let connector = |settings: Option<&HttpConnectorSettings>, components: Option<&RuntimeComponents>| {
-        let mut builder = Connector::builder().proxy_config(ProxyConfig::from_env()).tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc));
-        builder.set_connector_settings(settings.cloned()).set_sleep_impl(components.and_then(RuntimeComponents::sleep_impl));
-        builder.build()
-    };
-    CLIENT
-        .get_or_init(|| {
-            let client = aws_smithy_http_client::Builder::new().build_with_connector_fn(connector);
-            http_client_fn(move |settings, components| SharedHttpConnector::new(Looking(client.http_connector(settings, components))))
-        })
-        .clone()
+fn transport() -> SharedHttpClient {
+    let shared = aws_sdk::http_client();
+    http_client_fn(move |settings, components| SharedHttpConnector::new(Looking(shared.http_connector(settings, components))))
 }
 
 fn within(config: &SdkConfig, location: &Location) -> SdkConfig {

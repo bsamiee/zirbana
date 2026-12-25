@@ -55,7 +55,7 @@ pub(super) fn read(application: &Application, workspace: &Workspace<'_>, lockfil
         install: Some(format!("pnpm fetch {selected}")),
         prepare: Some(format!("pnpm install {selected} --prefer-offline --frozen-lockfile")),
         stores: &["/root/.local/share/pnpm/store"],
-        build: application.custom().or_else(|| Some(format!("pnpm --filter {closure} run --if-present build"))),
+        build: application.custom().unwrap_or_else(|| format!("pnpm --filter {closure} run --if-present build")),
         package: Some(package),
         output: in_repository(&workspace.folder),
         runtime: project.placed(&copy("build", &packaged, ".")),

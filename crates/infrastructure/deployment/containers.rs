@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 use std::path::PathBuf;
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig};
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
-use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Start, Stop, Supervision};
+use zirbana::app::process::{Http, Lifecycle, Probe, Ready, Stop};
 use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime, Logs};
 use zirbana::quantities::Size;
@@ -42,7 +42,7 @@ pub(crate) struct ContainerHost<'run> {
     pub files: &'run crate::host::Host,
     pub docker: &'run Docker,
     pub daemon: &'run Daemon,
-    pub declared: &'run [Container<Supervision<Start, Restart, NonZero<u16>>>],
+    pub declared: &'run [Container<Lifecycle<NonZero<u16>>>],
     pub ingress: Option<Routed<'run>>,
     pub private: Option<&'run Publications>,
     pub lifetime: ServiceLifetime<'run>,
@@ -62,7 +62,7 @@ pub fn pinned(image: &ImageDigest) -> PinnedImage { PinnedImage::new(&image.refe
 
 pub fn declared(
     project: &Project,
-    container: &Container<Supervision<Start, Restart, NonZero<u16>>>,
+    container: &Container<Lifecycle<NonZero<u16>>>,
     gateway: Gateway,
     image: &PinnedImage,
     now: Timestamp,
@@ -77,18 +77,17 @@ pub fn declared(
 
 pub(crate) fn spec<I>(
     project: &Project,
-    container: &Container<Supervision<Start, Restart, NonZero<u16>>, (), I>,
+    container: &Container<Lifecycle<NonZero<u16>>, (), I>,
     base: ContainerCreateBody,
     gateway: Gateway,
     image: &PinnedImage,
     networks: &NEVec<String>,
 ) -> Result<ContainerSpec, DeploymentError> {
-    let Container { id, image: _, command, env, lifetime, keep, port: _, logs, on: (), origin: _, options: _ } = container;
-    let Supervision { start, restart, attempts, ready, stop: Stop { signal, within: stop } } = keep;
-    let name = project.container_name(id.name());
+    let Container { id, image: _, command, env, lifetime: _, keep, port, logs, on: (), origin: _, options: _ } = container;
+    let Lifecycle { ready, stop: Stop { signal, within: stop } } = keep;
     let probe = match ready {
-        None => zirbana_docker::containers::health::Probe::default(),
-        Some(Ready::Probe { probe, within }) => zirbana_docker::containers::health::Probe { check: Some(check(probe)), within: (*within).into() },
+        None => zirbana_docker::containers::health::Probe { port: *port, .. },
+        Some(Ready::Probe { probe, within }) => zirbana_docker::containers::health::Probe { check: Some(check(probe)), within: (*within).into(), .. },
         Some(Ready::Notify) => return Err(DeploymentError::Unsupported { target: id.name().clone(), reason: "a container cannot announce readiness through `notify`".to_owned() }),
     };
     let env = base.env.into_iter().flatten().chain(env.iter().map(|(key, value)| format!("{key}={value}"))).collect::<Vec<_>>();
@@ -99,12 +98,6 @@ pub(crate) fn spec<I>(
     };
     let is_replaced = |entry: &str| gateway.is_some() && entry.split_once(':').is_some_and(|(alias, _)| alias == HOST_ALIAS);
     let hosts = host.extra_hosts.take().into_iter().flatten().filter(|entry| !is_replaced(entry)).chain(gateway.clone()).collect::<Vec<_>>();
-    let (policy, retries) = match (restart, attempts) {
-        (Restart::Always, _) => (RestartPolicyNameEnum::UNLESS_STOPPED, 0),
-        (Restart::OnFailure, Attempts::Unlimited) => (RestartPolicyNameEnum::ON_FAILURE, 0),
-        (Restart::OnFailure, Attempts::Count(starts)) if starts.get() > 1 => (RestartPolicyNameEnum::ON_FAILURE, i64::from(starts.get()) - 1),
-        (Restart::OnFailure | Restart::Never, _) => (RestartPolicyNameEnum::NO, 0),
-    };
     let endpoint = |network: &String| (network.clone(), EndpointSettings { aliases: Some(vec![id.name().to_string()]), ..EndpointSettings::default() });
     let body = ContainerCreateBody {
         env: (!env.is_empty()).then_some(env),
@@ -113,8 +106,6 @@ pub(crate) fn spec<I>(
         stop_timeout: base.stop_timeout.or(Some(stop.seconds())),
         networking_config: Some(NetworkingConfig { endpoints_config: Some(networks.iter().map(endpoint).collect()) }),
         host_config: Some(HostConfig {
-            restart_policy: Some(RestartPolicy { name: Some(policy), maximum_retry_count: Some(retries) }),
-            auto_remove: matches!(lifetime, Lifetime::Ephemeral).then_some(true).or(host.auto_remove),
             log_config: Some(log_limits(*logs)),
             network_mode: Some(networks.first().clone()),
             extra_hosts: (!hosts.is_empty()).then_some(hosts),
@@ -122,19 +113,19 @@ pub(crate) fn spec<I>(
         }),
         ..base
     };
-    Ok(ContainerSpec { project: project.clone(), name, identity: id.to_string(), image: image.clone(), body, started: matches!(start, Start::Boot), probe, drain: (*stop).into(), .. })
+    Ok(ContainerSpec { identity: id.to_string(), probe, drain: (*stop).into(), ..ContainerSpec::service(project, id.name().as_ref(), image.clone(), &[], body) })
 }
 
 pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifetime>, DockerError> {
     match lifetime {
         Lifetime::Expiring { time, renew } => zirbana_docker::expiry::Lifetime::new(*time.as_ref(), renew).map(Some),
-        Lifetime::Ephemeral | Lifetime::Stable => Ok(None),
+        Lifetime::Stable => Ok(None),
     }
 }
 
 pub(crate) async fn planned(
     project: &Project,
-    ContainerHost { files, docker, daemon, declared: containers, ingress, private: _, lifetime }: &ContainerHost<'_>,
+    ContainerHost { files, docker, daemon, declared: containers, ingress, .. }: &ContainerHost<'_>,
     parts: &[NEVec<ContainerSpec>],
     observed: &Observation,
     images: impl Fn(&Reference) -> Result<PinnedImage, DeploymentError>,
@@ -165,15 +156,12 @@ pub(crate) async fn planned(
     let specified = |container: &Container<_>| {
         let mut row = declared(project, container, daemon.gateway, &images(container.image.as_ref())?, now, (&observed.containers, &deadlines))?;
         let routed = ingress.filter(|routed| routed.containers.contains(&container.id));
-        if routed.is_some() || handed.iter().any(|id| *id == container.id || container.options.aliases.contains(&id.into())) {
+        if routed.is_some() || handed.iter().any(|former| *former == container.id || container.options.aliases.contains(&former.into())) {
             row.retention = Retention::KeepRunning;
         }
         if let (Some(address), Some(port)) = (routed.and_then(|routed| routed.origin), container.port) {
             row.body.exposed_ports = Some(vec![ContainerPort::tcp(port).to_string()]);
             row.body.host_config.get_or_insert_default().port_bindings = Some(publish([PublishedPort::tcp(port, address, None)]));
-        }
-        if let (ServiceLifetime::Session { owner, .. }, Lifetime::Ephemeral) = (lifetime, container.lifetime) {
-            row.project = row.project.owned_by(Clone::clone(*owner));
         }
         Ok::<_, DeploymentError>(row)
     };

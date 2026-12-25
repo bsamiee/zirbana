@@ -80,7 +80,7 @@ No build is retried or ends by a time limit. Repeat the call, which continues fr
 
 ### [02.3]-[SECRETS_AND_CACHES]
 
-For a token that build steps need, state its name in `Application.secrets` and its value in `Build.secrets`. Each step gets it as an environment variable. Image and capture hold the name alone, unless a command of yours writes the value into a file. Values of `Application.arguments` are public, as the capture shows them. `VariableName` refuses `BUILDPLATFORM`, `TARGETARCH` and `TARGETPLATFORM`, which BuildKit sets and the steps read.
+For a token that build steps need, state its name in `Application.secrets` and its value in `Build.secrets`. Each step gets it as an environment variable. Image and capture hold the name alone, unless a command of yours writes the value into a file. A command that prints it shows it in the events and in the error of its step. Values of `Application.arguments` are public, as the capture shows them. `VariableName` refuses `BUILDPLATFORM`, `TARGETARCH` and `TARGETPLATFORM`, which BuildKit sets and the steps read.
 
 `Application.cache` keeps folders between builds on one BuildKit, with one build at a time writing to them. Their content is not part of the image. `Build.cache` names a repository that shares finished steps between builders. It holds intermediate files with the source, and a failure to write it fails no build.
 

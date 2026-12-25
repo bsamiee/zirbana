@@ -25,6 +25,7 @@ fn machine(power: PowerState, condition: Condition) -> Observation<Machine> {
         interfaces: Vec::new(),
         public: Vec::new(),
         private: Vec::new(),
+        is_removed_running: false,
     };
     Observation { failure: condition.failure.map(str::to_owned), ..Observation::new("web", "web", None, condition.is_ready, observed) }
 }
@@ -62,4 +63,14 @@ fn a_machine_changes_size_only_once_its_provider_released_it(#[case] power: Powe
 #[case::running(PowerState::Running, READY, Standing::Refused(Refusal::State("it must be stopped first")))]
 fn a_machine_is_removed_once_it_stopped_or_if_it_never_ran(#[case] power: PowerState, #[case] condition: Condition, #[case] want: Standing) {
     assert_eq!(Machine::removal(&machine(power, condition)), want);
+}
+
+#[rstest]
+#[case::running(PowerState::Running, READY, Standing::Differs)]
+#[case::starting(PowerState::Starting, BUSY, Standing::Differs)]
+#[case::stopping(PowerState::Stopping, BUSY, Standing::Underway)]
+#[case::one_nobody_can_read(PowerState::Unknown, BUSY, Standing::Refused(Refusal::State("it must be stopped first")))]
+fn a_machine_its_provider_cannot_stop_is_removed_as_it_runs(#[case] power: PowerState, #[case] condition: Condition, #[case] want: Standing) {
+    let found = machine(power, condition).map(|observed| Machine { is_removed_running: true, ..observed });
+    assert_eq!(Machine::removal(&found), want);
 }

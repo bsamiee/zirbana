@@ -45,8 +45,8 @@ use crate::plan::{Deployment, Opening, Planner};
 use crate::release::{Contents, is_resumed, is_switched, without_apps};
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Outcome, Promotion, PublishedService};
-use crate::state::{Claim, DeploymentIdentity, Snapshot, covers, environment};
-use crate::suppliers::{Suppliers, failed};
+use crate::state::{Claim, DeploymentIdentity, Progress, Snapshot, covered, covers, environment};
+use crate::suppliers::Suppliers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -86,12 +86,11 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
         let state = claim.state();
         let changes = excluded.keys().map(|address| change(&state, address.clone(), Action::Update, Value::Null));
         let graph = Graph::new(changes, &state.records)?;
-        let (admitted, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| {
+        let admitted = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| {
             let access = excluded.get(&step.change.address).ok_or_else(|| DeploymentError::Unplanned { name: named.id.name().clone() })?;
             Box::pin(topology.converge(|_| access.desired.clone(), step, &state)).await
-        })
-        .await;
-        ended.map_or_else(|| failed(admitted), Err)?;
+        });
+        completed(admitted.await)?;
         Ok(claim.state().basis()?)
     });
     let current = admitting.await?;
@@ -111,8 +110,10 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
         }
         claim.require_parts(&deployment.basis).await?;
         let state = claim.state();
-        if deployment.reviewed.is_some() && state.pending().is_none() && graph.changes().next().is_none() {
-            return Ok(Outcome { release: state.applied().cloned(), ..Outcome::default() });
+        if let Some(reviewed) = deployment.reviewed.filter(|_| graph.changes().next().is_none())
+            && (state.pending().is_none() || matches!(state.progress(reviewed), Progress::Applied(_)))
+        {
+            return Ok(Outcome { release: state.release(reviewed).or_else(|| state.applied()).cloned(), ..Outcome::default() });
         }
         Box::pin(deploy(run, &deployment, &plan, graph, promotion, claim)).await
     });
@@ -127,7 +128,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
     let (state, protected) = (claim.state(), protected(operator.document, Some(named)));
     let planning = Planning::new(assignment, plan.inventory().ok_or_else(|| DeploymentError::Unplanned { name: named.id.name().clone() })?, &state)?;
     let hosts = named.machines.iter().map(|machine| (machine.id.name(), Host::new(machine, assignment, &planning, refusals))).collect::<BTreeMap<_, _>>();
-    let covered = if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() };
+    let covered = covered(apps);
     let release = begin(&planning, deployment, &graph, promotion, &covered, claim).await?;
     let begun = claim.state();
     let releases = planning.deployed().filter_map(|app| Some((app.id.name().clone(), Some(app), Some(contents.get(app.id.name())?))));
@@ -141,7 +142,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
         host: &host,
         release,
         claim,
-        connections: operator.connections(named).resuming(|name| Some(hosts.get(name)?.standing()?.connection.clone())),
+        connections: operator.connections(named).resuming(|name| Some(hosts.get(name)?.standing?.connection.clone())),
         routed_containers: placement.routes.iter().filter_map(|route| if let Target::Declared(address) = &route.route.target { address.try_into().ok() } else { None }).collect(),
         units: workloads.values().flatten().cloned().collect(),
         hosts: &hosts,
@@ -208,6 +209,11 @@ pub(crate) async fn execute(
     (applied, ended)
 }
 
+pub(crate) fn completed((Execution { completed, failed, .. }, ended): (Execution<Address, DeploymentError>, Option<DeploymentError>)) -> Result<BTreeMap<Address, Outputs>, DeploymentError> {
+    ended.map_or(Ok(()), Err)?;
+    DeploymentError::all(failed.into_iter().map(|(address, error)| error.at(address))).map(|()| completed)
+}
+
 fn reported(run: &Run, address: &Address, event: &Event<'_, Address, DeploymentError>) {
     let step = fmt::from_fn(|out| match event {
         Event::Started { .. } => out.write_str("started"),
@@ -228,7 +234,7 @@ fn reported(run: &Run, address: &Address, event: &Event<'_, Address, DeploymentE
 
 impl Deploying<'_> {
     async fn perform(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let address = &step.change.address.clone();
+        let address = &step.change.address;
         self.deployment.refusals.get(address).map_or(Ok(()), |reason| Err(DeploymentError::Reported(reason.clone())))?;
         let performed = match address.segments() {
             [Segment::Route(host)] => return Box::pin(self.announce(host, step)).await,
@@ -413,7 +419,8 @@ async fn begin(
             state.begin_release(&identity, covered)?;
         }
         state.guard(&Protections::stated(document, Some(named)), |address| claim.writes(address));
-        state.services = core::mem::take(&mut state.services).place(owned(placement).filter(|(instance, _)| claim.writes(&instance.address()))).0;
+        let is_taken = |address: &Address| claim.writes(address) && !deployment.refusals.contains_key(address);
+        state.services = core::mem::take(&mut state.services).place(owned(placement).filter(|(instance, _)| is_taken(&instance.address()))).0;
         Ok(identity)
     });
     beginning.await

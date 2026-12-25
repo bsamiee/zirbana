@@ -1,6 +1,5 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 use std::sync::nonpoison::Mutex;
 
 use futures::{StreamExt, stream};
@@ -19,9 +18,11 @@ use super::observation::Runtime;
 use super::report::{Effect, Outcome, Reason, Settlement, Stage, Target};
 use super::{Applied, RemovalError, Retirement, Role, Selection, changed, in_use};
 use crate::DeploymentError;
+use crate::application::image::discard_unneeded;
 use crate::ingress::{detach, dns};
 use crate::machines::daemons::{manager, service_prefix, supervise};
 use crate::ownership::{WorkloadLabel, labelled};
+use crate::release::Running;
 use crate::suppliers::Suppliers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -85,7 +86,7 @@ impl Removing<'_> {
         let runtime = self.runtime(step)?;
         let is_serving = runtime.view.containers.iter().any(|held| labelled(labels(held), WorkloadLabel::Ingress).is_some() && is_running(held));
         match self.inputs.named.machines.iter().find(|machine| Address::from(&machine.id).contains(step)) {
-            Some(machine) if is_serving => detach(self.suppliers.connections.project, &runtime.docker, &machine.id, &self.suppliers.claim.state()).await,
+            Some(machine) if is_serving => detach(self.suppliers.connections.project, &runtime.docker, &machine.id, self.suppliers.state).await,
             _ => Ok(()),
         }
     }
@@ -95,11 +96,11 @@ impl Removing<'_> {
         let zirbana_docker::Host::Ssh(connection) = self.runtime(step)?.docker.host() else {
             return Err(RemovalError::refused("the supervisor of its machine has no SSH connection").into());
         };
-        let (machine, state) = (Machine::from(connection.clone()), self.suppliers.claim.state());
+        let (machine, state) = (Machine::from(connection.clone()), self.suppliers.state);
         let home = machine.home().await?;
         let is_included = |daemon: &Id<{ Kind::Daemon }>| match step.segments() {
             [_, Segment::Daemon(timer)] => daemon.name() == timer,
-            _ => daemon.name().as_ref() != BACKUP && self.inputs.protection(&state, &daemon.into()).is_none(),
+            _ => daemon.name().as_ref() != BACKUP && self.inputs.protection(state, &daemon.into()).is_none(),
         };
         supervise(&manager(machine, &home), &service_prefix(self.suppliers.connections.project), None, &[], &is_included, self.bound).await
     }
@@ -122,6 +123,11 @@ impl Removing<'_> {
             let standing = self.standing();
             let removing = stream::iter(&members).map(|member| self.remove(step, runtime, member, &standing)).buffer_unordered(self.bound.get());
             failures.extend(removing.collect::<Vec<_>>().await.into_iter().filter_map(Result::err));
+        }
+        if let (Selection::Workloads, [Segment::Machine(name), Segment::Release], []) = (&self.plan.selection, step.change.address.segments(), failures.as_slice()) {
+            let running = self.suppliers.state.released().filter_map(|(_, request)| Running::read(request).transpose()).collect::<Result<Vec<_>, _>>()?;
+            let known = running.into_iter().filter_map(|mut held| held.images.remove(name)).collect::<Vec<_>>();
+            discard_unneeded(&runtime.docker, self.suppliers.connections.project, &known, &[], true, self.bound).await?;
         }
         DeploymentError::all(failures)
     }
@@ -150,7 +156,7 @@ impl Removing<'_> {
             Ok::<_, DeploymentError>(Settlement::Removed)
         };
         let removed = removing.await;
-        let settlement = removed.as_ref().map_or_else(|error| Settlement::Unavailable(Report::new(error).to_string()), Settlement::clone);
+        let settlement = removed.as_ref().map_or_else(Settlement::unavailable, Settlement::clone);
         self.settled.lock().insert(target.clone(), settlement);
         removed.map(drop).map_err(|error| error.during(format!("remove {target}")))
     }
@@ -177,13 +183,13 @@ impl Removing<'_> {
 
     async fn supply(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address;
-        let is_powered = matches!(self.reviewed(address)?, Effect::Machine(found) if found.power.is_some());
-        (!(self.is_blocked && is_powered)).ok_or_else(in_use)?;
+        let is_standing = matches!(self.reviewed(address)?, Effect::Machine(found) if found.allocation.is_some());
+        (!(self.is_blocked && is_standing)).ok_or_else(in_use)?;
         if let Selection::Obsolete { data } = &self.plan.selection {
             let unnamed = self.inputs.unnamed(self.suppliers.state, address, data, self.bound).await?;
             unnamed.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
         }
-        if is_powered && let Some(left) = dns::expiry(&self.suppliers.claim.state(), |_| true)? {
+        if is_standing && let Some(left) = dns::expiry(&self.suppliers.claim.state(), |_| true)? {
             step.idle(sleep(left)).await?;
         }
         Box::pin(self.suppliers.perform(step, None)).await
@@ -194,7 +200,7 @@ impl Removing<'_> {
     pub(super) fn report(self, outcomes: Vec<Outcome>, execution: Execution<Address, DeploymentError>, ended: Option<DeploymentError>) -> Applied {
         let (Execution { completed, failed, withheld }, mut settled) = (execution, self.settled.into_inner());
         let unsettled = |target: &Target, step: &Address| match (failed.get(step), withheld.get(step)) {
-            (Some(failure), _) => Settlement::Unavailable(Report::new(failure).to_string()),
+            (Some(failure), _) => Settlement::unavailable(failure),
             (None, Some(needs)) if needs.is_empty() => Settlement::Unavailable("the run ended before its turn".to_owned()),
             (None, Some(needs)) => Settlement::Unavailable(format!("waits for {}", needs.iter().format(", "))),
             (None, None) if matches!(self.found.get(target), Some(Effect::Abandoned(_))) => Settlement::Forgotten,

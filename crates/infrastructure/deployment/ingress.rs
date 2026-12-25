@@ -9,17 +9,19 @@ use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
 use nonempty_collections::NEBTreeSet;
 use tokio::sync::{Mutex, OnceCell};
-use zirbana::app::process::{Restart, Start, Stop, Supervision};
+use zirbana::app::process::{Lifecycle, Stop};
 use zirbana::container::Container;
 use zirbana::environment::Environment;
 use zirbana::errors::{Subject, grouped};
+use zirbana::hosting::ResourceKind;
 use zirbana::names::{Domain, Name};
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana::route::{Edge, Target, Visibility};
+use zirbana::route::{Edge, Visibility};
 use zirbana_accounts::Recorded;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
+use zirbana_placement::catalog::instance;
 use zirbana_placement::placement::{Addressed, Intent, Placement};
 use zirbana_placement::resources::Run;
 use zirbana_provisioning::execution::{Outputs, Step};
@@ -61,7 +63,7 @@ pub(crate) struct Backend {
 
 #[derive(Clone, Copy)]
 enum Served<'placement> {
-    Container(&'placement Container<Supervision<Start, Restart, NonZero<u16>>, Id<{ Kind::Machine }>>),
+    Container(&'placement Container<Lifecycle<NonZero<u16>>, Id<{ Kind::Machine }>>),
     Process(&'placement Run),
 }
 
@@ -128,17 +130,10 @@ pub(crate) fn declares(intent: &Intent, address: &Address) -> bool {
     }
 }
 
-const fn target(route: &Addressed) -> Option<&Address> {
-    match &route.route.target {
-        Target::Declared(address) => Some(address),
-        Target::Identity => None,
-    }
-}
-
-pub(crate) fn routed(placement: &Placement) -> BTreeMap<Address, Vec<&Addressed>> { grouped(placement.routes.iter().filter_map(|route| Some((claimed(target(route)?), [route])))) }
+pub(crate) fn routed(placement: &Placement) -> BTreeMap<Address, Vec<&Addressed>> { grouped(placement.routes.iter().filter_map(|route| Some((claimed(route.route.target.declared()?), [route])))) }
 
 fn destinations<'deployment>(environment: &'deployment Environment, placement: &'deployment Placement) -> BTreeMap<&'deployment Domain, Result<Destination<'deployment>, DeploymentError>> {
-    let public = placement.routes.iter().filter(|stated| stated.route.visibility == Visibility::Public);
+    let public = placement.routes.iter().filter(|stated| stated.route.visibility == Visibility::Public && stated.route.target.declared().is_some());
     let named = public.map(|Addressed { address, route }| (&address.fqdn, [Destination { zone: &address.zone, edge: route.edge.as_ref() }]));
     let hosts = grouped::<_, _, Vec<_>>(named).into_iter().map(|(host, stated)| {
         let agreed = stated.into_iter().all_equal_value().ok();
@@ -151,8 +146,9 @@ pub(crate) fn unreachable(environment: &Environment, placement: &Placement) -> V
     let Some(gateway) = &placement.ingress else { return Vec::new() };
     let is_reachable = |machine: &Id<{ Kind::Machine }>| machine == gateway || placement.path(gateway, machine).is_some();
     let unplaced = placement.routes.iter().filter_map(|route| {
-        let Some(address) = target(route) else {
-            return Some((Subject::from(&environment.id), refused(environment.id.name(), "identity service routes require a deployed directory")));
+        let Some(address) = route.route.target.declared() else {
+            let reason = format!("no identity provider runs to answer at {}. Leave its route out, or lead it to an app that signs users in", route.address.fqdn);
+            return Some((Segment::Instance(instance(ResourceKind::Identity.into())).into(), refused(environment.id.name(), reason)));
         };
         let is_placed = Served::at(placement, address).is_some_and(|served| served.machines().all(is_reachable));
         let refusal = || refused(gateway.name(), format!("no durable private network from the ingress machine to all backends of {}", route.address.fqdn));
@@ -163,7 +159,7 @@ pub(crate) fn unreachable(environment: &Environment, placement: &Placement) -> V
 }
 
 pub(crate) fn origin(paths: &Paths<'_>, machine: &Id<{ Kind::Machine }>) -> Result<Option<IpAddr>, DeploymentError> {
-    let mut served = paths.placement.routes.iter().filter_map(|route| Served::at(paths.placement, target(route)?));
+    let mut served = paths.placement.routes.iter().filter_map(|route| Served::at(paths.placement, route.route.target.declared()?));
     let gateway = paths.placement.ingress.as_ref().filter(|gateway| *gateway != machine && served.any(|workload| workload.machines().any(|on| on == machine)));
     Ok(gateway.map(|gateway| paths.between(gateway, machine)).transpose()?.map(|addresses| *addresses.first()))
 }
@@ -210,7 +206,7 @@ impl<'deployment> Ingress<'deployment> {
     ) -> Result<Publication, DeploymentError> {
         let (Opened { container, loaded, exposure, is_certified, .. }, owner) = (self.opened()?, self.gateway.owner);
         routes.iter().find_map(|route| exposure.refusal(route)).map_or(Ok(()), Err)?;
-        let targets = routes.iter().filter_map(|route| target(route)).collect::<BTreeSet<_>>();
+        let targets = routes.iter().filter_map(|route| route.route.target.declared()).collect::<BTreeSet<_>>();
         let reading = stream::iter(targets).map(async |address| Ok::<_, DeploymentError>((address, self.upstream(address, &engines, backends).await?)));
         let upstreams = reading.buffer_unordered(self.bound.get()).try_collect::<BTreeMap<_, _>>().await?;
         let configured = configured(routes, &upstreams, *is_certified)?;
@@ -284,7 +280,7 @@ impl<'deployment> Ingress<'deployment> {
 
 fn configured(routes: &[&Addressed], upstreams: &BTreeMap<&Address, Upstream>, is_certified: bool) -> Result<Routes, DeploymentError> {
     let routes = routes.iter().filter_map(|stated| {
-        let (Addressed { route, address }, upstream) = (stated, upstreams.get(target(stated)?)?);
+        let (Addressed { route, address }, upstream) = (stated, upstreams.get(stated.route.target.declared()?)?);
         let listener = match (route.visibility, &route.edge, is_certified) {
             (Visibility::Private, ..) => Listener::Http { entry_point: Entry::Private.into() },
             (Visibility::Public, Some(_), _) => Listener::Http { entry_point: Entry::Edge.into() },

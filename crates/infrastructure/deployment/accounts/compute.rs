@@ -140,11 +140,10 @@ pub(crate) fn provider(capacity: &Capacity) -> Option<Provider> { Place::of_capa
 
 pub(crate) const fn is_ordered(capacity: &Capacity) -> bool { matches!(capacity, Capacity::Hostinger(_)) }
 
-pub(crate) const fn deletes_boot_disk(capacity: &Capacity) -> bool { matches!(capacity, Capacity::Digitalocean(_) | Capacity::Hostinger(_) | Capacity::Incus(_)) }
-
 pub(crate) const fn retention(storage: StorageDisposition) -> DiskDisposition {
-    DiskDisposition::uniform(match storage {
+    let boot = match storage {
         StorageDisposition::Retain => DiskRetention::Retain,
         StorageDisposition::Delete => DiskRetention::Delete,
-    })
+    };
+    DiskDisposition { boot, data: DiskRetention::Retain }
 }

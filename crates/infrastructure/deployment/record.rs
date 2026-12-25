@@ -13,6 +13,8 @@ use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializin
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana_docker::Project;
+use zirbana_docker::projects::Observation;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface, requirements};
 use zirbana_placement::services::NativeNames;
@@ -56,6 +58,15 @@ impl Record {
         });
         let resources = owned.flat_map(|(_, held)| held.shares.iter().map(|(native, owner)| (owner.clone(), native.clone())));
         NativeNames { instances: instances.collect(), resources: resources.collect() }
+    }
+
+    pub(crate) fn forget_lost(&mut self, project: &Project, observed: &Observation) -> Vec<String> {
+        let stored = self.instances.iter_mut().filter(|(_, held)| held.has_volume()).map(|(name, held)| (project.container_name(name), held));
+        let lost = stored.filter(|(volume, _)| observed.lacks_volume(volume)).map(|(volume, held)| {
+            *held = Instance { ports: core::mem::take(&mut held.ports), ..Instance::default() };
+            volume
+        });
+        lost.collect()
     }
 
     pub(crate) fn stored<'record>(&'record self, name: &'record Name) -> Result<InstanceRecord<'record>, PlanError> {
@@ -133,10 +144,12 @@ impl Instance {
         self.shares.retain(|login, _| login != share && roles.iter().all(|role| role != login));
     }
 
+    pub(crate) const fn has_volume(&self) -> bool { self.volume_created_at.is_some() || self.system_identifier.is_some() }
+
     #[must_use]
     pub fn volume_conflict(&self, volume: &str, observed: Option<&Volume>) -> Option<String> {
         match (observed.map(created), self.volume_created_at) {
-            (None, recorded) => (recorded.is_some() || self.system_identifier.is_some()).then(|| format!("retained volume {volume} is missing")),
+            (None, _) => self.has_volume().then(|| format!("retained volume {volume} is missing")),
             (Some(None), Some(expected)) => Some(format!("retained volume {volume} has no creation timestamp to match {expected}")),
             (Some(Some(observed)), Some(expected)) if observed != expected => Some(format!("retained volume {volume} was created at {observed}, expected {expected}")),
             (Some(_), _) => None,

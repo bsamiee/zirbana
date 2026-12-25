@@ -8,7 +8,7 @@ use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
 use zirbana_dns::DnsError;
-use zirbana_docker::{ConnectionError, DockerError};
+use zirbana_docker::{ConflictOwner, ConnectionError, DockerError};
 use zirbana_docker::devices::DeviceError;
 use zirbana_filesystem::DownloadError;
 use zirbana_jobs::{ErrorCode, JobsError};
@@ -195,7 +195,7 @@ pub(super) fn export(error: &DeliveryError) -> FailureClass {
 
 pub(super) const fn removal(error: &RemovalError) -> FailureClass {
     match error {
-        RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
+        RemovalError::Drift | RemovalError::Changed(_) | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
         RemovalError::Deploying(_) | RemovalError::Refused(_) => FailureClass::Refused,
     }
 }
@@ -268,6 +268,7 @@ pub(super) fn registry(error: &RegistryError) -> FailureClass {
 
 pub(super) fn docker(error: &DockerError) -> FailureClass {
     match error {
+        DockerError::Conflict(conflicts) if conflicts.iter().all(|conflict| matches!(conflict.owner, ConflictOwner::Session(_))) => FailureClass::Retry,
         DockerError::Cleanup { failure, .. } => docker(failure),
         DockerError::Engine(source) | DockerError::Operation { source, .. } => engine(source),
         DockerError::Io(source) => source.into(),
