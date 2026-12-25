@@ -2,7 +2,9 @@ use core::num::NonZero;
 use std::env;
 use std::ffi::OsString;
 
+use itertools::Itertools;
 use jiff::Timestamp;
+use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -13,6 +15,7 @@ use zirbana::decoding::read;
 use zirbana::names::Name;
 use zirbana::provider::github;
 use zirbana::quantities::Duration;
+use zirbana::reference::Address;
 use zirbana_accounts::Provider;
 use zirbana_accounts::http::Client;
 use zirbana_code_hosts::{Commit, GitHub, GitHubError, PullRequest};
@@ -95,8 +98,8 @@ pub enum ReconcileError {
     EventPayload(#[source] serde_path_to_error::Error<serde_json::Error>),
     #[error("the selected GitHub revision changed while delivery prepared it")]
     RevisionAdvanced,
-    #[error("the applied release has no GitHub source receipt")]
-    UnrecordedRelease,
+    #[error("{environment} differs from commit {} in {}", commit.id, changes.iter().format(", "))]
+    Drifted { environment: Name, commit: Commit, changes: NEVec<Address> },
     #[error("the checkout read backend {actual}, expected {expected}")]
     CheckoutBackend { expected: Name, actual: Name },
     #[error("a preview template and lifetime must be provided together")]
@@ -354,12 +357,22 @@ impl Delivery<'_> {
             failures.extend(expiry.await.err());
         }
         let drift = async {
-            let applied = self.prepare(state.applied.ok_or(ReconcileError::UnrecordedRelease)?, Some(trusted)).await?;
+            let applied = match state.applied {
+                Some(source) => self.prepare(source, Some(trusted)).await?,
+                None => {
+                    tracing::info!(environment = %self.environment, branch = %self.branch, "no release from GitHub is applied. The plan compares with the head of the branch");
+                    trusted
+                }
+            };
             let (document, actual) = (applied.definition.document(), &applied.definition.document().backend);
             (*actual == state.backend).ok_or_else(|| ReconcileError::CheckoutBackend { expected: state.backend.clone(), actual: actual.clone() })?;
             let inspected = crate::plan::inspect(&applied.run, document, &Target::Named(self.environment.clone()), &Apps::new(), &applied.host, false).await;
             let plan = inspected.map_err(|error| applied.definition.with_source(error))?;
-            reply.send_partial(plan, |plan| plan.partial().then(|| DeploymentError::PartialPlan(Box::new(plan))))
+            reply.send_partial(plan, |plan| {
+                let changes = plan.changes.iter().flat_map(|graph| graph.changes()).map(|change| change.address.clone()).collect();
+                let drifted = NEVec::try_from_vec(changes).map(|changes| ReconcileError::Drifted { environment: self.environment.clone(), commit: applied.source, changes }.into());
+                drifted.into_iter().chain(plan.partial().then(|| DeploymentError::PartialPlan(Box::new(plan))))
+            })
         };
         let drift = drift.await;
         DeploymentError::all(drift.err().into_iter().chain(failures))

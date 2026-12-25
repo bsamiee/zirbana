@@ -171,6 +171,40 @@ fn a_preview_follows_its_pull_request_beside_production_until_it_closes() -> Res
 }
 
 #[test]
+fn the_schedule_fails_where_production_differs_from_its_source_and_changes_nothing() -> Result<(), Box<dyn Error>> {
+    delivering("previews-drift", async |delivery| {
+        let refused = async |held: &mut Delivery<'_>, change: &str| {
+            let served = held.served().await?;
+            held.trial.machine.written();
+            let Output { status, stderr, .. } = held.run("schedule", None).await?;
+            let told = String::from_utf8(stderr)?;
+            assert_eq!((status.success(), told.contains("app:web/process:serve"), held.trial.machine.written(), held.served().await?), (false, true, Vec::new(), served), "{change}: {told}");
+            Ok::<_, Box<dyn Error>>(())
+        };
+        delivery.delivered("push", None).await?;
+        delivery.delivered("schedule", None).await?;
+        let (serving, _) = delivery.served().await?.into_values().next().ok_or("production serves")?;
+        delivery.trial.docker.remove(&serving).await?;
+        refused(delivery, "a container that is gone").await?;
+
+        let (author, shop) = (delivery.trial.author.path(), delivery.hosts.repository("acme/shop"));
+        git(author, &["init", "--quiet"])?;
+        fs_err::create_dir(author.join("public"))?;
+        fs_err::copy(shop.join("backend.ts"), author.join("backend.ts"))?;
+        for page in ["from a laptop", "main"] {
+            fs_err::write(delivery.trial.author.path().join("public/index.html"), page)?;
+            let applying = delivery.trial.command(&delivery.trial.author, &["apply", "--json", "production"]).output();
+            succeeded(timeout(WITHIN, applying).await??)?;
+            match page {
+                "main" => delivery.delivered("schedule", None).await?,
+                _ => refused(delivery, "another page").await?,
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn a_pull_request_from_elsewhere_or_with_a_moving_head_gets_no_preview() -> Result<(), Box<dyn Error>> {
     delivering("previews-refused", async |delivery| {
         let (first, second) = (delivery.push("next", "first")?, delivery.push("next", "second")?);
