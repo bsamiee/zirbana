@@ -62,14 +62,6 @@ impl Machine {
         }
     }
 
-    pub async fn reserve_session(&self) -> Result<Self, MachineError> {
-        match self {
-            Self::Local => Ok(Self::Local),
-            #[cfg(feature = "ssh")]
-            Self::Ssh(client) => Ok(Self::Ssh(client.reserve_session().await?)),
-        }
-    }
-
     #[must_use]
     pub fn is_disconnected(&self) -> bool {
         match self {

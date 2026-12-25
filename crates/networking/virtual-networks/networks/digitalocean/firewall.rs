@@ -80,13 +80,13 @@ impl Supplier<Firewall> for Team {
     fn list(&self) -> Discovery<'_, Firewall> {
         let read = async move {
             let (networks, held) = join(Supplier::<Network>::list(self).try_collect::<Vec<_>>(), natives(self)).await;
-            let (networks, held) = (networks?, held?);
-            let found = networks.into_iter().map(|network| {
+            let held = held?;
+            let found = networks?.into_iter().map(move |network| {
                 let tag = network_tag(&network.identity.id);
                 let own = held.0.iter().find(|firewall| firewall.is_tagged(&tag) && firewall.owner().is_some());
-                Ok::<_, ProviderError>(Observation { location: network.location, ..observe(&network.identity.id, &held, own, &BTreeSet::new()) })
+                Ok(Observation { location: network.location, ..observe(&network.identity.id, &held, own, &BTreeSet::new()) })
             });
-            Ok::<_, ProviderError>(stream::iter(found.collect_vec()))
+            Ok::<_, ProviderError>(stream::iter(found))
         };
         stream::once(read).try_flatten().boxed()
     }
@@ -101,8 +101,8 @@ impl Supplier<Firewall> for Team {
 
     async fn create(&self, wanted: Perimeter<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let tag = network_tag(wanted.network);
-        let everything = INTERNET.map(|source| IngressRule { protocol: Protocol::Any, source }).into();
-        let body = json!({ "name": named(owner), "tags": [&tag], "inbound_rules": rules(&wanted.ingress, "sources"), "outbound_rules": rules(&everything, "destinations") });
+        let outbound = ["tcp", "udp", "icmp"].map(|protocol| json!({ "protocol": protocol, "ports": "0", "destinations": { "addresses": INTERNET } }));
+        let body = json!({ "name": named(owner), "tags": [&tag], "inbound_rules": rules(&wanted.ingress), "outbound_rules": outbound });
         self.client.tag(&tag, "droplet", []).await?;
         self.client.submit(Method::POST, [PATH], Some(&body)).await.map(|()| Submission::new(wanted.network, None))
     }
@@ -113,8 +113,8 @@ impl Supplier<Firewall> for Team {
         let (firewalls, droplets) = natives(self).await?;
         let Some(own) = owned(wanted.network, &firewalls, found.owning_request())? else { return Ok(None) };
         let (tag, held) = (network_tag(wanted.network), own.rules().filter_map(Rule::admitted).flatten().collect::<BTreeSet<_>>());
-        let inbound = rules(&if wanted.closes { wanted.ingress.clone() } else { &held | &wanted.ingress }, "sources");
-        let written = if own.is_tagged(&tag) && rules(&held, "sources") == inbound {
+        let inbound = rules(&if wanted.closes { wanted.ingress.clone() } else { &held | &wanted.ingress });
+        let written = if own.is_tagged(&tag) && rules(&held) == inbound {
             let exposed = inside(wanted.network, &droplets).filter(|droplet| !droplet.tags.contains(&tag)).map(|droplet| droplet.id.to_string()).collect_vec();
             self.client.tag(&tag, "droplet", exposed.iter().map(String::as_str)).await
         } else {
@@ -189,11 +189,11 @@ fn native(rule: &IngressRule) -> BTreeSet<((&'static str, Ports), IpNet)> {
     kinds.into_iter().map(|kind| (kind, rule.source)).collect()
 }
 
-fn rules(allowed: &BTreeSet<IngressRule>, peers: &str) -> Vec<Value> {
+fn rules(allowed: &BTreeSet<IngressRule>) -> Vec<Value> {
     let grouped = allowed.iter().flat_map(native).collect::<BTreeSet<_>>().into_iter().chunk_by(|(kind, _)| *kind);
     let described = grouped.into_iter().map(|((protocol, ports), held)| {
         let ports = if ports == Ports::ALL { "0".to_owned() } else { ports.to_string() };
-        json!({ "protocol": protocol, "ports": ports, peers: { "addresses": held.map(|(_, source)| source).collect_vec() } })
+        json!({ "protocol": protocol, "ports": ports, "sources": { "addresses": held.map(|(_, source)| source).collect_vec() } })
     });
     described.collect()
 }

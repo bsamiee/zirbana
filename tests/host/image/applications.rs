@@ -9,7 +9,7 @@ use futures::future::{Either, select};
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use zirbana_build::{Application, BuildError, Content, Ecosystem};
-use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel};
+use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::images::Image;
@@ -125,14 +125,14 @@ async fn a_failed_build_returns_what_its_command_said_and_one_no_engine_can_run_
 
 #[tokio::test]
 async fn a_build_ends_with_its_image_while_another_home_removes_images_without_a_name() -> Result<(), Box<dyn Error>> {
-    let (docker, bound, key) = (local_docker().await?, const { NonZero::new(4).unwrap() }, NAMESPACE.key(WorkloadLabel::Build));
+    let (docker, bound, key) = (local_docker().await?, const { NonZero::new(4).unwrap() }, NAMESPACE.key("build"));
     for _ in 0..4 {
         let repository = repository(&docker)?;
         let capture = captured(&docker, "files", Content::Files { folder: "./apps/docs/public".into(), from: None }, &[], repository.repository()).await?;
-        let is_needed = |held: &Image| held.label(&key) != Some(repository.repository()) || !held.names.is_empty();
+        let is_needed = |held: &Image, _: &str| held.label(&key) != Some(repository.repository()) || !held.names.is_empty();
         let pruning = pin!(async {
             loop {
-                if let Err(failures) = docker.prune_images(is_needed, bound).await {
+                if let Err(failures) = docker.prune_images(None, is_needed, bound).await {
                     break failures;
                 }
             }

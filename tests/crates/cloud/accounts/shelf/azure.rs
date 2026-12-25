@@ -18,8 +18,9 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     let place = placed(&address);
     let is_in_dns = place.contains("/dnszones/");
     let missing = || answered(StatusCode::NOT_FOUND, &json!({ "error": { "code": "ResourceNotFound", "message": format!("The Resource {place} was not found.") } }));
+    let is_viewed = call.asks("statusOnly") == Some("true") || call.asks("$expand") == Some("instanceView");
+    let view = if is_viewed { json!({ "properties": { "instanceView": objects.published("instanceView") } }) } else { json!({}) };
     match (method, path.as_slice()) {
-        ("GET", [.., "instanceView"]) => answered(StatusCode::OK, &objects.published("instanceView")),
         ("GET", [.., "capabilities"]) => answered(StatusCode::OK, &json!({ "value": [objects.published("capabilities")] })),
         ("GET", [.., "all"]) => {
             let zone = place.trim_end_matches("all");
@@ -31,9 +32,9 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let owner = if let [subscriptions, id, "providers", _] = owner { format!("{subscriptions}/{id}/") } else { format!("{}/", owner.join("/")) };
             let (owner, kind) = (placed(&owner), kind.to_ascii_lowercase());
             let listed = objects.held.keys().filter(|held| held.starts_with(&owner) && held.split('/').nth_back(1) == Some(kind.as_str()));
-            answered(StatusCode::OK, &json!({ "value": listed.map(|held| whole(objects, held)).collect_vec() }))
+            answered(StatusCode::OK, &json!({ "value": listed.filter_map(|held| Some(merged(whole(objects, held)?, &view))).collect_vec() }))
         }
-        ("GET", _) => whole(objects, &place).map_or_else(missing, |held| answered(StatusCode::OK, &held)),
+        ("GET", _) => whole(objects, &place).map_or_else(missing, |held| answered(StatusCode::OK, &merged(held, &view))),
         _ if !is_current(objects.held.get(&place), call) => answered(StatusCode::PRECONDITION_FAILED, &json!({ "error": { "code": "PreconditionFailed", "message": "The condition was not met." } })),
         ("PUT", [.., kind, name]) => {
             let number = objects.number().to_string();

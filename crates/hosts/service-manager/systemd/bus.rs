@@ -186,7 +186,7 @@ impl Bus {
             else elevation="sudo -n"; fi
             printf p
             exec $elevation systemd-stdio-bridge --bus-path="unix:path=$socket""#;
-        let mut bridge = machine.open(shell(BRIDGE, [scope.to_string()]), privilege).await?.fail_on_exit_status();
+        let mut bridge = machine.hold(shell(BRIDGE, [scope.to_string()]), privilege).await?.fail_on_exit_status();
         let route = bridge.read_u8().await?;
         let connecting = async {
             let builder = Builder::socket(Bridge(bridge));

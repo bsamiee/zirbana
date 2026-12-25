@@ -38,7 +38,7 @@ Systemd waits one second for the first automatic restart and doubles that delay 
 
 ## [02]-[CONNECTION]
 
-Units are started, stopped and observed through systemd's D-Bus interface, and a job ends with the result systemd states. The package reaches the manager through `systemd-stdio-bridge`, which comes with systemd. It connects to a manager's private socket where the login may open it, so a server without a user message bus still runs user services, to the system message bus otherwise, and through `sudo` on a host without one. Each connection to systemd holds an SSH session. A client keeps one of its sessions free for commands, and opens another connection when a change would take that one. `launchd` has no such interface, so `launchctl` stays the way to it.
+Units are started, stopped and observed through systemd's D-Bus interface, and a job ends with the result systemd states. The package reaches the manager through `systemd-stdio-bridge`, which comes with systemd. It connects to a manager's private socket where the login may open it, so a server without a user message bus still runs user services, to the system message bus otherwise, and through `sudo` on a host without one. Each connection to systemd holds an SSH session, on another connection when it would take the last one that commands need. `launchd` has no such interface, so `launchctl` stays the way to it.
 
 ## [03]-[CHANGES_AND_RECOVERY]
 

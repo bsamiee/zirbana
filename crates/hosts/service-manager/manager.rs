@@ -88,7 +88,7 @@ impl ServiceManager {
     pub(crate) async fn connect(&self, scope: Scope, privilege: Privilege) -> Result<Option<Box<dyn Supervisor + '_>>, ServiceError> {
         Ok(match self.manager {
             Manager::Launchd => Some(Box::new(Domain::connect(self, scope).await?)),
-            Manager::Systemd => Bus::connect(&self.machine.reserve_session().await?, scope, privilege).await?.map(|bus| Box::new(bus) as Box<dyn Supervisor>),
+            Manager::Systemd => Bus::connect(&self.machine, scope, privilege).await?.map(|bus| Box::new(bus) as Box<dyn Supervisor>),
         })
     }
 

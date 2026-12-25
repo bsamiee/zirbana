@@ -13,7 +13,9 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     let path = path.get(1..).unwrap_or_default();
     let place = path.join("/");
     match (method, path) {
-        ("GET", [kind @ ("operations" | "profiles"), _]) => done(&objects.published(kind)),
+        ("GET", ["operations"]) => done(&json!({})),
+        ("GET", ["operations", _]) => done(&objects.published("operations")),
+        ("GET", ["profiles"]) => done(&json!([objects.published("profiles")])),
         ("GET", [.., collection]) if objects.publishes(collection) => done(&json!(objects.rows(&place).map(|(held, _)| whole(objects, held)).collect_vec())),
         ("GET", _) => whole(objects, &place).map_or_else(
             || failed(StatusCode::NOT_FOUND),
