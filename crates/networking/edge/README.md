@@ -33,12 +33,12 @@ pub async fn publish(token: &str, owner: Uuid, origin: Url, run: impl AsyncFnOnc
     let tunnel = tunnels.read(Lookup::Owner(owner)).await?.ok_or_else(|| tunnels.provider().refuse(owner, Refusal::Absent))?;
     let held = Recorded { identity: tunnel.identity, owner: Some(owner) };
     let routes = BTreeMap::from([("www.example.com".to_owned(), Some(origin))]);
-    let served = tunnels.serve(&held, &routes, Uuid::new_v4(), run, Duration::from_mins(2)).await?;
+    let served = tunnels.serve(&held, &routes, Duration::from_mins(2), run).await?;
     Ok(served.observed.hostname)
 }
 ```
 
-`run` starts `cloudflared` with the arguments and environment of the `Connector`. `serve` returns once a healthy connector serves the tunnel. Then point a proxied CNAME record of the same account at the returned hostname.
+`run` starts `cloudflared` with the arguments and environment of the `Connector`. `serve` returns once every connected connector runs these routes, and writes them again if another change replaced them. The duration covers the whole call. Then point a proxied CNAME record of the same account at the returned hostname.
 
 ## [02]-[TUNNELS]
 
@@ -47,13 +47,16 @@ pub async fn publish(token: &str, owner: Uuid, origin: Url, run: impl AsyncFnOnc
 - `Tunnels::connect` finds the one account the token reaches and refuses a token reaching more. `Tunnels::new` takes the account ID
 - Tunnels take their name from the owner, so `Lookup::Owner` finds one after a lost reply
 - Routes map a hostname to its origin, and every other route stays. `None` withdraws the hostname. Remove its DNS record first
+- Origins hold a scheme, a host and a port. `cloudflared` refuses a configuration whose origin has a path
+- `Tunnel::routes` lists the hostnames visitors reach. A rule behind one that matches first is left out
 - `Tunnel::routes` is `None` when the connector's machine holds the configuration, and changes refuse such a tunnel
 - `remove` closes the connections of the tunnel before deleting it, so an unreachable connector does not block it
 
 ## [03]-[CACHE_RULES]
 
-`CacheRules` is a `Supplier<CacheRule>` over the cache rules of one zone. Its requests and changes name a hostname.
+`CacheRules` holds one rule for each hostname and owner in a zone.
 
-- `CacheRules::respect_origin` caches what the origin's headers permit for a hostname, and restores that rule after someone edited it
-- `CacheRules::withdraw` removes that rule
-- Rules record their owner in the description. Both operations refuse a hostname another owner's rule matches
+- `respect_origin` caches what the origin's `Cache-Control` permits, and nothing without that header. It restores an edited rule
+- `withdraw` removes that rule and leaves every other
+- Cloudflare applies the last matching rule, so this one moves behind rules with other settings
+- Notes in the rule's description stay
