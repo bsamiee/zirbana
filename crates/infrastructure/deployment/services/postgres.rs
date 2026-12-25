@@ -250,17 +250,16 @@ async fn review(target: ServiceTarget<'_>, requests: &[DatabaseRequest<'_>]) -> 
 }
 
 impl DatabaseRequest<'_> {
-    fn absent(&self) -> Live { Live { standing: Standing::Absent, effects: (Interruption::None, DataEffect::None), shown: self.schema.map_or(Value::Null, SchemaInput::first), .. } }
+    fn absent(&self) -> Live { Live { standing: Standing::Absent, effects: (Interruption::None, DataEffect::None), shown: self.schema.map_or(Value::Null, SchemaInput::first) } }
 
     fn live(&self, plan: &ServerPlan, observed: &LiveState, unserved: &BTreeMap<&str, u64>) -> Live {
-        let leaves_databases = self.roles.runtime().iter().any(|role| observed.roles.get(*role).is_some_and(|held| !held.left.is_empty()));
         let concerns = |change: &DatabaseChange| match change {
             DatabaseChange::GrantAccess { roles, .. } => *roles == self.roles,
             _ => !matches!(self.share.origin, Origin::Existing(_)),
         };
         let changes = plan.changes.iter().filter(|change| change.target() == ChangeTarget::Database(self.native_name) && concerns(change)).collect::<Vec<_>>();
         if changes.iter().any(|change| matches!(change, DatabaseChange::CreateDatabase { .. })) {
-            return Live { leaves_databases, ..self.absent() };
+            return self.absent();
         }
         let compared = changes.iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared.as_ref() } else { None });
         let differs = changes.iter().filter_map(|change| match change {
@@ -315,11 +314,16 @@ impl DatabaseRequest<'_> {
             (Value::Object(schema), crowded) => schema.into_iter().chain(crowded).collect(),
             (_, crowded) => crowded.into_iter().collect(),
         };
-        Live { standing: Standing::Differs(differs.map(str::to_owned).collect()), effects: (if is_upgraded { Interruption::Unknown } else { interruption }, data), shown, leaves_databases }
+        Live { standing: Standing::Differs(differs.map(str::to_owned).collect()), effects: (if is_upgraded { Interruption::Unknown } else { interruption }, data), shown }
     }
 }
 
 // --- [RECONCILIATION]
+
+pub(crate) struct Reconciled {
+    pub(crate) leaves_databases: bool = false,
+    pub(crate) failures: Vec<DeploymentError>,
+}
 
 pub(crate) async fn reconcile(
     server: &Server<'_>,
@@ -329,7 +333,7 @@ pub(crate) async fn reconcile(
     created: impl AsyncFnOnce(&BTreeSet<&Address>) -> Result<(), DeploymentError>,
     opened: impl AsyncFn(&DatabaseRequest<'_>, Option<u64>) -> Result<(), DeploymentError>,
     settled: impl Fn(&Address, Result<(), DeploymentError>),
-) -> Result<Vec<DeploymentError>, DeploymentError> {
+) -> Result<Reconciled, DeploymentError> {
     let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
     let recorded = recorded_roles(desired, stored.instance);
     let declared = queues::logins(desired, &BTreeMap::new(), stored.name, &LiveState::default());
@@ -350,8 +354,8 @@ pub(crate) async fn reconcile(
     let failed = unreviewed.into_iter().map(|(database, failure)| (database.to_owned(), failure)).chain(unplanned);
     let failed = failed.filter(|(database, _)| is_selected(database)).collect::<BTreeMap<_, _>>();
     let plan = plan.without(&spec, |database| failed.contains_key(database)).of(&spec, is_selected);
-    let is_due = |change: &DatabaseChange| retires || !matches!(change, DatabaseChange::LeaveDatabases { .. });
-    let plan = ServerPlan { changes: plan.changes.into_iter().filter(is_due).collect(), ..plan };
+    let (leaving, changes): (Vec<_>, Vec<_>) = plan.changes.into_iter().partition(|change| !retires && matches!(change, DatabaseChange::LeaveDatabases { .. }));
+    let plan = ServerPlan { changes, ..plan };
     let making = plan.created();
     created(&desired.iter().filter(|request| making.contains(request.native_name)).map(|request| request.owner).collect()).await?;
     let known = desired.iter().map(|request| request.native_name).chain(work.keys().copied());
@@ -380,5 +384,5 @@ pub(crate) async fn reconcile(
         Ok(())
     };
     let left = server.apply(&plan, &ready, &|role| stored.instance.share_secret(role, Generated::Password), attached, async |database: &str, result| finish(database, result)).await;
-    Ok(left.into_iter().chain(undeclared.into_inner()).collect())
+    Ok(Reconciled { leaves_databases: !leaving.is_empty(), failures: left.into_iter().chain(undeclared.into_inner()).collect() })
 }

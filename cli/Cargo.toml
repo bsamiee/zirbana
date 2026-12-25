@@ -74,6 +74,7 @@ oci-spec = { workspace = true, features = ["distribution", "image"] }
 plist.workspace = true
 proptest.workspace = true
 rand.workspace = true
+rcgen.workspace = true
 redis.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls"] }
 rmcp.workspace = true

@@ -42,7 +42,7 @@ use crate::changes::acquisition;
 use crate::operator::Operator;
 use crate::plan::Planner;
 use crate::record::{CredentialKind, InstanceRecord, draw_credentials};
-use crate::services::postgres::{self, DatabaseRequest};
+use crate::services::postgres::{self, DatabaseRequest, Reconciled};
 use crate::state::{Claim, Snapshot, object};
 use crate::storage::refused;
 use crate::suppliers::{obtain, unsupported_by};
@@ -178,7 +178,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
 pub(crate) struct Shared {
     pub(crate) endpoint: HostedEndpoint,
     pub(crate) databases: Vec<(Address, Result<(), DeploymentError>)>,
-    pub(crate) failures: Vec<DeploymentError>,
+    pub(crate) reconciled: Reconciled,
 }
 
 pub(crate) async fn share(
@@ -232,9 +232,9 @@ pub(crate) async fn share(
     };
     let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
     let settled = |database: &Address, result| databases.lock().push((database.clone(), result));
-    let failures = postgres::reconcile(&postgres::server(endpoints, bound), stored, &requests, (None, false), created, pooled, settled).await?;
+    let reconciled = postgres::reconcile(&postgres::server(endpoints, bound), stored, &requests, (None, retires), created, pooled, settled).await?;
     let (pool, tls) = (Some(PostgresPool::Named(named.into_inner())), access.authority.clone().map_or(Tls::Require, |authority| Tls::Verified { authority }));
-    Ok(Shared { endpoint: HostedEndpoint { host, port, pool, reader: None, region: cluster.location.region.clone(), tls }, databases: databases.into_inner(), failures })
+    Ok(Shared { endpoint: HostedEndpoint { host, port, pool, reader: None, region: cluster.location.region.clone(), tls }, databases: databases.into_inner(), reconciled })
 }
 
 pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {

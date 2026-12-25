@@ -9,6 +9,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
+use std::sync::nonpoison::Mutex;
 
 use futures::future::{OptionFuture, join_all};
 use itertools::{Either, Itertools};
@@ -64,6 +65,7 @@ struct Deploying<'run> {
     hosts: &'run BTreeMap<&'run Name, Host<'run>>,
     apps: BTreeMap<Name, AppRelease<'run>>,
     databases: BTreeMap<&'run Name, OnceCell<HostedEndpoint>>,
+    leaving: Mutex<BTreeSet<Address>>,
     ingress: OnceCell<Ingress<'run>>,
     checksums: OnceCell<Vec<u8>>,
 }
@@ -146,6 +148,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
         hosts: &hosts,
         apps: releases,
         databases: hosted.map(|instance| (instance.name(), OnceCell::new())).collect(),
+        leaving: Mutex::default(),
         ingress: OnceCell::new(),
         checksums: OnceCell::new(),
     };

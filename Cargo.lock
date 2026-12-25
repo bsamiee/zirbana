@@ -9693,6 +9693,7 @@ dependencies = [
  "plist",
  "proptest",
  "rand 0.10.5",
+ "rcgen",
  "redis",
  "reqwest",
  "rmcp",
