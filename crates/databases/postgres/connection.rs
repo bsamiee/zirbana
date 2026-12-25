@@ -59,6 +59,16 @@ pub struct Endpoints<'record> {
     pub container: Option<Container<'record>> = None,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Server<'server> {
+    pub endpoints: Endpoints<'server>,
+    pub owner: &'server str,
+    pub reserved_schemas: &'server [&'server str] = &[],
+    pub system: Option<u64> = None,
+    pub concurrency: NonZero<usize>,
+    pub drain: Duration = Duration::from_secs(30),
+}
+
 impl Endpoints<'_> {
     pub fn options(self, database: &str) -> Result<PgConnectOptions, PostgresError> {
         let preloaded = self.superuser.then_some(("session_preload_libraries", ""));
@@ -79,16 +89,15 @@ impl Endpoints<'_> {
     pub(crate) fn login(self, role: &str, password: &SecretString, database: &str) -> Result<PgConnectOptions, PostgresError> {
         let options = PgConnectOptions::new_without_pgpass().host(self.host).port(self.server.get());
         let options = options.username(role).password(password.expose_secret()).database(database).application_name(env!("CARGO_PKG_NAME"));
+        let address = self.host.parse::<IpAddr>().ok();
         let options = match self.tls {
             Tls::Mode(mode) => options.ssl_mode(mode),
-            Tls::Verified { authority } => {
-                let mode = if self.host.parse::<IpAddr>().is_ok() { PgSslMode::VerifyCa } else { PgSslMode::VerifyFull };
-                options.ssl_mode(mode).ssl_root_cert_from_pem(authority.into())
-            }
+            Tls::Verified { authority } => options.ssl_mode(if address.is_some() { PgSslMode::VerifyCa } else { PgSslMode::VerifyFull }).ssl_root_cert_from_pem(authority.into()),
         };
-        let (options, is_diverted) = match self.host.parse::<IpAddr>() {
-            Ok(address) => (options.hostaddr(address), false),
-            Err(_) => (options, !self.host.starts_with('/') && env::var("PGHOSTADDR").is_ok_and(|held| held.parse::<IpAddr>().is_ok())),
+        let is_diverted = address.is_none() && !self.host.starts_with('/') && env::var("PGHOSTADDR").is_ok_and(|held| held.parse::<IpAddr>().is_ok());
+        let options = match address {
+            Some(address) => options.hostaddr(address),
+            None => options,
         };
         match options.get_options() {
             Some(held) if !held.is_empty() => Err(PostgresError::refused("client", "has `PGOPTIONS` set, whose settings would reach every administration session")),

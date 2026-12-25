@@ -80,11 +80,11 @@ With `existing`, the engine still runs containers on an existing machine, create
 
 Before the first `existing` or `adopt` in an account, `plan` lists what the account holds in that location, with the owner of each object. Where you stated an object, it also names the fields that would change or conflict. Read this list before you apply an `adopt`, as a machine of another size is stopped and resized.
 
-Objects with the [mark](providers.md#03-ownership) of another project are refused, unless you [state that mark](#032-lost_state). Hostinger and Cloudflare keep no mark, nor do Google Cloud for networks and DigitalOcean for networks, zones and reserved addresses. There nothing stops another project from adopting the same object.
+Objects with the [mark](providers.md#03-ownership) of another project are refused, unless you [state that mark](#032-lost_state). Some kinds keep none, and another project can adopt the same object there.
 
 State remembers that an object was adopted, also after `adopt` left the definition. A DNS zone is the exception. Without `adopt`, the engine lets go of it and reads the zone that serves the domain.
 
-To let go of an object, state its ID as `existing`. The next `apply` replaces its mark with one that names nobody, and any environment can then adopt it. Machines you own, and machines under `existing`, are forgotten by the next complete `apply` after they left the definition, unless state records data on them.
+To let go of an object, state its ID as `existing`. The next `apply` gives up its mark, and any environment can then adopt it. Machines you own, and machines under `existing`, are forgotten by the next complete `apply` after they left the definition, unless state records data on them.
 
 ### [03.1]-[DATABASES_AND_BUCKETS]
 

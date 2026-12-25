@@ -12,8 +12,8 @@ use sqlx::{AssertSqlSafe, Connection};
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_faults::{Fault, sweep, wire};
 use zirbana_placement::catalog::Generated;
-use zirbana_postgres::databases::Acquisition;
-use zirbana_postgres::roles::LoginSpec;
+use zirbana_postgres::databases::{Acquisition, ServerPlan};
+use zirbana_postgres::roles::{LoginSpec, RoleChange};
 use zirbana_postgres::schema::Declaration;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server, ServerSpec};
 
@@ -58,8 +58,10 @@ async fn databases_we_cannot_have_are_named_and_their_neighbor_gets_all_but_a_la
     let failure = failed.err().map_or_default(|failure| failure.to_string());
     assert_eq!([&taken, &adopted, &read, &sound].map(|declared| failure.contains(&declared.name)), [true, true, true, false], "databases named in `{failure}`");
     assert_eq!(remaining(&shared, &[&adopted, &read]).await?, [""; 0], "what the refused requests made");
-    let left = sound.plan(sound.spec()).await?.changes;
-    assert!(left.iter().all(|change| matches!(change, DatabaseChange::LimitConnections { .. } | DatabaseChange::SetTempFileLimit { .. })), "{left:?} of the neighbor on its own");
+    let left = sound.plan(sound.spec()).await?;
+    let is_share = left.roles.values().flatten().all(|change| matches!(change, RoleChange::LimitConnections(_)))
+        && left.databases.values().flatten().all(|change| matches!(change, DatabaseChange::SetTempFileLimit { .. }));
+    assert!(is_share, "{left:?} of the neighbor on its own");
     sound.dropped().await?;
     Ok(taken.dropped().await?)
 }
@@ -83,7 +85,7 @@ async fn a_database_cut_off_at_any_answer_is_finished_by_its_repeat_and_gone_aft
         if is_wanted {
             declared.reconcile(declared.spec()).await?;
             login(shared.port, &declared.roles.writer, &password, &declared.name).await?.close().await?;
-            assert_eq!(declared.plan(declared.spec()).await?.changes, [], "after the repeat, {line}");
+            assert_eq!(declared.plan(declared.spec()).await?, ServerPlan::default(), "after the repeat, {line}");
         }
         declared.dropped().await?;
         assert_eq!(remaining(&shared, &[&declared]).await?, [""; 0], "after the drop, {line}");
@@ -169,7 +171,7 @@ async fn each_login_does_what_its_role_states_and_no_more_whatever_was_granted_o
         assert_eq!((&written, &read, visited.is_empty()), (&reached, &reached, reached.is_empty()), "what each login may do after `{drift}`");
         declared.reconcile(owning).await?;
         assert_eq!(logins().await?, wanted, "what each login may do once `{drift}` is repaired");
-        assert_eq!([declared.plan(owning).await?.changes, guest.plan(reading).await?.changes], [[], []], "the next plan of the owner, and of the app that reads");
+        assert_eq!([declared.plan(owning).await?, guest.plan(reading).await?], <[ServerPlan; 2]>::default(), "the next plan of the owner, and of the app that reads");
     }
     let mut session = login(shared.port, reader, &password, name).await?;
     let bounds = "SELECT current_setting('default_transaction_read_only') = 'on' AND current_setting('temp_file_limit') <> '-1'";
@@ -194,7 +196,7 @@ async fn a_table_the_app_creates_itself_is_open_to_its_reader_at_once() -> Resul
     sqlx::raw_sql("SELECT FROM visit").execute(&mut session).await?;
     let is_writable = permitted(sqlx::raw_sql("BEGIN READ WRITE; INSERT INTO visit DEFAULT VALUES; COMMIT").execute(&mut session).await)?;
     assert!(!is_writable, "a reader writes to a table of its app");
-    assert_eq!(declared.plan(declared.spec()).await?.changes, [], "the plan after the app created a table");
+    assert_eq!(declared.plan(declared.spec()).await?, ServerPlan::default(), "the plan after the app created a table");
     Ok(declared.dropped().await?)
 }
 
@@ -221,7 +223,7 @@ async fn a_login_is_repaired_when_it_was_changed_left_alone_when_it_is_full_and_
         }
     };
     assert_eq!(refused.as_deref(), Some("53300"), "one session past the {} of a reader", sessions.len());
-    assert_eq!(declared.plan(declared.spec()).await?.changes, [], "the plan beside {} open sessions", sessions.len());
+    assert_eq!(declared.plan(declared.spec()).await?, ServerPlan::default(), "the plan beside {} open sessions", sessions.len());
 
     let mut app = enter(writer).await?;
     shared.administered(format!("ALTER ROLE {writer} NOLOGIN PASSWORD NULL")).await?;
@@ -328,7 +330,7 @@ async fn text_sorted_by_an_older_locale_is_found_again_after_a_refresh_that_was_
     let (after, names) = (indexes().await?, |held: &BTreeSet<(String, i64)>| held.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>());
     assert_eq!((names(&after), names(&(&before & &after))), (names(&before), vec!["item_pkey".to_owned()]), "every index is there once, and those over text are new");
     assert_eq!(found().await?, 2_000, "rows found through the index");
-    assert_eq!(declared.plan(declared.spec()).await?.changes, [], "the next plan");
+    assert_eq!(declared.plan(declared.spec()).await?, ServerPlan::default(), "the next plan");
     Ok(declared.dropped().await?)
 }
 
@@ -546,7 +548,7 @@ async fn an_adopted_database_leaves_its_former_owner_nothing(#[case] objects: &s
     }
     sqlx::raw_sql(AssertSqlSafe(format!("DROP ROLE {former}"))).execute(&pool).await?;
     login(shared.port, writer, &password, name).await?.close().await?;
-    assert_eq!([declared.plan(adopting).await?.changes, declared.plan(declared.spec()).await?.changes], [[], []], "a second adoption, and the database as our own");
+    assert_eq!([declared.plan(adopting).await?, declared.plan(declared.spec()).await?], <[ServerPlan; 2]>::default(), "a second adoption, and the database as our own");
     Ok(declared.dropped().await?)
 }
 
@@ -584,7 +586,7 @@ async fn an_app_given_its_own_database_leaves_the_one_it_read() -> Result<(), Bo
     let admitted = async |database: &str| permitted(login(shared.port, writer, &password, database).await);
     let held = [admitted(&host.name).await?, admitted(&own).await?, admitted(&guest.name).await?];
     assert_eq!(held, [false, true, true], "the database the app read before, one it owns that no declaration names, and the one it was given");
-    assert_eq!(guest.plan(guest.spec()).await?.changes, [], "the next plan");
+    assert_eq!(guest.plan(guest.spec()).await?, ServerPlan::default(), "the next plan");
     shared.administered(format!("DROP DATABASE {own} WITH (FORCE)")).await?;
     host.dropped().await?;
     Ok(guest.dropped().await?)

@@ -145,7 +145,7 @@ impl Schema {
     }
 
     pub async fn reconcile_owned(&self, connection: &mut PgConnection, owner: &str) -> Result<SchemaChange, JobsError> {
-        installation::reconcile_owned(connection, owner, &self.definition().schema_objects()).await.map_err(self.failed())
+        installation::reconcile(connection, &SchemaObjects { owner: Some(owner), ..self.definition().schema_objects() }).await.map_err(self.failed())
     }
 
     pub async fn installed(&self, connection: &mut PgConnection) -> Result<Installed, JobsError> {

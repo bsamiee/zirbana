@@ -143,7 +143,7 @@ Logins of workers and relays need `Schema::WORKER`. Logins that only send need `
 
 ### [04.1]-[OPERATOR]
 
-Call these on `Schema`, or run the SQL with a login of a worker. The last two rows belong to the sending database, the others to the one that stores the queue.
+Call these on `Schema`, or run the SQL with a login of a worker. Run `conflicts`, `resolve_conflict` and `forget_destination` in the sending database, the others in the one that stores the queue.
 
 | [INDEX] | [RUST]                          | [SQL]                                  | [EFFECT]                                        |
 | :-----: | :------------------------------ | :------------------------------------- | :---------------------------------------------- |
@@ -191,7 +191,7 @@ Each login needs a direct connection. Relays can stop at any time, as a receipt 
 
 - Without a login, or a queue in the receiving database, messages wait in the outbox and `RunningRelay::failures` names them
 - `RunningRelay::failures` holds the current failure of each database. After a refused login, waits grow to an hour, and a new relay retries at once
-- A second relay of one source takes over within a second after the first one ended
+- Relays of one source work one at a time, and another takes over within a second after the first one ended
 
 ### [04.3]-[ERRORS]
 
@@ -262,7 +262,7 @@ async fn main() -> Result<(), ServeError> {
 
 ## [06]-[FEATURES]
 
-The crate needs a nightly toolchain. Without features it has `MemoryQueue` and its worker.
+Build the crate with a nightly toolchain. Without features it has `MemoryQueue` and its worker.
 
 - `postgres`: durable queues, transactions, streams and relays
 - `bindings`: `postgres` and the worker protocol

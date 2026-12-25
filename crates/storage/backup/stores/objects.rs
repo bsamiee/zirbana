@@ -121,9 +121,10 @@ impl Objects {
         const MOST_PARTS: u64 = 10_000;
         let capacity = usize::try_from(length.div_ceil(MOST_PARTS).max(PART)).map_err(ProviderError::sdk(self.provider, UPLOAD))?;
         let file = fs_err::tokio::File::open(file).await.map_err(ProviderError::sdk(self.provider, UPLOAD))?;
+        let parts = stream::try_unfold((file, capacity), next_part);
         let mut upload = self.store.put_multipart_opts(path, attributes.into()).await.map_err(ProviderError::sdk(self.provider, UPLOAD))?;
         let created = async {
-            let sent = stream::try_unfold((file, capacity), next_part).map_ok(|contents| upload.put_part(contents)).try_buffer_unordered(CONCURRENT_PARTS).try_collect::<()>();
+            let sent = parts.map_ok(|contents| upload.put_part(contents)).try_buffer_unordered(CONCURRENT_PARTS).try_collect::<()>();
             sent.await.map_err(ProviderError::sdk(self.provider, UPLOAD))?;
             match self.head(path).await? {
                 Some(_) => Ok(Uploaded::Held),

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -119,11 +119,6 @@ impl Cluster {
         let accounts = if shows_verifiers { "pg_authid" } else { "pg_roles" };
         let query = format!("WITH accounts AS (SELECT * FROM pg_catalog.{accounts}) {}", include_str!("ownership.sql"));
         sqlx::query_as(AssertSqlSafe(query)).bind(databases).bind(roles).bind(extensions::PATHS).fetch_one(connection).await
-    }
-
-    pub(crate) fn withholds_role(&self, role: &str, owner: &str, adopted: &BTreeSet<&str>) -> bool {
-        let claim = self.roles.get(role).map(|held| held.claim(owner));
-        claim == Some(Claim::Another) || claim == Some(Claim::Nobody) && !adopted.contains(role)
     }
 
     pub(crate) fn withholds_database(&self, (name, roles): (&str, &RoleNames), owner: &str, acquisition: Acquisition) -> bool {

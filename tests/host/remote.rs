@@ -1,5 +1,6 @@
 mod backups;
 mod builds;
+mod connections;
 mod daemons;
 mod disposal;
 #[cfg(target_os = "linux")]

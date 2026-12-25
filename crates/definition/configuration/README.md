@@ -67,7 +67,7 @@ Generated files need no package, except for SQL queries and [messages](#04-messa
 
 ## [04]-[MESSAGES]
 
-When a queue or stream states a `message`, the file declares its type and a connection that carries it. The type is named after the queue, or else the key of the resource, with `Message` at the end. Keys of one named queue share it. The jobs functions of the SDK then check what the app sends and give a handler its payload in that type.
+When a queue or stream states a `message`, the file declares its type and a connection that holds it. The type is named after the queue, or else the key of the resource, with `Message` at the end. Keys of one named queue share it. With it, a type checker refuses a wrong message in `send`, and handlers get their payload typed.
 
 | [INDEX] | [LANGUAGE] | [TYPE]                      | [CONNECTION_OF_A_RECEIVER]                                    | [PACKAGE] |
 | :-----: | :--------- | :-------------------------- | :------------------------------------------------------------ | :-------- |

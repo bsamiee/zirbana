@@ -66,19 +66,35 @@ Let one process at a time reconcile a network, as nothing here holds a lock. Run
 ## [03]-[DECLARATION]
 
 - `prefixes`: ranges of the network. AWS and Azure can add one later, and none can be removed or changed
-- `ipv6`: at AWS alone, one more range that AWS picks. Each subnet with an `ipv6` of its own gets a part of it, and new machines there an address. A subnet with `nat` gets no IPv6 route to the internet
+- `ipv6`: at AWS alone, one more range that AWS picks. Subnets with an `ipv6` of their own get a part of it, and new machines there an address
 - `subnets`: each with its range, its zone or region, and the names of its `machines`
-- `routes` of a subnet: destination and the machine that leads there, or `None` to remove the route. Pass the identity of that machine to `Topology::new`. Until you do, the route is skipped without an error. The run lets the machine forward at its supplier, and you turn on forwarding in its operating system
-- `peers`: other networks of the `Topology` at the same supplier. At AWS, only subnets that name a machine get the routes of a peering. If AWS fails a peering, runs return its reason for up to 2 hours
-- `nat` of a subnet: NAT gateway, through which its machines without a public address reach the internet
-- `nat` at AWS: a gateway in the subnet you state as `uplink`, which leads to the internet itself. It takes no `size` or `timeouts`, and a new network needs `ingress` for it. Without `addresses` it gets an Elastic IP that is released with it. If AWS cannot create it, runs return the reason until AWS drops the failed gateway, after about an hour
-- `nat` at Google Cloud: a Cloud Router with Cloud NAT for that subnet alone, without `size` or `uplink`. It takes the reserved addresses you state, or automatic ones, which `observe` does not list. Changed addresses end open connections. Google allows five Cloud Routers for each network and region. The gateway needs the default route to the internet, which a new network has
-- `nat` at Azure: a NAT gateway with the public IP addresses you state, or a new one that is deleted with it. It takes no `size` or `uplink`
-- `timeouts` of `nat` at Azure: for TCP alone, 4 to 120 whole minutes
-- `source` of `nat` at Azure: with `Read`, more than one subnet can use a gateway. A subnet attached to a gateway of somebody else is refused
-- `ingress`: traffic that may enter, below
+- `routes` of a subnet: destination and the machine that leads there, or `None` to remove the route
+- `peers`: other networks of the `Topology` at the same supplier
+- `nat` of a subnet: [NAT gateway](#031-nat_gateways), through which its machines without a public address reach the internet
+- `ingress`: traffic that can enter through the [firewall](#04-firewalls)
+
+Pass the identity of each machine in `routes` to `Topology::new`, as a route without it is skipped without an error. Runs let that machine forward at its supplier, and you turn on forwarding in its operating system. At AWS, only subnets that name a machine get the routes of a peering, and runs return the reason of a failed peering for up to 2 hours.
 
 `source` says how a network or subnet comes into the declaration. `Create` makes it. `Read` uses the one with a native ID and never deletes it, but writes the rules and routes you state. `Adopt` takes it over, and deletes it when it later leaves the declaration.
+
+### [03.1]-[NAT_GATEWAYS]
+
+`addresses` states the reserved public addresses of a gateway. Without them, it gets one that goes with it.
+
+| [INDEX] | [SUPPLIER]   | [GATEWAY]                                         | [TAKES]            |
+| :-----: | :----------- | :------------------------------------------------ | :----------------- |
+|  [01]   | AWS          | NAT gateway in the subnet you state as `uplink`   | `uplink`           |
+|  [02]   | Azure        | NAT Gateway                                       | `timeouts` for TCP |
+|  [03]   | DigitalOcean | NAT gateway                                       | `size`, `timeouts` |
+|  [04]   | Google Cloud | Cloud NAT on a Cloud Router for that subnet alone | `timeouts`         |
+
+- AWS: `uplink` has to lead to the internet itself, for which a new network needs `ingress`
+- AWS: subnets with `nat` get no IPv6 route to the internet
+- AWS: when a gateway fails, runs return the reason until AWS drops it, after about an hour
+- Azure: `timeouts` are 4 to 120 whole minutes
+- Azure: with `Read` as `source`, more than one subnet can use a gateway. Subnets attached to a gateway of somebody else are refused
+- Google Cloud: `observe` does not list automatic addresses, and changed ones end open connections
+- Google Cloud: each network and region holds five Cloud Routers. The gateway needs the default route to the internet, which a new network has
 
 ## [04]-[FIREWALLS]
 
@@ -95,7 +111,8 @@ You can lock yourself out or open too much:
 - Nothing compares the rules with your own address. Before a run, look for a rule in `Topology::ingress` that `covers` it
 - Azure and DigitalOcean refuse all other traffic once the firewall is attached, also to machines that already run
 - `0.0.0.0/0` admits IPv4 alone. Add `::/0` for IPv6
-- On AWS, any `ingress`, even an empty set, attaches an internet gateway and gives new instances in the declared subnets a public IPv4 address. Its route also applies to subnets you did not declare
+- On AWS, any `ingress`, even an empty set, attaches an internet gateway, with a route for subnets you did not declare too
+- New instances in the declared subnets then get a public IPv4 address
 
 Rules of others are never changed. `Firewall`, which `observe` returns, holds them in `unmanaged` and `undecoded`. `reconcile` refuses a rule of yours that a denial shuts out as a whole. At Azure, a denial from the service tag `Internet` counts for every address, so it also refuses a stated private range. Denials of a part, or of single machines, are in `undecoded` alone. Some are never read: network ACLs of private subnets at AWS, firewall policies at Google Cloud, and security groups of network interfaces at Azure.
 

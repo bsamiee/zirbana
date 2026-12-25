@@ -4,7 +4,7 @@ use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, ErrorKind};
 
 use futures::future::join;
 use futures::stream::TryChunksError;
@@ -12,9 +12,12 @@ use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use redis::aio::MultiplexedConnection;
-use redis::{AsyncCommands, AsyncConnectionConfig, Client, Cmd, ErrorKind, FromRedisValue, IntoConnectionInfo, ParsingError, RedisConnectionInfo, RedisError, RedisResult, ScanOptions, Value};
+use redis::{
+    AsyncCommands, AsyncConnectionConfig, Client, Cmd, FromRedisValue, IntoConnectionInfo, ParsingError, RedisConnectionInfo, RedisError, RedisResult, ScanOptions, Value, parse_redis_value, pipe,
+};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::key_prefix;
 use crate::statistics::ServerSample;
@@ -37,7 +40,7 @@ pub enum ValkeyError {
 }
 
 impl ValkeyError {
-    pub(crate) fn command(user: &str, command: &'static str) -> impl FnOnce(RedisError) -> Self { move |failure| Self::Command { user: user.to_owned(), command, failure } }
+    fn command(user: &str, command: &'static str) -> impl FnOnce(RedisError) -> Self { move |failure| Self::Command { user: user.to_owned(), command, failure } }
 }
 
 #[derive(Debug, Clone, derive_more::From)]
@@ -47,6 +50,8 @@ struct Exceptions(Vec<String>);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [USERS]
+
 impl Server {
     pub async fn connect(port: NonZero<u16>, password: &SecretString, timeout: Duration) -> Result<Self, ValkeyError> {
         let opened = async {
@@ -55,7 +60,7 @@ impl Server {
             client.get_multiplexed_async_connection_with_config(&AsyncConnectionConfig::new().set_connection_timeout(Some(timeout)).set_response_timeout(Some(timeout))).await
         };
         opened.await.map(Self).map_err(|failure| match failure.kind() {
-            ErrorKind::AuthenticationFailed => ValkeyError::command(ADMINISTRATOR, "AUTH")(failure),
+            redis::ErrorKind::AuthenticationFailed => ValkeyError::command(ADMINISTRATOR, "AUTH")(failure),
             _ => ValkeyError::Connection { port, failure },
         })
     }
@@ -80,7 +85,7 @@ impl Server {
                 }
             }
         });
-        let mut batch = redis::pipe();
+        let mut batch = pipe();
         batch.atomic().ignore_errors();
         let queued = changes.inspect(|(user, command, stated)| _ = batch.add_command(request(command).arg(*user).arg(stated.split_whitespace().collect::<Vec<_>>()).take()));
         let sent = queued.map(|(user, command, _)| (user, command)).collect::<Vec<_>>();
@@ -134,3 +139,43 @@ fn rules(user: &str, passwords: &[&SecretString], exceptions: &str) -> String {
 }
 
 pub(crate) fn password_hash(password: &SecretString) -> String { hex::encode(Sha256::digest(password.expose_secret().as_bytes())) }
+
+// --- [COPIES]
+
+pub async fn copy_dataset(server: impl AsyncRead + AsyncWrite + Unpin, password: &SecretString, output: &mut (impl AsyncWrite + Unpin)) -> Result<u64, ValkeyError> {
+    let mut server = BufReader::new(server);
+    let mut opening = pipe();
+    opening.cmd("AUTH").arg((ADMINISTRATOR, password.expose_secret())).cmd("REPLCONF").arg(("capa", "eof", "rdb-only", 1, "version", "255.255.255"));
+    answer(&mut server, &opening.get_packed_pipeline()).await.map_err(ValkeyError::command(ADMINISTRATOR, "AUTH"))?;
+    drop(answer(&mut server, &[]).await);
+    let announced = answer(&mut server, &request("SYNC").get_packed_command()).await.map_err(ValkeyError::command(ADMINISTRATOR, "SYNC"))?;
+    let copying = async {
+        let (mark, length) = match announced.strip_prefix("$EOF:") {
+            Some(mark) => (mark, u64::MAX),
+            None => ("", announced.trim_start_matches('$').parse().map_err(|source| io::Error::new(ErrorKind::InvalidData, source))?),
+        };
+        let mut dataset = server.take(length);
+        let (mut held, mut copied) = (Vec::with_capacity(1 << 16), 0);
+        while dataset.read_buf(&mut held).await? > 0 {
+            let ready = held.len().saturating_sub(mark.len());
+            output.write_all(held.drain(..ready).as_slice()).await?;
+            copied += ready as u64;
+        }
+        output.flush().await?;
+        (held == mark.as_bytes() && (length == u64::MAX || length == copied)).then_some(copied).ok_or_else(|| io::Error::from(ErrorKind::UnexpectedEof))
+    };
+    copying.await.map_err(|source| ValkeyError::Snapshot { source })
+}
+
+async fn answer(server: &mut (impl AsyncBufRead + AsyncWrite + Unpin), request: &[u8]) -> RedisResult<String> {
+    server.write_all(request).await?;
+    server.flush().await?;
+    let mut line = String::new();
+    while server.read_line(&mut line).await? > 0 && line == "\n" {
+        line.clear();
+    }
+    match parse_redis_value(line.as_bytes()).and_then(Value::extract_error) {
+        Err(refusal) if !line.starts_with('$') => Err(refusal),
+        Ok(_) | Err(_) => Ok(line.trim_end().to_owned()),
+    }
+}

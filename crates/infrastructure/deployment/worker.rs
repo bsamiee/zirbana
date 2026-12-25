@@ -38,7 +38,7 @@ use crate::host::paths::{EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
 use crate::requests::Reply;
 use crate::services::ServiceTarget;
-use crate::services::postgres::queues::unblocked;
+use crate::services::postgres::queues::session;
 use crate::services::postgres::recorded_roles;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -127,11 +127,8 @@ async fn observed<'record>(
     let reading = stream::iter(databases).map(async |(stored, name)| {
         let work = async {
             let endpoints = ServiceTarget { docker, project, stored, bound }.postgres()?.endpoints;
-            let read = async || {
-                let asked = endpoints.with_session(&name, async |connection| Ok(stored_queues(connection, &engine_role(&name, EngineRole::Mover)).await)).await?;
-                asked.map_err(|source| DeploymentError::Queues { database: name.clone(), source })
-            };
-            Box::pin(unblocked(read)).await
+            let mover = engine_role(&name, EngineRole::Mover);
+            Box::pin(session(endpoints, &name, async |connection| stored_queues(connection, &mover).await)).await
         };
         let work = work.await;
         (Database { instance: stored.name.clone(), name }, work)
@@ -197,7 +194,7 @@ pub(crate) async fn transfers<'run>(
         let held = known.iter().flat_map(|(holder, queues)| queues.iter().map(move |(queue, held)| (holder, queue.as_str(), held)));
         let changed = held.filter(|&(holder, queue, held)| !is_settled(holder, queue, held)).map(|(_, queue, _)| queue);
         let declared = wanted.iter().filter(|(database, _)| own.contains(&database.instance)).flat_map(|(database, queues)| queues.iter().map(move |&queue| (database, queue)));
-        let absent = declared.filter(|&(database, queue)| known.get(database).is_none_or(|held| !held.contains_key(queue))).map(|(_, queue)| queue);
+        let absent = declared.filter(|&(database, queue)| known.get(database).is_none_or(|queues| !queues.contains_key(queue))).map(|(_, queue)| queue);
         changed.chain(absent).map(str::to_owned).collect::<BTreeSet<_>>()
     };
     let stores = |(_, queues): &(&Database, &BTreeMap<String, StoredQueue>)| queues.values().any(|held| held.destination().is_none());
@@ -248,7 +245,8 @@ pub(crate) async fn transfers<'run>(
     match holders.first() {
         None => {
             let publishing = observed.values().flatten().filter(|(_, held)| held.is_publishing());
-            let draining = publishing.filter_map(|(queue, held)| home(held).filter(|home| observed.get(home).and_then(|held| held.get(queue)).is_some_and(|held| held.destination().is_none())));
+            let draining =
+                publishing.filter_map(|(queue, held)| home(held).filter(|home| observed.get(home).and_then(|queues| queues.get(queue)).is_some_and(|stored| stored.destination().is_none())));
             let uncertain = observed.iter().filter(stores).filter(|_| !unread.is_empty()).map(|(home, _)| home.clone());
             let draining = draining.chain(uncertain).filter(|home| own.contains(&home.instance)).map(|home| home.name).collect();
             Ok(Transfers { draining, partners })

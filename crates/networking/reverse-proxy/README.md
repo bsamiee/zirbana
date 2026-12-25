@@ -16,7 +16,7 @@ tokio = { version = "1", features = ["macros", "process", "rt", "time"] }
 zirbana-reverse-proxy = "0.0.0"
 ```
 
-The package needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). This program moves `orders.example.com` to the address you pass it. Traefik runs in a container `traefik` and reads its routes from the folder `/srv/traefik` of the host.
+Build with the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). This program moves `orders.example.com` to the address you pass it. Traefik runs in a container `traefik` and reads its routes from the folder `/srv/traefik` of the host.
 
 ```rust
 use core::error::Error;
@@ -120,7 +120,7 @@ Wait until the new backend answers before you call `release`, and make sure that
 
 New requests go to the new backends as soon as Traefik loads the file. Open requests, downloads and WebSockets stay at their old backend for as long as it runs, and stopping it cuts them.
 
-A drain that runs out of time is no error. Read the returned `Drain` before you stop anything:
+Drains that run out of time are no error. Read the returned `Drain` before you stop anything:
 - `connected` names old backends with open connections. A WebSocket can last for hours, so decide how long you wait
 - `routed` names backends that another file still sends requests to. Leave them running
 

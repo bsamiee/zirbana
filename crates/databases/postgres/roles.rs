@@ -7,11 +7,10 @@ use secrecy::{ExposeSecret, SecretString};
 use sqlx::PgConnection;
 use tokio::task::spawn_blocking;
 
-use crate::connection::{execute, execute_formatted, identifier, literal};
-use crate::databases::{Claim, DatabaseChange};
+use crate::connection::{Server, execute, execute_formatted, identifier, literal};
+use crate::databases::Claim;
 use crate::errors::PostgresError;
-use crate::ownership::{HeldRole, Verifier, role_mark};
-use crate::server::Server;
+use crate::ownership::{HeldRole, Verifier, role_mark, unowned};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -31,7 +30,6 @@ pub struct LoginSpec<'spec> {
 pub enum RoleState {
     Active,
     Unmanaged,
-    Foreign,
     PasswordMismatch,
     Terminating,
     Disabled,
@@ -43,6 +41,16 @@ pub struct Role {
     pub connection_limit: Option<i32>,
     pub restrictions: Vec<String> = Vec::new(),
     pub left: Vec<String> = Vec::new(),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoleChange {
+    Create,
+    ResetLogin,
+    Disable,
+    LimitConnections(i32),
+    Restrict(Vec<String>),
+    LeaveDatabases(Vec<String>),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -58,9 +66,9 @@ impl Server<'_> {
         (required, adopted, databases): (&BTreeSet<&str>, &BTreeSet<&str>, &BTreeSet<&str>),
     ) -> Result<Role, PostgresError> {
         let state = match held.claim(self.owner) {
-            Claim::Another => RoleState::Foreign,
             Claim::Nobody if adopted.contains(name) => RoleState::PasswordMismatch,
-            Claim::Nobody => RoleState::Unmanaged,
+            Claim::Nobody | Claim::Another if required.contains(name) && name != self.endpoints.administrator => return Err(unowned("role", name)),
+            Claim::Nobody | Claim::Another => RoleState::Unmanaged,
             Claim::Own if !held.is_enabled && held.is_connected => RoleState::Terminating,
             Claim::Own if !held.is_enabled => RoleState::Disabled,
             Claim::Own if !required.contains(name) => RoleState::Active,
@@ -93,25 +101,25 @@ impl Server<'_> {
 
 // --- [PLANNING]
 
-pub(crate) fn changes(required: &BTreeMap<&str, i32>, observed: &BTreeMap<String, Role>) -> Vec<DatabaseChange> {
+pub(crate) fn changes(required: &BTreeMap<&str, i32>, observed: &BTreeMap<String, Role>) -> BTreeMap<String, Vec<RoleChange>> {
     let names = required.keys().copied().merge(observed.keys().map(String::as_str)).dedup();
-    let changing = names.flat_map(|name| {
-        let (role, wanted, held) = (name.to_owned(), required.get(name), observed.get(name));
-        let drifted = wanted.filter(|&&connections| held.and_then(|held| held.connection_limit) != Some(connections));
-        let limit = drifted.map(|&connections| DatabaseChange::LimitConnections { role: name.to_owned(), connections });
-        let restriction = held.filter(|held| !held.restrictions.is_empty()).map(|held| DatabaseChange::RestrictRole { role: name.to_owned(), statements: held.restrictions.clone() });
-        let leaving = held.filter(|held| !held.left.is_empty()).map(|held| DatabaseChange::LeaveDatabases { role: name.to_owned(), databases: held.left.clone() });
-        match (held.map(|held| held.state), wanted) {
-            (None, Some(_)) => [Some(DatabaseChange::CreateRole { role }), limit, None, None],
-            (Some(RoleState::PasswordMismatch), Some(_)) => [Some(DatabaseChange::ResetPassword { role }), limit, restriction, leaving],
-            (Some(RoleState::Terminating | RoleState::Disabled), Some(_)) => [Some(DatabaseChange::EnableLogin { role }), limit, restriction, leaving],
-            (Some(RoleState::Active), Some(_)) => [None, limit, restriction, leaving],
-            (Some(RoleState::Active | RoleState::PasswordMismatch | RoleState::Terminating), None) => [Some(DatabaseChange::DisableRole { role }), None, restriction, leaving],
-            (Some(RoleState::Disabled), None) => [None, None, restriction, leaving],
-            (Some(RoleState::Unmanaged | RoleState::Foreign) | None, _) => [None, None, None, None],
-        }
+    let changing = names.filter_map(|name| {
+        let (wanted, held) = (required.get(name).copied(), observed.get(name));
+        let login = match (held.map(|held| held.state), wanted) {
+            (Some(RoleState::Unmanaged), _) => return None,
+            (None, _) => Some(RoleChange::Create),
+            (Some(RoleState::PasswordMismatch | RoleState::Terminating | RoleState::Disabled), Some(_)) => Some(RoleChange::ResetLogin),
+            (Some(RoleState::Active | RoleState::PasswordMismatch | RoleState::Terminating), None) => Some(RoleChange::Disable),
+            (Some(RoleState::Active), Some(_)) | (Some(RoleState::Disabled), None) => None,
+        };
+        let limit = wanted.filter(|&connections| held.and_then(|held| held.connection_limit) != Some(connections)).map(RoleChange::LimitConnections);
+        let [restrictions, left] = held.map_or_default(|held| [held.restrictions.clone(), held.left.clone()]);
+        let restriction = (!restrictions.is_empty()).then_some(RoleChange::Restrict(restrictions));
+        let leaving = (!left.is_empty()).then_some(RoleChange::LeaveDatabases(left));
+        let changes = [login, limit, restriction, leaving].into_iter().flatten().collect::<Vec<_>>();
+        (!changes.is_empty()).then(|| (name.to_owned(), changes))
     });
-    changing.flatten().collect()
+    changing.collect()
 }
 
 // --- [EXECUTION]
@@ -130,21 +138,33 @@ pub(crate) async fn assume(connection: &mut PgConnection, roles: &[&str]) -> Res
 }
 
 impl Server<'_> {
-    pub(crate) async fn disable(&self, connection: &mut PgConnection, role: &str) -> Result<(), PostgresError> {
-        assume(connection, &[role]).await?;
-        let (named, mark) = (identifier(role), literal(&role_mark(self.owner)));
-        execute(connection, format!("ALTER ROLE {named} NOLOGIN PASSWORD NULL; COMMENT ON ROLE {named} IS {mark}")).await?;
-        let direct = sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection);
-        let (direct, pooled) = tokio::join!(direct, self.endpoints.disconnect_clients(role));
-        direct?;
-        pooled
-    }
-
-    pub(crate) async fn leave(&self, role: &str, databases: &[String]) -> Result<(), PostgresError> {
+    pub(crate) async fn change_role<'credentials>(
+        &self,
+        connection: &mut PgConnection,
+        role: &str,
+        change: &RoleChange,
+        password: &(impl Fn(&str) -> Result<&'credentials SecretString, PostgresError> + Sync),
+    ) -> Result<(), PostgresError> {
         const REVOKING: &str =
             concat!("WITH ", include_str!("roles/revocations.sql"), "SELECT string_agg(statement, '; ') FROM revocations WHERE role = to_regrole(quote_ident($1)) HAVING count(*) > 0");
-        for database in databases {
-            self.endpoints.with_session(database, async |session| Ok(execute_formatted(session, sqlx::query_scalar(REVOKING).bind(role)).await?)).await?;
+        match change {
+            RoleChange::Create => execute(connection, login("CREATE", role, password(role)?, self.owner)).await?,
+            RoleChange::ResetLogin => execute(connection, login("ALTER", role, password(role)?, self.owner)).await?,
+            RoleChange::Disable => {
+                assume(connection, &[role]).await?;
+                let (named, mark) = (identifier(role), literal(&role_mark(self.owner)));
+                execute(connection, format!("ALTER ROLE {named} NOLOGIN PASSWORD NULL; COMMENT ON ROLE {named} IS {mark}")).await?;
+                let direct = sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection);
+                let (direct, pooled) = tokio::join!(direct, self.endpoints.disconnect_clients(role, self.drain));
+                direct?;
+                pooled?;
+            }
+            RoleChange::LimitConnections(connections) => execute(connection, format!("ALTER ROLE {} CONNECTION LIMIT {connections}", identifier(role))).await?,
+            RoleChange::Restrict(statements) => execute(connection, statements.join("; ")).await?,
+            RoleChange::LeaveDatabases(databases) =>
+                for database in databases {
+                    self.endpoints.with_session(database, async |session| Ok(execute_formatted(session, sqlx::query_scalar(REVOKING).bind(role)).await?)).await?;
+                },
         }
         Ok(())
     }

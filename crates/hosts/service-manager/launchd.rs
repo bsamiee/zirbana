@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use croner::time::days_in_month;
 use futures::future::OptionFuture;
-use itertools::iproduct;
+use itertools::{Itertools, iproduct};
 use plist::{Dictionary, Value};
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::files::Entry;
@@ -171,15 +171,35 @@ fn is_absent(error: &MachineError) -> bool {
 pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
     const ENTRIES: usize = 1_000;
     const LIMITED: &str = "alarm shift; exec { $ARGV[0] } @ARGV or die $!";
+    const DATED: &str = r"
+my ($stated, $moved, $job) = (splice(@ARGV, 0, 2), $ENV{XPC_SERVICE_NAME});
+unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job || /bin/launchctl blame user/$</$job; } 2>/dev/null` =~ /^(?!xpc event)\S/) {
+    my ($slept, $woke) = `/usr/sbin/sysctl kern.sleeptime kern.waketime` =~ /\bsec = (\d+)/g;
+    for (my $at = int(time / 60) * 60; ; $at -= 60) {
+        my ($minute, $hour, $day, $month, $weekday) = (localtime $at)[1 .. 4, 6];
+        $_ = join ' ', $month + 1, $day, $weekday, $hour, $minute;
+        last if /^(?:$stated)$/;
+        exit if $at < $slept || $at >= $woke && /^(?:$moved)$/;
+    }
+}
+";
     let Service { id, arguments, user, limits, logs, start, schedule, background, restart, stop, .. } = service;
     let refused = |field, found| Err(manager.unsupported(&id.name, field, found));
     let (program, folder) = manager.execution(service)?;
-    let timing = match schedule {
-        None => None,
+    let (timing, dates) = match schedule {
+        None => (None, None),
         Some(Schedule { timing: Timing::Calendar { zone: Some(zone), .. }, .. }) => return refused(Field::TimeZone, format!("{zone:?}")),
         Some(Schedule { timing, .. }) => match timing.rows(manager, &id.name, rows)? {
-            rows if rows.len() > ENTRIES => return refused(Field::Schedule, format!("{} calendar entries, more than {ENTRIES}", rows.len())),
-            rows => Some(rows.into_iter().map(|row| Dictionary::from_iter(row).into()).collect::<Vec<Value>>().into()),
+            stated if stated.len() > ENTRIES => return refused(Field::Schedule, format!("{} calendar entries, more than {ENTRIES}", stated.len())),
+            stated => {
+                let leap = stated.iter().filter(|row| (row.get("Month"), row.get("Day")) == (Some(&2), Some(&29)));
+                let moved = leap.map(|row| iter::chain(row.clone(), [("Month", 4), ("Day", 1)]).collect::<BTreeMap<_, _>>()).collect::<BTreeSet<_>>();
+                let expression = |rows: &BTreeSet<BTreeMap<&str, u16>>| {
+                    rows.iter().map(|row| ["Month", "Day", "Weekday", "Hour", "Minute"].map(|unit| row.get(unit).map_or_else(|| r"\d+".to_owned(), u16::to_string)).join(" ")).join("|")
+                };
+                let dates = (!moved.is_empty()).then(|| [&stated, &moved].map(expression));
+                (Some(stated.into_iter().map(|row| Dictionary::from_iter(row).into()).collect::<Vec<Value>>().into()), dates)
+            }
         },
     };
     let sessions: &[&str] = match id.scope {
@@ -189,7 +209,10 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
     let listed = |words: &[&str]| Value::from(words.iter().map(|&word| Value::from(word)).collect::<Vec<_>>());
     let whole = |within: Duration| within.as_secs().saturating_add(u64::from(within.subsec_nanos() > 0)).max(1);
     let within = schedule.as_ref().map(|schedule| whole(schedule.within).to_string());
-    let limited = within.as_deref().map(|seconds| ["/usr/bin/perl", "-e", LIMITED, seconds]);
+    let limited = within.as_deref().map(|seconds| match &dates {
+        None => vec!["/usr/bin/perl", "-e", LIMITED, seconds],
+        Some([stated, moved]) => vec!["/usr/bin/perl", "-e", DATED, "-e", LIMITED, stated, moved, seconds],
+    });
     let words = limited.into_iter().flatten().chain([program.as_str()]).chain(arguments.iter().map(String::as_str)).collect::<Vec<_>>();
     if let Some(text) = words.iter().copied().chain(folder.as_deref()).chain(user.as_deref()).find(|text| text.contains('\0')) {
         return refused(Field::Text, text.to_owned());
@@ -233,9 +256,8 @@ fn rows(Recurrence { years, months, days, from_end, weekdays, hours, minutes, se
         (weekdays, [], []) => weekdays.iter().map(|&weekday| vec![("Weekday", weekday)]).collect(),
         ([], [], days) if days.iter().all(|&day| day <= 28) => days.iter().map(|&day| vec![("Day", day)]).collect(),
         ([], ..) => {
-            let dates = iproduct!(each(months, 1..=12), each(days, 1..=31)).filter(|&(month, day)| u32::from(day) <= days_in_month(2_024, month.into())).collect::<Vec<_>>();
-            let is_exact = !dates.contains(&(2, 29)) || dates.contains(&(4, 1));
-            is_exact.then(|| dates.into_iter().map(|(month, day)| vec![("Month", month), ("Day", day)]).collect())?
+            let dates = iproduct!(each(months, 1..=12), each(days, 1..=31)).filter(|&(month, day)| u32::from(day) <= days_in_month(2_024, month.into()));
+            dates.map(|(month, day)| vec![("Month", month), ("Day", day)]).collect()
         }
         _ => return None,
     };

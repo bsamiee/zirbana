@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 use zirbana_filesystem::Download;
 use zirbana_machine::commands::{Privilege, shell};
-use zirbana_machine::{Machine, sysctl};
+use zirbana_machine::{Machine, docker, sysctl};
 use zirbana_ssh_tests::Container;
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -53,5 +53,32 @@ async fn a_bare_host_takes_a_package_a_program_and_a_kernel_setting() -> Result<
         let is_kept = machine.read(profile, Privilege::Root).await?.is_some();
         assert_eq!((changed, is_kept), (is_changed, !wanted.is_empty()), "{wanted:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_installed_docker_goes_with_its_repository_and_receipt_and_leaves_what_it_stored() -> Result<(), Box<dyn Error>> {
+    const INSTALLED: &str = r#"
+        set -e
+        for package in docker-ce-cli containerd.io; do
+            mkdir -p "/srv/$package/DEBIAN"
+            printf 'Package: %s\nVersion: 1\nArchitecture: all\nMaintainer: trial\nDescription: trial\n' "$package" > "/srv/$package/DEBIAN/control"
+            dpkg-deb --build "/srv/$package" "/srv/$package.deb"
+            dpkg --install "/srv/$package.deb"
+        done
+        mkdir -p /etc/apt/sources.list.d /var/lib/docker/volumes /var/lib/engine/empty
+        touch /etc/apt/sources.list.d/docker.list "$1""#;
+    let (_container, client) = Container::start().await?;
+    let (machine, receipt) = (Machine::from(client), Path::new("/var/lib/engine/docker"));
+    machine.exec(shell(INSTALLED, [receipt]), &[], Privilege::Root).await?;
+    for attempt in ["first", "repeated"] {
+        docker::remove(&machine, receipt, Duration::from_mins(1)).await?;
+        let packages = machine.run(["dpkg-query", "-W", "docker-ce-cli", "containerd.io"], &[], Privilege::User).await?;
+        let left = machine.existing([receipt, Path::new("/etc/apt/sources.list.d/docker.list"), Path::new("/var/lib/docker/volumes")], Privilege::Root).await?;
+        assert_eq!((packages.stdout.as_slice(), left), (b"".as_slice(), ["/var/lib/docker/volumes".into()].into()), "the {attempt} removal");
+    }
+    let folders = ["/var/lib/engine/empty", "/var/lib/docker", "/var/lib/absent"].map(Path::new);
+    machine.remove_empty(folders, Privilege::Root).await?;
+    assert_eq!(machine.existing(folders, Privilege::Root).await?, ["/var/lib/docker".into()].into(), "a folder that holds something stays");
     Ok(())
 }

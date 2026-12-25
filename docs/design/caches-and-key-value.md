@@ -25,13 +25,13 @@ Caches are empty after a crash and after a restart of Docker or the machine. You
 From a `kv()`, a crash can take the last second of writes although the app got its replies, and more on a slow disk. Locks and markers for finished work can vanish that way. Where that matters, send `WAITAOF 1 0 <milliseconds>` after the write, which answers `1` first once the write is on disk. Or keep the marker in PostgreSQL, in the transaction it belongs to.
 
 - New engine releases can bring another server version. `apply` then replaces the server, which ends connections and empties a cache
-- The server of a `kv()` cannot change between Valkey and Redis, or [move](backup-and-movement.md#06-moves) to another machine. `plan` refuses both. A cache does either, and starts empty
+- Servers of a `kv()` keep their engine and [their machine](backup-and-movement.md#06-moves). Caches can change both, and start empty
 
 ## [04]-[REMOVAL]
 
 Once the declaration of a `kv()` is gone, the next `apply` stops a server that nobody else uses and keeps its volume. Declare it again, and it has its keys. On a shared server, the login goes and the keys stay. `destroy --delete` with the address of the request deletes them.
 
-A cache that nobody else uses goes with everything it kept, and leaves neither volume nor record. On a shared cache, the login goes and the keys stay until they are evicted.
+Caches that nobody else uses go with everything they kept, and leave neither volume nor record. On a shared cache, the login goes and the keys stay until they are evicted.
 
 Archive a store before you delete it. [`backup create`](backup-and-movement.md) keeps all keys of its server, and schedules cover it as they do databases.
 

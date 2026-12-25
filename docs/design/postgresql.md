@@ -93,8 +93,8 @@ Apply refuses a change that loses data, or shows rows to more readers, until `al
 - Renamed tables and columns count as a drop and a new, empty object. Allowing the drop deletes the values
 - `alter-column-type` casts every value of a column. Casts cut values without an error: `varchar(10)` keeps 10 characters, and `date` loses the time
 - `restart-sequence` restarts a sequence when its position lies outside its new limits
-- `expose-rows` shows rows to more readers: row security goes or is no longer forced, a view loses `security_invoker`, a restrictive policy goes or changes, a permissive one that reads comes or changes, or a function they call changes
-- Tables that stop inheriting drop the columns, constraints and indexes they had from that parent, unless their own statement names them. Columns need `drop-column`
+- `expose-rows` shows rows to more readers, through row security, `security_invoker` of a view, a policy or a function that policies call
+- Tables that stop inheriting drop what they had from that parent, unless their own statement names it. Columns need `drop-column`
 - Indexes, constraints, views, functions, triggers and permissive policies that the folder lacks are dropped without `allow`, those made by hand too
 - Some changes stay refused whatever `allow` says, such as removing an enum value while a column uses the type
 
@@ -178,13 +178,14 @@ Machines of the environment that run an app of the server can connect to it, and
 `admits: ['203.0.113.0/24', 'runner']` adds IPv4 ranges, and the public address of the computer that applies.
 
 - Changes show in the plan as `accepts` and `closes`, also after somebody edited the rules at the supplier. The next apply undoes such edits
-- For its own work the engine admits its address and withdraws it afterwards, so its address can change between runs. `destroy` does so while it plans. It asks `checkip.amazonaws.com` for the address
-- When a run is killed in between, its address stays until the next apply closes it, which the plan shows
+- Each run, and `destroy` while it plans, admits its own address and withdraws it afterwards. It asks `checkip.amazonaws.com` for that address
+- After a killed run, that address stays until the next apply closes it, which the plan shows
 - `runner` keeps the address admitted between runs, as for `psql` on your computer. Every apply replaces it with the present one
 - Machines without a public IPv4 address are refused until `admits` states a range. State the address they connect from, such as that of their gateway
-- DigitalOcean opens a cluster without rules to everybody. When no machine uses it and `admits` is empty, the engine leaves its own address as the only rule
+- DigitalOcean opens a cluster without rules to everybody. The engine leaves its own address as a rule where no other would be left
 - `0.0.0.0/0` admits every address, and the plan notes that passwords and TLS alone protect the server then
-- `adopt` closes everything else that could connect, and the plan names it. `existing` changes no rule, and refuses a range of `admits` that the server shuts out
+- `adopt` closes everything else that could connect, and the plan names it
+- `existing` changes no rule, and refuses a range of `admits` that the server shuts out
 
 RDS admits by security group and has no `admits`. `securityGroups: ['sg-0a1b']` names groups you made, and one of them has to admit the machines and the computer that applies. Without it, the server joins the default group of the VPC, which admits its own members alone.
 
@@ -200,7 +201,7 @@ Apps connect through the public address. Their containers hold the certificate a
 |  [04]   | Another supplier, region, account, major | Refused, as is a move to or from a machine                                          |
 |  [05]   | `postgres` settings of the environment   | Not applied                                                                         |
 |  [06]   | Deletion of the server                   | Deletes the backups at DigitalOcean. The others keep a last copy                    |
-|  [07]   | Return to a backup or a time             | [`backup restore`](backup-and-movement.md#051-hosted_databases) orders a new server |
+|  [07]   | Return to a backup or a time             | [`backup restore`](backup-and-movement.md#052-hosted_databases) orders a new server |
 
 Plans do not read databases on a hosted server, so a change to one has the interruption `unknown`.
 
@@ -214,7 +215,8 @@ Plans do not read databases on a hosted server, so a change to one has the inter
 
 ## [08]-[NOT_BUILT]
 
-Nothing runs a standby, fails over, streams changes or moves a server to another major version. These decisions hold for whoever builds them and the missing parts of schema changes:
+Nothing runs a standby, fails over, streams changes or upgrades a server to another major version.
+
 - Renames are stated as a mapping from the former name. Guesses from similar columns can put values under the wrong name
 - Schemas on hosted servers are compared in a scratch database on the same server, which the engine creates for the plan and drops after it
 - Versions, extensions and collations match there. A server started elsewhere lacks the supplier's extensions, and can sort text differently
@@ -222,4 +224,4 @@ Nothing runs a standby, fails over, streams changes or moves a server to another
 - Read URLs move to a replica only where the definition accepts its lag. Readers of their own writes wait for them or use the primary
 - Change streams acknowledge a commit after the consumer stored it. After a lost slot they start again from a snapshot
 - Replication slots limit the log they retain, as a stopped consumer otherwise fills the primary's disk
-- Major upgrades keep the former server. After the first write to the new one, the way back is a reverse transfer or a restore
+- Major upgrades keep the former server, and go back as a [move](backup-and-movement.md#07-not_built) does

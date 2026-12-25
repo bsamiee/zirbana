@@ -63,6 +63,7 @@ fn failure(answer: &Value) -> Option<(&str, &str)> {
 #[case::evaluation(&["config"], "config", json!({}))]
 #[case::local_plan(&["plan", "--json"], "plan", json!({}))]
 #[case::partial_plan(&["plan", "production", "--json"], "plan", json!({ "environment": "production" }))]
+#[case::former_engine(&["rebind", "former"], "rebind", json!({ "engine": "former" }))]
 #[case::retention(&["telemetry", "retention", "--json"], "telemetry-retention", json!({}))]
 #[case::released_claim(&["state", "unlock", "production", "--json"], "state-unlock", json!({ "environment": "production" }))]
 #[case::undeclared_environment(&["plan", "staging", "--json"], "plan", json!({ "environment": "staging" }))]
@@ -100,6 +101,7 @@ fn a_tool_answers_what_the_command_prints(#[case] arguments: &[&str], #[case] to
 #[case::saves_the_removal_of_an_archive("backup-remove", [false, false])]
 #[case::adds_an_archive("backup-create", [false, false])]
 #[case::ends_the_claim_of_another("state-unlock", [false, true])]
+#[case::gives_up_an_engine_with_its_data("rebind", [false, true])]
 fn a_tool_says_whether_it_writes_and_whether_it_destroys(#[case] tool: &str, #[case] hints: [bool; 2]) -> io::Result<()> {
     let listed = Client::start(&Project::declaring("")?)?.request("tools/list", &json!({}))?;
     let named = listed.pointer("/result/tools").and_then(Value::as_array).into_iter().flatten().find(|held| held.get("name").and_then(Value::as_str) == Some(tool));

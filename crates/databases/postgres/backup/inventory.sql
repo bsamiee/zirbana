@@ -6,7 +6,7 @@ SELECT jsonb_build_object(
         SELECT pageno::bigint * (current_setting('block_size')::int / 4) + octet_length(data) FROM pg_largeobject WHERE loid = m.oid ORDER BY pageno DESC LIMIT 1) last(bytes) ON true),
     'locale', jsonb_build_object('encoding', pg_encoding_to_char(encoding), 'provider', datlocprovider, 'collation', datcollate, 'ctype', datctype, 'locale', datlocale, 'icu_rules', daticurules),
     'extensions', (
-        SELECT coalesce(jsonb_object_agg(e.extname, jsonb_build_array(e.extversion, (
+        SELECT coalesce(jsonb_object_agg(e.extname, jsonb_build_object('version', e.extversion, 'definition', (
             SELECT md5(string_agg(definition, '' ORDER BY definition)) FROM members m CROSS JOIN LATERAL (
                 SELECT pg_get_functiondef(oid) FROM pg_proc WHERE m.classid = 'pg_proc'::regclass AND oid = m.objid AND prokind <> 'a'
                 UNION ALL SELECT concat(relname, pg_get_viewdef(oid)) FROM pg_class WHERE m.classid = 'pg_class'::regclass AND oid = m.objid AND relkind = 'v'
@@ -20,6 +20,6 @@ SELECT jsonb_build_object(
     'supplied', ARRAY(
         SELECT objid::regclass FROM members WHERE classid = 'pg_class'::regclass
         EXCEPT SELECT listed.oid::regclass FROM pg_extension CROSS JOIN unnest(extconfig, extcondition) listed(oid, condition) WHERE condition = ''),
-    'views', (SELECT coalesce(jsonb_object_agg(oid::regclass, relispopulated), '{}') FROM pg_class WHERE relkind = 'm'),
-    'subscriptions', (SELECT coalesce(jsonb_object_agg(subname, subslotname), '{}') FROM pg_subscription WHERE subdbid = d.oid)
+    'views', (SELECT coalesce(jsonb_object_agg(oid::regclass, jsonb_build_object('populated', relispopulated)), '{}') FROM pg_class WHERE relkind = 'm'),
+    'subscriptions', (SELECT coalesce(jsonb_object_agg(subname, jsonb_build_object('slot', subslotname)), '{}') FROM pg_subscription WHERE subdbid = d.oid)
 ) FROM pg_database d WHERE datname = current_database()

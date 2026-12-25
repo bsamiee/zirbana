@@ -5,7 +5,7 @@ use core::time::Duration;
 use std::io;
 
 use rstest::rstest;
-use rustix::process::{Pid, test_kill_process_group};
+use rustix::process::{Pid, getpgid, test_kill_process_group};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex, split};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
@@ -37,9 +37,11 @@ pub(super) fn shell(script: &str) -> Command {
 async fn an_interrupted_group_ends_with_every_process_it_started(#[case] script: &str) -> Result<(), Box<dyn Error>> {
     let (stdout, mut started) = duplex(64);
     let (mut leader, mut started) = (String::new(), BufReader::new(&mut started));
-    let ended = Group::capture(&mut shell(script), None, (stdout, Vec::new()), GRACE, started.read_line(&mut leader)).await?;
-    assert!(ended.is_err(), "the interruption is the outcome: {ended:?}");
-    let group = Pid::from_raw(leader.trim_end().parse()?).ok_or("a group has a leader")?;
+    let running = async {
+        started.read_line(&mut leader).await?;
+        Ok::<_, Box<dyn Error>>(getpgid(Pid::from_raw(leader.trim_end().parse()?))?)
+    };
+    let group = Group::capture(&mut shell(script), None, (stdout, Vec::new()), GRACE, running).await?.err().ok_or("the interruption is the outcome")??;
     let ending = async {
         while test_kill_process_group(group).is_ok() {
             sleep(Duration::from_millis(1)).await;
