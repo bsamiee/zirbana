@@ -965,7 +965,7 @@ def ingress(
 
     Args:
         machine: The machine holding the stable route endpoint.
-        addresses: Stable IPv4 and IPv6 addresses that DNS records lead to. Omit to use the IP address the engine reaches the machine at.
+        addresses: Stable IPv4 and IPv6 addresses that DNS records lead to. Omit to use the public addresses of the machine.
         ttl: Time to live for managed DNS records, in seconds. Amazon Route 53, Cloud DNS, Azure DNS and DigitalOcean need one.
     """
     return build(
@@ -1326,7 +1326,7 @@ def bucket(
         expire: Expire objects after this many whole days. Omit to keep objects until deleted.
         lock: Keep app credentials from deleting or replacing stored objects. Each stays held until `expire`, for 36,500 days at most, even after `lock` is turned off. Defaults to `False`.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
-        public: Allow unauthenticated object reads. Listing and writes still require credentials. Defaults to `False`.
+        public: Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `False`.
     """
     return build(
         Bucket,

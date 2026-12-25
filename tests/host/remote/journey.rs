@@ -7,7 +7,7 @@ use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_faults::Line;
 use zirbana_placement::catalog::ServiceEngine;
 
-use crate::support::machine::{Machine, app, routed, with};
+use crate::support::machine::{Machine, app, with};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -31,7 +31,7 @@ async fn one_apply_brings_up_a_whole_backend_over_ssh_and_a_second_changes_nothi
         "migrate": { "entry": ["sh", "-c", MIGRATION], "run": "release" }
     });
     let web = json!({ "id": "app:web", "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } }, "resources": { "db": { "postgres": {} } }, "processes": processes });
-    let environment = with(routed("app:web/process:serve"), &json!({ "daemons": [{ "id": "daemon:agent", "command": ["sleep", "infinity"] }] }));
+    let environment = with(machine.routed("app:web/process:serve"), &json!({ "daemons": [{ "id": "daemon:agent", "command": ["sleep", "infinity"] }] }));
     machine.define(
         &Value::from(vec![web, app("notes", &json!({}), &json!({ "serve": { "entry": ["httpd", "-f", "-p", "8080"], "keep": { "ready": { "tcp": 8080 }, "stop": { "signal": "KILL" } } } }))]),
         &environment,

@@ -1,4 +1,5 @@
 use core::fmt;
+use core::net::IpAddr;
 use std::error::Report;
 
 use itertools::Itertools;
@@ -34,6 +35,13 @@ impl AssetDetails {
             Self::Disk(disk) => &disk.attached,
             Self::Address(address) => &address.assigned,
             Self::Snapshot(_) | Self::Image(_) => &[],
+        }
+    }
+
+    pub(crate) const fn ip(&self) -> Option<IpAddr> {
+        match self {
+            Self::Address(address) => address.ip,
+            Self::Disk(_) | Self::Snapshot(_) | Self::Image(_) => None,
         }
     }
 }

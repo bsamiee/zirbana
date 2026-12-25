@@ -76,7 +76,7 @@ impl LocalEnvironment<'_> {
         let apps = if self.lifetime == Lifetime::Session && is_docker_used { self.apps()? } else { Vec::new() };
         let wanted = supervised.into_iter().chain(kept).chain(served).chain(runtime).chain(relay).chain(apps);
         let standing = state.standing().filter(|address| !effects.contains_key(*address)).cloned().collect();
-        let decisions = Decisions { state, standing, works: &works, live: &live, protected: changes::protected(self.document, None), refusals };
+        let decisions = Decisions { state, standing, works: &works, live: &live, protected: changes::protected(self.document, None), refusals, .. };
         let graph = decisions.graph(name, wanted, order, |_| false, |_| None)?;
         let wholes = graph.iter().filter_map(|change| Some((change.address.clone(), change.part_of.clone()?))).collect::<BTreeMap<_, _>>();
         let effects = grouped::<_, _, Vec<_>>(effects.into_iter().map(|(address, held)| (wholes.get(&address).cloned().unwrap_or(address), held)));

@@ -1,3 +1,4 @@
+use core::net::IpAddr;
 use core::num::NonZero;
 
 use futures::future::OptionFuture;
@@ -189,7 +190,7 @@ impl<'definition> AssetWork<'definition> {
             (_, Some(Size(bytes))) => step.change(self.provider.storage::<Disk>()?, &held, disks::Change::Grow(bytes), None).await?.map(AssetDetails::from),
             (_, None) => found,
         };
-        Ok(state::object(step, &held, origin)?.with("observed", &found.observed)?)
+        Ok(state::object(step, &held, origin)?.with(OBSERVED, &found.observed)?)
     }
 
     async fn obtained<T: Native + Stocked>(
@@ -281,6 +282,14 @@ const ATTACHMENT: &str = "attachment";
 fn attached(address: &reference::Address, state: &state::Snapshot) -> Result<Option<Attached>, DeploymentError> { state.output(&address.child(Segment::Attachment), ATTACHMENT) }
 
 fn target(asset: Asset<'_>) -> Option<&Id<{ Kind::Machine }>> { if let Asset::Image(_) = asset { asset.machine() } else { asset.attachment() } }
+
+const OBSERVED: &str = "observed";
+
+pub(crate) fn reserved<'stated>(environment: &'stated Environment, machine: &'stated Id<{ Kind::Machine }>) -> impl Iterator<Item = reference::Address> + 'stated {
+    environment.assets().filter(move |asset| matches!(asset, Asset::Address(_)) && asset.attachment() == Some(machine)).map(Asset::address)
+}
+
+pub(crate) fn acquired_ip(state: &state::Snapshot, address: &reference::Address) -> Result<Option<IpAddr>, DeploymentError> { Ok(state.output::<AssetDetails>(address, OBSERVED)?.and_then(|held| held.ip())) }
 
 pub(crate) fn work(asset: Asset<'_>, environment: &Environment) -> Result<Value, serde_json::Error> {
     let location = asset.machine().and_then(|id| environment.machines.iter().find(|machine| machine.id == *id)).and_then(|machine| machine.capacity.provider_scope());

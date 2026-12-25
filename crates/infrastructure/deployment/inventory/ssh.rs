@@ -19,6 +19,7 @@ use zirbana::reference::{Id, Kind, ProcessReference, Segment};
 use zirbana_docker::containers::{labels, name_of, names};
 use zirbana_docker::devices::DeviceError;
 use zirbana_docker::{Daemon, DockerError, Label, Project};
+use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{GROUP, Installation, RELEASE};
 use zirbana_machine::facts::network::Interface;
 use zirbana_machine::facts::storage::Filesystem;
@@ -42,6 +43,8 @@ pub struct Observation {
     #[serde_as(as = "Outcome")]
     pub docker: Result<Docker, DeploymentError>,
     pub connectivity: Fact<Vec<Interface>>,
+    #[serde(skip)]
+    pub(crate) caller: Option<IpAddr>,
     #[serde_as(as = "Option<Outcome>")]
     pub accelerators: Option<Result<Accelerators, DeviceError>>,
     #[serde(skip_serializing_if = "core::ops::Not::not")]
@@ -242,8 +245,14 @@ pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project,
             },
         }
     };
-    let (machine, connectivity, (docker, accelerators, reached, bootstrap)) = tokio::join!(Host::observe(&host), Interface::observe(&host), Box::pin(answered));
-    Ok((Observation { machine: machine?, docker, connectivity: connectivity.into(), accelerators, bootstrap }, reached))
+    let (machine, connectivity, caller, (docker, accelerators, reached, bootstrap)) = tokio::join!(Host::observe(&host), Interface::observe(&host), caller(&host), Box::pin(answered));
+    Ok((Observation { machine: machine?, docker, connectivity: connectivity.into(), caller, accelerators, bootstrap }, reached))
+}
+
+async fn caller(host: &zirbana_machine::Machine) -> Option<IpAddr> {
+    let connection = host.exec(["printenv", "SSH_CONNECTION"], &[], Privilege::User).await;
+    let connection = connection.inspect_err(|error| tracing::debug!(error = %Report::new(error), "the machine did not say from where this login comes")).ok()?;
+    str::from_utf8(&connection).ok()?.split_whitespace().next()?.parse::<IpAddr>().ok().map(|address| address.to_canonical())
 }
 
 fn known<T, E: Error>(out: &mut fmt::Formatter<'_>, subject: &str, reading: &Result<T, E>, show: impl FnOnce(&mut fmt::Formatter<'_>, &T) -> fmt::Result) -> fmt::Result {

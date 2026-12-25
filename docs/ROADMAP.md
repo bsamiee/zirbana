@@ -121,7 +121,6 @@ Missing:
 - Backend addresses that hold through a restart of container, Docker or machine
 - Health checks at the proxy that take a copy out of service and let it return, and a restart for a process that hangs
 - Readiness of a process that states a port. Without `keep.ready`, one that crashes in a loop counts as ready
-- Interruptions stated as they happen. Plans announce one for updates of a routed process and none for a replaced proxy
 - Updates of a routed container with a volume, which are refused
 
 Done when a killed process, a restarted Docker and a rebooted machine each serve again without an `apply`, and a hung copy receives no request.

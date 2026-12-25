@@ -35,7 +35,7 @@ use crate::changes::{self, within};
 use crate::containers::{ContainerHost, Routed};
 use crate::errors::both;
 use crate::hosted::{Shared, release_pools, share, unclaimed};
-use crate::ingress::{Gateway, retained_backends};
+use crate::ingress::{Exposure, Gateway, retained_backends};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
 use crate::machines::bootstrap::{Destination, destination, install_remote};
@@ -49,7 +49,7 @@ use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, settle, start};
 use crate::services::postgres::Reconciled;
-use crate::storage::refused;
+use crate::storage::{acquired_ip, refused, reserved};
 use crate::suppliers::Identities;
 use crate::{DeploymentError, continuity, worker};
 
@@ -134,6 +134,17 @@ impl<'run> Deploying<'run> {
         read(&Paths { environment: self.named, placement: &self.placement, routes: &routes, interfaces })
     }
 
+    pub(super) async fn exposure(&self, host: &Host<'_>) -> Result<Exposure, DeploymentError> {
+        let (id, state) = (&host.machine.id, self.claim.state());
+        let held = state.held(&id.into())?.filter(|_| !matches!(host.machine.capacity, Capacity::Ssh(_)));
+        let server = held.as_ref().map(|held| servers::located(&self.operator.accounts, &host.machine.capacity, &held.identity.id, Some(held)));
+        let server = OptionFuture::from(server).await.transpose()?;
+        let reserved = reserved(self.named, id).map(|address| acquired_ip(&state, &address)).collect::<Result<_, _>>()?;
+        let supplied = (server.as_ref(), host.ready()?.connection.host());
+        let exposure = host.facts().and_then(|facts| Exposure::of((self.named, &self.placement), id, (facts, &self.inventory.peers), supplied, reserved));
+        exposure.ok_or_else(|| servers::unsupported(host.machine, "did not report the addresses its routes would answer on"))
+    }
+
     pub(super) fn connectivity(&self) -> Result<Connectivity, DeploymentError> { self.paths(|paths| Ok(Connectivity::observe(self.operator.document, paths))) }
 
     // --- [RUNTIME]
@@ -153,7 +164,7 @@ impl<'run> Deploying<'run> {
             Some(engine) => (connection, engine.clone(), None),
             None => {
                 let (connection, docker, daemon) = crate::machines::engine(connection, within(&changes::machine(name, Some(Segment::Runtime))) / 2).await?;
-                let (facts, engine) = ssh::observe(&connection, project, &workloads, self.bound).await?;
+                let (facts, engine) = Box::pin(ssh::observe(&connection, project, &workloads, self.bound)).await?;
                 self.admits(name, &facts)?;
                 let (_, _, observed) = engine.ok_or_else(|| servers::unsupported(host.machine, "Docker stopped answering during preparation"))?;
                 (connection, (docker, daemon, observed), Some(facts))

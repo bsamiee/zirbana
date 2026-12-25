@@ -121,7 +121,7 @@ Definitions accept these choices, and a deployment does not carry them out. `pla
 |  [12]   | New `digitalocean.postgres` server with extensions           | Its extensions are unknown before the order            | Apps that use it |
 |  [13]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                            | What runs there  |
 |  [14]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                                  | That network     |
-|  [15]   | Private route, ingress machine in no `vpc` subnet            | Nothing listens, and the plan does not say so          | Nothing          |
+|  [15]   | Private route, ingress machine in no `vpc` subnet or mesh    | Nobody could reach it                                  | Its app          |
 |  [16]   | Backups of buckets, `kv` and hosted databases                | Left out, and the plan lists them                      | Nothing          |
 |  [17]   | `retireMachine` of a Hostinger server                        | Cancel it at Hostinger                                 | Its removal      |
 

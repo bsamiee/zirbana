@@ -11,7 +11,6 @@ use crate::app::App;
 use crate::app::process::RoutePath;
 use crate::environment::{Environment, Scope, divided};
 use crate::errors::{InvalidValue, Refusal, Site, led, repeated};
-use crate::machine::{Capacity, Ssh};
 use crate::names::{Domain, HttpsEndpoint, text};
 use crate::provider::{DnsZone, cloudflare};
 use crate::quantities::Duration;
@@ -117,7 +116,7 @@ pub enum Edge {
 pub struct Ingress {
     #[schemars(description = "The machine holding the stable route endpoint.")]
     pub machine: Id<{ Kind::Machine }>,
-    #[schemars(description = "Stable IPv4 and IPv6 addresses that DNS records lead to. Omit to use the IP address the engine reaches the machine at.")]
+    #[schemars(description = "Stable IPv4 and IPv6 addresses that DNS records lead to. Omit to use the public addresses of the machine.")]
     pub addresses: Vec<IpAddr> = Vec::new(),
     #[schemars(description = "Time to live for managed DNS records, in seconds. Amazon Route 53, Cloud DNS, Azure DNS and DigitalOcean need one.")]
     pub ttl: Option<NonZero<u32>> = None,
@@ -285,20 +284,12 @@ fn check_hosts(Scope { routes, .. }: &Scope<'_>) -> Vec<Refusal> {
 fn check_ingress(scope: &Scope<'_>) -> Vec<Refusal> {
     let Scope { environment, site, routes, .. } = scope;
     let at = site.key("ingress");
-    let Some(Ingress { machine, addresses, ttl, .. }) = &environment.ingress else {
+    let Some(Ingress { ttl, .. }) = &environment.ingress else {
         let unreached = routes.first().map(|(_, held)| format!("no machine receives the requests for `{}`. State an `ingress` on one of the environment's machines", held.address.fqdn));
         return unreached.map(|reason| at.refuse(reason)).into_iter().collect();
     };
-    let direct = || routes.iter().map(|(_, held)| held).filter(|held| held.route.is_direct());
-    let named = match scope.machine(machine).map(|machine| &machine.capacity) {
-        Some(Capacity::Ssh(Ssh { host, .. })) if addresses.is_empty() && host.as_ref().parse::<IpAddr>().is_err() => Some(host),
-        _ => None,
-    };
-    let unlocated = named.zip(direct().next()).map(|(name, held)| {
-        let reason = format!("a DNS record of `{}` needs an IP address, and `{machine}` is reached by the name `{name}`", held.address.fqdn);
-        at.key("addresses").refuse(reason)
-    });
-    let untimed = direct().find(|held| ttl.is_none() && !matches!(held.address.zone, DnsZone::Cloudflare(_) | DnsZone::External { .. }));
+    let mut direct = routes.iter().map(|(_, held)| held).filter(|held| held.route.is_direct());
+    let untimed = direct.find(|held| ttl.is_none() && !matches!(held.address.zone, DnsZone::Cloudflare(_) | DnsZone::External { .. }));
     let untimed = untimed.map(|held| at.key("ttl").refuse(format!("the provider of `{}` needs a time to live for each DNS record, such as 300", held.address.zone.id())));
-    iter::chain(unlocated, untimed).collect()
+    untimed.into_iter().collect()
 }

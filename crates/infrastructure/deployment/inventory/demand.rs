@@ -13,6 +13,7 @@ use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
+use zirbana::route::Visibility;
 use zirbana_accounts::Observation;
 use zirbana_compute::offers::{self, Availability, LocationKind, Storage};
 use zirbana_docker::containers::{is_running, labels};
@@ -21,14 +22,18 @@ use zirbana_placement::PlanError;
 use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::scheduling::{Allocation, Compute, Evidence, FailureDomain, Limits, Price, Quota};
 use zirbana_placement::selection::Role;
+use zirbana_placement::services::{BucketPolicy, ShareKind};
 use zirbana_provisioning::record::Request;
 
 use super::{Demand, Inventory, Machine, Provision, Reached, ssh, unread};
 use crate::DeploymentError;
 use crate::accounts::compute::provider;
+use crate::application::launching;
+use crate::ingress::{Exposure, Gateway, dns};
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::plan::{Planner, works};
 use crate::state::Snapshot;
+use crate::storage::reserved;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -222,11 +227,38 @@ impl Inventory {
         let demands = included.map(|allocation| (allocation.machine.name(), demand(&allocation))).into_grouping_map().sum();
         self.machines.iter_mut().for_each(|(name, machine)| machine.requested = demands.get(name).copied().unwrap_or_default());
         self.notes.extend(placement.termination.map(|_| "the time for placement ran out, so another assignment may keep more workloads where they run, spread them wider or cost less".to_owned()));
-        (!planner.is_whole()).then(|| self.narrow(|subject| works::concerns(&placement.selection, true, named, subject)));
         self.failures.extend(placement.refused.iter().map(|(address, conflicts)| DeploymentError::from(PlanError::Conflicts(conflicts.clone())).at(address.clone())));
         self.failures.extend(crate::ingress::unreachable(named, &placement).into_iter().map(|(subject, error)| error.at(subject)));
         self.failures.extend(state.into_iter().flat_map(|state| works::unusable(&placement, state, &operator.topology(named))));
+        self.notes.extend(unrouted_buckets(&placement));
+        self.enter(planner, &placement, state, reached);
+        (!planner.is_whole()).then(|| self.narrow(|subject| works::concerns(&placement.selection, true, named, subject)));
         Some(placement)
+    }
+
+    fn enter(&mut self, Planner { operator, named, .. }: &Planner<'_>, placement: &Placement, state: Option<&Snapshot>, reached: &BTreeMap<Name, Reached>) {
+        let Some(entrance) = placement.ingress.as_ref().filter(|_| !placement.routes.is_empty()) else { return };
+        let ip = |address: Address| self.assets.iter().find(|(held, _)| *held == address)?.1.as_ref()?.observed.ip();
+        let seen = self.machines.get(entrance.name()).zip(reached.get(entrance.name())).and_then(|(machine, reached)| {
+            let reserved = reserved(named, entrance).map(ip).collect();
+            Exposure::of((named, placement), entrance, (machine.host.as_ref()?, &self.peers), (machine.server.as_ref(), reached.connection.host()), reserved).map(|exposure| (exposure, &reached.engine))
+        });
+        let Some((exposure, engine)) = seen else { return self.notes.push(format!("who reaches the routes shows once {entrance} runs and has its addresses")) };
+        self.failures.extend(exposure.refusals(placement).map(|(subject, error)| error.at(subject)));
+        let entered = Address::from(entrance).child(Segment::Ingress);
+        if let Some((docker, _, observed)) = engine {
+            let planned = Gateway::new(docker, &operator.project, entrance).planned(&launching(observed.clone(), BTreeSet::new()), &exposure, named.public_ingress(&placement.routes));
+            let planned = self.settle(entered.clone(), planned);
+            self.live.extend(planned.map(|planned| (entered, planned)));
+        }
+        let ttl = named.ingress.as_ref().and_then(|ingress| ingress.ttl);
+        let public = placement.routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| (&route.address.fqdn, route.route.edge.is_none())).unique();
+        for ((host, is_direct), recorded) in public.filter_map(|public| Some((public, state?))) {
+            let (address, origins) = (Address::from(Segment::Route(host.clone())), is_direct.then_some(&exposure.public));
+            let drifted = self.settle(address.clone(), dns::drifted(recorded, host, origins, ttl));
+            self.live.extend(drifted.flatten().map(|drifted| (address, drifted)));
+        }
+        self.exposure = Some(exposure);
     }
 
     fn quotas(&self) -> (Vec<Quota>, Vec<String>) {
@@ -250,6 +282,12 @@ impl Inventory {
         let unlisted = offerings.iter().filter(|(_, offering)| offering.quotas.is_empty()).map(|(name, _)| format!("no quota was read for machine {name}, so its supplier can still refuse the order"));
         (quotas, varying.into_iter().flatten().chain(unlisted).collect())
     }
+}
+
+fn unrouted_buckets(placement: &Placement) -> impl Iterator<Item = String> {
+    let stored = placement.resources.instances.iter().filter_map(|instance| Some((instance.placed.machine()?, &instance.shares)));
+    let public = stored.flat_map(|(on, shares)| shares.iter().filter(|share| placement.selection.role(&share.owner) == Some(Role::Included) && !share.is_read() && matches!(share.kind, ShareKind::Bucket(BucketPolicy { public: true, .. }))).map(move |share| (on, share)));
+    public.map(|(on, share)| format!("{} is public, and {on} serves it on its private addresses alone, as no route leads to a bucket. Nobody on the internet reads it", share.owner))
 }
 
 fn demand(Allocation { workload, copies, compute, .. }: &Allocation<'_>) -> Demand {

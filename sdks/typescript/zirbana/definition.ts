@@ -137,7 +137,7 @@ export type Bucket = {
     readonly name?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
-    /** Allow unauthenticated object reads. Listing and writes still require credentials. Defaults to `false`. */
+    /** Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `false`. */
     readonly public?: boolean;
 };
 
@@ -449,7 +449,7 @@ export type ImageRepository = string;
 
 /** Machine that receives the requests for every route, and the addresses that DNS records lead to. */
 declare class Ingress extends Declared<"ingress"> {
-    /** Stable IPv4 and IPv6 addresses that DNS records lead to. Omit to use the IP address the engine reaches the machine at. */
+    /** Stable IPv4 and IPv6 addresses that DNS records lead to. Omit to use the public addresses of the machine. */
     readonly addresses?: ReadonlyArray<string>;
     /** Account that orders TLS certificates for public routes. Omit to answer them over HTTP. */
     readonly certificates?: Acme;
