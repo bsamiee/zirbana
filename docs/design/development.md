@@ -6,7 +6,7 @@ Local development uses deployment's app graph and native service interfaces. Dur
 
 ## [01]-[LOCAL_ENVIRONMENT]
 
-`zirbana up` starts all apps and their dependencies. Pass `local(...)` to `backend(...)` for local instances, containers, daemons, Docker settings and PostgreSQL defaults. The engine reserves the name `local`. Omit `local(...)` to use pinned local services.
+`zirbana up` starts all apps and their dependencies. Pass `local(...)` to `backend(...)` for local instances, containers, daemons, Docker settings and PostgreSQL defaults. The engine reserves the name `local`. Omit `local(...)` to use pinned local services. An agent starts the same session with the `up` tool of `zirbana mcp`, which holds it until the server ends.
 
 Local deployments reuse a digest-pinned image when the selected Docker daemon holds it for its platform. References with only a tag and digests missing on that platform resolve at the registry.
 

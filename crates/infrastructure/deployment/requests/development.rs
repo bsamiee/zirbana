@@ -15,11 +15,9 @@ use crate::host::{Host, Run};
 
 #[expect(clippy::empty_structs_with_brackets, reason = "Tool arguments decode from a JSON object, which a unit struct refuses")]
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
 pub struct Up {}
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
 pub struct Config {
     #[arg(long, help = "Print the engine's definition schema")]
     #[serde(skip)]
@@ -28,7 +26,6 @@ pub struct Config {
 
 #[expect(clippy::empty_structs_with_brackets, reason = "Tool arguments decode from a JSON object, which a unit struct refuses")]
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
 pub struct Generate {}
 
 #[derive(Debug, Serialize, derive_more::Display)]

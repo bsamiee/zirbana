@@ -2,7 +2,7 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use futures::future::try_join_all;
+use futures::future::join_all;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
 use zirbana::app::App;
@@ -43,8 +43,8 @@ pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<
 }
 
 pub(crate) async fn render(host: &Host, root: &Path, app: &App, file: &GeneratedFile) -> Result<String, DeploymentError> {
-    let queried = app.resources.iter().filter_map(|(key, request)| if let Request::Postgres(database) = request { Some((key, database, database.queries.as_ref()?)) } else { None });
-    let described = try_join_all(queried.map(async |(key, database, folder)| {
+    let databases = app.resources.iter().filter_map(|(key, request)| if let Request::Postgres(database) = request { Some((key, database, database.queries.as_ref()?)) } else { None });
+    let described = join_all(databases.map(async |(key, database, folder)| {
         let within = app.source.folder().ok_or_else(|| Site::from(&app.id).keys(&["resources", key.as_ref(), "queries"]).refuse("needs an app with source files"))?;
         let directory = root.join(&*within.join(folder));
         let statements = statements(app, key, &directory).await?;
@@ -53,7 +53,7 @@ pub(crate) async fn render(host: &Host, root: &Path, app: &App, file: &Generated
         let described = described.map_err(|source| DeploymentError::QueryFiles { app: app.id.name().clone(), resource: key.clone(), directory, source: Box::new(source) })?;
         Ok::<_, DeploymentError>(described.into_iter().map(|(statement, description)| Query { resource: key.as_ref(), statement, description }).collect::<Vec<_>>())
     }));
-    let queries = described.await?.into_iter().flatten().collect::<Vec<_>>();
+    let queries = described.await.into_iter().flatten_ok().collect::<Result<Vec<_>, _>>()?;
     file.target.render_with_queries(app, &queries).map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during(format!("generate SQL for app `{}`", app.id.name())))
 }
 
