@@ -161,7 +161,8 @@ impl ServiceManager {
         let dishonored = stated.into_iter().filter_map(|(field, found)| Some((field, found.filter(|_| !self.manager.honors(id.scope, field))?)));
         let limit = observation.open_file_limit.filter(|_| id.scope == Scope::User);
         let absent = after.iter().filter(|before| self.manager.honors(id.scope, Field::After) && is_owned(prefix, before) && !named.contains_key(before.as_str())).join(", ");
-        let guarded = working_directory.as_deref().filter(|folder| self.manager == Manager::Launchd && ["Desktop", "Documents", "Downloads"].iter().any(|name| folder.starts_with(self.home.join(name))));
+        let guarded =
+            working_directory.as_deref().filter(|folder| self.manager == Manager::Launchd && ["Desktop", "Documents", "Downloads"].iter().any(|name| folder.starts_with(self.home.join(name))));
         let conflicting = [
             files.filter(|files| limit.is_some_and(|limit| u64::from(files.get()) > limit)).map(|files| (Field::OpenFiles, files.to_string())),
             (!absent.is_empty()).then_some((Field::After, absent)),

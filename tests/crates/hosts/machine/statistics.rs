@@ -23,7 +23,7 @@ async fn the_states_of_a_capacity_add_up_to_its_limit_and_an_unread_fact_is_no_m
     let metrics = host.metrics(observed).collect::<Vec<_>>();
     let sums = |name: &str| {
         let held = metrics.iter().filter(|metric| metric.name == name).flat_map(points).map(|point| {
-            let subject = point.attributes.iter().filter(|attribute| !attribute.key.ends_with(".state")).map(|attribute| format!("{attribute:?}")).join(" ");
+            let subject = point.attributes.iter().filter(|attribute| attribute.key.split('.').next_back() != Some("state")).map(|attribute| format!("{attribute:?}")).join(" ");
             (subject, point.readings.iter().filter_map(|reading| reading.value).sum::<f64>())
         });
         held.into_grouping_map().sum().into_iter().collect::<BTreeMap<_, _>>()

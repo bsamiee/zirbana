@@ -56,7 +56,7 @@ async fn served<T>(answers: &[Answer], caller: impl AsyncFnOnce(&str) -> T) -> i
     };
     tokio::select! {
         ended = serving => ended,
-        called = caller(&url) => Ok(called),
+        answer = caller(&url) => Ok(answer),
     }
 }
 

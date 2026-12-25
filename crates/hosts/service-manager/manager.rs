@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use nonempty_collections::NEVec;
 use tokio::time;
+use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::files::Entry;
-use zirbana_machine::Machine;
 
 use crate::errors::ServiceError;
 use crate::launchd::Domain;

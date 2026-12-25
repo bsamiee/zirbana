@@ -1,8 +1,7 @@
-use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
-use core::slice;
 use core::time::Duration;
+use core::{assert_matches, slice};
 
 use futures::StreamExt;
 use tokio::time::timeout;

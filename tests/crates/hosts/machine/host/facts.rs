@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::iter;
 use std::path::Path;
 
 use itertools::Itertools;
@@ -41,7 +42,7 @@ async fn a_host_reports_what_its_kernel_states_and_counts_at_that_moment() -> Re
     let report = serde_json::to_value(&host)?;
     let strays = before.lines().filter(|line| {
         let (fact, earlier) = line.split_once(' ').unwrap_or_default();
-        let later = after.lines().find_map(|line| line.strip_prefix(fact)?.strip_prefix(' ')).unwrap_or_default();
+        let later = after.lines().find_map(|reading| reading.strip_prefix(fact)?.strip_prefix(' ')).unwrap_or_default();
         !match (report.pointer(fact), earlier.parse::<f64>(), later.parse::<f64>()) {
             (Some(Value::Number(read)), Ok(low), Ok(high)) => read.as_f64().is_some_and(|read| (low - ROUNDING..=high + ROUNDING).contains(&read)),
             (Some(Value::String(read)), ..) => read == earlier,
@@ -73,7 +74,7 @@ async fn a_source_that_cannot_be_read_takes_its_own_facts_alone() -> Result<(), 
     let (_container, client) = Container::start().await?;
     let machine = Machine::from(client);
     machine.exec(shell("install -m 000 /dev/null /srv/closed", [""; 0]), &[], Privilege::Root).await?;
-    for (source, want) in [("/srv/closed", [].as_slice())].into_iter().chain(SOURCES) {
+    for (source, want) in iter::once(("/srv/closed", [].as_slice())).chain(SOURCES) {
         machine.exec(["mount", "--bind", "/srv/closed", source], &[], Privilege::Root).await?;
         let report = serde_json::to_value(Host::observe(&machine).await?)?;
         machine.exec(["umount", source], &[], Privilege::Root).await?;

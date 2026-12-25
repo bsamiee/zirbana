@@ -26,7 +26,7 @@ use zirbana_ssh_tests::Container;
 
 const LOGINS: [Privilege; 2] = [Privilege::User, Privilege::Root];
 
-fn file(bytes: Vec<u8>, mode: u32) -> Content { Content::File { bytes, mode } }
+const fn file(bytes: Vec<u8>, mode: u32) -> Content { Content::File { bytes, mode } }
 
 fn batches() -> impl Strategy<Value = Vec<(&'static str, Content)>> {
     const PATHS: [&str; 9] = ["unit", "link", "box", "box/other", "box/new", "new/er/file", "unit/under", "doomed", r"-it's $HOME \ x"];
@@ -111,8 +111,8 @@ async fn a_batch_cut_at_any_step_leaves_its_first_paths_whole_and_the_others_as_
 async fn a_write_whose_caller_or_connection_goes_leaves_the_file_whole() -> Result<(), Box<dyn Error>> {
     const STAGED: &str = r#"cd "$1"; until find . -path './.*/unit' -size +0 | grep -q .; do sleep 0.01; done; echo staged
         while find . -mindepth 1 -name '.*' | grep -q .; do sleep 0.01; done"#;
-    let (container, client) = Container::start().await?;
-    let (observer, home, endless) = (Machine::from(client), TempDir::new_in("/tmp")?, NamedTempFile::new()?);
+    let (container, connected) = Container::start().await?;
+    let (observer, home, endless) = (Machine::from(connected), TempDir::new_in("/tmp")?, NamedTempFile::new()?);
     endless.as_file().set_len(1 << 40)?;
     let work = async {
         for privilege in LOGINS {

@@ -26,12 +26,12 @@ enum Step {
 }
 
 fn step() -> impl Strategy<Value = Step> {
-    let (owner, purpose) = (|| select(vec!["ann", "ben"]), || select(vec!["image", "../owner", ""]));
-    let read = (owner(), purpose(), select(vec!["one", "a/b", ".."]), weighted(0.2));
+    let (owners, purposes) = (|| select(vec!["ann", "ben"]), || select(vec!["image", "../owner", ""]));
+    let read = (owners(), purposes(), select(vec!["one", "a/b", ".."]), weighted(0.2));
     prop_oneof![
         5 => read.prop_map(|(owner, purpose, key, is_failing)| Step::Read { owner, purpose, key, is_failing }),
-        1 => (owner(), vec(purpose(), 0..3)).prop_map(|(owner, stated)| Step::Retain(owner, stated)),
-        2 => owner().prop_map(Step::ComeOrGo),
+        1 => (owners(), vec(purposes(), 0..3)).prop_map(|(owner, stated)| Step::Retain(owner, stated)),
+        2 => owners().prop_map(Step::ComeOrGo),
         2 => Just(Step::Prune),
     ]
 }
@@ -119,7 +119,7 @@ async fn an_entry_a_folder_needs_outlives_the_prunes_beside_its_reads() -> io::R
         }
     };
     tokio::select! {
-        read = reading => read,
+        done = reading => done,
         ended = pruning => ended,
     }
 }

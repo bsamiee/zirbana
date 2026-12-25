@@ -78,29 +78,27 @@ fn found(held: &BTreeMap<String, Tree>, path: &str) -> Option<Tree> {
     }
 }
 
-fn placed(before: &BTreeMap<String, Tree>, made: u32, batch: &[(&str, Content)]) -> Option<BTreeMap<String, Tree>> {
-    batch.iter().try_fold(before.clone(), |mut held, (path, content)| {
+fn placed(before: &BTreeMap<String, Tree>, fresh_mode: u32, steps: &[(&str, Content)]) -> Option<BTreeMap<String, Tree>> {
+    steps.iter().try_fold(before.clone(), |mut tree, (path, content)| {
         let (stated, is_leaf) = match content {
             Content::Absent => (None, false),
             Content::Copy(source) => (found(before, source.to_str()?), false),
             leaf => (Some(Tree::Leaf(leaf.clone())), true),
         };
         let (outer, inner) = path.split_once('/').map_or((*path, None), |(outer, inner)| (outer, Some(inner)));
-        let next = match (inner, held.remove(outer), stated) {
-            (Some(".."), ..) => return None,
+        let next = match (inner, tree.remove(outer), stated) {
+            (Some(".."), ..) | (Some(_), Some(Tree::Leaf(_)), Some(_)) => return None,
             (None, Some(Tree::Folder(..)), _) if is_leaf => return None,
-            (None, _, stated) => stated,
             (Some(inner), Some(Tree::Folder(mode, mut nested)), stated) => {
                 nested.remove(inner);
-                nested.extend(stated.map(|tree| (inner.to_owned(), tree)));
+                nested.extend(stated.map(|leaf| (inner.to_owned(), leaf)));
                 Some(Tree::Folder(mode, nested))
             }
-            (Some(_), kept, None) => kept,
-            (Some(inner), None, Some(tree)) => Some(Tree::Folder(made, BTreeMap::from([(inner.to_owned(), tree)]))),
-            (Some(_), Some(Tree::Leaf(_)), Some(_)) => return None,
+            (None, _, kept) | (Some(_), kept, None) => kept,
+            (Some(inner), None, Some(leaf)) => Some(Tree::Folder(fresh_mode, BTreeMap::from([(inner.to_owned(), leaf)]))),
         };
-        held.extend(next.map(|tree| (outer.to_owned(), tree)));
-        Some(held)
+        tree.extend(next.map(|grown| (outer.to_owned(), grown)));
+        Some(tree)
     })
 }
 

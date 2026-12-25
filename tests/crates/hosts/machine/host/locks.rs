@@ -1,7 +1,7 @@
 use core::assert_matches;
 use core::error::Error;
 use core::future::pending;
-use core::iter::repeat_with;
+use core::iter::{self, repeat_with};
 use core::time::Duration;
 use std::path::Path;
 
@@ -27,9 +27,9 @@ async fn one_worker_at_a_time_holds_a_lock_across_connections_users_and_programs
         machine.while_locked(&lock, Privilege::User, machine.write(&count, b"0\n", 0o644, Privilege::User), |failure| failure).await?;
         let add = shell(ADD, [&count]);
         let ours = callers.map(|(caller, privilege)| caller.while_locked(&lock, privilege, caller.exec(&add, &[], Privilege::User), |failure| failure));
-        let guarded = shell(GUARDED, [lock.clone().into_os_string()].into_iter().chain(add.clone()));
+        let guarded = shell(GUARDED, iter::once(lock.clone().into_os_string()).chain(add.clone()));
         let theirs = repeat_with(|| machine.exec(&guarded, &[], Privilege::User)).take(4);
-        let (ours, theirs) = timeout(Duration::from_secs(30), async { tokio::join!(join_all(ours), join_all(theirs)) }).await?;
+        let (ours, theirs) = timeout(Duration::from_secs(30), Box::pin(async { tokio::join!(join_all(ours), join_all(theirs)) })).await?;
         ours.into_iter().chain(theirs).try_for_each(|added| added.map(drop))?;
         assert_eq!(machine.read(&count, Privilege::User).await?.as_deref(), Some(b"8\n".as_slice()), "a worker read the count while another held it, at {}", lock.display());
     }

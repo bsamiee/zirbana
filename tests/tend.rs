@@ -38,7 +38,7 @@ impl Unit {
         Ok(match self {
             Self::Timer => services.files(&timer(services, home)?)?,
             Self::ProbedDaemon => {
-                let daemon = daemons(r#"{"id":"daemon:relay","command":["/opt/relay"],"keep":{"ready":{"exec":["test","-e","/run/relay"],"within":"30s"}}}"#)?.remove(0);
+                let daemon = daemons(r#"{"id":"daemon:relay","command":["/opt/relay"],"keep":{"ready":{"exec":["test","-e","/run/relay"],"within":"30s"}}}"#)?.pop().ok_or("one daemon is stated")?;
                 services.files(&service("zirbana.tools.local.", &daemon, &services.home, &services.home))?
             }
             Self::Running(version) => services.files(&running(&home.path(Location::Engine { version })))?,
