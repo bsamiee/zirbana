@@ -278,7 +278,7 @@ fn what_depends_on_an_unreachable_supplier_says_so_once_after_one_look() -> Outc
     let edge = json!({ "id": "machine:edge", "adopt": "7", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } } });
     planned(&json!({ "id": "environment:production", "machines": [edge], "instances": [hosting(None, &[])] }), Unplugged, |plan, waited| {
         let shown = plan.to_string();
-        let told = shown.lines().skip_while(|line| *line != "Inventory").filter(|line| line.contains("DigitalOcean cannot be reached")).collect::<Vec<_>>();
+        let told = shown.lines().filter(|line| line.starts_with("unresolved: ") && line.contains("DigitalOcean cannot be reached")).collect::<Vec<_>>();
         let once = ["machine:edge", "instance:main"].map(|subject| told.iter().filter(|line| line.contains(subject)).count());
         assert_eq!((once, told.len()), ([1, 1], 2), "{shown}");
         assert!(waited < Duration::from_secs(20), "the plan waited {waited:?} for one supplier");

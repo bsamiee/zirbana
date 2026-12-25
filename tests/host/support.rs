@@ -78,7 +78,7 @@ pub(crate) fn unique(purpose: &str) -> String {
     format!("{purpose}-{}", hex::encode(suffix))
 }
 
-// --- [OWNERSHIP] -----------------------------------------------------------------------
+// --- [OWNERSHIP]
 
 pub(crate) fn own(docker: &Docker, objects: &[Object<'_>]) -> io::Result<()> {
     let engine = match docker.host() {
@@ -97,7 +97,7 @@ pub(crate) fn own_home(docker: &Docker, home: &Path) -> io::Result<String> {
     Ok(identity)
 }
 
-// --- [OBSERVATION] ---------------------------------------------------------------------
+// --- [OBSERVATION]
 
 pub(crate) fn succeeded(Output { status, stdout, stderr }: Output) -> Result<String, Box<dyn Error>> {
     let printed = String::from_utf8(stdout)?;
@@ -142,7 +142,7 @@ pub(crate) async fn changes<T>(docker: &Docker, project: &Project, work: impl Fu
     Ok((done, ours.collect()))
 }
 
-// --- [SESSION] -------------------------------------------------------------------------
+// --- [SESSION]
 
 pub(crate) fn leases(home: &Path) -> io::Result<Command> {
     let mut command = Command::new(ENGINE);

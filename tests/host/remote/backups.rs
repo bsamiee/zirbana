@@ -6,9 +6,10 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana::decoding::read;
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_docker_tests::{Store, store};
 use zirbana_faults::{Fault, Line, wire};
-use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
+use zirbana_object_storage::{AddressingStyle, ObjectStorage};
 
 use crate::support::machine::{Machine, app};
 use crate::support::succeeded;

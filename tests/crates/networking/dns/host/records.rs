@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, Credential, connect};
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::{Location, Progress};
 use zirbana_accounts_tests::{Moto, Outcome, converges, online, orders_once};
 use zirbana_dns::records::{RecordSet, Ttl};
@@ -16,7 +17,7 @@ const DOMAIN: &str = "example.com";
 const OWNER: Uuid = Uuid::from_u128(4);
 
 async fn connected(address: &str) -> Arc<dyn ZoneProvider> {
-    let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("us-east-1")).await;
+    let config = connect(Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some("us-east-1")).await;
     Arc::new(Account::new(&config.into_builder().endpoint_url(address).build(), Location { region: Some("us-east-1".to_owned()), zone: None }))
 }
 

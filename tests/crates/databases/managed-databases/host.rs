@@ -3,6 +3,7 @@
 use serde_json::json;
 use zirbana_accounts::Location;
 use zirbana_accounts::aws::{Account, Credential, connect};
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts_tests::{Moto, Outcome, keeps_the_contract, online};
 use zirbana_docker_tests::cloud;
 use zirbana_managed_databases::servers::Server;
@@ -20,7 +21,7 @@ fn rds_keeps_the_contract() -> Outcome {
     const REGION: &str = "us-west-2";
     const SIZE: &str = "db.m7g.large";
     online(Moto::rds(cloud()?), async |internet| {
-        let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some(REGION)).await.into_builder().endpoint_url(&internet.address).build();
+        let config = connect(Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some(REGION)).await.into_builder().endpoint_url(&internet.address).build();
         let (client, account) = (aws_sdk_rds::Client::new(&config), &Account::new(&config, Location { region: Some(REGION.to_owned()), zone: None }));
         let stage = async || {
             let other = client.create_db_instance().db_instance_identifier("other").engine("postgres").engine_version("18").db_instance_class(SIZE).multi_az(true).allocated_storage(100);

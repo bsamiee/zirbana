@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
 use uuid::Uuid;
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::http::{self, Grant, Issuer};
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier};
 
@@ -24,7 +25,7 @@ use super::access::Access;
 use super::lifecycle::{ABANDONED_UPLOAD_DAYS, RULE};
 use super::retention::{default_retention, enabled};
 use super::{Bucket, BucketChange, BucketSpec, CONCURRENT_READS, Retained, in_turn, is_made};
-use crate::client::{AccessKey, AddressingStyle, ObjectStorage};
+use crate::client::{AddressingStyle, ObjectStorage};
 
 // --- [VALUES] --------------------------------------------------------------------------
 

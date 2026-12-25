@@ -9,7 +9,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
 use nonempty_collections::NEBTreeSet;
 use tokio::sync::{Mutex, OnceCell};
-use zirbana::app::process::{Lifecycle, Stop};
+use zirbana::app::process::Lifecycle;
 use zirbana::container::Container;
 use zirbana::environment::Environment;
 use zirbana::errors::{Subject, grouped};
@@ -28,6 +28,7 @@ use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_reverse_proxy::traefik::Routes;
 use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::{Listener, Route};
+use zirbana_service_manager::supervision::Stop;
 
 use self::gateway::{Entry, RESOLVER, running_proxy, serving};
 use self::publication::handed_over;
@@ -210,7 +211,7 @@ impl<'deployment> Ingress<'deployment> {
         let reading = stream::iter(targets).map(async |address| Ok::<_, DeploymentError>((address, self.upstream(address, &engines, backends).await?)));
         let upstreams = reading.buffer_unordered(self.bound.get()).try_collect::<BTreeMap<_, _>>().await?;
         let configured = configured(routes, &upstreams, *is_certified)?;
-        let drain_for = upstreams.values().map(|upstream| upstream.stops_within).max().unwrap_or_else(|| Stop::within().into());
+        let drain_for = upstreams.values().map(|upstream| upstream.stops_within).max().unwrap_or(<Stop>::GRACE);
         let serves = grouped(upstreams.into_values().flat_map(|upstream| upstream.containers).map(|(machine, id)| (machine, [id])));
         let is_wanted = |held: &Publication| (&held.gateway, &held.proxy, &held.routes, &held.backends) == (owner, container, &configured, &serves);
         let is_served = open.is_none() && loaded.serves(file, &configured);

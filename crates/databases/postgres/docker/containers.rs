@@ -13,8 +13,8 @@ use zirbana_docker::{ContainerSpec, Project};
 use super::{Configuration, Container};
 use crate::configuration::SettingsFile;
 use crate::errors::PostgresError;
+use crate::installation::{PORT, REVISION};
 use crate::pgbouncer::{self, PoolerLimits};
-use crate::server::PORT;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -30,7 +30,7 @@ pub(super) const PASSWORD: &str = "POSTGRES_PASSWORD";
 
 pub(super) const READY: Duration = Duration::from_mins(1);
 
-pub(super) const SETTINGS_FILE: SettingsFile<'static> = SettingsFile { revision_setting: "configuration.revision" };
+pub(super) const SETTINGS_FILE: SettingsFile<'static> = SettingsFile { revision_setting: REVISION };
 
 const DISPOSABLE: [&str; 5] = ["fsync=off", "synchronous_commit=off", "full_page_writes=off", "shared_buffers=128MB", "huge_pages=off"];
 

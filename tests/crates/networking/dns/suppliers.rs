@@ -22,12 +22,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use uuid::Uuid;
-use zirbana_accounts::{Location, Observation, Owner, Provider, azure, cloudflare, digitalocean, google};
+use zirbana_accounts::{Location, Lookup, Observation, Owner, Provider, ProviderError, Refusal, Supplier, azure, cloudflare, digitalocean, google};
 use zirbana_accounts_tests::{Internet, Outcome, Shelf, connected, converges, google_key, orders_once, swept};
 use zirbana_dns::changes::{Record, RecordChange, RecordPlan};
 use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
 use zirbana_dns::zones::Zone;
-use zirbana_dns::zones::cloudflare::Zones;
 use zirbana_dns::{DnsError, Publication, ZoneClient, ZoneProvider};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -76,7 +75,7 @@ fn supplied(provider: Provider, run: impl FnOnce(&Internet, &Runtime, &Arc<dyn Z
                 objects.stock("zones", "zones/other", &json!({ "id": "other", "name": OTHER }));
                 objects.stock("dns_records", "zones/other/dns_records/managed", &json!({ "id": "managed", "name": "0/25.example.org", "meta": { "read_only": true } }));
             }),
-            || Ok(Arc::new(Zones { client: cloudflare::Client::connect("token")?, account: Some("023e105f4ecef8ad9ca31a8372d0c353".to_owned()) })),
+            || Ok(Arc::new(cloudflare::Account { client: cloudflare::Client::connect("token")?, id: None })),
         ),
         Provider::Google => (
             Shelf::google(|objects| {
@@ -208,6 +207,19 @@ async fn leaves(
 #[rstest]
 fn a_zone_is_ordered_once(#[values(Provider::Azure, Provider::Cloudflare, Provider::Digitalocean, Provider::Google)] provider: Provider) -> Outcome {
     supplied(provider, |internet, runtime, zones| runtime.block_on(orders_once::<Zone, _>(internet, &**zones, async || Ok(()), |()| DOMAIN)))
+}
+
+#[test]
+fn a_cloudflare_zone_of_another_account_is_refused() -> Outcome {
+    supplied(Provider::Cloudflare, |_, runtime, _| {
+        let read = |id: &str| -> Result<bool, ProviderError> {
+            let account = cloudflare::Account { client: cloudflare::Client::connect("token")?, id: Some(id.to_owned()) };
+            runtime.block_on(Supplier::<Zone>::find(&account, Lookup::Id("other"))).map(|found| found.is_some())
+        };
+        assert!(read("023e105f4ecef8ad9ca31a8372d0c353")?, "the zone is in the selected account");
+        assert!(matches!(read("theirs").map_err(|error| error.refusal()), Err(Some(Refusal::Invalid(_)))), "a zone of another account is read as ours");
+        Ok(())
+    })
 }
 
 #[rstest]
