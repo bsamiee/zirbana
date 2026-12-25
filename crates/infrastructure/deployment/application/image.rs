@@ -71,15 +71,17 @@ impl Sources {
                 linked => linked.map(drop),
             }
         });
+        let (evaluated, served): (Vec<&App>, Vec<&App>) = apps.iter().copied().partition(|app| app.source.base().is_some());
         let locating = async {
             join_all(linking).await.into_iter().collect::<io::Result<()>>()?;
-            Ok::<_, DeploymentError>(crate::configuration::source_tree(host, view_root, bound).locate(apps.iter().copied()).await?)
+            Ok::<_, DeploymentError>(crate::configuration::source_tree(host, view_root, bound).locate(evaluated).await?)
         };
+        let finding = async { Ok::<_, DeploymentError>(crate::configuration::source_tree(host, canonical_root, bound).locate(served).await?) };
         let applications = declared.iter().filter_map(|app| app.source.base()).map(|base| Application { project: String::new(), ecosystem: ecosystem(base), .. });
         let retaining = async { Ok::<_, DeploymentError>(evaluator.retain(&working, applications).await?) };
-        let (located, retained) = tokio::join!(locating, retaining);
-        let (located, ()) = both(located, retained)?;
-        let located = located.into_iter().map(|(app, file)| (app.id.name().clone(), (file, OnceCell::new()))).collect();
+        let (located, found, retained) = tokio::join!(locating, finding, retaining);
+        let (located, (found, ())) = both(located, both(found, retained))?;
+        let located = located.into_iter().chain(found).map(|(app, file)| (app.id.name().clone(), (file, OnceCell::new()))).collect();
         Ok(Self { host: host.clone(), bound, working, evaluator, local: OnceCell::new(), view, located })
     }
 

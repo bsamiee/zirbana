@@ -1,3 +1,5 @@
+CREATE EXTENSION citext;
+
 CREATE DOMAIN amount AS integer CHECK (VALUE > 0);
 CREATE DOMAIN tracks AS amount;
 CREATE DOMAIN price AS numeric(8, 2);
@@ -5,7 +7,7 @@ CREATE TYPE medium AS ENUM ('tape', 'vinyl');
 
 CREATE TABLE sample (
     id integer PRIMARY KEY,
-    title text NOT NULL,
+    title citext NOT NULL,
     flagged boolean,
     tracks tracks,
     plays bigint,
