@@ -189,21 +189,6 @@ fn a_survey_tells_the_servers_of_a_project_from_every_other() -> Outcome {
 }
 
 #[test]
-fn whoever_waits_for_a_cluster_learns_that_it_serves_or_never_will() -> Outcome {
-    let shelf = Shelf::digitalocean(|objects| {
-        for status in ["online", "resizing", "unhealthy"] {
-            objects.stock("databases", &format!("databases/{status}"), &json!({ "id": status, "name": status, "engine": "pg", "region": "fra1", "status": status, "rules": [] }));
-        }
-    });
-    online(shelf, async |_| {
-        let found = census::<Server>(&team()?).await?;
-        let told = found.iter().map(|held| (held.name.as_deref(), held.ready, held.failure.is_some())).sorted().collect::<Vec<_>>();
-        assert_eq!(told, [(Some("online"), true, false), (Some("resizing"), false, false), (Some("unhealthy"), false, true)]);
-        Ok(())
-    })
-}
-
-#[test]
 fn a_team_without_clusters_lists_none() -> Outcome {
     online(Shelf::digitalocean(|_| ()), async |_| {
         assert_eq!(census::<Server>(&team()?).await?, []);

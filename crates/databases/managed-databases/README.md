@@ -53,7 +53,7 @@ pub async fn order(token: &str, droplet: &str, owner: Uuid) -> Result<Connection
 }
 ```
 
-Draw `owner` once for each order and store it before you call. Servers are tagged with it, so the same call after an interruption finds the server and buys no second one. `create` returns when the supplier has accepted the order, and billing begins. The server takes minutes until `ready`, and longer when it restores a large backup. Its `failure` is set once it will not get there by itself. DigitalOcean documents no such state for an order that fails, so limit that wait yourself.
+Draw `owner` once for each order and store it before you call. Servers are tagged with it, so the same call after an interruption finds the server and buys no second one. `create` returns when the supplier has accepted the order, and billing begins. The server takes minutes until `ready`, and longer when it restores a large backup. DigitalOcean reports no `failure`, so limit the wait yourself.
 
 `Connection` holds the endpoint, a database to connect to and the certificate authority. Without an authority, the certificate chains to a public root. It holds a login only where the supplier keeps one, at DigitalOcean and for a password that RDS drew. Create databases and roles with [`zirbana-postgres`](../postgres/README.md).
 
