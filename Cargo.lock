@@ -9652,6 +9652,7 @@ dependencies = [
  "futures",
  "hex",
  "http",
+ "itertools 0.16.0",
  "jiff 1.1.1",
  "object_store",
  "serde",
@@ -9799,6 +9800,7 @@ dependencies = [
  "sqlx",
  "sysexits",
  "tar",
+ "temp-env",
  "tempfile",
  "thiserror 2.0.24",
  "tiny_http",
@@ -9812,9 +9814,11 @@ dependencies = [
  "walkdir 3.1.1",
  "zirbana",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
  "zirbana-backup",
  "zirbana-backup-tests",
  "zirbana-build",
+ "zirbana-code-hosts-tests",
  "zirbana-configuration",
  "zirbana-deployment",
  "zirbana-docker",
@@ -9849,17 +9853,14 @@ dependencies = [
 name = "zirbana-code-hosts"
 version = "0.0.0"
 dependencies = [
- "async-trait",
  "base64 0.23.1",
  "fs-err",
  "gix",
  "http",
  "jiff 1.1.1",
- "percent-encoding",
  "rstest",
  "secrecy",
  "serde",
- "serde_json",
  "serde_with",
  "temp-env",
  "tempfile",
@@ -9869,8 +9870,22 @@ dependencies = [
  "walkdir 3.1.1",
  "zirbana-accounts",
  "zirbana-accounts-tests",
+ "zirbana-code-hosts-tests",
  "zirbana-faults",
  "zirbana-terminal",
+]
+
+[[package]]
+name = "zirbana-code-hosts-tests"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "fs-err",
+ "http",
+ "percent-encoding",
+ "serde_json",
+ "tokio",
+ "zirbana-accounts-tests",
 ]
 
 [[package]]
@@ -10193,6 +10208,7 @@ dependencies = [
  "fs-err",
  "hex",
  "itertools 0.16.0",
+ "proptest",
  "reqwest",
  "rustix",
  "sha2",
@@ -10201,6 +10217,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "walkdir 3.1.1",
+ "zirbana-faults",
 ]
 
 [[package]]
@@ -10251,6 +10268,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
  "zirbana-faults",
  "zirbana-jobs",
 ]
@@ -10776,6 +10794,7 @@ dependencies = [
  "hex",
  "hmac-sha256",
  "http",
+ "itertools 0.16.0",
  "jiff 1.1.1",
  "jiff-sqlx",
  "object_store",
