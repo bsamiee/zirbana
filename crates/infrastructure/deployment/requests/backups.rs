@@ -7,7 +7,7 @@ use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, LOCAL};
 
-use super::releases::Review;
+use super::releases::{Review, SavedFile, reviewed};
 use super::{Reply, declared};
 use crate::DeploymentError;
 use crate::continuity::{self, Backups, Database, removal};
@@ -118,10 +118,16 @@ pub(super) async fn test(request: BackupTest, lifetime: &Run, host: &Host, reply
     }
 }
 
-pub(super) async fn remove(BackupRemove { environment, instance, database, archive, review }: BackupRemove, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+pub(super) async fn remove(
+    BackupRemove { environment, instance, database, archive, review: Review { apply, out } }: BackupRemove,
+    lifetime: &Run,
+    host: &Host,
+    reply: &mut dyn Reply,
+) -> Result<(), DeploymentError> {
+    let out = SavedFile::vacant(host, out).await?;
     declared(lifetime, host, Some(&environment), async |run, document| {
         let plan = removal::plan(run, document, &environment, host, &Database { instance, name: database }, archive).await?;
-        Box::pin(review.complete(plan, None, run, document, host, reply)).await
+        Box::pin(reviewed((apply, out), plan, None, run, document, host, reply)).await
     })
     .await
 }
