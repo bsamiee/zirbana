@@ -91,6 +91,7 @@ impl From<&NetworkSpec> for &'static str {
 pub struct Subnet {
     pub network: String,
     pub prefixes: BTreeSet<IpNet>,
+    pub assigns_ipv6: bool,
     pub location: Option<String>,
     pub default: bool,
 }
@@ -116,7 +117,7 @@ impl zirbana_accounts::Resource for Subnet {
         let is_placed = held.is_empty() || wanted.location.is_none_or(|place| held.iter().any(|held| *held == place));
         let is_ranged = found.observed.prefixes.contains(&wanted.prefix);
         let refusal = (!is_ranged).then_some("its address range cannot change").or((!is_placed).then_some("it is in another zone or region, which cannot change")).map(Refusal::Unsupported);
-        standing(refusal, found.ready, !wanted.ipv6 || found.observed.prefixes.iter().any(|range| range.addr().is_ipv6()))
+        standing(refusal, found.ready, !wanted.ipv6 || found.observed.assigns_ipv6)
     }
 
     fn removal(found: &Observation<Self>) -> Standing { standing(None, true, found.observed.default) }

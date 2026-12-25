@@ -137,7 +137,7 @@ impl Cloud for Moto {
             Err(error) => reply(StatusCode::BAD_GATEWAY, error.to_string()),
             Ok(answer) => {
                 let status = answer.status();
-                let answered = answer.bytes().await.unwrap_or_default();
+                let answered = Bytes::from(answer.text().await.unwrap_or_default().replace("{'State': 'associated'}", "associated"));
                 self.tokens().extend(token.filter(|_| status.is_success()).map(|token| (token, answered.clone())));
                 reply(status, answered)
             }

@@ -181,7 +181,7 @@ impl Kind<Subscription> for Subnet {
     fn id(_: &Subscription, wanted: &Segment<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(child(wanted.network, SUBNETS, owner))) }
 
     async fn observe(_: &Subscription, native: Native<Value>) -> Result<Observation<Self>, ProviderError> {
-        let subnet = Self { network: parent(native.path()?), prefixes: native.decode::<NativeSubnet>()?.prefixes(), location: None, default: false };
+        let subnet = Self { network: parent(native.path()?), prefixes: native.decode::<NativeSubnet>()?.prefixes(), assigns_ipv6: false, location: None, default: false };
         observed(native, subnet)
     }
 

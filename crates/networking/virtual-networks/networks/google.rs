@@ -113,7 +113,7 @@ impl Kind<Project> for Subnet {
         let ranges = own.chain(native.secondary_ip_ranges.iter().filter_map(|range| range.ip_cidr_range.as_ref()));
         let prefixes = ranges.map(|range| range.parse()).collect::<Result<BTreeSet<_>, _>>().map_err(ProviderError::sdk(PROVIDER, "decode address ranges"))?;
         let ready = native.state.as_ref().is_none_or(|state| *state == SubnetworkState::Ready);
-        native.observation(ready, Self { network: linked(native.network.as_deref()), prefixes, location: last(native.region.as_deref()), default: false })
+        native.observation(ready, Self { network: linked(native.network.as_deref()), prefixes, assigns_ipv6: false, location: last(native.region.as_deref()), default: false })
     }
 
     async fn create(project: &Project, wanted: Segment<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
