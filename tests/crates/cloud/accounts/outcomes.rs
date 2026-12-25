@@ -22,9 +22,8 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::time::advance;
 use zirbana_accounts::aws_sdk::write_error;
-use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::http::{Client, Grant, Issuer};
-use zirbana_accounts::{Location, Operation, Provider, ProviderError, google};
+use zirbana_accounts::{Location, Operation, Progress, Provider, ProviderError, azure, digitalocean, google};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -185,7 +184,7 @@ async fn a_credential_is_issued_again_only_when_it_ended(#[case] answers: &[&str
 #[tokio::test(start_paused = true)]
 async fn an_accepted_order_keeps_its_identity_whatever_else_the_answer_holds(#[case] reply: &str, #[case] id: &str, #[case] action: Option<u64>) -> Result<(), Box<dyn Error>> {
     let (client, served) = serve(vec![answer("202 Accepted", reply)])?;
-    let ordered = Team::new(client.into(), None).post(&["orders"], json!({})).await?;
+    let ordered = digitalocean::Team::new(client.into(), None).post(&["orders"], json!({})).await?;
     assert_eq!((ordered.id.as_deref(), ordered.operation), (Some(id), action.map(|action| Operation::new(Provider::Digitalocean, action.into()))));
     assert_eq!(served.join().map_err(|_| "the server stopped")??, 1, "nothing is asked beside the order");
     Ok(())
@@ -212,6 +211,30 @@ async fn a_token_endpoint_says_nothing_about_the_resource(#[case] reply: &str, #
     let found = signed.find::<Value>(["devices", "1"]).await.err().ok_or("the device counts as absent")?;
     assert_eq!([&removed, &found].map(|error| (error.status().as_ref().map(StatusCode::as_u16), error.rejected())), [(status, true); 2], "nothing was sent to the device");
     assert_eq!((issued.join().map_err(|_| "the server stopped")??, served.join().map_err(|_| "the server stopped")??), (2, 0));
+    Ok(())
+}
+
+#[rstest]
+#[case::plain("/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Compute/disks/data")]
+#[case::not_ascii("/subscriptions/prod/resourceGroups/größe/providers/Microsoft.Compute/disks/data")]
+fn an_azure_id_addresses_one_resource_however_often_it_is_read_back(#[case] id: &str) -> Result<(), Box<dyn Error>> {
+    let address = |named: &str| azure::identified_url("prod", named, "Microsoft.Compute", "disks", azure::DISK_API);
+    let read = address(id)?;
+    assert_eq!(address(read.path())?, read, "an ID that a read gave back names another resource");
+    Ok(())
+}
+
+#[rstest]
+#[case::done("completed", Some(Progress::Finished))]
+#[case::under_way("in-progress", Some(Progress::Pending { after: None }))]
+#[case::ended_with_an_error("errored", Some(Progress::Failed { reason: "action 9 ended with an error".to_owned() }))]
+#[case::in_a_state_nobody_named("paused", None)]
+#[tokio::test(start_paused = true)]
+async fn an_action_fails_only_when_the_provider_says_so(#[case] status: &str, #[case] want: Option<Progress>) -> Result<(), Box<dyn Error>> {
+    let (client, served) = serve(vec![answer("200 OK", &json!({ "action": { "id": 9, "status": status } }).to_string())])?;
+    let followed = digitalocean::Client::from(client).status(&Operation::new(Provider::Digitalocean, 9.into())).await;
+    assert_eq!(followed.ok(), want);
+    assert_eq!(served.join().map_err(|_| "the server stopped")??, 1);
     Ok(())
 }
 

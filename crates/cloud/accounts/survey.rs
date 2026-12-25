@@ -126,7 +126,7 @@ impl<T: Resource> dyn Supplier<T> + '_ {
         let (mut listed, unlisted): (Vec<_>, Vec<_>) = self.discover().collect::<Vec<_>>().await.into_iter().partition_result();
         let stated = declared.iter().map(|wanted| {
             let sole = listed.iter().positions(|held| is_same(self.provider(), &held.identity.id, wanted.id)).exactly_one().ok();
-            let held = sole.map(|at| listed.remove(at));
+            let held = sole.and_then(|at| listed.try_remove(at));
             (wanted, held.map(|held| Observation { identity: Identity { id: wanted.id.to_owned(), ..held.identity }, ..held }))
         });
         let stated = stated.collect::<Vec<_>>();
