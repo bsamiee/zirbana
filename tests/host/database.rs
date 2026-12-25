@@ -1,5 +1,6 @@
 mod access;
 mod backup;
+mod cache;
 mod comparison;
 mod fixture;
 mod grants;
