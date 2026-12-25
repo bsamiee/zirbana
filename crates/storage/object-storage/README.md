@@ -37,6 +37,7 @@ Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/
 - `made` finds a bucket by its name after a lost answer. A store without an owner mark cannot tell who made it, so look at the bucket and adopt it
 - `Bucket` holds each setting as a `Result`. `unresolved` lists what the store refused to show, and only a change that needs such a setting is refused
 - Settings a store lacks refuse only the request that needs them
+- `ObjectStorage::delete_bucket` deletes an empty bucket by its name, and a bucket that is gone is no failure
 
 ### [02.1]-[CHANGES]
 

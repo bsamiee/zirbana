@@ -12,7 +12,7 @@ use zirbana_valkey::container::{Engine, PORT, ServerConfig, Storage};
 
 use super::containers::ServiceContainer;
 use super::{ServiceTarget, ShareRequest};
-use crate::{DeploymentError, RecordError};
+use crate::DeploymentError;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -38,12 +38,11 @@ pub(super) async fn others(target: ServiceTarget<'_>, known: &BTreeSet<&str>) ->
 pub(super) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> { connected(target, async |server| Ok(server.clear(name).await?)).await }
 
 pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>]) -> Result<Vec<DeploymentError>, DeploymentError> {
-    let is_wanted = |user: &str| requests.iter().any(|request| request.share.native_name == user);
     let users = target.shares(requests).into_iter().map(|user| {
-        let password = is_wanted(user).then(|| target.stored.credential(user, Generated::Password)).transpose()?;
-        Ok::<_, RecordError>((user, password.into_iter().collect::<Vec<_>>()))
+        let wanted = requests.iter().filter(|request| request.share.native_name == user);
+        Ok((user, wanted.map(|_| target.stored.credential(user, Generated::Password)).collect::<Result<Vec<_>, _>>()?))
     });
-    let (users, unrecorded): (BTreeMap<_, _>, Vec<_>) = users.partition_result();
+    let (users, unrecorded): (BTreeMap<_, _>, Vec<DeploymentError>) = users.partition_result();
     let refused = connected(target, async |server| Ok(server.reconcile(&users).await.err())).await?;
-    Ok(unrecorded.into_iter().map(DeploymentError::from).chain(refused.into_iter().flatten().map(DeploymentError::from)).collect())
+    Ok(unrecorded.into_iter().chain(refused.into_iter().flatten().map(DeploymentError::from)).collect())
 }

@@ -89,12 +89,11 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
     run.bounded(async || crate::configuration::write_bounded(&document.backend, [app], host, run.parallel).await).await?;
     let resources = Resources { instances: needed, containers: Vec::new(), daemons: Vec::new() };
     let mut session = Box::pin(LocalEnvironment::new(document, host, resources, Lifetime::Command, run.parallel).start(run)).await?;
-    if let Err(unready) = DeploymentError::all(core::mem::take(&mut session.outcome.failures)) {
-        return session.finish(Err(unready)).await;
-    }
-    let shares = match Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record), Access::Loopback, &BTreeMap::new()) {
+    let ready = DeploymentError::all(core::mem::take(&mut session.outcome.failures));
+    let connected = ready.and_then(|()| Ok(Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record), Access::Loopback, &BTreeMap::new())?));
+    let shares = match connected {
         Ok(shares) => shares,
-        Err(errors) => return session.finish(Err(errors.into())).await,
+        Err(error) => return session.finish(Err(error)).await,
     };
     let service = app.id.name().as_ref();
     let identity = ServiceIdentity { instance: Some(format!("{service}.{}", process::id())), ..ServiceIdentity::new(document.backend.as_ref(), LOCAL, service) };

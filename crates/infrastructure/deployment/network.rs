@@ -193,10 +193,10 @@ impl<'deployment> Topology<'deployment> {
     }
 
     pub(crate) fn obsolete(&self, state: &Snapshot) -> Vec<Address> {
-        let (peerings, gateways) = (self.peerings(), self.gateways().collect::<BTreeSet<_>>());
+        let peerings = self.peerings();
         let is_obsolete = |address: &Address| match address.segments() {
             [Segment::Network(local), Segment::Peering(peer)] => !peerings.contains(&(local.clone(), peer.clone())) && [local, peer].into_iter().all(|name| self.declared(name).is_some()),
-            [Segment::Machine(machine), Segment::Forwarding] => !gateways.contains(machine) && self.members().any(|(_, member)| member.name() == machine),
+            [Segment::Machine(machine), Segment::Forwarding] => self.gateways().all(|gateway| gateway != machine) && self.members().any(|(_, member)| member.name() == machine),
             _ => false,
         };
         state.records.iter().filter(|(address, record)| !record.is_vacant() && is_obsolete(address)).map(|(address, _)| address.clone()).collect()
@@ -204,8 +204,7 @@ impl<'deployment> Topology<'deployment> {
 
     pub(crate) fn standing(&self, networks: &BTreeMap<Name, Network>, state: &Snapshot) -> Result<Vec<Address>, serde_json::Error> {
         let is_unchanged = |key: &ResourceKey| {
-            let reviewed = Name::try_new(&*key.network).ok().and_then(|name| networks.get(&name));
-            reviewed.is_some_and(|reviewed| (reviewed.observed.contains_key(key) || matches!(key.part, Part::RouteTable(_))) && reviewed.changes.iter().all(|(changed, _)| changed != key))
+            networks.get(&key.network).is_some_and(|found| (found.observed.contains_key(key) || matches!(key.part, Part::RouteTable(_))) && found.changes.iter().all(|(changed, _)| changed != key))
         };
         let admits = |access: &InternetAccess| access.ready && access.desired.iter().all(|rule| access.observed.admits(rule));
         let stands = |address: &Address| match (address.segments(), parts_of(address).as_slice()) {
@@ -284,7 +283,7 @@ impl<'deployment> Topology<'deployment> {
 
     async fn ensure(&self, native: &topology::Topology, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address.clone();
-        if self.keys(native, address).is_empty() {
+        if matches!(address.segments(), [.., Segment::RouteTable | Segment::Ingress]) && self.keys(native, address).is_empty() {
             return Ok(Outputs::default());
         }
         let origin = self.declared_parts()?.into_iter().find(|part| part.address == *address).and_then(|part| part.origin);
@@ -325,7 +324,7 @@ impl<'deployment> Topology<'deployment> {
 
     pub(crate) async fn others(&self, state: &Snapshot, address: &Address, name: &Name) -> Result<BTreeSet<String>, DeploymentError> {
         let Some(network) = state.held(address)? else { return Ok(BTreeSet::new()) };
-        let known = state.records.keys().filter(|held| address.contains(held) || held.segments().first().is_some_and(|root| matches!(root, Segment::Network(_))));
+        let known = state.records.keys().filter(|held| matches!(held.segments(), [Segment::Network(_), ..]));
         let known = known.map(|held| Ok(state.held(held)?.map(|held| held.identity.id))).collect::<Result<BTreeSet<_>, DeploymentError>>()?;
         let client = self.clients().await.into_iter().find(|(declared, _)| declared.id.name() == name).ok_or_else(|| refused(address, "has no recorded declaration"))?.1?;
         let inside = client.contents(&network.identity.id).await?.into_iter().map(|found| found.identity.id);
@@ -378,7 +377,7 @@ impl<'deployment> Topology<'deployment> {
             [Segment::Network(network), Segment::Ingress] =>
                 native.keys().into_iter().filter(|held| held.network == network.as_ref() && matches!(held.part, Part::Firewall | Part::Ingress(_))).collect(),
             [.., Segment::RouteTable] => parts_of(address).into_iter().filter(|table| native.keys().contains(table)).collect(),
-            _ => parts_of(address),
+            _ => parts_of(address).into_iter().filter(|held| matches!(held.part, Part::Network | Part::Peering(_)) || native.keys().contains(held)).collect(),
         };
         keys.into_iter().filter(|held| native.provider(&held.network).is_some()).collect()
     }

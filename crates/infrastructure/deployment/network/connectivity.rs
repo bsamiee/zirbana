@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bollard::models::PortBinding;
 use itertools::Itertools;
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEVec, NonEmptyIterator};
 use secrecy::SecretString;
 use zirbana::app::process::Ready;
 use zirbana::app::{App, Setting};
@@ -128,8 +128,7 @@ impl Connectivity {
             let active = paths.active(&machine.id).ok().map(|addresses| addresses.filter(|&ip| private_address(ip)).collect());
             (machine.id.clone(), Publications { bindings: grouped(bindings.remove(&machine.id).unwrap_or_default()), active })
         });
-        let publications = publications.collect();
-        Self { links, publications }
+        Self { publications: publications.collect(), links }
     }
 
     pub(crate) fn publications(&self, machine: &Id<{ Kind::Machine }>) -> Option<&Publications> { self.publications.get(machine) }
@@ -142,8 +141,7 @@ impl Connectivity {
         secrets: &BTreeMap<String, SecretString>,
     ) -> Result<(Vec<(VariableName, SecretString)>, BTreeMap<String, String>), DeploymentError> {
         let instances = &placement.resources.instances;
-        let is_local = |instance: &&Instance<InstancePlacement>| instance.placed.machine() == Some(machine);
-        let proxy = instances.iter().filter(is_local).find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::name);
+        let proxy = instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy && instance.placed.machine() == Some(machine)).map(Instance::name);
         let mut stored = serving(record);
         for (name, endpoint) in hosted {
             stored.get_mut(*name).into_iter().for_each(|service| service.endpoint = ServiceEndpoint::Hosted(endpoint));
@@ -155,19 +153,15 @@ impl Connectivity {
             Err(error) => Some(Err(error.into())),
         });
         let services = services.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
-        let endpoints = services.values().flat_map(|(_, addresses)| addresses).flat_map(|(_, endpoints)| endpoints).copied().collect::<BTreeSet<_>>();
+        let endpoints = services.values().flat_map(|(link, ports)| link.iter().cartesian_product(ports)).map(|(&address, port)| SocketAddr::new(address, port.get())).collect::<BTreeSet<_>>();
         let probing = docker.unreachable(project, &endpoints, Ready::within().into()).await;
         let unreached = probing.map_err(|source| PathError::caused(machine, "did not report connections from its application network", source))?;
-        let hosts = services.into_iter().map(|(service, (target, addresses))| {
-            let failure = |listening: &[SocketAddr]| listening.iter().find_map(|endpoint| unreached.get_key_value(endpoint));
-            let refused = || {
-                addresses
-                    .iter()
-                    .find_map(|(_, listening)| failure(listening))
-                    .map(|(endpoint, source)| PathError::caused(machine, format!("could not reach {endpoint} from its application network"), source.to_string()))
-            };
-            let open = addresses.iter().find(|(_, listening)| failure(listening).is_none()).map(|(address, _)| *address);
-            open.map(|address| (service.clone(), address)).ok_or_else(|| refused().unwrap_or_else(|| PathError::missing(machine, target)))
+        let hosts = services.into_iter().map(|(service, (link, ports))| {
+            let dialed = link.nonempty_iter().map(|&address| {
+                let failed = ports.iter().find_map(|port| unreached.get_key_value(&SocketAddr::new(address, port.get())));
+                failed.map_or(Ok(address), |(endpoint, source)| Err(PathError::caused(machine, format!("could not reach {endpoint} from its application network"), source.to_string())))
+            });
+            dialed.reduce(|held, next| held.or_else(|first| next.map_err(|_| first))).map(|address| (service.clone(), address))
         });
         let hosts = hosts.collect::<Result<_, _>>()?;
         let single = placement.runs_on(machine).filter(|(_, copies)| *copies == NonZero::<usize>::MIN);
@@ -178,26 +172,22 @@ impl Connectivity {
         Ok((bindings.into_iter().chain(settings).collect(), resolver.authorities(app, &stored)))
     }
 
-    #[expect(clippy::type_complexity, reason = "One service maps its machine and each candidate address to the endpoints there")]
-    fn candidates<'placed>(
-        &self,
+    fn candidates<'held>(
+        &'held self,
         machine: &Id<{ Kind::Machine }>,
-        instance: &'placed Instance<InstancePlacement>,
+        instance: &'held Instance<InstancePlacement>,
         stored: &BTreeMap<Name, Serving<'_>>,
-    ) -> Result<Option<(Name, (&'placed Id<{ Kind::Machine }>, Vec<(IpAddr, Vec<SocketAddr>)>))>, DeploymentError> {
+    ) -> Result<Option<(&'held Name, (&'held NEVec<IpAddr>, Vec<NonZero<u16>>))>, DeploymentError> {
         let service = instance.name();
-        let published = match (instance.placed.machine(), stored.get(service).map(|serving| &serving.endpoint)) {
+        let (target, published) = match (instance.placed.machine(), stored.get(service).map(|serving| &serving.endpoint)) {
             (None, Some(ServiceEndpoint::Hosted(_))) => return Ok(None),
             (Some(target), _) if target == machine => return Ok(None),
-            (Some(target), Some(ServiceEndpoint::Machine(published))) => Some((target, published)),
-            _ => None,
+            (Some(target), Some(ServiceEndpoint::Machine(published))) => (target, published),
+            _ => return Err(PlanError::unrecorded(service).into()),
         };
-        let (target, published) = published.ok_or_else(|| PlanError::unrecorded(service))?;
         let link = self.links.get(&(machine.clone(), target.clone())).ok_or_else(|| PathError::missing(machine, target))?.as_ref().map_err(Arc::clone)?;
         let listening = instance.placed.engine().map_or_default(ports).iter().map(|&port| published.get(&port).copied().ok_or_else(|| PlanError::unpublished(service, &[port])));
-        let listening = listening.collect::<Result<Vec<_>, _>>()?;
-        let addresses = link.iter().map(|&address| (address, listening.iter().map(|port| SocketAddr::new(address, port.get())).collect())).collect();
-        Ok(Some((service.clone(), (target, addresses))))
+        Ok(Some((service, (link, listening.collect::<Result<_, _>>()?))))
     }
 }
 
