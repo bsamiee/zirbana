@@ -17,7 +17,7 @@ use zirbana_placement::catalog::ServiceEngine;
 
 use crate::database::settings::Own;
 use crate::support::Report;
-use crate::support::machine::{Machine, WITHIN, app};
+use crate::support::machine::{Machine, WITHIN, app, with};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -35,31 +35,34 @@ struct Digitalocean {
 #[async_trait]
 impl Cloud for Digitalocean {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
-        let stated = serde_json::from_slice::<Value>(request.body()).unwrap_or_default();
+        let body = str::from_utf8(request.body()).ok().and_then(|text| text.parse::<Value>().ok()).unwrap_or_default();
         let (Self { connection, authority, .. }, mut pools) = (self, self.pools.lock());
-        let pooled = |name: &str, stated: &Value| {
-            let mut reached = connection.clone();
-            reached["database"] = stated["db"].clone();
-            json!({ "name": name, "mode": "transaction", "db": stated["db"], "user": stated["user"], "size": stated["size"], "connection": reached })
+        let pooled = |name: &str| {
+            let reached = with(connection.clone(), &json!({ "database": body.get("db") }));
+            with(body.clone(), &json!({ "name": name, "connection": reached }))
         };
         let cluster = json!({ "id": CLUSTER, "name": "ledgers", "engine": "pg", "version": "19", "size": "db-s-1vcpu-1gb", "num_nodes": 1, "region": "nyc3", "status": "online", "rules": [], "connection": connection });
         let path = request.uri().path().trim_start_matches("/v2/").split('/').collect::<Vec<_>>();
         let answer = match (request.method().as_str(), path.as_slice()) {
-            ("GET", ["account"]) => Some(json!({ "account": { "team": { "uuid": "team" } } })),
+            ("GET", ["account"]) => Some(json!({ "account": { "status": "active", "team": { "uuid": "team" } } })),
+            ("GET", ["databases", "options"]) => {
+                let offered = json!({ "regions": ["nyc3"], "versions": ["19"], "layouts": [{ "num_nodes": 1, "sizes": ["db-s-1vcpu-1gb"] }] });
+                Some(json!({ "options": { "pg": offered } }))
+            }
             ("GET", ["databases"]) => Some(json!({ "databases": [cluster] })),
             ("GET", ["databases", CLUSTER]) => Some(json!({ "database": cluster })),
             ("GET", ["databases", CLUSTER, "ca"]) => Some(json!({ "ca": { "certificate": BASE64_STANDARD.encode(authority) } })),
             ("GET", ["databases", CLUSTER, "pools"]) => Some(json!({ "pools": pools.values().collect::<Vec<_>>() })),
             ("GET", ["databases", CLUSTER, "pools", name]) => pools.get(*name).map(|pool| json!({ "pool": pool })),
             ("POST", ["databases", CLUSTER, "pools"]) => {
-                let name = stated["name"].as_str().unwrap_or_default();
-                Some(json!({ "pool": pools.entry(name.to_owned()).insert_entry(pooled(name, &stated)).get() }))
+                let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
+                Some(json!({ "pool": pools.entry(name.to_owned()).insert_entry(pooled(name)).get() }))
             }
-            ("PUT", ["databases", CLUSTER, "pools", name]) => Some(json!({ "pool": pools.entry((*name).to_owned()).insert_entry(pooled(name, &stated)).get() })),
+            ("PUT", ["databases", CLUSTER, "pools", name]) => Some(json!({ "pool": pools.entry((*name).to_owned()).insert_entry(pooled(name)).get() })),
             ("DELETE", ["databases", CLUSTER, "pools", name]) => pools.remove(*name).map(|_| json!({})),
             _ => None,
         };
-        answer.map_or_else(|| reply(StatusCode::NOT_FOUND, "{}"), |body| reply(StatusCode::OK, body.to_string()))
+        answer.map_or_else(|| reply(StatusCode::NOT_FOUND, "{}"), |held| reply(StatusCode::OK, held.to_string()))
     }
 
     fn is_near(&self) -> bool { false }
@@ -96,7 +99,10 @@ fn an_app_given_a_database_of_its_own_on_a_managed_cluster_leaves_the_one_it_rea
         let (connection, authority) = served_over_tls(&own).await?;
         Ok::<_, Box<dyn Error>>((own, Machine::start("managed").await?, Digitalocean { connection, authority, pools: Mutex::default() }))
     })?;
+    let trusted = env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into());
     online(cloud, async move |_| {
+        let authorities = machine.path("authorities.pem");
+        fs_err::write(&authorities, [fs_err::read(trusted)?, fs_err::read(env::var_os("SSL_CERT_FILE").ok_or("the supplier has no authority")?)?].concat())?;
         let [port, _] = own.ports;
         for statement in ["SET ROLE doadmin; CREATE ROLE ledger LOGIN", "CREATE DATABASE ledger", "REVOKE CONNECT ON DATABASE ledger FROM PUBLIC"] {
             sqlx::raw_sql(statement).execute(&mut own.login(port, "postgres").await?).await?;
@@ -109,7 +115,7 @@ fn an_app_given_a_database_of_its_own_on_a_managed_cluster_leaves_the_one_it_rea
             let cluster = json!({ "service": "postgres", "id": "instance:rows", "serves": ["app:shop", "app:desk"], "existing": CLUSTER, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-1vcpu-1gb" } } });
             machine.define(&json!(apps), &json!({ "instances": [cluster], "overrides": overrides }))?;
             let mut command = machine.engine(&["apply", "--json", "production"]);
-            command.envs(["HTTPS_PROXY", "SSL_CERT_FILE"].map(|name| (name, env::var_os(name).unwrap_or_default()))).env("DIGITALOCEAN_TOKEN", "token");
+            command.envs(env::var_os("HTTPS_PROXY").map(|proxy| ("HTTPS_PROXY", proxy))).env("NO_PROXY", "public.ecr.aws,cloudfront.net").env("SSL_CERT_FILE", &authorities).env("DIGITALOCEAN_TOKEN", "token");
             Report::read(&timeout(WITHIN, command.output()).await??)?.whole()?;
             let entering = "SELECT rolname::text FROM pg_roles WHERE rolname IN ('shop_db', 'desk_db') AND has_database_privilege(rolname, 'ledger', 'CONNECT') ORDER BY 1";
             Ok(sqlx::query_scalar(entering).fetch_all(&mut own.login(port, "postgres").await?).await?)
