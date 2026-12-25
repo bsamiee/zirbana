@@ -17,7 +17,7 @@ use zirbana::app::process::{Attempts, Restart, Start, Supervision};
 use zirbana::daemon::{CommandLine, Daemon, OUTBOX_RELAY, Scope};
 use zirbana::errors::grouped;
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::Id;
 use zirbana_docker::{Docker, Project};
 use zirbana_jobs::JobsError;
 use zirbana_jobs::postgres::schema::{Installed, QueueWork, RelayWork, RemoteQueue, Schema};
@@ -303,12 +303,7 @@ impl Routes {
 
     pub(crate) async fn start(&self, record: &Record) -> Result<RelayGroup<String>, DeploymentError> { relays(&self.bound(record)?).await }
 
-    pub(crate) fn daemon(
-        &self,
-        machine: &Id<{ Kind::Machine }>,
-        record: &Record,
-        version: &str,
-    ) -> Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>>, DeploymentError> {
+    pub(crate) fn daemon(&self, record: &Record, version: &str) -> Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError> {
         let encoded = self.bound(record)?;
         if encoded.is_empty() {
             return Ok(None);
@@ -324,7 +319,7 @@ impl Routes {
             scope: Scope::System,
             env: values,
             keep: Supervision { start: Start::Boot, restart: Restart::Always, attempts: Attempts::Unlimited, ready: None, .. },
-            on: machine.clone(),
+            on: (),
             ..
         };
         Ok(Some(daemon))
