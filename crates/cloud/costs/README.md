@@ -81,7 +81,6 @@ AWS, Azure and DigitalOcean return a `Listing`. `Listing::quote` returns the pri
 
 Each `Price` is one public rate, without the discounts of your account. Rates that depend on the amount used or have an unknown unit are errors that name them.
 
-- `Price::unit_rate` converts a rate per hour, day or week to one per second, so that providers can be compared
 - `Charge::Cap` is the most a month can cost. DigitalOcean states it as a second price of the same product
 - `Measure::Gibibyte` is also what AWS calls GB for disks. Azure meters per GB and month are errors
 - Google clients keep the SKUs they read. Open a new client to see new prices

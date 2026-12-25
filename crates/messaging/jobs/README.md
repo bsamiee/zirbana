@@ -54,10 +54,8 @@ Enable `postgres`, for PostgreSQL 19. A worker renews its leases, appends stream
 - `NewJob::new` adds the current OpenTelemetry context as `traceparent`, and the handler's span continues that trace
 - Handlers that panic are retried
 - Handlers answer an `Outcome` or a `Result<(), E>`, whose error asks for a retry. `RetryPolicy` never waits longer than its `cap`
-- `Outcome::Retry` can state its own delay, zero included
 - Futures of `Worker::run` stay on the task that polls them. Join workers of different queues with `tokio::join!`
 - Workers ride out a lost connection, a restart or a restore of their database, and end with an error the database will keep giving
-- `IncompleteShutdown` reports settlements the database did not confirm before the deadline
 - `Worker::poll` and `Worker::complete` give a caller the slots directly, one poll at a time
 - Failed jobs are kept as dead letters with their cause and the reason of the last attempt. `replay` keeps the job's identity and recorded steps
 - Dropping a `Worker` gives back the jobs it holds. `close` also waits until the store has confirmed it
@@ -113,7 +111,6 @@ async fn open(uploads: &QueueReceiver) -> Result<Worker, JobsError> { uploads.wo
 - `Delivery::step` records a result once. Later attempts read it back. Return a retry when its effect fails
 - `JobsError::UnfinishedStep` refuses a run that goes past a step which did not finish. Completing such a job retries it and names the step
 - `Delivery::sleep` and `Delivery::wait` suspend the job and release the slot. Return from the handler when they report a suspended job
-- Sleeping for zero passes at once
 - `Schema::signal` resumes the jobs waiting for a name and keeps the signal for a later wait. The first signal of a name stands
 - Signals outlive the queue's retention while an earlier job is unfinished. A wait stays suspended while its signal's transaction is open
 - Runs stay with the `version` that recorded their first step while a worker of it is present, then go to the newest one present
@@ -143,8 +140,6 @@ async fn open(uploads: &QueueReceiver) -> Result<Worker, JobsError> { uploads.wo
 - `definition`, `Schema::WORKER` and `Schema::PRODUCER` give the same objects and grants as data for a tool that applies schemas
 - `with_notifications` listens on a direct connection and sleeps until the next job is due. Transaction pooling polls
 - `Schema::maintain` runs one pass of retention and stream upkeep and returns the wait before the next. Workers and relays call it
-- `Schema::relay_work` identifies local work, receiving queues and destinations with retained messages or receipts to remove
-- `Schema::has_worker_work` reports waiting jobs, replayable dead letters and retained stream data that workers can still process
 
 | [INDEX] | [SQLSTATE] | `ErrorCode`        | [RAISED_WHEN]                                        |
 | :-----: | :--------- | :----------------- | :--------------------------------------------------- |
@@ -180,7 +175,6 @@ async fn relay(shop: PgConnectOptions, mail: PgConnectOptions, shutdown: impl Fu
 - Give a relay direct connections. It listens and holds a lock for the length of its session
 - `RelayGroup::start` adds a source or replaces its relay while the others keep delivering. `stop` ends one
 - Relays retry with backoff, up to 30 seconds apart after a lost connection and up to an hour apart after a refusal such as a rejected login
-- `RelayGroup::failures` holds the current failure of each source and database, and drops it on recovery
 - Second relays of one source wait on their connection and take over when the first one ends
 - `conflicts` lists the messages a relay set aside, and those behind them go on. They repeat an ID with changed content, or were refused
 - Refused messages carry the words of their destination in `refusal`

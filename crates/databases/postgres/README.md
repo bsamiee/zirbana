@@ -133,7 +133,6 @@ async fn types_of_a_query(docker: &Docker, project: &Project, image: &PinnedImag
 
 - `Shared` keeps the server for later leases with the same image and settings, and copies each database from a template. Release drops the copy
 - That server runs until you remove its containers, `<namespace>.<project>.<hash>.postgres` and the same name with `-pgbouncer`
-- `Exclusive` starts a server for one lease and removes it on release
 - `Fixture` releases itself when dropped, in the background. Killed processes leave their database or server behind
 
 ## [04]-[ADMINISTRATION]
@@ -172,7 +171,6 @@ Archives, declared schemas and settings of the server need a container and are r
 - `Endpoints::with_session` opens an administrator's session. It waits 30 seconds for the server, 3 for a lock and without limit for a statement
 - `schema::installation::reconcile` installs or repairs the schema of a library. Its `rows` run each time and must bear that
 - It repairs options changed by hand, and refuses a schema it did not install, a function, index, column or constraint somebody added, and lost data
-- Indexes of such a schema are built under a lock on their table
 
 ## [05]-[DECLARED_SCHEMAS]
 
@@ -208,8 +206,6 @@ To reconcile the rest of a database without its files, state `Desired::Applied` 
 
 `statements::describe` returns the types of the parameters and columns of a statement without running it, and `describe_all` those of many. A refusal has the line and column. Connect as the login that will run the statement, with `statement_cache_capacity(0)`, outside a transaction and not through a pool.
 
-- Types have schema and name, as in `pg_catalog.text`. A domain is given as its base type
 - `Column::is_nullable` is false for a `NOT NULL` column of a table, unless an outer join, grouping sets, `MERGE`, `OLD` or `NEW` can add a null
 - Expressions, columns of views, foreign tables and tables with rules count as nullable
 - Parsing can take locks, so set `lock_timeout` and `statement_timeout`. `Fixture::describe` limits statements to 15 seconds
-- Described statements can fail when they run, for a missing right or a value

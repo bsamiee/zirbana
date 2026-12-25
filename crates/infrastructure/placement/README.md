@@ -96,9 +96,6 @@ Leave an amount of `Limits` at `None` when you could not read it. Workloads that
 What the change needs and `Evidence` does not list becomes part of the change. An app that is called and does not run yet therefore comes whole. A new shared server gets only the databases the change needs, and other apps of that server wait for their own change. A named queue brings the database of its receiver, but not the receiver.
 
 - New extensions can need a library that a running PostgreSQL server did not load. That server is then included, and its other apps are affected
-- Declared servers stay when their last app is removed
-- Removals are refused while something outside the change uses what would go, such as a sender to the queue
-- Deployments are refused when a called process stopped while its app runs, as starting it means deploying that app too
 
 `Dependencies::select` answers the same question without choosing machines. `Placement::dependencies` has it, and `Dependencies::waves` orders the apps so that each comes after those it calls.
 

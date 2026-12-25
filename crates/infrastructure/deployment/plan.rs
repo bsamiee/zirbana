@@ -315,7 +315,7 @@ impl<'project> Planner<'project> {
         inventory.failures.extend(unread_schemas.into_iter().map(|(share, error)| error.at(share)).chain(unresolved).chain(unavailable));
         inventory.platforms = platforms;
         let (repository, project) = (document.registry(self.named).map(AsRef::as_ref), operator.project.clone());
-        let builds = Builds { registry, repository, backend: &document.backend, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
+        let builds = Builds { registry, repository, document, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
         Ok((inventory, Artifacts { builds, images, schemas }, observed))
     }
 
@@ -330,11 +330,8 @@ impl<'project> Planner<'project> {
         };
         let recorded = |app: &App| self.restored?.get(app.id.name());
         let (restored, built): (Vec<_>, Vec<_>) = apps.into_iter().partition_map(|app| recorded(app).map_or(Either::Right(app), |held| Either::Left((app, held))));
-        let mut failures = Vec::new();
-        for (app, (contents, earlier)) in restored {
-            let engines = if is_image(app) { Vec::new() } else { hosts(app) };
-            failures.extend(builds.restore(contents, engines, app.id.name(), &earlier.images).await.err().map(|error| error.at(&app.id)));
-        }
+        let restored = restored.into_iter().map(|(app, held)| (app.id.name(), held, if is_image(app) { Vec::new() } else { hosts(app) }));
+        let unrestored = Box::pin(builds.restore(restored, |machine| platform(inventory, machine))).await;
         let captured = |app: &Name| review.saved()?.capture_of(app);
         let is_captured = |app: &App| review.saved().is_none() || captured(app.id.name()).is_some();
         let built = built.into_iter().filter(|app| !is_image(app)).map(|app| {
@@ -344,7 +341,7 @@ impl<'project> Planner<'project> {
         });
         let host = Host { auth_config: operator.held.docker_auth_config.clone().or_else(|| operator.host.auth_config.clone()), ..operator.host.clone() };
         let failed = Box::pin(builds.plan(&host, built.collect(), (captured, matches!(review, Review::Capture)), self.bound)).await;
-        failures.into_iter().chain(failed.into_iter().map(|(app, error)| error.at(Segment::App(app)))).collect()
+        unrestored.into_iter().chain(failed).map(|(app, error)| error.at(Segment::App(app))).collect()
     }
 
     // --- [CHANGES]

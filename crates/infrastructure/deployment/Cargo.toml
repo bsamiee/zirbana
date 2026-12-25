@@ -65,7 +65,7 @@ rand = { workspace = true, features = ["alloc"] }
 reqwest = { workspace = true, features = ["rustls"] }
 rustix = { workspace = true, features = ["process", "system"] }
 tokio-util = { workspace = true, features = ["io"] }
-uuid = { workspace = true, features = ["serde", "std", "v4", "v5"] }
+uuid = { workspace = true, features = ["serde", "std", "v4", "v5", "v7"] }
 validated.workspace = true
 zirbana-costs = { workspace = true, features = ["aws", "azure", "digitalocean", "google", "hostinger"] }
 zirbana-managed-databases = { workspace = true, features = ["aws", "azure", "digitalocean", "google"] }
