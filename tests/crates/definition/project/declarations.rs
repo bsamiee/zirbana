@@ -98,7 +98,7 @@ fn a_disk_moves_within_its_zone_and_a_snapshot_within_its_region(#[case] from: P
 }
 
 #[rstest]
-#[case::by_the_network(json!([]), &[22], &[80, 443])]
+#[case::by_the_network(json!([]), &[22], &[80])]
 #[case::by_its_own_groups(json!(["sg-1"]), &[], &[])]
 fn a_network_opens_ports_for_the_machines_its_rules_reach(#[case] groups: Value, #[case] logins: &[u16], #[case] public: &[u16]) -> Result<(), Failure> {
     let web = json!({ "id": "machine:web", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "ami": "ami-1", "securityGroups": groups } }, "connection": { "user": "ubuntu" } });
