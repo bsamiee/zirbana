@@ -126,8 +126,8 @@ impl Occupancy<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn stops_first(held: &ContainerInspectResponse, next: impl FnOnce(HostConfig) -> HostConfig) -> bool {
-    let host = next(held.host_config.clone().unwrap_or_default());
+pub fn stops_first(held: &ContainerInspectResponse, change: impl FnOnce(HostConfig) -> HostConfig) -> bool {
+    let host = change(held.host_config.clone().unwrap_or_default());
     let environment = held.config.as_ref().and_then(|config| config.env.as_deref());
     let next = Occupancy { host: Some(&host), addresses: BTreeSet::new(), nodes: mapped(&host).collect(), devices: requested(&host, environment), ..Occupancy::from(held) };
     is_running(held) && !next.can_run_beside(held)

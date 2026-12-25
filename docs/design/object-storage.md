@@ -32,7 +32,7 @@ Its endpoint speaks plain HTTP and answers inside the environment: to containers
 
 Options take effect on the running server with the next `apply`, without a restart. Lifecycle rules that somebody else set on the bucket stay.
 
-`public` lets anyone who reaches the endpoint read an object by its key. Taking it out makes every object private again.
+`public` lets anyone who reaches the endpoint read an object by its key. That is nobody on the internet, and `plan` says so with a note for each public bucket. Taking it out makes every object private again.
 
 `expire` deletes each object that many whole days after it was written, objects that exist already included. Adding or shortening it therefore deletes older objects after the `apply`, although the plan calls the data retained. Uploads in parts that stay unfinished for seven days go as well.
 

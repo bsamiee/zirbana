@@ -969,7 +969,7 @@ def ingress(
     Args:
         machine: The machine holding the stable route endpoint.
         addresses: Stable IPv4 and IPv6 addresses. An empty list asks for the machine's observed public addresses.
-        ttl: Time to live for managed DNS records, in seconds.
+        ttl: Time to live for managed DNS records, in seconds. Zones outside Cloudflare need one.
     """
     return build(
         Ingress,
@@ -1320,7 +1320,7 @@ def bucket(
         expire: Expire objects after this many whole days. Omit to keep objects until deleted.
         lock: Prevent app credentials from deleting or replacing stored objects. Defaults to `False`.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
-        public: Allow unauthenticated object reads. Listing and writes still require credentials. Defaults to `False`.
+        public: Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `False`.
     """
     return build(
         Bucket,

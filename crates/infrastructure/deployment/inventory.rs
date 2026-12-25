@@ -587,7 +587,7 @@ async fn observe_machine(
         let Some(connection) = connection? else { return Ok(None) };
         let here = requested.processes.iter().filter(|run| run.on.machines.contains(&machine.id));
         let workloads = ssh::GpuWorkloads::from_runs(project, here.map(|run| (run, if let Replicas::Count(count) = run.on.replicas { count.into() } else { NonZero::<usize>::MIN })));
-        let (host, engine) = ssh::observe(&connection, project, &workloads, bound).await?;
+        let (host, engine) = Box::pin(ssh::observe(&connection, project, &workloads, bound)).await?;
         Ok(Some((host, Reached { connection, engine })))
     };
     Ok(Seen { server: instance, provision, reached: reached.await })

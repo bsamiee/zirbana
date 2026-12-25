@@ -119,11 +119,11 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
     });
     let (routes, unaddressed) = environment.addressed_routes(&document.apps);
     let routes = routes.into_iter().map(|(_, routed)| routed).collect_vec();
-    let entered = routes.iter().filter_map(target).collect::<BTreeSet<_>>();
+    let answering = routes.iter().filter_map(target).collect::<BTreeSet<_>>();
     let running = runs(here.iter().copied(), Start::Boot).map(|run| {
         let address = Address::from(&run.process);
-        let published = run.published.filter(|_| !entered.contains(&address));
-        on(address).map(|on| Run { on, published, ..run })
+        let published = run.published.filter(|_| !answering.contains(&address));
+        on(address).map(|on| Run { published, on, ..run })
     });
     let running = running.collect::<Validated<Vec<_>, _>>();
     let copies = grouped::<_, _, Vec<_>>(running.iter().flatten().map(|run| (&run.process.app, [(&run.trigger, run.on.count())])));
@@ -138,7 +138,7 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
     dependencies.links.extend(routes.iter().flat_map(|routed| {
         let route = Segment::Route(routed.address.fqdn.clone());
         let entered = ingress.as_ref().map(|machine| Link::new(route.clone(), Relation::RunsOn, machine));
-        target(routed).map(|answering| Link::new(answering, Relation::Configures, route)).into_iter().chain(entered)
+        target(routed).map(|workload| Link::new(workload, Relation::Configures, route)).into_iter().chain(entered)
     }));
     let (selection, paths, workloads) = (Selection::default(), Routes::default(), Workloads::default());
     Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused: BTreeMap::new(), choices: BTreeMap::new(), paths, termination: None, workloads })

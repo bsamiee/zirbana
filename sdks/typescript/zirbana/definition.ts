@@ -134,7 +134,7 @@ export type Bucket = {
     readonly name?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
-    /** Allow unauthenticated object reads. Listing and writes still require credentials. Defaults to `false`. */
+    /** Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `false`. */
     readonly public?: boolean;
 };
 
@@ -449,7 +449,7 @@ declare class Ingress extends Declared<"ingress"> {
     readonly certificates?: Acme;
     /** The machine holding the stable route endpoint. */
     readonly machine: Machine;
-    /** Time to live for managed DNS records, in seconds. */
+    /** Time to live for managed DNS records, in seconds. Zones outside Cloudflare need one. */
     readonly ttl?: number;
 }
 export type { Ingress };

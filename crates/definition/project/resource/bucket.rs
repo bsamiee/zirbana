@@ -10,7 +10,7 @@ use crate::schema::record;
 pub struct Bucket {
     #[schemars(description = "Shared bucket name. Omit to create a bucket private to the app.")]
     pub name: Option<Name> = None,
-    #[schemars(description = "Allow unauthenticated object reads. Listing and writes still require credentials. Defaults to `false`.")]
+    #[schemars(description = "Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `false`.")]
     pub public: bool = false,
     #[schemars(description = "Expire objects after this many whole days. Omit to keep objects until deleted.")]
     pub expire: Option<Days> = None,

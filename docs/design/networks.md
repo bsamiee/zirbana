@@ -27,7 +27,7 @@ After an `apply`, these programs listen on a machine:
 | :-----: | :------------------------------ | :------------------------------------------------------ |
 |  [01]   | Proxy, port 80                  | Every address, once a public route has no tunnel        |
 |  [02]   | Proxy, port 443                 | Same, with `acme`                                       |
-|  [03]   | Proxy, port 8081                | Private addresses in subnets of a `vpc`                 |
+|  [03]   | Proxy, port 8081                | Addresses in a `vpc` or the mesh, with a private route  |
 |  [04]   | Process                         | `127.0.0.1`                                             |
 |  [05]   | Database or other service       | `127.0.0.1`                                             |
 |  [06]   | Process, container with a route | Private address too, if the proxy is on another machine |
@@ -51,7 +51,7 @@ New rules open before the engine prepares a machine. Old ones close at the end o
 
 Rules somebody else made are never closed. `plan` lists each one, and says when one opens SSH to more than `operators`. Rules it cannot read are printed with `It may reach SSH`. Delete such rules at the supplier.
 
-Nothing compares `operators` with your own address. If you leave yourself out, the next `apply` cannot log in. State the right range and run `apply` again. When a machine does not answer and its network does not admit `operators`, `apply` first opens SSH through the supplier's API and then connects. `plan` opens nothing.
+Old rules stay open when closing them would shut out the address this run logs in from. The plan names the address, and `apply` ends with a failure until `operators` admits it or somebody applies from an address that it does. A new network gives no login to compare. If you leave yourself out there, the first `apply` cannot log in. State the right range and run `apply` again. When a machine does not answer and its network does not admit `operators`, `apply` first opens SSH through the supplier's API and then connects. `plan` opens nothing.
 
 EC2 machines with `securityGroups` are guarded by those groups alone. Zirbana neither changes nor reads them, and `operators` has no effect there. Networks under `existing` or `adopt` keep their firewall as it is. `operators` is refused on them, and you open the ports for SSH and the proxy yourself.
 

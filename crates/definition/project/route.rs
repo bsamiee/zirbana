@@ -102,7 +102,7 @@ pub struct Ingress {
     pub machine: Id<{ Kind::Machine }>,
     #[schemars(description = "Stable IPv4 and IPv6 addresses. An empty list asks for the machine's observed public addresses.")]
     pub addresses: Vec<IpAddr> = Vec::new(),
-    #[schemars(description = "Time to live for managed DNS records, in seconds.")]
+    #[schemars(description = "Time to live for managed DNS records, in seconds. Zones outside Cloudflare need one.")]
     pub ttl: Option<NonZero<u32>> = None,
     pub certificates: Option<Acme> = None,
 }

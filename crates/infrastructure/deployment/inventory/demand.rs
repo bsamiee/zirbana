@@ -235,17 +235,17 @@ impl Inventory {
 
     fn enter(&mut self, Planner { operator, named, .. }: &Planner<'_>, placement: &Placement, reach: Reach, state: Option<&Snapshot>, reached: Option<&Reached>) {
         self.failures.extend(reach.refusals(placement).map(|(subject, error)| error.at(subject)));
-        let ingress = Address::from(&reach.machine).child(Segment::Ingress);
+        let entered = Address::from(&reach.machine).child(Segment::Ingress);
         if let Some((docker, _, observed)) = reached.and_then(|reached| reached.engine.as_ref()) {
             let planned = Gateway::new(docker, &operator.project, &reach.machine).planned(observed, &reach, certificates(named, placement));
-            let planned = self.settle(ingress.clone(), planned);
-            self.live.extend(planned.map(|planned| (ingress, planned)));
+            let planned = self.settle(entered.clone(), planned);
+            self.live.extend(planned.map(|planned| (entered, planned)));
         }
         let ttl = named.ingress.as_ref().and_then(|ingress| ingress.ttl);
         let public = placement.routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| (&route.address.fqdn, route.route.edge.is_none())).unique();
-        for ((host, is_direct), state) in public.filter_map(|public| Some((public, state?))) {
+        for ((host, is_direct), recorded) in public.filter_map(|public| Some((public, state?))) {
             let (address, origins) = (Address::from(Segment::Route(host.clone())), is_direct.then_some(&reach.public));
-            let drifted = self.settle(address.clone(), dns::drifted(state, host, origins, ttl));
+            let drifted = self.settle(address.clone(), dns::drifted(recorded, host, origins, ttl));
             self.live.extend(drifted.flatten().map(|drifted| (address, drifted)));
         }
         self.reach = Some(reach);
