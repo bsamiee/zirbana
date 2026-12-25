@@ -38,14 +38,14 @@ fn job(schedule: Schedule) -> Result<Value, Box<dyn Error>> {
 fn starts(job: &Value, from: DateTime) -> Result<Vec<DateTime>, Box<dyn Error>> {
     const LONGEST: usize = (STARTS + 1) * 366;
     let rows = job.get("StartCalendarInterval").and_then(Value::as_array).ok_or("the job has no calendar")?;
-    let holds = |row: &Value, key: &str, value: i8| row.get(key).is_none_or(|stated| *stated == value);
+    let holds = |row: &Value, key: &str, value: i8, (above, first): (&str, i8)| row.get(key).map_or_else(|| row.get(above).is_none() || value == first, |stated| *stated == value);
     let falls = |row: &Value, day: Date| {
-        let is_dated = holds(row, "Month", day.month()) && holds(row, "Day", day.day());
+        let is_dated = holds(row, "Month", day.month(), ("Year", 1)) && holds(row, "Day", day.day(), ("Month", 1));
         row.get("Weekday").map_or(is_dated, |weekday| *weekday == day.weekday().to_sunday_zero_offset() || (row.get("Day").is_some() && is_dated))
     };
     let days = from.date().series(1.day()).take(LONGEST).map(|day| (day, rows.iter().filter(|row| falls(row, day)).collect::<Vec<_>>())).filter(|(_, due)| !due.is_empty());
     let minutes = days.flat_map(|(day, due)| {
-        let clock = iproduct!(0..24_i8, 0..60_i8).filter(move |&(hour, minute)| due.iter().any(|row| holds(row, "Hour", hour) && holds(row, "Minute", minute)));
+        let clock = iproduct!(0..24_i8, 0..60_i8).filter(move |&(hour, minute)| due.iter().any(|row| holds(row, "Hour", hour, ("Day", 0)) && holds(row, "Minute", minute, ("Hour", 0))));
         clock.map(move |(hour, minute)| day.at(hour, minute, 0, 0))
     });
     Ok(minutes.filter(|minute| *minute >= from).take(STARTS).collect())
@@ -96,6 +96,7 @@ fn an_interval_passes_between_any_two_starts(#[strategy = prop_oneof![select(vec
 #[case::weekday_only_on_a_day(Manager::Launchd, calendar(&["7 5 13 * +FRI"], None), Field::Schedule)]
 #[case::weekday_of_a_month(Manager::Launchd, calendar(&["7 5 * 3 MON"], None), Field::Schedule)]
 #[case::leap_day(Manager::Launchd, calendar(&["7 5 29 2 *"], None), Field::Schedule)]
+#[case::more_entries_than_launchd_reads_at_once(Manager::Launchd, calendar(&["* * * 12 *"], None), Field::Schedule)]
 #[case::february_with_its_leap_day(Manager::Launchd, calendar(&["0 9 * 2 *"], None), Field::Schedule)]
 #[case::day_no_year_has(Manager::Systemd, calendar(&["7 5 30 2 *"], None), Field::Schedule)]
 #[case::no_time_between_starts(Manager::Systemd, Ok(Schedule::Interval(Duration::ZERO)), Field::Schedule)]

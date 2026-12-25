@@ -1,8 +1,9 @@
 use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
+use std::thread;
 
 use rstest::rstest;
 use tempfile::TempDir;
@@ -69,4 +70,23 @@ fn a_log_of_any_name_is_rotated_apart_from_its_neighbors() -> io::Result<()> {
     written(folder.path(), &[("access", FULL + 1), ("access.log", FULL + 1)])?;
     keeping(1).rotate(&folder.path().join("access"))?;
     assert_kept(folder.path(), &[("access", 0), ("access.1", FULL + 1), ("access.log", FULL + 1)])
+}
+
+#[test]
+fn a_rotation_under_a_running_writer_keeps_its_lines_in_order() -> Result<(), Box<dyn Error>> {
+    const LINES: usize = 100_000;
+    let folder = TempDir::new()?;
+    let log = folder.path().join("access.log");
+    let limits = Logs { max_size: const { NonZero::new(1 << 16).unwrap() }, max_files: NonZero::<u32>::MAX };
+    let mut live = fs_err::OpenOptions::new().create(true).append(true).open(&log)?;
+    let writer = thread::spawn(move || (0..LINES).try_for_each(|line| live.write_all(format!("{line:07}\n").as_bytes())));
+    while !writer.is_finished() {
+        limits.rotate(&log)?;
+    }
+    writer.join().map_err(|_| "the writer panicked")??;
+    let archives = (1..fs_err::read_dir(folder.path())?.count()).rev().map(|generation| log.with_added_extension(generation.to_string()));
+    let stored = archives.chain([log.clone()]).map(fs_err::read_to_string).collect::<io::Result<String>>()?;
+    let lines = stored.lines().map(str::parse::<usize>).collect::<Result<Vec<_>, _>>()?;
+    assert!(lines.is_sorted_by(|line, next| line < next) && lines.len() > LINES / 2, "{} of {LINES} lines are left", lines.len());
+    Ok(())
 }
