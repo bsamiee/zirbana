@@ -14,7 +14,6 @@ use zirbana_provisioning::supplier::Native;
 
 use crate::application::task::{self, Attempt};
 use crate::apply::execute;
-use crate::changes::within;
 use crate::host::Run;
 use crate::ingress::{dns, edge};
 use crate::machines::connections::Connections;
@@ -107,7 +106,7 @@ impl Suppliers<'_> {
             ([Segment::Zone(_)], _) => Box::pin(dns::acquire(accounts, step, state)).await,
             ([Segment::Zone(_), Segment::Tunnel], Action::Remove) => Box::pin(edge::remove((environment, project), accounts, self.dockers.values(), step, state)).await,
             ([Segment::Zone(_), Segment::Tunnel], _) => Box::pin(edge::create(environment, accounts, step, state)).await,
-            ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(environment, project, accounts, |machine| self.dockers.get(machine), step, state, within(address))).await,
+            ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(environment, project, accounts, |machine| self.dockers.get(machine), step, state)).await,
             ([Segment::Route(_)], _) => Box::pin(dns::confirm(environment, accounts, step)).await,
             ([Segment::App(_), Segment::Process(_)], _) => {
                 let attempt = state.record(address).and_then(Attempt::latest).filter(|attempt| attempt.container.is_some());

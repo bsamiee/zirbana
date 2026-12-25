@@ -1,9 +1,11 @@
+use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::nonpoison::Mutex;
 
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::SecretString;
+use serde_json::{Value, json};
 use strum::VariantArray;
 use zirbana::errors::Site;
 use zirbana::names::Name;
@@ -12,18 +14,22 @@ use zirbana::reference::{Address, Origin, Segment};
 use zirbana::resource::postgres::{Extension, Limits, Setting};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role, image, parameters};
-use zirbana_placement::services::Share;
-use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, ServerSpec};
+use zirbana_placement::services::{self as placed, Share, ShareKind};
+use zirbana_postgres::databases::{Acquisition, ChangeTarget, DatabaseRefusal, ServerPlan, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 use zirbana_postgres::roles::RoleNames;
-use zirbana_postgres::server::PORT;
-use zirbana_postgres::{DatabaseSpec, Endpoints, PostgresError, Server, pgbouncer};
+use zirbana_postgres::schema::Comparison;
+use zirbana_postgres::schema::changes::{HazardKind, Lock, Work};
+use zirbana_postgres::server::{LiveState, PORT};
+use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server, pgbouncer};
+use zirbana_provisioning::graph::{DataEffect, Interruption};
 use zirbana_registry::PinnedImage;
 
 use self::queues::{QueueRequest, SCHEMA};
-use self::schemas::SchemaInput;
+use self::schemas::{SchemaInput, SchemaInputs};
 use super::ServiceTarget;
+use crate::changes::{Live, Standing};
 use crate::containers::pinned;
 use crate::record::{Instance, InstanceRecord};
 use crate::{DeploymentError, RecordError};
@@ -165,6 +171,119 @@ fn refused(failure: PostgresError, instance: &Name, owner: Option<&Address>) -> 
 }
 
 fn owner<'request>(desired: &[DatabaseRequest<'request>], database: &str) -> Option<&'request Address> { desired.iter().find(|request| request.native_name == database).map(|request| request.owner) }
+
+// --- [REVIEW]
+
+#[derive(Default)]
+pub(crate) struct Review {
+    pub(crate) observed: LiveState,
+    pub(crate) live: BTreeMap<Address, Live>,
+    pub(crate) failures: Vec<(Address, DeploymentError)>,
+}
+
+pub(crate) enum Reached<'target> {
+    New,
+    Serving(ServiceTarget<'target>),
+    Silent(&'static str),
+}
+
+impl Review {
+    pub(crate) async fn of<P>(
+        instance: &placed::Instance<P>,
+        inputs: &SchemaInputs,
+        is_compatible: bool,
+        includes: impl Fn(&Address) -> bool,
+        reached: Reached<'_>,
+    ) -> Result<Self, DeploymentError> {
+        let databases = instance.shares.iter().filter(|share| includes(&share.owner)).filter_map(|share| match &share.kind {
+            ShareKind::Database { structure, extensions, settings, limits, .. } => {
+                let schema = structure.as_ref().map_or(Some(None), |structure| inputs.get(instance.name(), &share.owner, structure).map(Some))?;
+                Some((DatabaseRequest::new(share, (extensions, settings), *limits), schema))
+            }
+            ShareKind::Bucket(_) | ShareKind::Identity(_) | ShareKind::Prefix => None,
+        });
+        let (databases, schemas): (Vec<_>, Vec<_>) = databases.unzip();
+        let requests = iter::zip(databases, &schemas).map(|(request, schema)| {
+            let extensions = if is_compatible { request.extensions } else { BTreeMap::new() };
+            DatabaseRequest { extensions, schema: schema.as_deref(), ..request }
+        });
+        let requests = requests.collect::<Vec<_>>();
+        let each = |live: &dyn Fn(&DatabaseRequest<'_>) -> Live| Self { live: requests.iter().map(|request| (request.owner.clone(), live(request))).collect(), ..Self::default() };
+        match reached {
+            Reached::Serving(target) => Box::pin(review(target, &requests)).await,
+            Reached::Silent(reason) => Ok(each(&|_| Live::unread(reason))),
+            Reached::New => Ok(each(&|request| request.absent())),
+        }
+    }
+}
+
+async fn review(target: ServiceTarget<'_>, requests: &[DatabaseRequest<'_>]) -> Result<Review, DeploymentError> {
+    let ServiceTarget { stored, .. } = target;
+    let server = target.postgres()?;
+    let server = Server { endpoints: Endpoints { pooler: None, ..server.endpoints }, ..server };
+    let databases = requests.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
+    let recorded = recorded_roles(requests, stored.instance);
+    let spec = ServerSpec { databases: &databases, logins: &[], recorded: &recorded };
+    let (observed, unread) = server.observe(&spec, &passwords(stored.instance)).await?;
+    let (plan, failed) = server.plan(&spec, &observed, unread).await;
+    let read = requests.iter().filter(|request| !failed.contains_key(request.native_name));
+    let live = read.map(|request| (request.owner.clone(), request.live(&plan, &observed))).collect();
+    let failures = failed.into_iter().filter_map(|(database, failure)| {
+        let owner = owner(requests, &database)?;
+        Some((owner.clone(), refused(failure, stored.name, Some(owner))))
+    });
+    Ok(Review { observed, live, failures: failures.collect() })
+}
+
+impl DatabaseRequest<'_> {
+    fn absent(&self) -> Live { Live { standing: Standing::Absent, effects: (Interruption::None, DataEffect::None), shown: self.schema.map_or(Value::Null, SchemaInput::first) } }
+
+    fn live(&self, plan: &ServerPlan, observed: &LiveState) -> Live {
+        let changes = plan.changes.iter().filter(|change| change.target() == ChangeTarget::Database(self.native_name)).collect::<Vec<_>>();
+        if changes.iter().any(|change| matches!(change, DatabaseChange::CreateDatabase { .. })) {
+            return self.absent();
+        }
+        let compared = changes.iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared.as_ref() } else { None });
+        let differs = changes.iter().filter_map(|change| match change {
+            DatabaseChange::AlterOwner { .. } => Some("owner"),
+            DatabaseChange::Configure { .. } => Some("settings"),
+            DatabaseChange::GrantAccess { .. } | DatabaseChange::GrantPrivileges { .. } => Some("privileges"),
+            DatabaseChange::RefreshCollation { .. } => Some("collation"),
+            DatabaseChange::UpdateExtensions { .. } => Some("extensions"),
+            DatabaseChange::ApplySchema { .. } => compared.filter(|compared| compared.as_ref().is_ok_and(|compared| !compared.changes.is_empty())).map(|_| "schema"),
+            _ => None,
+        });
+        let is_upgraded = observed.extension_changes.get(self.native_name).into_iter().flatten().any(|change| change.installed.is_some());
+        let waiting = |lock: &Lock| if lock.reads && lock.work != Work::Definition { Interruption::Service } else { Interruption::Queries };
+        let (interruption, data, schema) = match compared {
+            None => (Interruption::None, DataEffect::Retained, Value::Null),
+            Some(Err(reason)) => {
+                let may_lose = self.schema.is_some_and(|schema| !schema.declared().allowed_hazards.is_empty());
+                (Interruption::Unknown, if may_lose { DataEffect::Unknown } else { DataEffect::Retained }, json!({ "unresolved": reason }))
+            }
+            Some(Ok(compared)) => {
+                let Comparison { changes: planned, locks, .. } = compared.as_ref();
+                let interruption = locks.as_ref().map_or(Interruption::Unknown, |locks| locks.iter().map(waiting).max().unwrap_or(Interruption::None));
+                let is_rewritten = locks.iter().flatten().any(|lock| lock.work == Work::Rewrite);
+                let losses = planned.hazards.iter().map(|hazard| !matches!(hazard.kind, HazardKind::AlterColumnType | HazardKind::RestartSequence)).max();
+                let data = match losses {
+                    Some(true) => DataEffect::Deleted,
+                    Some(false) => DataEffect::Rewritten,
+                    None if is_rewritten => DataEffect::Rewritten,
+                    None => DataEffect::Retained,
+                };
+                let locks = locks.as_ref().map_or_else(|reason| json!({ "unresolved": reason }), |locks| locks.iter().map(ToString::to_string).collect());
+                let hazards = planned.hazards.iter().map(ToString::to_string).collect::<Vec<_>>();
+                (interruption, data, json!({ "statements": planned.statements().collect::<Vec<_>>(), "hazards": hazards, "locks": locks }))
+            }
+        };
+        Live {
+            standing: Standing::Differs(differs.map(str::to_owned).collect()),
+            effects: (if is_upgraded { Interruption::Unknown } else { interruption }, data),
+            shown: if compared.is_some_and(|compared| compared.as_ref().is_ok_and(|compared| compared.changes.is_empty())) || schema.is_null() { Value::Null } else { json!({ "schema": schema }) },
+        }
+    }
+}
 
 // --- [RECONCILIATION]
 
