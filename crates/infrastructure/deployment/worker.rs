@@ -25,6 +25,7 @@ use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{EngineRole, PORT, engine_role};
 use zirbana_placement::services::{DeliveryMode, Instance, Share, ShareKind};
 use zirbana_postgres::Endpoints;
+use zirbana_provisioning::execution::Exposed;
 
 use crate::DeploymentError;
 use crate::continuity::schedule::{self, Scheduled};
@@ -35,7 +36,6 @@ use crate::record::{InstanceRecord, Record};
 use crate::services::ServiceTarget;
 use crate::services::postgres::queues::unblocked;
 use crate::services::postgres::recorded_roles;
-use crate::state::Exposed;
 
 // --- [VALUES] --------------------------------------------------------------------------
 

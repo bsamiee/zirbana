@@ -21,6 +21,7 @@ use zirbana_docker::containers::files::Upload;
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Label, Project};
 use zirbana_placement::resources::Run;
+use zirbana_state::records::Fingerprint;
 
 use super::configuration::Configuration;
 use super::image::Runnable;
@@ -152,6 +153,6 @@ pub(crate) fn hostnames<'run>(project: &Project, runs: impl IntoIterator<Item = 
 }
 
 fn storage(container: &str, target: &str) -> Result<Mount, DeploymentError> {
-    let source = Some(format!("{RESOURCE_PREFIX}{}", super::fingerprint(&(container, target, Option::<&str>::None))?));
+    let source = Some(format!("{RESOURCE_PREFIX}{}", Fingerprint::of(&(container, target, Option::<&str>::None))?));
     Ok(Mount { typ: Some(MountType::VOLUME), source, target: Some(target.to_owned()), ..Mount::default() })
 }
