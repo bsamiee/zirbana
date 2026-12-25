@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::models::{ContainerSummary, DeviceRequest};
 use futures::future::join_all;
 use futures::{StreamExt, stream};
+use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
@@ -12,7 +13,6 @@ use zirbana::reference::ProcessReference;
 use zirbana_docker::containers::{has_ended, is_completed, names};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::Handover;
-use uuid::Uuid;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_state::records::Revision;
 
@@ -79,11 +79,11 @@ impl AppHost<'_> {
         let is_unit = |held: &&ContainerSummary| names(held).any(|name| units.contains(name));
         let made = listed.iter().filter(is_unit).filter(|held| labelled(held.labels.as_ref(), WorkloadLabel::Claim) == Some(&claim)).map(|held| (held, is_serving));
         let found = observed.listed.iter().filter(is_unit).map(|held| (held, false));
-        let withdrawn = join_all(made.chain(found).filter_map(|(held, leaves)| Some((held.id.as_deref()?, leaves))).map(
-            async |(id, leaves)| {
-                if leaves { docker.withdraw(project, id).await } else { docker.settle(project, id, Handover::RollBack).await }
-            },
-        ));
+        let withdrawn = join_all(
+            made.chain(found)
+                .filter_map(|(held, leaves)| Some((held.id.as_deref()?, leaves)))
+                .map(async |(id, leaves)| if leaves { docker.withdraw(project, id).await } else { docker.settle(project, id, Handover::RollBack).await }),
+        );
         DeploymentError::all(withdrawn.await.into_iter().filter_map(Result::err).map(DeploymentError::from))
     }
 

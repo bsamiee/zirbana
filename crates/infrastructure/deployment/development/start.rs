@@ -155,16 +155,7 @@ impl<'run> Starting<'run> {
 
     fn host(&self) -> Result<AppHost<'_>, DeploymentError> {
         let Engine { docker, daemon, settled, .. } = self.engine()?;
-        Ok(AppHost {
-            docker,
-            daemon,
-            project: &self.project,
-            observed: settled,
-            document: self.environment.document,
-            environment: None,
-            bound: self.environment.bound,
-            claim: self.claim.id(),
-        })
+        Ok(AppHost { docker, daemon, project: &self.project, observed: settled, document: self.environment.document, environment: None, bound: self.environment.bound, claim: self.claim.id() })
     }
 
     // --- [ENGINE]

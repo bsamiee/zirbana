@@ -176,7 +176,16 @@ impl<'run> Deploying<'run> {
     fn app(&self, name: &Name) -> Result<&AppRelease<'run>, DeploymentError> { self.apps.get(name).ok_or_else(|| refused(&Segment::App(name.clone()).into(), "has no part in this release")) }
 
     fn apps_on<'host>(&'host self, runtime: &'host hosts::Runtime, docker: &'host Docker) -> AppHost<'host> {
-        AppHost { docker, daemon: &runtime.daemon, project: &self.operator.project, observed: &runtime.settled, document: self.operator.document, environment: Some(self.named), bound: self.bound, claim: self.claim.id() }
+        AppHost {
+            docker,
+            daemon: &runtime.daemon,
+            project: &self.operator.project,
+            observed: &runtime.settled,
+            document: self.operator.document,
+            environment: Some(self.named),
+            bound: self.bound,
+            claim: self.claim.id(),
+        }
     }
 
     // --- [ARTIFACTS]
