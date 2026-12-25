@@ -91,6 +91,9 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
         held().await
     };
     converges(internet, built, async |()| Ok(settle(&bare, Some(&declared)).await.map(drop)?), closed).await?;
+    internet.written();
+    settle(&bare, Some(&bare)).await?;
+    assert_eq!(internet.written(), 0, "a firewall nobody declares any more is left alone");
     let renamed = specs.clone().map(|(name, spec)| (format!("old {name}"), Arc::clone(&networks), NetworkSpec { peers: spec.peers.iter().map(|peer| format!("old {peer}")).collect(), ..spec }));
     let renamed = Topology::new(renamed, BTreeMap::new())?;
     settle(&renamed, None).await?;

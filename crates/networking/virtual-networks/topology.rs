@@ -6,6 +6,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::nonpoison::Mutex;
 
 use async_trait::async_trait;
 use derive_more::{Deref, DerefMut};
@@ -338,14 +339,17 @@ impl Topology {
 
     // --- [OBSERVATION]
 
-    pub async fn observe(&self, keys: impl IntoIterator<Item = ResourceKey>) -> Result<Observed, ProviderError> {
+    pub async fn observe(&self, keys: impl IntoIterator<Item = ResourceKey>) -> Result<Observed, ProviderError> { self.observe_beside(None, keys).await }
+
+    pub(crate) async fn observe_beside(&self, known: Option<&Observed>, keys: impl IntoIterator<Item = ResourceKey>) -> Result<Observed, ProviderError> {
         let (mut waiting, mut asked) = (BTreeSet::new(), keys.into_iter().collect_vec());
         while let Some(key) = asked.pop() {
-            let is_read = |needed: &ResourceKey| !waiting.contains(needed) && (needed.part != Part::Firewall || key.part == Part::Ingress);
+            let is_open = |needed: &ResourceKey| if needed.part == Part::Firewall { key.part == Part::Ingress } else { known.is_none_or(|known| !known.contains_key(needed)) };
+            let is_read = |needed: &ResourceKey| !waiting.contains(needed) && is_open(needed);
             asked.extend(self.dependencies(&key).into_iter().filter(is_read));
             waiting.insert(key);
         }
-        let mut observed = Observed::default();
+        let mut observed = Observed(known.into_iter().flat_map(|known| known.iter()).filter(|(key, _)| !waiting.contains(key)).map(|(key, found)| (key.clone(), found.clone())).collect());
         while !waiting.is_empty() {
             let (rank, later) = waiting.iter().cloned().partition::<BTreeSet<_>, _>(|key| self.dependencies(key).is_disjoint(&waiting));
             let found = join_all(rank.iter().map(async |key| self.read(key, &observed).await)).await.into_iter().collect::<Result<Vec<_>, ProviderError>>()?;
@@ -393,7 +397,8 @@ impl Topology {
         let earlier = previous.unwrap_or(&nothing);
         let stated = self.succeeding(earlier);
         let kept = stated.keys();
-        let left = earlier.keys().into_iter().filter(|key| key.part != Part::Ingress && !kept.iter().any(|held| stated.claims(held, earlier, key))).collect_vec();
+        let is_left = |key: &ResourceKey| key.part != Part::Ingress && !kept.iter().any(|held| stated.claims(held, earlier, key));
+        let left = earlier.keys().into_iter().filter(is_left).flat_map(|key| key.enclosed().filter(is_left).into_iter().chain([key])).collect::<BTreeSet<_>>();
         let (observed, leaving) = join(stated.observe(kept.iter().cloned()), earlier.observe(left.iter().cloned())).await;
         let (observed, leaving) = (observed?, leaving?);
         let is_kept = |found: &Observation<Resource>| observed.values().any(|held| held.identity == found.identity && discriminant(&held.observed) == discriminant(&found.observed));
@@ -421,13 +426,18 @@ impl Topology {
             change(leaves(key), users.map(leaves).chain(pending.iter().map(stands)).collect())
         });
         let topology = |goal: Goal| if goal == Goal::Absent { earlier } else { &stated };
+        let settled = Mutex::new(observed);
         let converge = async |step: &mut Step<'_, Target, _>, ()| {
             let Target { goal, key } = step.change.address.clone();
-            if let Some(group) = Group::new(topology(goal), [key], goal) {
+            let known = if goal == Goal::Absent { leaving.clone() } else { settled.lock().clone() };
+            if let Some(group) = Group::new(topology(goal), [key], goal).map(|group| group.beside(known)) {
                 let held = group.recorded(None, step.request.id);
                 match goal {
                     Goal::Absent => step.remove(&group as &dyn Supplier<Members>, &held).await?,
-                    Goal::Stated | Goal::Usable => drop(step.change(&group as &dyn Supplier<Members>, &held, (), None).await?),
+                    Goal::Stated | Goal::Usable => {
+                        let members = step.change(&group as &dyn Supplier<Members>, &held, (), None).await?.observed;
+                        settled.lock().extend(members.found.0);
+                    }
                 }
             }
             Ok::<_, Failure<Target, ProviderError>>(Outputs::default())
