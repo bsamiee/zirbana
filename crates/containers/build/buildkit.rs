@@ -68,7 +68,7 @@ impl Progress<'_> {
             Err(status) => {
                 let step = self.failed.into_iter().rev().find(|step| status.message().contains(&step.error));
                 let output = step.as_ref().and_then(|step| self.output.remove(&step.digest)).unwrap_or_default();
-                let end = &output[output.len().saturating_sub(SHOWN)..];
+                let end = output.get(output.len().saturating_sub(SHOWN)..).unwrap_or_default();
                 Err(BuildError::Solve { name: self.name.to_owned(), step: step.map(|step| step.name), output: String::from_utf8_lossy(end).trim().into(), status: Box::new(status) })
             }
         }
