@@ -60,6 +60,7 @@ pub(crate) struct Head {
     generation: u64,
     standing: Standing,
     lineage: Vec<Uuid>,
+    departures: Vec<Uuid>,
     claims: Vec<Claimed>,
     checkpoint: Uuid,
     vault: Option<Vault>,
@@ -284,7 +285,13 @@ impl Environment {
     }
 
     async fn depart<A: Address, V: Value>(&self, claim: &Claim<A, V>, to: &Self, holder: &Holder) -> Result<(), StateFailure> {
-        let (_, Head { lineage: earlier, .. }) = self.open().await?.ok_or_else(|| self.ended())?;
+        let Head { lineage: earlier, departures, .. } = loop {
+            let (version, mut head) = self.open().await?.filter(|(_, head)| head.is_held(claim.id)).ok_or_else(|| self.ended())?;
+            head.departures.push(claim.id);
+            if self.replace(Some(&version), &mut head).await? {
+                break head;
+            }
+        };
         let (state, lineage) = (claim.state(), [&*earlier, &[claim.id]].concat());
         let readers = match &to.key {
             Some(key) => self.readers().await?.or(to.readers().await?).or_else(|| Some(key.readers().clone())),
@@ -296,21 +303,21 @@ impl Environment {
             let (version, head) = to.open().await?.ok_or_else(|| to.ended())?;
             let is_free = match &head.standing {
                 Standing::Active => to.load::<A, V>(|_| true).await?.is_some_and(|held| held.head.claims.iter().all(|held| held.ended) && held.state.is_empty()),
-                Standing::Arriving { .. } => head.lineage.split_last().is_some_and(|(_, left)| *left == *earlier),
+                Standing::Arriving { .. } => head.lineage.split_last().is_some_and(|(attempt, left)| *left == *earlier && departures.contains(attempt)),
                 Standing::Moved { .. } => earlier.starts_with(&head.lineage),
             };
             is_free.ok_or_else(|| to.active(&head).err().unwrap_or_else(|| StateFailure::conflict(to, "already holds state")))?;
             let checkpoint = to.save(&state, &seal).await?;
             claim.require_current().await?;
             let standing = Standing::Arriving { from: self.to_string(), holder: holder.clone() };
-            if to.replace(Some(&version), &mut Head { standing, lineage: lineage.clone(), claims: Vec::new(), checkpoint, vault: vault.clone(), ..head }).await? {
+            if to.replace(Some(&version), &mut Head { standing, lineage: lineage.clone(), departures: Vec::new(), claims: Vec::new(), checkpoint, vault: vault.clone(), ..head }).await? {
                 break;
             }
         }
         while let Some((version, head)) = self.open().await?.filter(|(_, head)| head.lineage != lineage) {
             head.is_held(claim.id).ok_or_else(|| self.ended())?;
             let standing = Standing::Moved { to: to.to_string() };
-            self.replace(Some(&version), &mut Head { standing, lineage: lineage.clone(), claims: Vec::new(), checkpoint: Uuid::nil(), ..head }).await?;
+            self.replace(Some(&version), &mut Head { standing, lineage: lineage.clone(), departures: Vec::new(), claims: Vec::new(), checkpoint: Uuid::nil(), ..head }).await?;
         }
         Ok(())
     }
@@ -345,7 +352,7 @@ impl Environment {
             let replaced = put(&*self.store, &key, first.as_ref(), &empty).await?;
             let stale = put(&*self.store, &key, first.as_ref(), &CLOSED).await?;
             matches!((repeated, replaced, stale), (None, Some(_), None)).ok_or_else(|| StateFailure::Unconditional { store: self.store.to_string() })?;
-            self.replace(None, &mut Head { generation: 0, standing: Standing::Active, lineage: vec![Uuid::new_v4()], claims: Vec::new(), checkpoint, vault }).await?;
+            self.replace(None, &mut Head { generation: 0, standing: Standing::Active, lineage: vec![Uuid::new_v4()], departures: Vec::new(), claims: Vec::new(), checkpoint, vault }).await?;
         }
         Ok(())
     }
