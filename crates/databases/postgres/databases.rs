@@ -3,7 +3,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use futures::future::OptionFuture;
 use futures::stream::{self, StreamExt};
@@ -358,10 +358,10 @@ impl Server<'_> {
         let (plan, refused) = self.plan(spec, &observed, unread).await;
         let failed = Mutex::new(refused);
         let settled = async |database: &str, result: Result<(), PostgresError>| {
-            drop(result.err().and_then(|failure| failed.lock().unwrap_or_else(PoisonError::into_inner).insert(database.to_owned(), failure)));
+            drop(result.err().and_then(|failure| failed.lock().insert(database.to_owned(), failure)));
         };
         let left = self.apply(&plan, &BTreeSet::new(), &|role| credentials.get(role).copied(), async |_, _| Ok(()), settled).await;
-        let failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let failed = failed.into_inner();
         let created = plan.created().into_iter().filter(|database| !failed.contains_key(database)).collect();
         NEVec::try_from_vec(failed.into_values().chain(left).collect()).map_or(Ok(created), |failures| Err(PostgresError::independent(failures)))
     }

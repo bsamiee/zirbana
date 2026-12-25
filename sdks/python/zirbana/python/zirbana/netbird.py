@@ -9,6 +9,7 @@ from zirbana._values import Declaration, build
 __all__ = ["Network", "network"]
 
 
+
 class Network(Declaration):
     """Declaration that `netbird.network()` makes."""
 

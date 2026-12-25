@@ -106,7 +106,11 @@ fn each_builder_writes_its_record_and_its_line_in_each_language(#[values(Languag
         above.filter_map(|steps| program.calls.iter().find(|call| &*call.0 == steps)).find_map(|call| lines.get(call))
     };
     let written = |place: &Pointer| if language == Language::Python { lines.get(place) } else { called(place) };
-    assert_eq!(sites.iter().filter(|(place, site)| written(place) != Some(site)).collect::<Vec<_>>(), Vec::new(), "each value stands at the line that writes it, in TypeScript at the line of its call");
+    assert_eq!(
+        sites.iter().filter(|(place, site)| written(place) != Some(site)).collect::<Vec<_>>(),
+        Vec::new(),
+        "each value stands at the line that writes it, in TypeScript at the line of its call"
+    );
     let unplaced = lines.keys().filter(|place| language == Language::Python && !sites.contains_key(**place)).collect::<Vec<_>>();
     assert_eq!(unplaced, Vec::<&&Pointer>::new(), "each argument and each key of a literal has a line in Python");
 

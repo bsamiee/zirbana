@@ -47,7 +47,7 @@ async fn a_new_host_gets_its_certificate_once_its_name_leads_here() -> Outcome {
     assert!(!String::from_utf8(proxy.host.log().await?)?.contains(HOST), "a route alone orders nothing, so it cannot use up the limit on failed orders");
 
     match proxy.certify("public", &hosts, Duration::from_secs(5)).await {
-        Err(Failure::Route(RouteError::Uncertified { names, reasons })) => assert!(names == hosts && !reasons.is_empty(), "the authority said why: {reasons:?}"),
+        Err(Failure::Route(RouteError::Uncertified { names: refused, reasons })) => assert!(refused == hosts && !reasons.is_empty(), "the authority said why: {reasons:?}"),
         early => return Err(format!("a name that leads nowhere is certified: {early:?}").into()),
     }
     proxy.host.exec(&format!("wget -qO - --post-data='{{\"host\":\"{HOST}\",\"addresses\":[\"{address}\"]}}' http://{names}:8055/add-a"), "")?;
