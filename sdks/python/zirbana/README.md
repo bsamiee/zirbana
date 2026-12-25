@@ -59,6 +59,8 @@ with psycopg.connect(get_db().pool_url) as db:
     send(db, get_receipts(), {"order": "A-1"}, key="A-1", delay=timedelta(minutes=5))
 ```
 
+Jobs run [at least once](../../../crates/messaging/jobs/README.md). Write each handler so that it can run again for the same job, after a retry, a lost worker or an upgrade of the engine. `job.id` is the same on every attempt, so use it to name an outside effect, and record a result with `job.step`.
+
 `work` runs a handler for each job. Here `next_number` and `deliver` are async functions of the app.
 
 ```python

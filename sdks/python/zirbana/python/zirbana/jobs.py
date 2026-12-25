@@ -13,7 +13,7 @@ import logging
 from signal import SIGKILL
 import sys
 from traceback import format_exception_only
-from typing import Any, cast, Final, Literal, LiteralString, overload, Protocol, Required, TypedDict, Unpack
+from typing import Any, cast, ClassVar, Final, Literal, LiteralString, overload, Protocol, Required, TypedDict, Unpack
 lazy from psycopg import AsyncConnection, AsyncCursor, Connection, Cursor
 lazy from psycopg.rows import BaseRowFactory, class_row, scalar_row
 lazy from psycopg.types.json import Json, Jsonb
@@ -29,45 +29,28 @@ _handling: Final[ContextVar[_Attempt | None]] = ContextVar("handling", default=N
 # --- [CONNECTIONS]
 
 
-class QueueProducer(Protocol):
-    """A declared PostgreSQL queue with sender access."""
-
+class _Source(Protocol):
     @property
-    def name(self) -> str:
-        """Name of the queue in the sending database."""
-        ...
-
+    def name(self) -> str: ...
     @property
-    def role(self) -> Literal["sender", "private"]:
-        """Access granted to the sending application."""
-        ...
-
-
-class QueueReceiver(Protocol):
-    """A declared queue with its lease and notification connections."""
-
+    def url(self) -> str: ...
     @property
-    def name(self) -> str:
-        """Name of the queue in the receiving database."""
-        ...
-
-    @property
-    def role(self) -> Literal["receiver", "private"]:
-        """Access granted to the receiving application."""
-        ...
-
-    @property
-    def url(self) -> str:
-        """Direct connection for PostgreSQL notifications."""
-        ...
-
-    @property
-    def pool_url(self) -> str:
-        """Pooled connection for leasing and completing deliveries."""
-        ...
+    def pool_url(self) -> str: ...
 
 
-class Stream(Protocol):
+class _Sender(_Source, Protocol):
+    role: ClassVar[Literal["sender"]]
+
+
+class _Receiver(_Source, Protocol):
+    role: ClassVar[Literal["receiver"]]
+
+
+class _Private(_Source, Protocol):
+    role: ClassVar[Literal["private"]]
+
+
+class Stream(_Source, Protocol):
     """A declared stream, which its app both appends to and reads."""
 
     @property
@@ -75,21 +58,9 @@ class Stream(Protocol):
         """App whose consumers read under names of their own."""
         ...
 
-    @property
-    def name(self) -> str:
-        """Name of the stream in its database."""
-        ...
 
-    @property
-    def url(self) -> str:
-        """Direct connection for PostgreSQL notifications."""
-        ...
-
-    @property
-    def pool_url(self) -> str:
-        """Pooled connection for leasing and completing records."""
-        ...
-
+type QueueProducer = _Sender | _Private
+type QueueReceiver = _Receiver | _Private
 
 # --- [OPTIONS]
 
@@ -121,6 +92,12 @@ class WorkerOptions(TypedDict, total=False, closed=True):
     grace: timedelta | None
     retry: RetryPolicy | None
     version: str | None
+
+
+class _SendOptions(TypedDict, total=False, closed=True):
+    key: str | None
+    delay: timedelta | None
+    headers: Mapping[str, str]
 
 
 # --- [OUTCOMES]
@@ -164,18 +141,12 @@ class Job:
     payload: object = field(repr=False)
 
     async def step[Result](self, name: str, effect: Callable[[], Awaitable[Result]], /) -> Result:
-        """Run an effect once for the job and record its result.
-
-        Every attempt repeats its steps, sleeps and waits in the same order. A job cannot pass a step whose effect raised, so the next attempt runs it again.
-
-        Returns:
-            Recorded result as JSON gives it back, on the first run as on a later one.
-        """
+        """Run an effect once for the job and return its result as JSON gives it back. Every attempt repeats its steps, sleeps and waits in one order."""
         return cast("Result", await _Attempt.of(self).perform("step", effect, name=name))
 
     async def sleep(self, duration: timedelta, /) -> None:
         """Suspend the job. This attempt is cancelled, and one after the duration passes the sleep."""
-        await _Attempt.of(self).perform("sleep", duration=_remaining(duration))
+        await _Attempt.of(self).perform("sleep", duration=_ahead(duration))
 
     async def wait(self, name: str, /, *, timeout: timedelta) -> Any:
         """Suspend the job until its queue receives a signal of this name.
@@ -186,7 +157,7 @@ class Job:
         Raises:
             TimeoutError: If no signal arrived in time.
         """
-        match await _Attempt.of(self).perform("wait", name=name, timeout=_remaining(timeout)):
+        match await _Attempt.of(self).perform("wait", name=name, timeout=_ahead(timeout)):
             case {"signal": payload}:
                 return payload
             case _:
@@ -203,7 +174,6 @@ class _Attempt:
         self.job = job
         self.write = write
         self.turn = asyncio.Lock()
-        self.asked: str | None = None
         self.answer: asyncio.Future[Mapping[str, Any]] = asyncio.get_running_loop().create_future()
         self.over: BaseException | None = None
         self.is_suspended = False
@@ -221,12 +191,13 @@ class _Attempt:
         _handling.set(self)
         self.task = cast("asyncio.Task[None]", asyncio.current_task())
         try:
-            _continue_trace(self.job.headers)
+            if "opentelemetry.trace" in sys.modules:
+                context = import_module("opentelemetry.context")
+                context.attach(import_module("opentelemetry.propagate").extract(self.job.headers, context.Context()))
             outcome = await handler(self.job)
             async with self.turn:
-                pass
-            if not isinstance(outcome, Retry | Failed) and (self.over is not None or self.task.cancelling()):
-                raise self.over or asyncio.CancelledError
+                if not isinstance(outcome, Retry | Failed) and (self.over is not None or self.task.cancelling()):
+                    raise self.over or asyncio.CancelledError
             settled = _settled(outcome)
         except KeyboardInterrupt, SystemExit:
             raise
@@ -239,34 +210,31 @@ class _Attempt:
             self.write({"complete": {"id": self.job.id, "delivery": self.job.delivery, "outcome": settled}})
 
     async def perform(self, kind: str, effect: Callable[[], Awaitable[object]] | None = None, **request: str) -> Any:
-        """Ask for a recorded result, or run the effect and record its own."""
+        """Ask for a recorded result, or run the effect and record its own. Without an effect, the engine has suspended the job."""
         try:
             async with self.turn:
                 answer = await self.ask(kind, **request)
-                if effect is not None and "result" not in answer:
+                if "result" not in answer:
                     with _handling.set(None):
-                        result = await effect()
+                        result = await (effect or self.suspend)()
                     answer = await self.ask(kind, **request, result=result)
                 return answer["result"]
         except BaseException as failure:
-            cut = isinstance(failure, asyncio.CancelledError)
-            self.over = self.over or (RuntimeError(f"The {kind} {next(iter(request.values()))} was cancelled before it finished") if cut else failure)
+            is_cut = isinstance(failure, asyncio.CancelledError)
+            self.over = self.over or (RuntimeError(f"The {kind} {request} was cancelled before it finished") if is_cut else failure)
             raise
 
     async def ask(self, kind: str, **request: object) -> Mapping[str, Any]:
         if self.over is not None:
             raise self.over
         self.write({kind: {"delivery": self.job.delivery, **request}})
-        self.asked, self.answer = kind, asyncio.get_running_loop().create_future()
+        self.answer = asyncio.get_running_loop().create_future()
         return await self.answer
 
-    def recorded(self, answer: Mapping[str, Any]) -> None:
-        """Hand over the engine's answer. A sleep or a wait without a result has suspended the job, which leaves nothing to complete."""
-        if "result" in answer or self.asked == "step":
-            self.answer.set_result(answer)
-        else:
-            self.is_suspended = True
-            self.end("suspended")
+    async def suspend(self) -> None:
+        self.is_suspended = True
+        self.end("suspended")
+        await asyncio.sleep(0)
 
     def end(self, reason: str) -> None:
         """Cancel the handler once, so that a second reason leaves its cleanup alone."""
@@ -284,49 +252,32 @@ class _Attempt:
 def _select[Row](connection: Connection[Any] | AsyncConnection[Any], rows: BaseRowFactory[Row], call: LiteralString, *values: object) -> Row | Coroutine[Any, Any, Row]:
     """Return the row of a call, or a coroutine for it from an asynchronous connection."""
     if isinstance(connection, Connection):
-        with Cursor(connection, row_factory=rows) as cursor:
-            return next(cursor.execute(call, values))
+        return next(Cursor(connection, row_factory=rows).execute(call, values))
 
     async def selected() -> Row:
-        async with AsyncCursor(connection, row_factory=rows) as cursor:
-            return await anext(await cursor.execute(call, values))
+        return await anext(await AsyncCursor(connection, row_factory=rows).execute(call, values))
 
     return selected()
-
-
-class _SendOptions(TypedDict, total=False, closed=True):
-    key: str | None
-    delay: timedelta | None
-    headers: Mapping[str, str]
 
 
 @overload
 def send(connection: Connection[Any], queue: QueueProducer | Stream, payload: object, /, **options: Unpack[_SendOptions]) -> SendReceipt: ...
 @overload
 def send(connection: AsyncConnection[Any], queue: QueueProducer | Stream, payload: object, /, **options: Unpack[_SendOptions]) -> Coroutine[Any, Any, SendReceipt]: ...
-def send(
-    connection: Connection[Any] | AsyncConnection[Any],
-    queue: QueueProducer | Stream,
-    payload: object,
-    /,
-    *,
-    key: str | None = None,
-    delay: timedelta | None = None,
-    headers: Mapping[str, str] = frozendict(),
-) -> SendReceipt | Coroutine[Any, Any, SendReceipt]:
+def send(connection: Connection[Any] | AsyncConnection[Any], queue: QueueProducer | Stream, payload: object, /, **options: Unpack[_SendOptions]) -> object:
     """Send a job or a record in the transaction of the caller's connection. Await it on an asynchronous one."""
     traced: dict[str, str] = {}
     if "opentelemetry.trace" in sys.modules:
         import_module("opentelemetry.propagate").inject(traced)
     call = "SELECT jobs.send(%s::text, %s::json, %s::text, %s::interval, %s::jsonb)::text AS id"
-    return _select(connection, class_row(SendReceipt), call, queue.name, Json(payload), key, delay, Jsonb({**traced, **headers}, dumps=json.dumps))
+    return _select(connection, class_row(SendReceipt), call, queue.name, Json(payload), options.get("key"), options.get("delay"), Jsonb({**traced, **options.get("headers", {})}))
 
 
 @overload
 def signal(connection: Connection[Any], queue: QueueProducer | QueueReceiver, name: str, payload: object = None, /) -> int: ...
 @overload
 def signal(connection: AsyncConnection[Any], queue: QueueProducer | QueueReceiver, name: str, payload: object = None, /) -> Coroutine[Any, Any, int]: ...
-def signal(connection: Connection[Any] | AsyncConnection[Any], queue: QueueProducer | QueueReceiver, name: str, payload: object = None, /) -> int | Coroutine[Any, Any, int]:
+def signal(connection: Connection[Any] | AsyncConnection[Any], queue: QueueProducer | QueueReceiver, name: str, payload: object = None, /) -> object:
     """Signal the jobs of a queue that wait for this name, now or later, in the transaction of the caller's connection. The first signal of a name stands.
 
     Returns:
@@ -342,20 +293,16 @@ def _duration(value: timedelta, /) -> str:
     return f"{value // timedelta.resolution}us"
 
 
-def _remaining(value: timedelta, /) -> str:
-    """Encode the time until a moment. A moment that has passed is the shortest time ahead."""
+def _ahead(value: timedelta, /) -> str:
+    """Encode the time until a moment. One that has passed is the shortest time ahead."""
     return _duration(max(value, timedelta.resolution))
-
-
-def _stated(options: Mapping[str, object], /) -> dict[str, object]:
-    return {name: _duration(value) if isinstance(value, timedelta) else value for name, value in options.items() if value is not None}
 
 
 def _settled(outcome: object, /) -> object:
     match outcome:
-        case Retry(delay=delay, reason=reason):
-            return {"retry": {"delay": None if delay is None else _remaining(delay), **_reason(reason)}}
-        case Failed(reason=reason):
+        case Retry(delay, reason):
+            return {"retry": {"delay": None if delay is None else _ahead(delay), **_reason(reason)}}
+        case Failed(reason):
             return {"failed": _reason(reason)}
         case _:
             return "completed"
@@ -368,102 +315,72 @@ def _reason(text: str | None, /) -> dict[str, str]:
 # --- [WORKERS]
 
 
-def _continue_trace(headers: Mapping[str, str], /) -> None:
-    """Enter the sender's trace alone in this task, in a program that has loaded OpenTelemetry."""
-    if "opentelemetry.trace" in sys.modules:
-        current, carried = import_module("opentelemetry.context"), {name.lower(): value for name, value in headers.items()}
-        current.attach(import_module("opentelemetry.propagate").extract(carried, current.Context()))
-
-
 async def _serve(engine: Engine, opening: Mapping[str, Any], handler: Handler, stopping: asyncio.Future[Any], killing: asyncio.Future[Any]) -> None:
     """Run a handler for each delivery until the engine has ended and no handler is left."""
     child = await engine.start_async("internal", "work", stdin=PIPE, stdout=PIPE, limit=sys.maxsize)
-    reader, writer = child.stdout, child.stdin
-    if reader is None or writer is None:
-        raise RuntimeError("The engine has no worker streams")
+    reader, writer = cast("tuple[asyncio.StreamReader, asyncio.StreamWriter]", (child.stdout, child.stdin))
     attempts: dict[str, _Attempt] = {}
     line, ended, fault = b"", "lost", None
 
-    def write(message: object) -> None:
-        encoded = json.dumps(message, allow_nan=False, ensure_ascii=False).encode() + b"\n"
+    def write(message: object, default: Callable[[Any], str] | None = None) -> None:
+        line = json.dumps(message, allow_nan=False, ensure_ascii=False, default=default).encode() + b"\n"
         if not writer.is_closing():
-            writer.write(encoded)
+            writer.write(line)
 
-    def kill(_: object = None) -> None:
-        if child.returncode is None:
-            child.kill()
-
-    write(opening)
+    write(opening, _duration)
     stopping.add_done_callback(lambda _: write("shutdown"))
-    killing.add_done_callback(kill)
+    killing.add_done_callback(lambda _: child.kill() if child.returncode is None else None)
     try:
         async with asyncio.TaskGroup() as handlers:
             try:
-                while (line := await reader.readline()).endswith(b"\n"):
-                    match json.loads(line):
+                while line := await reader.readline():
+                    match json.loads(line) if line.endswith(b"\n") else None:
                         case "shutdown":
                             ended = "shutdown"
                             break
                         case {"work": {"delivery": str(token), "enqueued": str(enqueued), **delivered}}:
                             attempts[token] = _Attempt(Job(**delivered, delivery=token, enqueued=datetime.fromisoformat(enqueued)), write)
                             handlers.create_task(attempts[token].run(handler), eager_start=True).add_done_callback(lambda _, token=token: attempts.pop(token))
-                        case {"recorded": {"delivery": token, **answer}} if token in attempts and not attempts[token].answer.done():
-                            attempts[token].recorded(answer)
-                        case {"cancel": {"delivery": token, "reason": str(reason)}} if token in attempts:
-                            attempts[token].end(reason)
-                        case {"refused": {"delivery": token, "code": str(code)}}:
+                        case {"recorded": {"delivery": token, **answer}}:
+                            if token in attempts and not attempts[token].answer.done():
+                                attempts[token].answer.set_result(answer)
+                        case {"cancel": {"delivery": token, "reason": reason}}:
+                            if token in attempts:
+                                attempts[token].end(reason)
+                        case {"refused": {"delivery": token, "code": code}}:
                             logging.getLogger(__name__).error("%s was refused: %s", attempts[token].job if token in attempts else f"Delivery {token}", code)
                             if token in attempts:
                                 attempts[token].end(code)
-                        case {"recorded": {"delivery": _}} | {"cancel": {"delivery": _}}:
-                            pass
                         case _:
                             raise ValueError("The line is outside the worker protocol")
             except (TypeError, ValueError) as cause:
                 fault = cause
-                kill()
+                killing.cancel()
             finally:
                 for attempt in attempts.values():
                     attempt.end(ended)
     finally:
         await child.communicate()
-    match fault, ended, child.returncode:
-        case None, "shutdown", 0:
-            return
-        case None, _, status if status == -SIGKILL and killing.done():
-            return
-        case None, "shutdown", _:
-            detail = "after acknowledging shutdown"
-        case None, _, _:
-            detail = "before acknowledging shutdown"
-        case _:
-            detail = f"after the line {line[:200]!r}"
-    raise RuntimeError(f"The worker of {opening['source']['name']} exited with status {child.returncode} {detail}") from fault
+    is_killed = killing.done() and child.returncode == -SIGKILL
+    if fault is not None or not (is_killed or (ended == "shutdown" and child.returncode == 0)):
+        raise RuntimeError(f"The worker of {opening['source']['name']} exited with status {child.returncode}. Last read: {line[:200]!r}") from fault
 
 
-async def _run(
-    source: Mapping[str, object],
-    handler: Handler,
-    schedules: Sequence[Schedule],
-    /,
-    *,
-    engine: Engine | None = None,
-    shutdown: asyncio.Event | None = None,
-    slots: int = 1,
-    handler_timeout: timedelta | None = None,
-    grace: timedelta | None = None,
-    retry: RetryPolicy | None = None,
-    version: str | None = None,
-) -> None:
+async def _run(source: _Source, handler: Handler, options: WorkerOptions, /, schedules: Sequence[Schedule] = (), **group: object) -> None:
     """Outlast the caller's cancellation. The first one drains the worker, the second kills its engine, and the last is raised at the end."""
-    config = {"timeout": handler_timeout, "grace_period": grace, "retry": _stated(retry or {}), "version": version, "schedules": schedules or None}
-    opening = {"source": source, "slots": slots, "worker": _stated(config)}
+    shutdown = options.get("shutdown")
+    config = {"timeout": options.get("handler_timeout"), "grace_period": options.get("grace"), "retry": options.get("retry"), "version": options.get("version"), "schedules": schedules or None}
+    opening = {
+        "source": {"url": source.url, "pool_url": source.pool_url, "name": source.name, **group},
+        "slots": options.get("slots", 1),
+        "worker": {name: value for name, value in config.items() if value is not None},
+    }
     with termination() if shutdown is None else nullcontext(shutdown) as requested:
         if requested.is_set():
             return
-        engine = engine or Engine()
         owner = cast("asyncio.Task[Any]", asyncio.current_task())
-        earlier, count, cancelled = owner.cancelling(), 0, None
+        earlier, cancelled = owner.cancelling(), None
+        engine = options.get("engine") or Engine()
         stopping, killing = asyncio.create_task(requested.wait()), owner.get_loop().create_future()
         serving = asyncio.create_task(_serve(engine, opening, handler, stopping, killing))
         serving.add_done_callback(lambda _: stopping.cancel())
@@ -471,11 +388,12 @@ async def _run(
             try:
                 await asyncio.wait((serving, stopping))
             except asyncio.CancelledError as latest:
-                cancelled, count = latest, max(count + 1, owner.cancelling() - earlier)
-                for stop in (stopping, killing)[:count]:
-                    stop.cancel()
+                cancelled = latest
+                stopping.cancel()
+                if owner.cancelling() > earlier + 1:
+                    killing.cancel()
         if cancelled is not None:
-            raise cancelled from None if serving.cancelled() else serving.exception()
+            raise cancelled from serving.exception()
         serving.result()
 
 
@@ -485,7 +403,7 @@ async def work(queue: QueueReceiver, handler: Handler, /, *, schedules: Sequence
     A handler that returns nothing completes its job, and one that raises is retried. A drain starts no further job and leaves running handlers their grace.
     Cancelling again kills the engine and waits for the cleanup of the handlers.
     """
-    await _run({"url": queue.url, "pool_url": queue.pool_url, "name": queue.name}, handler, schedules, **options)
+    await _run(queue, handler, options, schedules)
 
 
 async def subscribe(stream: Stream, name: str, handler: Handler, /, *, position: int | Literal["start", "end"] = "start", **options: Unpack[WorkerOptions]) -> None:
@@ -493,8 +411,7 @@ async def subscribe(stream: Stream, name: str, handler: Handler, /, *, position:
 
     Consumers with one name share the records, and each name gets all of them. A new name begins at `position`, and a known one where it stopped.
     """
-    group = {"name": f"{stream.app}/{name}", "from": {"at": position} if isinstance(position, int) else position}
-    await _run({"url": stream.url, "pool_url": stream.pool_url, "name": stream.name, "group": group}, handler, (), **options)
+    await _run(stream, handler, options, group={"name": f"{stream.app}/{name}", "from": {"at": position} if isinstance(position, int) else position})
 
 
 # --- [EXPORTS] --------------------------------------------------------------------------
