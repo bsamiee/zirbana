@@ -23,7 +23,7 @@ required-features = ["cache", "downloads"]
 async-locks = ["dep:backon", "dep:tokio", "tokio/time"]
 cache = ["async-locks", "digests", "dep:hex", "dep:itertools"]
 digests = ["dep:sha2"]
-downloads = ["async-locks", "digests", "dep:flate2", "dep:hex", "dep:reqwest", "dep:tar", "dep:thiserror", "tokio/io-util"]
+downloads = ["async-locks", "digests", "dep:flate2", "dep:hex", "dep:reqwest", "dep:tar", "dep:thiserror", "dep:walkdir", "tokio/fs", "tokio/io-util"]
 
 [dependencies]
 atomic-write-file.workspace = true
@@ -39,7 +39,7 @@ tar = { workspace = true, optional = true }
 tempfile.workspace = true
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
-walkdir.workspace = true
+walkdir = { workspace = true, optional = true }
 
 [dev-dependencies]
 futures.workspace = true
