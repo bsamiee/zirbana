@@ -1,8 +1,9 @@
 use core::error::Error;
+use core::fmt;
+use core::iter;
 use core::num::NonZero;
 use core::pin::pin;
 use core::str::FromStr;
-use core::{fmt, iter};
 use std::collections::BTreeMap;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser, ValueParser};

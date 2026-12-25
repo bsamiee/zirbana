@@ -29,8 +29,8 @@ use zirbana_registry::{Client, PinnedImage, platforms};
 use crate::DeploymentError;
 use crate::containers::resolve_images;
 use crate::development::guest;
-use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, processors};
+use crate::host::paths::{Directory, EngineHome, Location};
 use crate::ownership::{NAMESPACE, WorkloadLabel};
 use crate::release::Contents;
 

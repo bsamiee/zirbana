@@ -58,13 +58,13 @@ pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app A
         Ok(described) => Ok((app, resource, described)),
         Err(source) => Err(DeploymentError::QueryFiles { app: app.clone(), resource: resource.clone(), directory, source: Box::new(source) }),
     }))?;
-    let queries =
-        described.into_iter().flat_map(|(app, resource, described)| described.into_iter().map(move |(statement, description)| (app, Query { resource: resource.as_ref(), statement, description })));
+    let queries = described.into_iter().flat_map(|(app, resource, described)| {
+        described.into_iter().map(move |(statement, description)| (app, Query { resource: resource.as_ref(), statement, description }))
+    });
     let queries = queries.into_group_map();
     let rendered = located.into_iter().map(|(app, file)| {
         let statements = queries.get(app.id.name()).map_or(&[][..], Vec::as_slice);
-        let text =
-            file.target.render_with_queries(app, statements).map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during(format!("generate SQL for app `{}`", app.id.name())))?;
+        let text = file.target.render_with_queries(app, statements).map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during(format!("generate SQL for app `{}`", app.id.name())))?;
         Ok((app, file.path, text))
     });
     collected(rendered)

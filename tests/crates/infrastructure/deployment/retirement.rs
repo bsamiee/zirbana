@@ -1,8 +1,8 @@
 use core::error::Error;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::sync::Arc;
 use std::sync::nonpoison::{Mutex, MutexGuard};
+use std::sync::Arc;
 use std::{env, io};
 
 use axum::http::{Method, StatusCode, Uri};
