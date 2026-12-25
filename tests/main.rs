@@ -2,6 +2,7 @@
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
+mod accounts;
 mod commands;
 mod containers;
 mod daemons;

@@ -187,6 +187,7 @@ google-cloud-wkt           = { version = "1.12.0", default-features = false }
 aws-lc-rs   = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 hmac        = { version = "0.13.0", default-features = false }
 hmac-sha256 = { version = "1.1.17", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 md-5        = { version = "0.11.0", default-features = false }
 sha1        = { version = "0.11.0", default-features = false }
 
@@ -510,6 +511,9 @@ trim-paths  = "all"
 debug = false
 
 [profile.dev.package.hmac-sha256]
+opt-level = 3
+
+[profile.dev.package.sha2]
 opt-level = 3
 
 [profile.dev.package.microlp]

@@ -25,7 +25,7 @@ pub(crate) mod providers;
 pub mod requirements;
 
 pub use compute::{AssetDetails, Offering};
-pub use costs::BillingScope;
+pub use costs::{BilledAccount, BillingScope};
 pub use requirements::Secrets;
 
 use self::credentials::{CredentialSets, Secret, credential_variable};
@@ -49,15 +49,6 @@ pub enum AccountError {
 }
 
 impl AccountError {
-    #[must_use]
-    pub const fn rejected(&self) -> bool {
-        match self {
-            Self::Dns(source) => source.rejected(),
-            Self::Provider(source) => source.rejected(),
-            Self::MissingCredential { .. } | Self::Unissued { .. } | Self::Unusable { .. } | Self::Unavailable { .. } => true,
-        }
-    }
-
     #[must_use]
     pub fn status(&self) -> Option<StatusCode> {
         match self {
@@ -92,9 +83,7 @@ struct Clients {
 impl Accounts {
     #[must_use]
     pub fn new(names: &BTreeMap<String, SecretString>, native: bool) -> Self {
-        let clients = Arc::default();
-        let scopes = Arc::new(Mutex::new([(None, Arc::clone(&clients))].into()));
-        Self { names: Arc::new(names.clone()), native, prefix: None, clients, scopes }
+        Self { names: Arc::new(names.clone()), native, prefix: None, clients: Arc::default(), scopes: Arc::default() }.scope(None)
     }
 
     pub(crate) fn scope(&self, prefix: Option<&VariableName>) -> Self {
@@ -104,24 +93,55 @@ impl Accounts {
 
     pub(crate) const fn prefix(&self) -> Option<&VariableName> { self.prefix.as_ref() }
 
-    pub(crate) fn keys<const N: usize>(&self, sets: CredentialSets, target: impl fmt::Display) -> Result<[&str; N], AccountError> {
-        sets.iter().filter_map(|names| <&[&str; N]>::try_from(names).ok()).find_map(|names| names.try_map(|name| self.value(name))).ok_or_else(|| self.missing(sets, target))
-    }
+    // --- [CREDENTIALS]
+
+    pub(crate) fn keys<const N: usize>(&self, sets: CredentialSets, target: impl fmt::Display) -> Result<[&str; N], AccountError> { self.held(sets).ok_or_else(|| self.missing(sets, target)) }
 
     pub(crate) fn token(&self, sets: CredentialSets, target: impl fmt::Display) -> Result<&str, AccountError> { self.keys(sets, target).map(|[token]| token) }
+
+    fn held<const N: usize>(&self, sets: CredentialSets) -> Option<[&str; N]> { sets.iter().filter_map(<[_]>::as_array).find_map(|names| self.values(*names)) }
+
+    fn values<const N: usize>(&self, names: [&str; N]) -> Option<[&str; N]> { names.try_map(|name| self.value(name)) }
+
+    fn value(&self, name: &str) -> Option<&str> { self.names.get(credential_variable(self.prefix(), name).as_ref()).map(SecretString::expose_secret).filter(|value| !value.is_empty()) }
+
+    fn ambient<Login>(&self, sets: CredentialSets, login: Login) -> Option<Login> { (self.is_native() && !sets.iter().flatten().any(|name| self.value(name).is_some())).then_some(login) }
+
+    const fn is_native(&self) -> bool { self.native && self.prefix.is_none() }
+
+    fn missing(&self, sets: CredentialSets, target: impl fmt::Display) -> AccountError {
+        AccountError::MissingCredential { target: target.to_string(), credential: Secret::credential(self.prefix(), sets) }
+    }
+
+    // --- [CLIENTS]
+
+    fn client<Credential, Client: Clone>(
+        &self,
+        slot: &OnceLock<Client>,
+        sets: CredentialSets,
+        target: impl fmt::Display,
+        credential: Option<Credential>,
+        connect: impl FnOnce(Credential) -> Result<Client, ProviderError>,
+    ) -> Result<Client, AccountError> {
+        let opened = slot.get_or_try_init(|| {
+            let credential = credential.ok_or_else(|| self.missing(sets, &target))?;
+            connect(credential).map_err(|source| AccountError::Unusable { target: format!("{target}, which reads {},", Secret::credential(self.prefix(), sets)), source: source.into() })
+        });
+        opened.cloned()
+    }
 
     pub(crate) async fn aws(&self, region: &str, target: impl fmt::Display) -> Result<SdkConfig, AccountError> { self.aws_in(Some(region), target).await }
 
     async fn aws_in(&self, region: Option<&str>, target: impl fmt::Display) -> Result<SdkConfig, AccountError> {
         let slot = Arc::clone(self.clients.aws.lock().entry(region.map(str::to_owned)).or_default());
         slot.get_or_try_init(async || {
-            let credential =
-                match [credentials::AWS_ACCESS_KEY_ID, credentials::AWS_SECRET_ACCESS_KEY, credentials::AWS_ROLE_ARN, credentials::AWS_WEB_IDENTITY_TOKEN_FILE].map(|name| self.value(name)) {
-                    [Some(id), Some(secret), ..] => aws::Credential::Key { id, secret, session_token: self.value(credentials::AWS_SESSION_TOKEN) },
-                    [None, None, Some(role), Some(token_file)] => aws::Credential::WebIdentity { role, token_file: Path::new(token_file) },
-                    [None, None, None, None] if self.is_native() => aws::Credential::Environment,
-                    _ => return Err(self.missing(credentials::AWS, target)),
-                };
+            let key = self.values([credentials::AWS_ACCESS_KEY_ID, credentials::AWS_SECRET_ACCESS_KEY]);
+            let role = self.values([credentials::AWS_ROLE_ARN, credentials::AWS_WEB_IDENTITY_TOKEN_FILE]);
+            let credential = key
+                .map(|[id, secret]| aws::Credential::Key { id, secret, session_token: self.value(credentials::AWS_SESSION_TOKEN) })
+                .or_else(|| role.map(|[role, token_file]| aws::Credential::WebIdentity { role, token_file: Path::new(token_file) }))
+                .or_else(|| self.ambient(credentials::AWS, aws::Credential::Environment))
+                .ok_or_else(|| self.missing(credentials::AWS, target))?;
             Ok(Box::pin(aws::connect(credential, region)).await)
         })
         .await
@@ -129,70 +149,46 @@ impl Accounts {
     }
 
     pub(crate) fn azure(&self, target: impl fmt::Display) -> Result<azure::Client, AccountError> {
-        self.clients
-            .azure
-            .get_or_try_init(|| {
-                let credential =
-                    match [credentials::AZURE_ACCESS_TOKEN, credentials::AZURE_TENANT_ID, credentials::AZURE_CLIENT_ID, credentials::AZURE_CLIENT_SECRET, credentials::AZURE_FEDERATED_TOKEN_FILE]
-                        .map(|name| self.value(name))
-                    {
-                        [Some(token), ..] => azure::Credential::AccessToken(token),
-                        [None, Some(tenant), Some(client), Some(secret), _] => azure::Credential::ClientSecret { tenant, client, secret },
-                        [None, Some(tenant), Some(client), None, Some(token_file)] => azure::Credential::WorkloadIdentity { tenant, client, token_file: Path::new(token_file) },
-                        [None, None, None, None, None] if self.is_native() => azure::Credential::Environment,
-                        _ => return Err(self.missing(credentials::AZURE, target)),
-                    };
-                let authority = self.value(credentials::AZURE_AUTHORITY_HOST).or_else(|| (!self.is_native()).then_some(""));
-                Ok(azure::Client::connect(credential, authority)?)
-            })
-            .cloned()
+        let secret = self.values([credentials::AZURE_TENANT_ID, credentials::AZURE_CLIENT_ID, credentials::AZURE_CLIENT_SECRET]);
+        let workload = self.values([credentials::AZURE_TENANT_ID, credentials::AZURE_CLIENT_ID, credentials::AZURE_FEDERATED_TOKEN_FILE]);
+        let credential = self
+            .value(credentials::AZURE_ACCESS_TOKEN)
+            .map(azure::Credential::AccessToken)
+            .or_else(|| secret.map(|[tenant, client, secret]| azure::Credential::ClientSecret { tenant, client, secret }))
+            .or_else(|| workload.map(|[tenant, client, token_file]| azure::Credential::WorkloadIdentity { tenant, client, token_file: Path::new(token_file) }))
+            .or_else(|| self.ambient(credentials::AZURE, azure::Credential::Environment));
+        let authority = self.value(credentials::AZURE_AUTHORITY_HOST).or_else(|| (!self.is_native()).then_some(""));
+        self.client(&self.clients.azure, credentials::AZURE, target, credential, |credential| azure::Client::connect(credential, authority))
     }
 
     pub(crate) fn cloudflare(&self, target: impl fmt::Display) -> Result<cloudflare::Client, AccountError> {
-        self.clients.cloudflare.get_or_try_init(|| Ok(cloudflare::Client::connect(self.token(credentials::CLOUDFLARE, target)?)?)).cloned()
+        self.client(&self.clients.cloudflare, credentials::CLOUDFLARE, target, self.held(credentials::CLOUDFLARE), |[token]| cloudflare::Client::connect(token))
     }
 
     pub(crate) fn digitalocean(&self, target: impl fmt::Display) -> Result<digitalocean::Client, AccountError> {
-        self.clients.digitalocean.get_or_try_init(|| Ok(digitalocean::Client::connect(self.token(credentials::DIGITALOCEAN, target)?)?)).cloned()
+        self.client(&self.clients.digitalocean, credentials::DIGITALOCEAN, target, self.held(credentials::DIGITALOCEAN), |[token]| digitalocean::Client::connect(token))
     }
 
     pub(crate) fn google(&self, target: impl fmt::Display) -> Result<google::Client, AccountError> {
-        self.clients
-            .google
-            .get_or_try_init(|| {
-                let credential = match (self.value(credentials::GOOGLE_SERVICE_ACCOUNT), self.value(credentials::GOOGLE_EXTERNAL_ACCOUNT)) {
-                    (Some(json), _) => google::Credential::ServiceAccount(json),
-                    (None, Some(json)) => google::Credential::ExternalAccount(json),
-                    (None, None) if self.is_native() => google::Credential::ApplicationDefault,
-                    (None, None) => return Err(self.missing(credentials::GOOGLE, target)),
-                };
-                Ok(google::Client::connect(credential)?)
-            })
-            .cloned()
+        let credential = self
+            .value(credentials::GOOGLE_SERVICE_ACCOUNT)
+            .map(google::Credential::ServiceAccount)
+            .or_else(|| self.value(credentials::GOOGLE_EXTERNAL_ACCOUNT).map(google::Credential::ExternalAccount))
+            .or_else(|| self.ambient(credentials::GOOGLE, google::Credential::ApplicationDefault));
+        self.client(&self.clients.google, credentials::GOOGLE, target, credential, google::Client::connect)
     }
 
     pub(crate) fn hostinger(&self, target: impl fmt::Display) -> Result<hostinger::Client, AccountError> {
-        self.clients.hostinger.get_or_try_init(|| Ok(hostinger::Client::connect(self.token(credentials::HOSTINGER, target)?)?)).cloned()
+        self.client(&self.clients.hostinger, credentials::HOSTINGER, target, self.held(credentials::HOSTINGER), |[token]| hostinger::Client::connect(token))
     }
 
     pub(crate) fn incus(&self, spec: &provider::incus::Machine) -> Result<incus::Client, AccountError> {
         let slot = Arc::clone(self.clients.incus.lock().entry((spec.endpoint.clone(), spec.project.clone())).or_default());
-        slot.get_or_try_init(|| match &spec.endpoint {
-            Endpoint::Unix(socket) => Ok(incus::Client::unix(socket, &spec.project)?),
-            Endpoint::Https(url) => {
-                let identity = self.token(credentials::INCUS, url)?;
-                let authority = self.value(credentials::INCUS_SERVER_CA).map(str::as_bytes);
-                Ok(incus::Client::https(url.as_ref().clone(), identity.as_bytes(), authority, &spec.project)?)
-            }
-        })
-        .cloned()
+         match &spec.endpoint {
+            Endpoint::Unix(socket) => Ok(slot.get_or_try_init(|| incus::Client::unix(socket, &spec.project))?.clone()),
+            Endpoint::Https(url) => self.client(&slot, credentials::INCUS, url, self.held(credentials::INCUS), |[identity]| {
+                incus::Client::https(url.as_ref().clone(), identity.as_bytes(), self.value(credentials::INCUS_SERVER_CA).map(str::as_bytes), &spec.project)
+            }),
+        }
     }
-
-    fn value(&self, name: &str) -> Option<&str> { self.names.get(credential_variable(self.prefix(), name).as_ref()).map(SecretString::expose_secret).filter(|value| !value.is_empty()) }
-
-    fn missing(&self, sets: CredentialSets, target: impl fmt::Display) -> AccountError {
-        AccountError::MissingCredential { target: target.to_string(), credential: Secret::credential(self.prefix(), sets) }
-    }
-
-    const fn is_native(&self) -> bool { self.native && self.prefix.is_none() }
 }

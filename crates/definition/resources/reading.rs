@@ -35,6 +35,10 @@ impl<T: Value> Resource<T> {
 
     pub fn read(&self) -> Result<T, Unset> {
         self.read_from(|name| env::var_os(name))
+            .map_err(|unset| Unset {
+                is_environment: true,
+                ..unset
+            })
     }
 
     pub fn read_from<S: Into<OsString>>(
@@ -50,6 +54,7 @@ impl<T: Value> Resource<T> {
         found.ok_or(Unset {
             app: self.app,
             faults,
+            is_environment: false,
         })
     }
 }
@@ -140,11 +145,9 @@ impl fmt::Display for Reason {
             Self::Missing => formatter.write_str("is not set"),
             Self::NotUnicode => formatter.write_str("is not UTF-8 text"),
             Self::Malformed { value, expected } => {
-                write!(
-                    formatter,
-                    "holds \"{}\", not {expected}",
-                    value.escape_debug()
-                )
+                formatter.write_str("holds ")?;
+                fmt::Debug::fmt(value, formatter)?;
+                write!(formatter, ", not {expected}")
             }
         }
     }
@@ -154,6 +157,7 @@ impl fmt::Display for Reason {
 pub struct Unset {
     pub app: &'static str,
     pub faults: Vec<Fault>,
+    pub is_environment: bool,
 }
 
 impl fmt::Display for Unset {
@@ -166,10 +170,13 @@ impl fmt::Display for Unset {
             .collect::<Vec<_>>()
             .join(", ");
         write!(formatter, "app {app} cannot read its resources: {faults}")?;
-        write!(
-            formatter,
-            ": start it with `zirbana exec app:{app} -- <command>`"
-        )
+        if self.is_environment {
+            write!(
+                formatter,
+                ": start it with `zirbana exec app:{app} -- <command>`"
+            )?;
+        }
+        Ok(())
     }
 }
 
