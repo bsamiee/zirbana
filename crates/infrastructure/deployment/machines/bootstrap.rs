@@ -9,17 +9,16 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::image::Arch;
 use tokio::sync::OnceCell;
-use zirbana::daemon::Scope;
 use zirbana::names::Name;
 use zirbana::project::Version;
 use zirbana_filesystem::Download;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::plan::Plan;
-use zirbana_service_manager::supervision::{Period, Start};
+use zirbana_service_manager::supervision::{Period, Scope, Start};
 use zirbana_service_manager::{Manager, Schedule, Service, ServiceError, ServiceId, ServiceManager, Timing};
 
-use super::daemons::{manager, scope_of, service_name};
+use super::daemons::{manager, service_name};
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 use crate::host::{Engine, Host};
@@ -51,7 +50,7 @@ impl Installation {
     async fn observe(services: &ServiceManager, scope: Scope, version: &str, expected: &[u8; 32]) -> Result<Self, NEVec<ServiceError>> {
         let home = EngineHome::new(scope, &services.home);
         let (selected, name, timer) = (engine_path(home), cleanup_name(home), [timer(services, home)?]);
-        let differs = services.machine.digests([selected.as_path()], true, scope_of(scope).into()).await.map_err(ServiceError::from)?.get(&selected) != Some(expected);
+        let differs = services.machine.digests([selected.as_path()], true, scope.into()).await.map_err(ServiceError::from)?.get(&selected) != Some(expected);
         Ok(Self { version: version.to_owned(), scope, differs, timer: services.plan(&name, &timer, &services.observe(&name, &timer).await?)? })
     }
 
@@ -62,7 +61,7 @@ impl Installation {
         expected: &[u8; 32],
         acquire: impl AsyncFnOnce(&Path, Privilege) -> Result<(), MachineError>,
     ) -> Result<(), DeploymentError> {
-        let (machine, home, privilege) = (&services.machine, EngineHome::new(scope, &services.home), Privilege::from(scope_of(scope)));
+        let (machine, home, privilege) = (&services.machine, EngineHome::new(scope, &services.home), Privilege::from(scope));
         let installing = async {
             services.recover(&cleanup_name(home), NonZero::<usize>::MIN).await?;
             let Self { differs, timer, .. } = Self::observe(services, scope, version, expected).await?;
@@ -90,7 +89,7 @@ pub(crate) fn current_engine(home: EngineHome<'_>) -> PathBuf { home.path(Locati
 pub fn cleanup_name(home: EngineHome<'_>) -> String { service_name(&format!("prune.{}", path_digest(&home.path(Location::Data)))) }
 
 pub fn timer(services: &ServiceManager, home: EngineHome<'_>) -> Result<Service, ServiceError> {
-    let id = ServiceId::new(cleanup_name(home), scope_of(home.scope()));
+    let id = ServiceId::new(cleanup_name(home), home.scope());
     let text = |path: &Path| path.to_str().map(str::to_owned).ok_or_else(|| ServiceError::from(io::Error::new(io::ErrorKind::InvalidFilename, path.display().to_string())));
     let unit = services.unit_path(&id, Start::Login);
     let (script, owned) = match services.manager {

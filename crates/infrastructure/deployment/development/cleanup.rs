@@ -30,7 +30,7 @@ use crate::development::{checkouts, guest, sessions};
 use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX, SESSION_NAME};
 use crate::host::processors;
 use crate::machines::bootstrap::{cleanup_name, current_engine, engine_path};
-use crate::machines::daemons::{manager, scope_of};
+use crate::machines::daemons::manager;
 use crate::ownership::{NAMESPACE, home_identity};
 use crate::{DeploymentError, FailureClass};
 
@@ -88,10 +88,10 @@ pub async fn collect(home: EngineHome<'_>, stop: &CancellationToken) -> Result<R
     let pruning = async {
         let engines = plan(home, &observe(home).await?);
         let services = services(home);
-        let ((engines, failed), rotated) = tokio::join!(prune(home, engines), services.rotate_logs(RESOURCE_PREFIX, scope_of(home.scope())));
+        let ((engines, failed), rotated) = tokio::join!(prune(home, engines), services.rotate_logs(RESOURCE_PREFIX, home.scope()));
         Ok((engines, failed.into_iter().chain(rotated.err().into_iter().flatten()).collect::<Vec<_>>()))
     };
-    let services = Machine::Local.while_locked(&installation, scope_of(home.scope()).into(), pruning, |failed| NEVec::new(ServiceError::from(failed)));
+    let services = Machine::Local.while_locked(&installation, home.scope().into(), pruning, |failed| NEVec::new(ServiceError::from(failed)));
     let caches = Cache::prune(home.path(Location::Directory(Directory::Readings)));
     let reaching = async {
         let (docker, unreachable) = match guest::connect(home).await {
@@ -167,7 +167,7 @@ pub(super) async fn entries(folder: PathBuf) -> Result<Vec<(PathBuf, Metadata)>,
 
 async fn observe(home: EngineHome<'_>) -> Result<EngineFiles, NEVec<ServiceError>> {
     let supervised = services(home);
-    let (engines, installed) = future::join(entries(home.path(Location::Directory(Directory::Engine))), supervised.installed(RESOURCE_PREFIX, scope_of(home.scope()))).await;
+    let (engines, installed) = future::join(entries(home.path(Location::Directory(Directory::Engine))), supervised.installed(RESOURCE_PREFIX, home.scope())).await;
     let engines = engines?.into_iter().filter(|(path, metadata)| metadata.is_dir() && path.file_name().is_some_and(|name| !name.as_bytes().starts_with(b".")));
     let engines = engines.filter_map(|(path, _)| path.file_name()?.to_str().map(|version| (version.to_owned(), home.path(Location::Engine { version })))).collect::<BTreeMap<_, _>>();
     let current = fs_err::read_link(current_engine(home)).ok().and_then(|version| engines.get(version.to_str()?).cloned());

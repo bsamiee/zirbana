@@ -25,7 +25,7 @@ use zirbana_service_manager::Manager;
 
 use crate::support::{home, unique};
 
-// --- [FIXTURE] -------------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 const DOCKER_SOCKET: &str = "unix:///var/run/docker.sock";
@@ -96,7 +96,7 @@ async fn prepare(home: &GuestHome) -> io::Result<()> {
     time::timeout(Duration::from_secs(120), Lima::install(&root)).await?.map_err(io::Error::other)
 }
 
-// --- [CASES] ---------------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_missing_lima_runner_or_stale_receipt_reinstalls_the_release() -> io::Result<()> {
@@ -179,7 +179,7 @@ async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_a
     Ok(())
 }
 
-// --- [NETWORK_PEERS] -------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn guest_to_host(home: &GuestHome) -> io::Result<()> {
     let peer = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;

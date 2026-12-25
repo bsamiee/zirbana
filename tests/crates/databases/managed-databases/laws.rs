@@ -39,7 +39,7 @@ pub(crate) fn capacity(size: &str, nodes: Option<u32>, gibibytes: Option<u64>) -
     Capacity { size: size.to_owned(), nodes: nodes.and_then(NonZero::new), storage_bytes: gibibytes.and_then(|count| NonZero::new(count << 30)) }
 }
 
-// --- [LAWS] ----------------------------------------------------------------------------
+// --- [LAWS]
 
 pub(crate) async fn changes_what_is_stated_alone(
     internet: &Internet,

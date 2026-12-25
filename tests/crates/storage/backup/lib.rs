@@ -37,7 +37,7 @@ pub async fn opened(repository: &Repository, archive: &Archive) -> Result<Vec<u8
     Ok(fs_err::read(copy.path())?)
 }
 
-// --- [CONTRACT] ------------------------------------------------------------------------
+// --- [CONTRACT]
 
 pub async fn a_cut_backup_keeps_what_it_reports(line: &Line, prefix: &str, whole: Arc<dyn Store>, cut: Arc<dyn Store>) -> Result<(), RepositoryError> {
     let [whole, cut] = [whole, cut].map(|store| Repository::new(store, prefix.to_owned(), FORMAT));

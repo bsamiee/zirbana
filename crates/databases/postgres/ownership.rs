@@ -15,7 +15,7 @@ use crate::connection::{execute, identifier, literal};
 use crate::databases::{Acquisition, Claim, SchemaState};
 use crate::errors::PostgresError;
 use crate::extensions;
-use crate::roles::RoleNames;
+use crate::installation::RoleNames;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

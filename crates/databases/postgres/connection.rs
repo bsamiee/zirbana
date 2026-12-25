@@ -15,11 +15,9 @@ use tokio::time::{Instant, timeout};
 #[cfg(feature = "docker")]
 use crate::docker::Container;
 use crate::errors::PostgresError;
-use crate::installation::IDLE_IN_TRANSACTION;
+use crate::installation::{ADMINISTRATOR, IDLE_IN_TRANSACTION, LOCK_TIMEOUT};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-pub const ADMINISTRATOR: &str = "postgres";
 
 pub(crate) const MAINTENANCE_SETTINGS: &[(&str, &str)] = &[
     ("statement_timeout", "0"),
@@ -36,8 +34,6 @@ pub(crate) const MAINTENANCE_SETTINGS: &[(&str, &str)] = &[
     ("role", "none"),
     ("search_path", "public,pg_temp"),
 ];
-
-pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 

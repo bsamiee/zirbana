@@ -279,7 +279,7 @@ impl DiskDisposition {
     pub const fn for_disk(self, disk: &MachineDisk) -> DiskRetention { if disk.boot { self.boot } else { self.data } }
 }
 
-// --- [FIRST_BOOT] ----------------------------------------------------------------------
+// --- [FIRST_BOOT]
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "incus"))]
 impl Request<'_> {

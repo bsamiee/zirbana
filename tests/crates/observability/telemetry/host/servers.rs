@@ -67,7 +67,7 @@ const SOURCES: [(&str, &[&str], &str); 4] = [
 const FORMATS: [&str; 2] = ["application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited", "text/plain;version=0.0.4"];
 const PATIENCE: Duration = Duration::from_secs(30);
 
-// --- [SERVERS] -------------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn running(purpose: &'static str, options: Vec<String>) -> Result<String, Failure> {
     let started = spawn_blocking(move || {
@@ -101,7 +101,7 @@ async fn until<T>(attempt: impl AsyncFn() -> Result<Option<T>, Failure>) -> Resu
 
 async fn asked(client: &Client, address: &str, accept: &str) -> Result<Response, Failure> { Ok(client.get(address).header(ACCEPT, accept).send().await?.error_for_status()?) }
 
-// --- [PROMETHEUS] ----------------------------------------------------------------------
+// --- [PROMETHEUS]
 
 fn series<Text: AsRef<str>>(metric: &str, labels: impl IntoIterator<Item = (Text, Text)>) -> String {
     let named = |(name, value): (Text, Text)| {
@@ -237,7 +237,7 @@ async fn a_scrape_reads_every_series_that_prometheus_reads() -> Result<(), Failu
     Ok(())
 }
 
-// --- [COLLECTOR] -----------------------------------------------------------------------
+// --- [COLLECTOR]
 
 async fn collector(exporters: Value, environment: &str) -> Result<(String, [String; 2]), Failure> {
     let [grpc, http] = unused()?;

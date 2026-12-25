@@ -5,10 +5,10 @@ use serde::Serialize;
 use sqlx::types::Json;
 use sqlx::{Connection, PgConnection};
 
-use super::RoleNames;
 use crate::connection::execute;
 use crate::databases::SchemaState;
 use crate::errors::PostgresError;
+use crate::installation::RoleNames;
 use crate::ownership::{Mark, role_mark};
 use crate::server::Server;
 

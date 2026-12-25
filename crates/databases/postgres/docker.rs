@@ -16,6 +16,7 @@ use self::containers::{CONFIG, LIMITS, READY, SETTINGS_FILE, USER, VOLUME, setti
 use self::helpers::query;
 use crate::configuration::SettingChanges;
 use crate::errors::PostgresError;
+use crate::installation::KEPT_SETTINGS;
 use crate::pgbouncer::PoolerLimits;
 use crate::server::Server;
 use crate::statistics::Sample;
@@ -39,9 +40,6 @@ staged=$(mktemp -d) && trap 'rm -rf "$staged"' EXIT &&
 cat >"$staged/checked.conf" && ln -s "$PGDATA"/* "$staged" && rm -f "$staged/postmaster.pid" &&
 postgres -C "$0" -D "$staged" --config-file="$staged/checked.conf"
 "#;
-
-const KEPT: [&str; 11] =
-    [SETTINGS_FILE.revision_setting, "config_file", "data_directory", "hba_file", "ident_file", "include", "include_dir", "include_if_exists", "listen_addresses", "port", "unix_socket_directories"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -81,7 +79,7 @@ impl Configuration<'_> {
         let sized = sized.into_iter().flatten().map(|(name, kibibytes)| (name.to_owned(), format!("{kibibytes}kB")));
         let stated = self.settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone()));
         let parameters = sized.chain(stated).collect::<BTreeMap<_, _>>();
-        match KEPT.into_iter().find(|&name| parameters.contains_key(name)) {
+        match KEPT_SETTINGS.into_iter().find(|&name| parameters.contains_key(name)) {
             Some(name) => Err(PostgresError::refused(format_args!("setting `{name}`"), "belongs to the service")),
             None => Ok(parameters),
         }

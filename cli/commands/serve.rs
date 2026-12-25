@@ -5,10 +5,10 @@ use futures::FutureExt;
 use jiff::Timestamp;
 use tokio::net::TcpListener;
 use tokio::signal::unix::SignalKind;
-use zirbana::app::process::Stop;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::requests::Reply;
 use zirbana_mcp::Server;
+use zirbana_service_manager::supervision::Stop;
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::{OtlpReceiver, TelemetryStore};
 use zirbana_terminal::process::wait_for_signal;
@@ -52,4 +52,4 @@ pub(crate) fn telemetry(project: Project, Serve { history, bind, request_bytes, 
     })
 }
 
-fn serving(work: impl Future<Output = Result<(), CliError>>) -> Result<ExitCode, CliError> { blocked(Runtime::Pool { shutdown: Stop::within().into() }, work).map(|()| ExitCode::SUCCESS) }
+fn serving(work: impl Future<Output = Result<(), CliError>>) -> Result<ExitCode, CliError> { blocked(Runtime::Pool { shutdown: <Stop>::GRACE }, work).map(|()| ExitCode::SUCCESS) }

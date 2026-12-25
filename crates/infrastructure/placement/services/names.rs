@@ -7,9 +7,8 @@ use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::provider::aws;
 use zirbana::reference::{Address, Origin, Segment};
-use zirbana_postgres::connection::ADMINISTRATOR;
+use zirbana_postgres::installation::{ADMINISTRATOR, MAX_IDENTIFIER_LENGTH};
 use zirbana_postgres::pgbouncer;
-use zirbana_postgres::server::MAX_IDENTIFIER_LENGTH;
 
 use super::{Instance, ServicePlacement, Share, ShareKind};
 use crate::catalog::{instance, interface};
