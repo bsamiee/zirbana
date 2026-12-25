@@ -6,13 +6,15 @@ use proptest::collection::vec;
 use proptest::prelude::{Just, ProptestConfig, Strategy, TestCaseError, any, prop_assert_eq};
 use proptest::property_test;
 use proptest::sample::select;
+use rstest::rstest;
 use zirbana::app::App;
 use zirbana::errors::grouped;
 use zirbana::hosting::{ServiceKind, Workload};
-use zirbana::names::Name;
+use zirbana::names::{Key, Name};
 use zirbana::reference::{Address, Kind, ProcessReference};
 use zirbana::resource::Request;
-use zirbana::resource::queue::Role as QueueRole;
+use zirbana::resource::postgres::Postgres;
+use zirbana::resource::queue::{Queue, Role as QueueRole};
 use zirbana_placement::PlanError;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::errors::PlacementConflict;
@@ -21,8 +23,9 @@ use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::selection::{Change, Role};
 use zirbana_placement::services::{Instance, NativeNames};
 use zirbana_placement_tests::{Backend, backends, changed, deployed, observed, solved};
+use zirbana_project_tests::decode;
 
-use crate::Failure;
+use crate::{Failure, app, backend};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -135,6 +138,27 @@ fn releases() -> impl Strategy<Value = Release> {
     })
 }
 
+fn arrivals() -> impl Strategy<Value = Release> {
+    releases().prop_flat_map(|release| {
+        let (machines, apps) = (release.backend.environment.machines.len(), release.backend.document.apps.len());
+        (Just(release), vec(0..machines, apps)).prop_map(|(mut release, machines)| {
+            if let Some((last, others)) = release.backend.document.apps.split_last_mut() {
+                let web = |app: &App| Some((Key::try_new(app.id.name().to_string()).ok()?, Request::Process(ProcessReference { app: app.id.clone(), process: "web".parse().ok()? })));
+                let received = others.iter().flat_map(|app| app.resources.iter()).find(|(_, request)| request.queue_role() == Some(QueueRole::Receiver));
+                let sent = received.into_iter().filter_map(|(key, request)| {
+                    let (Request::Receive(receive), database) = (request, Key::try_new("db").ok()?) else { return None };
+                    let queue = Queue { database: Some(database.clone()), ..receive.queue.clone() };
+                    Some([(database, Request::Postgres(Postgres { .. })), (key.clone(), Request::Queue(queue))])
+                });
+                last.resources.extend(others.iter().filter_map(web).chain(sent.flatten()));
+                release.earlier = others.iter().map(|app| Address::from(&app.id)).zip(machines).collect();
+                release.chosen = Address::from(&last.id);
+            }
+            release
+        })
+    })
+}
+
 fn departures() -> impl Strategy<Value = Release> {
     releases().prop_map(|mut release| {
         if let Some((last, others)) = release.backend.document.apps.split_last_mut() {
@@ -187,6 +211,43 @@ fn hosts(placement: &Placement) -> BTreeMap<Address, BTreeMap<Name, usize>> {
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[property_test(config = ProptestConfig::with_cases(64))]
+fn a_change_is_refused_exactly_when_what_it_needs_on_one_machine_already_runs_on_several(#[strategy = arrivals()] release: Release) {
+    let standing = release.deployed()?;
+    let is_placed = match release.apply(&standing) {
+        Err(PlanError::Conflicts(_)) => false,
+        placement => placement?.refused.is_empty(),
+    };
+    prop_assert_eq!(is_placed, release.fits(&standing)?, "{} beside {:?} on {:?}", release.chosen, standing.running, standing.evidence.running);
+}
+
+#[rstest]
+#[case::on_the_machine_of_the_receiver("box", None)]
+#[case::on_another_machine("far", Some("instance:main-app-blog-mail"))]
+fn an_app_joins_a_running_server_only_where_its_messages_can_be_delivered(#[case] server: &str, #[case] unreachable: Option<&str>) -> Result<(), Failure> {
+    let apps = [
+        app("api", r#""db":{"postgres":{}}"#),
+        app("blog", r#""mail":{"receive":{"queue":{"name":"mail"}}}"#),
+        app("shop", r#""db":{"postgres":{}},"mail":{"queue":{"name":"mail"}}"#),
+    ];
+    let place = format!(r#""place":[{{"workload":"app:blog/process:web","on":"machine:box"}},{{"workload":"instance:primary","on":"machine:{server}"}}]"#);
+    let instances = r#""instances":[{"service":"postgres","id":"instance:primary","serves":["app:api","app:shop"]}]"#;
+    let network = r#""networks":[{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:box","machine:far"]}]}]"#;
+    let document = decode(&backend("", &["box", "far"], &apps, &format!(",{instances},{place},{network}")))?;
+    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
+    let apply = |app: &str, evidence| Ok::<_, Failure>(changed(&document, environment, Change { chosen: Some(nebts![app.parse()?]), .. }, evidence));
+    let mut steered = observed(environment);
+    steered.machines.iter_mut().filter(|(name, _)| name.as_ref() == "far").for_each(|(_, limits)| limits.incompatible = "instance:main-app-blog-mail".parse().into_iter().collect());
+    let evidence = deployed(&apply("app:blog", steered)??, observed(environment));
+    let evidence = deployed(&apply("app:api", evidence)??, observed(environment));
+    let refused = match apply("app:shop", evidence)? {
+        Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().find_map(|conflict| if let PlacementConflict::Unreachable { destination, .. } = conflict { Some(destination) } else { None }),
+        placement => placement.map(|_| None)?,
+    };
+    assert_eq!(refused.as_deref(), unreachable, "the server of the shop is on {server}, the queue on box");
+    Ok(())
+}
 
 #[property_test(config = ProptestConfig::with_cases(64))]
 fn a_change_deploys_every_process_of_the_chosen_app_and_of_each_absent_app_it_calls(#[strategy = releases()] release: Release) {
