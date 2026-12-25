@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <Description>Typed connections a .NET app reads from its Zirbana environment</Description>
     <Authors>Bardia Samiee</Authors>
     <PackageTags>configuration;connection;postgresql</PackageTags>
@@ -13,6 +13,6 @@
   </PropertyGroup>
   <ItemGroup>
     <None Update="$(PackageReadmeFile)" Pack="true" PackagePath="" />
-    <Compile Include="../../../crates/definition/configuration/csharp/Connections.cs" />
+    <Compile Include="../../../crates/definition/configuration/csharp/Reading.cs" />
   </ItemGroup>
 </Project>
