@@ -456,7 +456,7 @@ async fn two_apps_read_one_database_with_a_login_each_and_one_leaves_the_other_a
         Ok::<_, PostgresError>(declared.server.plan(&spec(both), &observed, unread).await.0)
     };
     declared.server.reconcile(&spec(first), &credentials).await?;
-    let granting = changes().await?.databases.into_values().flatten().filter_map(|change| if let DatabaseChange::GrantAccess { roles, .. } = change { Some(roles) } else { None }).collect::<Vec<_>>();
+    let granting = changes().await?.databases.into_values().flatten().filter_map(|change| if let DatabaseChange::GrantAccess { roles } = change { Some(roles) } else { None }).collect::<Vec<_>>();
     assert_eq!(granting.iter().collect::<Vec<_>>(), [blog], "the second app alone lacks access");
 
     declared.server.reconcile(&spec(both), &credentials).await?;
