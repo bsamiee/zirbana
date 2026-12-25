@@ -45,14 +45,20 @@ pub(crate) struct Contents {
 }
 
 #[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Replica {
     #[serde_as(as = "TryFromInto<Id<{ Kind::Machine }>>")]
     pub machine: Name,
     pub process: ProcessReference,
     pub number: Option<NonZero<usize>>,
-    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MountPoint {
+    pub replica: Replica,
+    pub path: String,
 }
 
 #[serde_as]
@@ -61,21 +67,12 @@ pub(crate) struct Replica {
 pub(crate) struct Running {
     #[serde_as(as = "BTreeMap<TryFromInto<Id<{ Kind::Machine }>>, _>")]
     pub images: BTreeMap<Name, Digest>,
-    pub containers: BTreeMap<String, Replica>,
+    #[serde_as(as = "Vec<(_, _)>")]
+    pub containers: BTreeMap<Replica, String>,
     pub routes: Option<Publication>,
     pub last_runs: BTreeMap<Address, String>,
-    pub volumes: BTreeMap<String, Mounted>,
-}
-
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Mounted {
-    #[serde_as(as = "TryFromInto<Id<{ Kind::Machine }>>")]
-    pub machine: Name,
-    pub process: ProcessReference,
-    pub number: Option<NonZero<usize>>,
-    pub path: String,
+    #[serde_as(as = "Vec<(_, _)>")]
+    pub volumes: BTreeMap<MountPoint, String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -134,22 +131,14 @@ impl Running {
     pub(crate) fn outputs(&self) -> Result<Outputs, serde_json::Error> { Outputs::default().with(RELEASE, self) }
 
     pub(crate) fn on<'running>(&'running self, machine: &Name) -> impl Iterator<Item = &'running str> {
-        self.containers.values().filter(move |replica| replica.machine == *machine).map(|replica| replica.id.as_str())
-    }
-
-    pub(crate) fn volume(&self, wanted: &Mounted) -> Option<&str> { self.volumes.iter().find(|(_, held)| *held == wanted).map(|(volume, _)| volume.as_str()) }
-
-    pub(crate) fn former(&self, unit: &str, machine: &Name, process: &ProcessReference, number: Option<NonZero<usize>>) -> Option<&str> {
-        let is_former = |(held, replica): &(&String, &Replica)| held.as_str() != unit && (&replica.machine, &replica.process, replica.number) == (machine, process, number);
-        self.containers.iter().find(is_former).map(|(_, replica)| replica.id.as_str())
+        self.containers.iter().filter(move |(replica, _)| replica.machine == *machine).map(|(_, id)| id.as_str())
     }
 }
 
 pub(crate) fn evidence<T: DeserializeOwned>(request: &Request<Address>, name: &str) -> Result<Option<T>, DeploymentError> {
     let held = match &request.outcome {
         Some(Ok(outputs)) => outputs.values.get(name),
-        Some(Err(_)) => None,
-        None => request.receipt.as_ref(),
+        Some(Err(_)) | None => request.receipt.as_ref(),
     };
     Ok(held.map(serde_path_to_error::deserialize).transpose()?)
 }
@@ -163,6 +152,12 @@ pub(crate) fn is_switched(record: &Record<Address>) -> Result<bool, DeploymentEr
     let routes = |request: Option<&Request<Address>>| Ok::<_, DeploymentError>(request.map(Running::read).transpose()?.flatten().and_then(|running| running.routes));
     let (open, standing) = (routes(record.open())?, routes(record.standing.as_ref())?);
     Ok(open.is_some() && open != standing)
+}
+
+pub(crate) fn volumes(state: &Snapshot) -> Result<BTreeMap<MountPoint, String>, DeploymentError> {
+    let recorded = state.records.iter().filter(|(address, _)| matches!(address.segments(), [Segment::App(_), Segment::Release])).flat_map(|(_, record)| record.requests());
+    let requests = state.released().map(|(_, request)| request).sorted_by_key(|request| request.at).chain(recorded);
+    requests.filter_map(|request| Running::read(request).transpose()).map_ok(|running| running.volumes).flatten_ok().collect()
 }
 
 pub(crate) fn kept(state: &Snapshot) -> Result<Vec<Running>, DeploymentError> {

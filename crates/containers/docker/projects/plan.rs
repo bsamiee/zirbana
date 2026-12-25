@@ -149,7 +149,7 @@ impl<'plan> Index<'plan> {
         let ours = observed.containers.iter().filter(|held| covers(labels(held))).filter_map(|held| Some((name_of(held)?, held))).collect::<BTreeMap<_, _>>();
         let known = named(observed).filter(|held| covers(held.labels)).filter_map(|held| held.id).chain(observed.helpers.iter().map(String::as_str)).collect();
         let mut transactions = Transaction::read(project, ours.values().copied().filter_map(Named::inspected));
-        transactions.retain(|transaction| specs.iter().any(|spec| transaction.concerns(&spec.name)));
+        transactions.retain(|transaction| specs.iter().any(|spec| spec.names().any(|name| transaction.concerns(name))));
         let requests = networks::requested(project, specs.iter().copied());
         Self { project, observed, sets, specs, requests, networks, foreign, ours, known, transactions }
     }
@@ -200,7 +200,7 @@ impl<'plan> Index<'plan> {
 
     fn taken_volumes(&self) -> impl Iterator<Item = Conflict> {
         let taken = self.specs.iter().flat_map(move |spec| {
-            let is_foreign = move |volume: &&str| self.observed.volumes.iter().any(|held| held.name == *volume && !spec.owns_volume(volume, &held.labels));
+            let is_foreign = move |volume: &&str| self.observed.volumes.iter().any(|held| held.name == *volume && !spec.project.shares(Some(&held.labels)));
             spec.volumes().filter(is_foreign)
         });
         taken.unique().map(|volume| Conflict { name: volume.to_owned(), owner: ConflictOwner::Volume })
@@ -216,7 +216,7 @@ impl<'plan> Index<'plan> {
             Phase::Installed if all_are(|held| is_active(held) || status(held) == Some(ContainerStateStatusEnum::CREATED)) => Ok(Some(Handover::Resume)),
             Phase::Installed => Ok(Some(Handover::RollBack)),
             Phase::Kept => {
-                let is_member = |spec: &ContainerSpec| transaction.concerns(&spec.name);
+                let is_member = |spec: &ContainerSpec| spec.names().any(|name| transaction.concerns(name));
                 let planned = self.sets.iter().filter(|set| set.iter().any(is_member)).map(|set| self.steps(set, &[])).flatten_ok();
                 let is_replaced = |step: Step| matches!(step.change, Change::Install(members) if members.iter().any(|member| is_member(&member.spec)));
                 let is_changed = planned.process_results(|mut steps| steps.any(is_replaced))?;
@@ -230,15 +230,17 @@ impl<'plan> Index<'plan> {
     // --- [CONTAINERS]
 
     fn step(&self, spec: &ContainerSpec, settlements: &[(&Transaction, Handover)]) -> Result<Step, DockerError> {
-        let settling = settlements.iter().filter(|(transaction, _)| transaction.concerns(&spec.name)).collect::<Vec<_>>();
-        let holder = settling.iter().find_map(|(transaction, handover)| transaction.holder(&spec.name, *handover));
-        let is_recorded = settling.iter().flat_map(|(transaction, _)| &transaction.records).any(|record| record.address == spec.name);
-        let address = holder.map(|record| &record.address).or((!is_recorded).then_some(&spec.name));
-        let current = address.and_then(|address| self.ours.get(address.as_str()).copied());
-        let is_former = |other: &ContainerInspectResponse| spec.replaces.as_deref().is_some_and(|former| [name_of(other), other.id.as_deref()].contains(&Some(former)));
-        let change = match current.or_else(|| self.ours.values().copied().find(|other| is_former(other))) {
+        let settling = settlements.iter().filter(|(transaction, _)| spec.names().any(|name| transaction.concerns(name))).collect::<Vec<_>>();
+        let named = |name: &String| {
+            let holder = settling.iter().find_map(|(transaction, handover)| transaction.holder(name, *handover));
+            let is_recorded = settling.iter().flat_map(|(transaction, _)| &transaction.records).any(|record| record.address == *name);
+            let address = holder.map(|record| &record.address).or((!is_recorded).then_some(name))?;
+            Some((*self.ours.get(address.as_str())?, holder.is_some_and(Record::was_running)))
+        };
+        let current = named(&spec.name);
+        let change = match current.or_else(|| named(spec.replaces.as_ref()?)) {
             None => Change::Install(nev![Member { spec: spec.clone(), .. }]),
-            Some(held) => {
+            Some((held, is_restored)) => {
                 let id = id_of(held)?.to_owned();
                 let Comparison { differences, update } = spec.compare(held)?;
                 let additional = [
@@ -248,7 +250,7 @@ impl<'plan> Index<'plan> {
                 ];
                 let reasons = differences.into_iter().chain(additional.into_iter().flatten()).collect::<Vec<_>>();
                 if reasons.is_empty() {
-                    let run = if holder.is_some_and(Record::was_running) { None } else { self.run(spec, held)? };
+                    let run = if is_restored { None } else { self.run(spec, held)? };
                     Change::Keep { id, spec: Box::new(spec.clone()), update: update.map(Box::new), run }
                 } else {
                     Change::Install(nev![Member { spec: spec.clone(), predecessor: Some(id), reasons }])

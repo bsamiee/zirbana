@@ -1,3 +1,4 @@
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{OptionFuture, join_all};
@@ -29,7 +30,7 @@ use crate::host::digest;
 use crate::inventory::Inventory;
 use crate::network::Topology;
 use crate::plan::{Artifacts, Planner, platform};
-use crate::release::Running;
+use crate::release::{Replica, Running};
 use crate::state::{Snapshot, sealed};
 use crate::worker::Duty;
 
@@ -126,13 +127,15 @@ pub(crate) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topol
     });
     let leaving = placement.processes.iter().filter(|run| !run.trigger.is_task()).filter_map(|run| {
         let address = Address::from(&run.process.app).child(Segment::Release);
-        let volumes = Running::read(state.record(&address)?.standing.as_ref()?).ok().flatten()?.volumes;
-        let (kept, placed) = (volumes.iter().filter(|(_, held)| held.process == run.process), run.on.keys().into_iter().map(Id::name).collect::<BTreeSet<_>>());
-        let to = placed.iter().find(|on| kept.clone().all(|(_, held)| held.machine != ***on))?;
-        let (volume, held) = kept.clone().find(|(_, held)| !placed.contains(&held.machine))?;
+        let Running { containers, volumes, .. } = Running::read(state.record(&address)?.requests().next()?).ok().flatten()?;
+        let copies = run.on.iter().flat_map(|(on, copies)| (1..=copies.get()).map(move |number| Replica { machine: on.name().clone(), process: run.process.clone(), number: NonZero::new(number) }));
+        let placed = copies.collect::<BTreeSet<_>>();
+        let to = placed.iter().find(|replica| !containers.contains_key(*replica))?;
+        let is_left = |replica: &Replica| replica.process == run.process && containers.contains_key(replica) && !placed.contains(replica);
+        let (point, volume) = volumes.iter().find(|(point, _)| is_left(&point.replica))?;
         let reason = format!(
-            "{} keeps `{}` in volume {volume} on {}. Moving it to {to} requires a volume transfer. An app that leaves the definition first starts there with an empty one",
-            held.process, held.path, held.machine
+            "a copy of {} keeps `{}` in volume {volume} on {}. Moving it to {} requires a volume transfer. Apply once without that copy to start empty there",
+            run.process, point.path, point.replica.machine, to.machine
         );
         Some((address, DeploymentError::Reported(reason)))
     });

@@ -16,7 +16,7 @@ use zirbana_state::records::Revision;
 use self::process::Launch;
 use crate::DeploymentError;
 use crate::ownership::{WorkloadLabel, has_same_owner, labelled};
-use crate::release::Running;
+use crate::release::MountPoint;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -43,7 +43,7 @@ pub(crate) struct Runtime<'deployment> {
     pub origin: Option<IpAddr>,
     pub devices: &'deployment BTreeMap<(ProcessReference, NonZero<usize>), DeviceRequest>,
     pub release: Revision,
-    pub standing: &'deployment Running,
+    pub volumes: &'deployment BTreeMap<MountPoint, String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

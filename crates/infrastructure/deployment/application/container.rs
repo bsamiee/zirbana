@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use bollard::models::{ContainerCreateBody, DeviceRequest, EndpointSettings, HostConfig, Mount, MountType, NetworkingConfig};
 use nonempty_collections::nev;
 use url::Host;
+use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Start};
 use zirbana::container::{Container, Lifetime};
@@ -33,7 +34,7 @@ use crate::containers::spec;
 use crate::host::paths::RESOURCE_PREFIX;
 use crate::observation::{RESOURCE_ATTRIBUTES, instrumentation};
 use crate::ownership::{NAMESPACE, WorkloadLabel};
-use crate::release::Mounted;
+use crate::release::{MountPoint, Replica};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -62,8 +63,6 @@ pub(super) struct ProcessContainer {
     pub(super) replica: Option<NonZero<usize>>,
     pub(super) spec: Box<ContainerSpec>,
     pub(super) port: Option<NonZero<u16>>,
-    pub(super) volumes: BTreeMap<String, Mounted>,
-    pub(super) former: Option<String>,
 }
 
 impl Workload<'_> {
@@ -89,14 +88,8 @@ impl Workload<'_> {
         let device_requests = device.transpose()?.map(|device| vec![device]);
         let (address, name) = (reference.hostname().to_string(), process_name(project, app.id.name(), process, replica));
         let release = if let Mode::Release { runtime, document, environment } = mode { Some((runtime, document, environment)) } else { None };
-        let volumes = release.map(|(runtime, ..)| {
-            let mounted = image.volumes.iter().map(|path| Mounted { machine: runtime.machine.clone(), process: reference.clone(), number: replica, path: path.clone() });
-            let named = mounted.map(|held| Ok::<_, DeploymentError>((runtime.standing.volume(&held).map_or_else(|| storage(&name, &held.path), |volume| Ok(volume.to_owned()))?, held)));
-            named.collect::<Result<BTreeMap<_, _>, _>>()
-        });
-        let volumes = volumes.transpose()?.unwrap_or_default();
-        let former = release.filter(|_| !volumes.is_empty()).and_then(|(runtime, ..)| runtime.standing.former(&name, runtime.machine, &reference, replica)).map(str::to_owned);
-        let mounts = volumes.iter().map(|(volume, held)| Mount { typ: Some(MountType::VOLUME), source: Some(volume.clone()), target: Some(held.path.clone()), ..Mount::default() }).collect::<Vec<_>>();
+        let mounted = release.iter().flat_map(|(runtime, ..)| runtime.volumes).filter(|(point, _)| point.replica.number == replica);
+        let mounts = mounted.map(|(point, volume)| Mount { typ: Some(MountType::VOLUME), source: Some(volume.clone()), target: Some(point.path.clone()), ..Mount::default() }).collect::<Vec<_>>();
         let is_routed = release.is_some_and(|(runtime, ..)| runtime.is_routed);
         let origin = release.and_then(|(runtime, ..)| runtime.origin).filter(|_| is_routed);
         let published = run.published.filter(|_| !is_routed && replica.is_none_or(|replica| replica == FIRST));
@@ -138,9 +131,8 @@ impl Workload<'_> {
         let trusted = authorities.iter().map(|(path, text)| Upload { path: path.clone(), mode: 0o644, bytes: text.clone().into_bytes().into(), .. });
         let uploads = site.iter().map(|bytes| Upload { path: SITE_FILE.to_owned(), mode: 0o644, bytes: bytes.clone().into(), exclusive: true, .. }).chain(trusted).collect();
         let (retention, drain) = release.map_or((Retention::Remove, Duration::ZERO), |_| (Retention::Keep, spec.drain));
-        let carried = volumes.keys().cloned().collect();
-        let spec = Box::new(ContainerSpec { identity: name.clone(), name, started: !once, uploads, retention, drain, carried, provenance, ..spec });
-        Ok(ProcessContainer { reference, replica, spec, port, volumes, former })
+        let spec = Box::new(ContainerSpec { identity: name.clone(), name, started: !once, uploads, retention, drain, provenance, ..spec });
+        Ok(ProcessContainer { reference, replica, spec, port })
     }
 }
 
@@ -153,6 +145,16 @@ pub(crate) fn process_name(project: &Project, app: &Name, process: &Name, replic
     }
 }
 
+pub(crate) fn volume_name(project: &Project, point: &MountPoint, recorded: &BTreeMap<MountPoint, String>) -> Result<String, serde_json::Error> {
+    let MountPoint { replica: Replica { machine, process, number }, path } = point;
+    let derived = format!("{RESOURCE_PREFIX}{}", Fingerprint::of(&(process_name(project, process.app.name(), &process.process, *number), path))?);
+    Ok(match recorded.get(point) {
+        Some(volume) => volume.clone(),
+        None if recorded.iter().any(|(other, volume)| other.replica.machine == *machine && *volume == derived) => format!("{derived}.{}", Uuid::new_v4().simple()),
+        None => derived,
+    })
+}
+
 pub(crate) fn gpu_request(devices: NonZero<u16>) -> DeviceRequest {
     DeviceRequest { count: Some(NonZero::<i64>::from(devices).get()), capabilities: Some(vec![vec!["gpu".to_owned()]]), ..DeviceRequest::default() }
 }
@@ -162,5 +164,3 @@ pub(crate) fn hostnames<'run>(project: &Project, runs: impl IntoIterator<Item = 
     let hosts = runs.into_iter().map(|(run, replica)| (run.clone(), Host::Domain(format!("{}.{network}", process_name(project, run.app.name(), &run.process, replica)))));
     hosts.collect()
 }
-
-fn storage(container: &str, path: &str) -> Result<String, DeploymentError> { Ok(format!("{RESOURCE_PREFIX}{}", Fingerprint::of(&(container, path, Option::<&str>::None))?)) }

@@ -207,7 +207,7 @@ fn supplied(address: &Address, record: &Record<Address>) -> Result<(), Deploymen
         [Segment::App(_), Segment::Release] => {
             let read = |request: Option<&Request<Address>>| Ok::<_, DeploymentError>(request.map(Running::read).transpose()?.flatten().unwrap_or_default());
             let [standing, open] = [record.standing.as_ref(), record.open()].try_map(read)?;
-            let started = open.containers.values().filter(|replica| standing.containers.values().all(|held| held.id != replica.id)).count();
+            let started = open.containers.values().filter(|id| standing.containers.values().all(|held| held != *id)).count();
             let switched = open.routes.filter(|routes| standing.routes.as_ref() != Some(routes));
             let routes = switched.map_or_else(|| "unchanged".to_owned(), |routes| format!("sent to {}", routes.gateway));
             let between = format!("is between two releases (new containers: {started}, routes: {routes})");
