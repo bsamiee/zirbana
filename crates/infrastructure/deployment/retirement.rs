@@ -312,7 +312,7 @@ impl Removing<'_> {
                     OptionFuture::from(asking).await.transpose()?;
                 }
                 let removing = match target {
-                    Target::Network { .. } => runtime.docker.remove_owned_network(self.suppliers.project, id).await,
+                    Target::Network { .. } => runtime.docker.remove_owned_network(self.suppliers.connections.project, id).await,
                     _ => runtime.docker.remove_owned(self.suppliers.connections.project, id).await,
                 };
                 removing.map_err(RemovalError::from)?;
