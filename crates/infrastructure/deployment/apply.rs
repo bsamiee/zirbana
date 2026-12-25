@@ -39,7 +39,6 @@ use crate::ingress::{Ingress, dns};
 use crate::inventory::{Stays, ssh};
 use crate::machines::connections::Connections;
 use crate::machines::servers;
-use crate::network::Topology;
 use crate::operator::Operator;
 use crate::plan::works::{owned, service_image};
 use crate::plan::{Deployment, Opening, Planner};

@@ -300,7 +300,7 @@ impl<'plan> Planning<'plan> {
             let whole = machine(name, Some(Segment::Daemons));
             let serves = here.iter().flat_map(|instance| &instance.shares).any(|share| self.includes(&share.owner));
             let kept = self.works.keys().filter(|address| serves && matches!(address.segments(), [Segment::Machine(on), Segment::Daemon(_)] if on == name));
-            let kept = kept.map(|daemon| _ = Wanted::part(daemon.clone(), &whole, Value::Null)).collect();
+            let kept = kept.map(|daemon| Wanted::part(daemon.clone(), &whole, Value::Null)).collect();
             let services = services(name, &here, resources.containers.iter().filter(|container| container.on.name() == name), recorded, &includes)?;
             Ok([services, daemons(name, resources.daemons.iter().filter(|daemon| daemon.on.name() == name && includes(&(&daemon.id).into())))?, kept].concat())
         });

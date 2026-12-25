@@ -20,7 +20,7 @@ use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
 use crate::network::internet_access::rules;
-use crate::state::Claim;
+use crate::state::{Claim, Snapshot};
 use crate::storage::{AssetWork, refused};
 use crate::{DeploymentError, hosted};
 
