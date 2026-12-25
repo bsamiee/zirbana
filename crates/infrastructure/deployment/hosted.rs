@@ -233,7 +233,7 @@ pub(crate) async fn share(
     };
     let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
     let settled = |database: &Address, result| databases.lock().push((database.clone(), result));
-    let failures = postgres::reconcile(&postgres::server(endpoints, bound), stored, &requests, (&Transfers::default(), false), created, pooled, settled).await?;
+    let failures = postgres::reconcile(&postgres::server(endpoints, bound), stored, &requests, (&Transfers::default(), retires), created, pooled, settled).await?;
     let (pool, tls) = (Some(PostgresPool::Named(named.into_inner())), access.authority.clone().map_or(Tls::Require, |authority| Tls::Verified { authority }));
     Ok(Shared { endpoint: HostedEndpoint { host, port, pool, reader: None, region: cluster.location.region.clone(), tls }, databases: databases.into_inner(), failures })
 }
