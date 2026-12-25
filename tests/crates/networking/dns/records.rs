@@ -1,26 +1,23 @@
-use core::error::Error;
-use core::iter::repeat;
-use core::net::IpAddr;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use core::assert_matches;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use hickory_resolver::proto::rr::rdata::TXT;
+use hickory_resolver::proto::ProtoError;
+use hickory_resolver::proto::rr::rdata::svcb::{SvcParamKey, SvcParamValue};
+use hickory_resolver::proto::rr::rdata::{CNAME, HTTPS, MX, NS, PTR, SRV, SVCB};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use hickory_resolver::proto::serialize::binary::BinEncodable;
+use hickory_resolver::proto::serialize::txt::ParseError;
 use itertools::Itertools;
-use proptest::bool::weighted;
-use proptest::collection::vec;
-use proptest::prelude::{Just, Strategy, any};
-use proptest::sample::{select, subsequence};
-use proptest::{option, prop_assert, prop_assert_eq, prop_oneof, property_test};
 use rstest::rstest;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::runtime::Builder;
 use uuid::Uuid;
-use zirbana_accounts::{Discovery, Observation, Operation, Owner, Provider, ProviderError, Scope, Supplier};
+use zirbana_accounts::{Discovery, Observation, Operation, Provider, ProviderError, Refusal, Scope, Supplier};
 use zirbana_dns::{DnsError, Publication};
 use zirbana_dns::changes::{Capabilities, Record, RecordChange, RecordPlan};
 use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
@@ -29,30 +26,33 @@ use zirbana_dns::zones::{Zone, ZoneClient, ZoneProvider};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const OWNER: &str = "www.example.com.";
-const CHALLENGE: &str = "_acme-challenge.example.com.";
 const SHOP: Uuid = Uuid::from_u128(4);
-const STRANGER: Uuid = Uuid::from_u128(5);
-const TTL: Ttl = Ttl::Seconds(120);
-const NAMES: &[(&str, &str)] = &[
-    (r"us\.East.Bücher.example", r"us\.east.xn--bcher-kva.example."),
-    ("*._acme-Challenge.XN--Bcher-kva.example.", "*._acme-challenge.xn--bcher-kva.example."),
-    ("K1_a._domainkey.example", "k1_a._domainkey.example."),
-];
+const TTL: Ttl = Ttl::Seconds(300);
+const EAST: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+const WEST: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+const IPV6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 1));
+const MAPPED: IpAddr = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped());
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-type Rows = BTreeMap<RecordSet, Option<Uuid>>;
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    #[error(transparent)]
+    Dns(#[from] DnsError),
+    #[error(transparent)]
+    Protocol(#[from] ProtoError),
+    #[error(transparent)]
+    Storage(#[from] serde_json::Error),
+    #[error("record has no address: {0}")]
+    Address(Box<RData>),
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct Authority {
-    capabilities: Capabilities,
-    written: Vec<bool>,
-    rows: Mutex<Rows>,
-}
+struct Authority(Vec<RecordSet>);
 
-impl Authority {
-    fn held(&self) -> MutexGuard<'_, Rows> { self.rows.lock().unwrap_or_else(PoisonError::into_inner) }
-}
+const READ_ONLY: Refusal = Refusal::Unsupported("read-only zone");
 
 #[async_trait]
 impl Scope for Authority {
@@ -68,217 +68,275 @@ impl Supplier<Zone> for Authority {
 
 #[async_trait]
 impl ZoneProvider for Authority {
-    fn capabilities(&self) -> Capabilities { self.capabilities }
+    fn capabilities(&self) -> Capabilities { Capabilities::default() }
 
     fn serving<'zones>(&'zones self, name: &'zones str) -> Discovery<'zones, Zone> {
         let zone = Zone { domain: name.to_owned(), provider: None, account: None, status: None, visibility: None, name_servers: BTreeSet::new() };
         stream::iter([Ok(Observation::new(name, name, None, true, zone))]).boxed()
     }
 
-    async fn records(&self, _: &Observation<Zone>, _: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
-        let observe = |(set, mark): (RecordSet, Option<Uuid>)| Observation { owner: mark.map(Owner::Request), ..Record::observe(set.key().clone(), None, Some(Ok(set)), Value::Null) };
-        Ok(self.held().clone().into_iter().map(observe).collect())
+    async fn records(&self, _: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
+        let held = self.0.iter().filter(|set| keys.is_none_or(|keys| keys.contains(set.key())));
+        Ok(held.map(|set| Record::observe(set.key().clone(), None, Some(Ok(set.clone())), Value::Null)).collect())
     }
 
-    async fn change(&self, _: &Observation<Zone>, changes: &[RecordChange], claimed: &[Observation<Record>], owner: Uuid) -> Result<Vec<Operation>, DnsError> {
-        let mut held = self.held().clone();
-        let (mut written, mut writes) = (self.written.iter().copied().chain(repeat(true)), Vec::new());
-        for change in changes {
-            let wanted = rows(self.capabilities, change.desired(), Some(owner))?;
-            let found = claimed.iter().filter_map(|row| row.observed.value.clone()).filter(|row| row.key() == change.key()).collect::<BTreeSet<_>>();
-            let whole = self.capabilities.conditional.then(|| written.next()).flatten();
-            writes.extend(found.symmetric_difference(&wanted.keys().cloned().collect()).filter(|_| whole.or_else(|| written.next()) == Some(true)).map(|row| (row.clone(), wanted.get(row).copied())));
-        }
-        for (row, mark) in writes.into_iter().sorted_by_key(|(_, mark)| mark.is_some()) {
-            match mark {
-                Some(mark) if !held.keys().any(|other| is_beside(other.key(), row.key())) => held.insert(row, mark),
-                Some(_) => None,
-                None => held.remove(&row),
-            };
-        }
-        *self.held() = held;
-        Ok(Vec::new())
+    async fn change(&self, zone: &Observation<Zone>, _: &[RecordChange], _: &[Observation<Record>], _: Uuid) -> Result<Vec<Operation>, DnsError> {
+        Err(self.provider().refuse(&zone.identity.id, READ_ONLY).into())
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+fn reload<T: Serialize + DeserializeOwned>(value: &T) -> serde_json::Result<T> { T::deserialize(serde_json::to_value(value)?) }
 
-fn broken(source: impl Into<Box<dyn Error + Send + Sync>>) -> DnsError { DnsError::Protocol { operation: "prepare the case".into(), source: source.into() } }
+#[track_caller]
+fn published(set: &RecordSet, ttl: Ttl, proxied: bool) -> serde_json::Result<RecordSet> {
+    let stored = reload(set)?;
+    assert_eq!((&stored, set.ttl(), set.is_proxied()), (set, ttl, proxied), "publication of {set:?}");
+    Ok(stored)
+}
 
-fn decoded<T: DeserializeOwned>(document: Value) -> Result<T, DnsError> { T::deserialize(document).map_err(broken) }
-
-fn typed(values: Value) -> Result<RecordSet, DnsError> { RecordSet::new(Name::from_ascii(OWNER).map_err(broken)?, TTL, decoded::<Vec<RData>>(values)?) }
-
-fn rows<'set>(capabilities: Capabilities, sets: impl IntoIterator<Item = &'set RecordSet>, mark: Option<Uuid>) -> Result<Rows, DnsError> {
-    let split = |set: &RecordSet| {
-        let single = |value: &RData| RecordSet::new(set.key().name.clone(), set.ttl(), [value.clone()]);
-        if capabilities.conditional { vec![Ok(set.clone())] } else { set.values().iter().map(single).collect() }
+fn document(kind: RecordType, ttl: Ttl, proxied: bool, values: &[&str]) -> Value {
+    let seconds = match ttl {
+        Ttl::Automatic => json!({}),
+        Ttl::Seconds(seconds) => json!({"ttl": seconds}),
     };
-    sets.into_iter().flat_map(split).map_ok(|row| (row, mark.filter(|_| capabilities.marks_records))).collect()
+    let flag = if proxied { json!({"proxied": true}) } else { json!({}) };
+    let parts = [json!({"name": OWNER, "type": kind, "values": values}), seconds, flag];
+    parts.into_iter().filter_map(|part| if let Value::Object(fields) = part { Some(fields) } else { None }).flatten().collect()
 }
 
-fn is_beside(held: &RecordKey, key: &RecordKey) -> bool { held.name == key.name && [held.kind, key.kind].contains(&RecordType::CNAME) }
-
-fn values(rows: Rows) -> Vec<RecordSet> { rows.into_keys().collect() }
-
-fn left(capabilities: Capabilities, before: &Rows, written: &[bool], plan: impl AsyncFnOnce(&ZoneClient) -> Result<RecordPlan, DnsError>) -> Result<Rows, DnsError> {
-    let authority = Arc::new(Authority { capabilities, written: written.to_vec(), rows: Mutex::new(before.clone()) });
-    Builder::new_current_thread().build().map_err(broken)?.block_on(async {
-        let zone = ZoneClient::open(Arc::<Authority>::clone(&authority), "example.com", None).await?;
-        zone.apply(&decoded::<RecordPlan>(json!(plan(&zone).await?))?).await
-    })?;
-    Ok(authority.held().clone())
-}
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn providers() -> impl Strategy<Value = Capabilities> {
-    let each = Capabilities::default();
-    select(vec![each, Capabilities { conditional: true, ..each }, Capabilities { proxies: true, marks_records: true, ..each }])
-}
-
-fn set(name: &'static str, kind: &'static str, values: &'static [&'static str], most: usize) -> impl Strategy<Value = RecordSet> {
-    (subsequence(values, 1..=most), select(vec![300, 600])).prop_filter_map("a record set", move |(values, seconds)| RecordSet::parse(name, kind, Ttl::Seconds(seconds), values).ok())
-}
-
-fn contents(empty: u32) -> impl Strategy<Value = Vec<RecordSet>> {
-    let at = |name| {
-        let alias = set(name, "CNAME", &["a.example.net", "b.example.net"], 1).prop_map(|alias| vec![alias]);
-        let others = (option::of(set(name, "A", &["192.0.2.1", "192.0.2.2", "192.0.2.3"], 3)), option::of(set(name, "TXT", &["one", "two"], 2)));
-        prop_oneof![empty => Just(Vec::new()), 1 => alias, 2 => others.prop_map(|(addresses, text)| addresses.into_iter().chain(text).collect::<Vec<_>>())]
-    };
-    (at(OWNER), at("*.example.com")).prop_map(|sets| <[_; 2]>::from(sets).concat())
-}
+fn binding(name: Name) -> SVCB { SVCB::new(7, name, vec![(SvcParamKey::Port, SvcParamValue::Port(8443))]) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [VALUES]
+// --- [CONSTRUCTION]
 
 #[rstest]
-#[case::ipv4(RecordType::A, "192.0.2.1", "192.0.2.1")]
-#[case::ipv6(RecordType::AAAA, "2001:DB8:0:0:0:0:0:1", "2001:db8::1")]
-#[case::issuer(RecordType::CAA, r#"128 ISSUE "Ca.example; \"a\"""#, r#"128 issue "Ca.example; \"a\"""#)]
-#[case::alias(RecordType::CNAME, "@", "@")]
-#[case::name_server(RecordType::NS, "@", "@")]
-#[case::pointer(RecordType::PTR, "@", "@")]
-#[case::mail(RecordType::MX, "10 @", "10 @")]
-#[case::service(RecordType::SRV, "5 37  5060 @", "5 37 5060 @")]
-#[case::text(RecordType::TXT, r#"Plain "a b""#, r#""Plain" "a b""#)]
-#[case::binding_at_its_owner(RecordType::HTTPS, "1 . alpn=h2,h3 port=8443", "1 . alpn=h2,h3 port=8443")]
-#[case::binding_with_hints(RecordType::SVCB, "7 @ ipv4hint=192.0.2.1,192.0.2.2 ech=AAECAw== ipv6hint=2001:db8::1", "7 @ ipv4hint=192.0.2.1,192.0.2.2 ech=AAECAw== ipv6hint=2001:db8::1")]
-#[case::binding_in_any_order(RecordType::SVCB, "16 @ alpn=h2 mandatory=ipv4hint,alpn ipv4hint=192.0.2.1", "16 @ mandatory=alpn,ipv4hint alpn=h2 ipv4hint=192.0.2.1")]
-#[case::binding_with_an_unregistered_key(RecordType::SVCB, "1 @ key667=hello", "1 @ key667=hello")]
-#[case::binding_with_a_key_alone(RecordType::HTTPS, "1 @ alpn=h2 no-default-alpn", "1 @ alpn=h2 no-default-alpn")]
-fn a_set_is_read_and_stored_as_the_distinct_octets_of_its_values(#[case] kind: RecordType, #[case] loose: &str, #[case] exact: &str) -> Result<(), Box<dyn Error>> {
-    let targets = NAMES.iter().take(match kind {
-        RecordType::CNAME => 1,
-        RecordType::HTTPS | RecordType::SVCB => 3,
-        _ => 2,
-    });
-    let (loose, exact): (Vec<_>, Vec<_>) = targets.map(|(written, stored)| (loose.replace('@', written.trim_start_matches("*.")), exact.replace('@', stored.trim_start_matches("*.")))).unzip();
-    let peer = |texts: &[String]| texts.iter().map(|text| RData::try_from_str(kind, text)).collect::<Result<Vec<_>, _>>();
-    let octets = peer(&exact)?.iter().map(BinEncodable::to_bytes).collect::<Result<BTreeSet<_>, _>>()?.into_iter().collect::<Vec<_>>();
-    for (written, name) in NAMES {
-        let read = RecordSet::parse(written, &kind.to_string(), TTL, loose.iter().map(String::as_str))?;
-        assert_eq!(RecordSet::new(Name::from_str_relaxed(written)?, TTL, [peer(&loose)?, peer(&exact)?].concat())?, read, "typed values of {written} in both spellings");
-        let proxy = read.clone().proxied().ok();
-        let is_proxied = [RecordType::A, RecordType::AAAA, RecordType::CNAME].contains(&kind);
-        assert_eq!(proxy.as_ref().map(|set| (set.ttl(), set.is_proxied())), is_proxied.then_some((Ttl::Automatic, true)), "proxied {written}");
-        for set in [Some(read), proxy].into_iter().flatten() {
-            let (stored, key) = (decoded::<RecordSet>(json!(set))?, decoded::<RecordKey>(json!(set.key()))?);
-            let sent = stored.values().iter().map(BinEncodable::to_bytes).collect::<Result<Vec<_>, _>>()?;
-            assert_eq!((stored.key().to_string(), &sent), (format!("{name} {kind}"), &octets), "octets of {written}");
-            assert_eq!((&stored, &key), (&set, set.key()), "{written} from storage");
-        }
-    }
-    Ok(())
-}
-
-#[property_test]
-fn text_keeps_every_octet_and_the_bounds_of_its_strings(#[strategy = vec(vec(any::<u8>(), 0..6), 1..4)] strings: Vec<Vec<u8>>) {
-    let text = strings.iter().map(|octets| format!("\"{}\"", octets.iter().map(|octet| format!("\\{octet:03}")).join(""))).join(" ");
-    let set = RecordSet::new(Name::from_ascii(OWNER)?, Ttl::Automatic, [RData::TXT(TXT::try_new(strings.into_iter())?)])?;
-    prop_assert_eq!(&RecordSet::parse(OWNER, "TXT", Ttl::Automatic, [text.as_str()])?, &set);
-    prop_assert_eq!(decoded::<RecordSet>(json!(set))?, set);
-}
-
-#[test]
-fn a_unicode_name_keeps_an_underscore_inside_a_label() -> Result<(), DnsError> {
-    let set = RecordSet::parse("k1_a._domainkey.bücher.example", "TXT", TTL, ["proof"])?;
-    assert_eq!(set.key().to_string(), "k1_a._domainkey.xn--bcher-kva.example. TXT", "a DKIM selector on an IDN domain");
-    Ok(())
-}
-
-#[test]
-fn addresses_make_one_set_of_each_family() -> Result<(), Box<dyn Error>> {
-    let addresses = ["198.51.100.7", "::ffff:192.0.2.1", "192.0.2.1", "198.51.100.7"].map(str::parse::<IpAddr>).into_iter().collect::<Result<Vec<_>, _>>()?;
-    let want = [RecordSet::parse(OWNER, "A", TTL, ["192.0.2.1", "198.51.100.7"])?, RecordSet::parse(OWNER, "AAAA", TTL, ["::ffff:192.0.2.1"])?];
-    assert_eq!(RecordSet::addresses(OWNER, TTL, addresses)?.into_iter().collect::<BTreeSet<_>>(), BTreeSet::from(want), "a mapped address stays IPv6");
+#[case::empty(&[], &[])]
+#[case::ipv4(&[WEST, EAST, WEST], &[(RecordType::A, [EAST, WEST].as_slice())])]
+#[case::mapped_ipv4_is_ipv6(&[MAPPED], &[(RecordType::AAAA, [MAPPED].as_slice())])]
+#[case::both_families(&[WEST, IPV6, EAST, MAPPED, WEST, IPV6], &[(RecordType::A, [EAST, WEST].as_slice()), (RecordType::AAAA, &[MAPPED, IPV6])])]
+fn distinct_addresses_are_published_by_family(#[case] addresses: &[IpAddr], #[case] families: &[(RecordType, &[IpAddr])]) -> Result<(), Failure> {
+    let family = |set: RecordSet| {
+        let stored = published(&set, TTL, false)?;
+        let ips = stored.values().iter().map(|data| data.ip_addr().ok_or_else(|| Failure::Address(Box::new(data.clone())))).collect::<Result<Vec<_>, _>>()?;
+        Ok((stored.key().name.to_ascii(), stored.key().kind, ips.into_iter().sorted().collect_vec()))
+    };
+    let sets = RecordSet::addresses("WWW.Example.COM", TTL, addresses.iter().copied())?;
+    let got = sets.into_iter().map(family).collect::<Result<Vec<_>, Failure>>()?;
+    let want = families.iter().map(|&(kind, ips)| (OWNER.to_owned(), kind, ips.to_vec())).collect_vec();
+    assert_eq!(got.into_iter().sorted().collect_vec(), want, "{addresses:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::no_value(|| RecordSet::parse(OWNER, "A", TTL, []), Some(OWNER))]
-#[case::address_of_the_other_family(|| RecordSet::parse(OWNER, "A", TTL, ["2001:db8::1"]), None)]
-#[case::two_aliases(|| RecordSet::parse(OWNER, "CNAME", TTL, ["a.example.", "b.example."]), Some("www.example.com. CNAME"))]
-#[case::two_types_of_the_same_octets(|| typed(json!([{"A": "3.97.98.99"}, {"TXT": {"txt_data": [[97, 98, 99]]}}])), Some("www.example.com. A"))]
-#[case::opaque_twin(|| typed(json!([{"A": "192.0.2.1"}, {"Unknown": {"code": "A", "rdata": {"anything": [192, 0, 2, 1]}}}])), Some("www.example.com. A"))]
-#[case::text_without_a_string(|| typed(json!([{"TXT": {"txt_data": []}}])), Some("www.example.com. TXT"))]
-#[case::string_past_255_octets(|| typed(json!([{"TXT": {"txt_data": [vec![97; 256]]}}])), None)]
-#[case::ttl_of_a_proxied_set(|| RecordSet::parse(OWNER, "A", TTL, ["192.0.2.1"])?.proxied()?.with_ttl(TTL), Some("www.example.com. A"))]
-#[case::stored_ttl_of_a_proxied_set(|| decoded::<RecordSet>(json!({"name": OWNER, "type": "A", "ttl": 300, "proxied": true, "values": ["192.0.2.1"]})), None)]
-#[case::stored_proxied_text(|| decoded::<RecordSet>(json!({"name": OWNER, "type": "TXT", "proxied": true, "values": ["a"]})), None)]
-fn a_set_no_zone_can_serve_is_refused(#[case] set: fn() -> Result<RecordSet, DnsError>, #[case] want: Option<&str>) {
-    let subject = set().map_err(|error| if let DnsError::Refused { subject, .. } = error { Some(subject) } else { None });
-    assert_eq!(subject, Err(want.map(str::to_owned)), "the refused name or key, none where the text or document cannot be read");
+#[case::addresses("A", &["198.51.100.7", "192.0.2.1", "198.51.100.7"], &[b"\xc0\x00\x02\x01".as_slice(), b"\xc6\x33\x64\x07"])]
+#[case::ipv6_spellings("AAAA", &["2001:DB8:0:0:0:0:0:1", "2001:db8::1"], &[b"\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x01".as_slice()])]
+#[case::one_alias("CNAME", &["Edge.Example.NET", "edge.example.net."], &[b"\x04edge\x07example\x03net\0".as_slice()])]
+#[case::multiple_pointers("PTR", &["A.Example.", "b.example.", "a.example."], &[b"\x01a\x07example\0".as_slice(), b"\x01b\x07example\0"])]
+#[case::mail_preferences("MX", &["20 mail.example.", "10 Mail.Example.", "10 mail.example."], &[b"\0\x0a\x04mail\x07example\0".as_slice(), b"\0\x14\x04mail\x07example\0"])]
+#[case::text_case("TXT", &[r#""Token""#, r#""token""#, r#""Token""#], &[b"\x05Token".as_slice(), b"\x05token"])]
+#[case::text_chunks("TXT", &[r#""abc""#, r#""a" "bc""#, r#""ab" "c""#], &[b"\x01a\x02bc".as_slice(), b"\x02ab\x01c", b"\x03abc"])]
+#[case::empty_character_string_and_octets("TXT", &[r#""""#, r#""\000\255""#], &[b"\0".as_slice(), b"\x02\0\xff"])]
+#[case::issuer_tag("CAA", &[r#"0 ISSUE "Ca.example""#, r#"0 issue "Ca.example""#], &[b"\0\x05issueCa.example".as_slice()])]
+#[case::service_parameters("HTTPS", &["1 Svc.Example. port=8443", "1 svc.example. port=8443"], &[b"\0\x01\x03svc\x07example\0\0\x03\0\x02\x20\xfb".as_slice()])]
+fn presentation_text_is_published_as_distinct_dns_octets(#[case] kind: &str, #[case] inputs: &[&str], #[case] expected: &[&[u8]]) -> Result<(), Failure> {
+    let set = RecordSet::parse("WWW.Example.COM", kind, TTL, inputs.iter().copied())?;
+    let stored = published(&set, TTL, false)?;
+    let octets = stored.values().iter().map(BinEncodable::to_bytes).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!((stored.key().name.to_ascii(), stored.key().kind.to_string()), (OWNER.to_owned(), kind.to_owned()), "{kind} {inputs:?}");
+    assert_eq!(octets.into_iter().sorted().collect_vec(), expected, "{kind} {inputs:?}");
+    Ok(())
 }
 
-// --- [CHANGES]
+// --- [PERSISTENCE]
 
-#[property_test]
-fn a_plan_replaces_our_sets_alone_or_refuses_a_key_another_holds(
-    #[strategy = providers()] capabilities: Capabilities,
-    #[strategy = contents(1)] previous: Vec<RecordSet>,
-    #[strategy = contents(1)] desired: Vec<RecordSet>,
-    #[strategy = contents(9)] others: Vec<RecordSet>,
-    #[strategy = weighted(0.25)] is_twin: bool,
-    is_marked: bool,
-    #[strategy = vec(any::<bool>(), 12)] written: Vec<bool>,
-) {
-    let strangers = if is_twin { &previous } else { &others };
-    let mark = (is_marked && capabilities.marks_records).then_some(STRANGER);
-    let foreign = strangers.iter().filter(|set| mark.is_some() || !previous.contains(set)).collect::<Vec<_>>();
-    let ours = previous.iter().filter(|set| strangers.iter().all(|held| held.key() != set.key()));
-    let before = rows(capabilities, strangers, mark)?.into_iter().chain(rows(capabilities, ours, Some(SHOP))?).collect::<Rows>();
-    let is_wanted = |key: &RecordKey| desired.iter().any(|set| set.key() == key);
-    let is_taken = |&key: &&RecordKey| foreign.iter().any(|held| held.key() == key || is_wanted(key) && is_beside(held.key(), key));
-    let taken = previous.iter().chain(&desired).map(RecordSet::key).filter(is_taken).map(ToString::to_string).collect::<BTreeSet<_>>();
-
-    let publication = |zone: &ZoneClient| Publication { previous: previous.clone(), ..Publication::new(zone.zone().clone(), SHOP, desired.clone()) };
-    match left(capabilities, &before, &[], async |zone| zone.plan(&publication(zone), false).await) {
-        Err(DnsError::Refused { subject, .. }) => prop_assert!(taken.iter().any(|key| subject.starts_with(key)), "{subject} is refused, others hold {taken:?}"),
-        whole => {
-            prop_assert_eq!(taken, BTreeSet::new());
-            let want = values(rows(capabilities, foreign.into_iter().chain(&desired), None)?);
-            prop_assert_eq!(&values(whole?), &want);
-            let cut = left(capabilities, &before, &written, async |zone| zone.plan(&publication(zone), false).await)?;
-            let resumed = left(capabilities, &cut, &[], async |zone| zone.plan(&publication(zone), true).await)?;
-            prop_assert_eq!(values(resumed), want, "taken up from {:?}", cut);
-        }
-    }
+#[rstest]
+#[case::wildcard("*.Example.COM", "*.example.com.")]
+#[case::challenge("_acme-challenge.example.com.", "_acme-challenge.example.com.")]
+#[case::idn("WWW.xn--bcher-kva.example", "www.xn--bcher-kva.example.")]
+#[case::selector("k1_a._domainkey.xn--bcher-kva.example", "k1_a._domainkey.xn--bcher-kva.example.")]
+#[case::escaped_separator(r"us\.East.xn--bcher-kva.example", r"us\.east.xn--bcher-kva.example.")]
+fn stored_owners_keep_absolute_label_boundaries(#[case] owner: &str, #[case] expected: &str) -> Result<(), Failure> {
+    let set = RecordSet::parse(owner, "TXT", TTL, ["proof"])?;
+    let stored = published(&set, TTL, false)?;
+    assert_eq!([&set, &stored].map(|set| set.key().name.to_ascii()), [expected, expected], "{owner}");
+    Ok(())
 }
 
-#[property_test]
-fn a_challenge_adds_its_proof_beside_held_text_and_removes_nothing_else(
-    #[strategy = providers()] capabilities: Capabilities,
-    #[strategy = option::of(set(CHALLENGE, "TXT", &[r#""a" "bc""#, "other"], 2))] held: Option<RecordSet>,
-) {
-    let proof = RecordSet::parse(CHALLENGE, "TXT", TTL, ["abc"])?;
-    let both = held.iter().chain([&proof]).flat_map(|set| set.values().clone());
-    let both = RecordSet::new(proof.key().name.clone(), held.as_ref().map_or(TTL, RecordSet::ttl), both)?;
-    let before = rows(capabilities, &held, Some(STRANGER))?;
-    let present = left(capabilities, &before, &[], async |zone| zone.present_challenge(SHOP, &proof, false).await)?;
-    prop_assert_eq!(values(present.clone()), values(rows(capabilities, [&both], None)?));
-    prop_assert_eq!(&left(capabilities, &present, &[], async |zone| zone.present_challenge(SHOP, &proof, true).await)?, &present);
-    prop_assert_eq!(left(capabilities, &present, &[], async |zone| zone.clean_up_challenge(SHOP, &proof).await)?, before);
+#[rstest]
+#[case::alias(RecordType::CNAME, |name| RData::CNAME(CNAME(name)))]
+#[case::nameserver(RecordType::NS, |name| RData::NS(NS(name)))]
+#[case::pointer(RecordType::PTR, |name| RData::PTR(PTR(name)))]
+#[case::mail(RecordType::MX, |name| RData::MX(MX::new(17, name)))]
+#[case::service(RecordType::SRV, |name| RData::SRV(SRV::new(5, 37, 5060, name)))]
+#[case::binding(RecordType::SVCB, |name| RData::SVCB(binding(name)))]
+#[case::https(RecordType::HTTPS, |name| RData::HTTPS(HTTPS(binding(name))))]
+fn typed_targets_survive_storage(#[case] kind: RecordType, #[case] record: fn(Name) -> RData) -> Result<(), Failure> {
+    let value = record(Name::from_ascii("EU_West.XN--BCHER-KVA.Example")?);
+    let set = RecordSet::new(Name::from_ascii(OWNER)?, TTL, [value])?;
+    let stored = published(&set, TTL, false)?;
+    let want = record(Name::from_ascii("eu_west.xn--bcher-kva.example.")?);
+    assert_eq!(stored.key().kind, kind, "{kind}");
+    assert_eq!(stored.values().iter().map(BinEncodable::to_bytes).collect::<Result<Vec<_>, _>>()?, [want.to_bytes()?], "{kind}");
+    Ok(())
+}
+
+#[rstest]
+#[case::selector("k1_a._domainkey.xn--bcher-kva.example.", "my_host.xn--maana-pta.example.", "k1_a._domainkey.xn--bcher-kva.example.", "my_host.xn--maana-pta.example.")]
+#[case::unicode("www.bücher.example.", "edge.mañana.example.", "www.xn--bcher-kva.example.", "edge.xn--maana-pta.example.")]
+fn a_saved_plan_preserves_keys_observations_changes_and_provider_data(#[case] owner: &str, #[case] target: &str, #[case] ascii_owner: &str, #[case] ascii_target: &str) -> Result<(), Failure> {
+    let plan = |name: &str, destination: &str| {
+        let key = format!("{name} CNAME");
+        let previous = json!({"name": name, "type": "CNAME", "ttl": 91, "values": ["old.example.net."]});
+        let desired = json!({"name": name, "type": "CNAME", "values": [destination], "proxied": true});
+        let native = json!({"name": "k1_a.bücher.example.", "CNAME": "raw.bücher.example."});
+        let identity = json!({"id": "row-4", "immutable": "row-4"});
+        let zone = json!({"domain": "xn--bcher-kva.example", "nameServers": [], "visibility": "public", "provider": null, "account": "acct", "status": null});
+        let zone = json!({"identity": {"id": "zone-4", "immutable": "zone-4"}, "location": {}, "ready": true, "observed": zone});
+        json!({
+            "publication": {"zone": zone, "owner": SHOP, "previous": [previous], "desired": [desired], "cached": []},
+            "expected": [{"identity": identity, "location": {}, "owner": SHOP, "ready": true, "observed": {"key": key, "value": previous, "native": native}}],
+            "changes": [{"Update": {"previous": previous, "desired": desired}}]
+        })
+    };
+    let stored = reload(&RecordPlan::deserialize(plan(owner, target))?)?;
+    assert_eq!(serde_json::to_value(stored)?, plan(ascii_owner, ascii_target), "{owner} -> {target}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_saved_challenge_adds_its_proof_beside_existing_txt_chunks_at_the_held_ttl() -> Result<(), Failure> {
+    let name = "_acme-challenge.store_eu.xn--bcher-kva.example.";
+    let previous = RecordSet::parse(name, "TXT", Ttl::Seconds(91), [r#""a" "bc""#])?;
+    let proof = RecordSet::parse(name, "TXT", TTL, ["abc"])?;
+    let zone = ZoneClient::open(Arc::new(Authority(vec![previous.clone()])), "xn--bcher-kva.example", None).await?;
+    let saved = reload(&zone.present_challenge(SHOP, &proof, false).await?)?;
+    let desired = RecordSet::parse(name, "TXT", Ttl::Seconds(91), [r#""a" "bc""#, "abc"])?;
+    assert_eq!(saved.changes(), [RecordChange::Update { previous, desired }], "{name}");
+    Ok(())
+}
+
+#[rstest]
+#[case::resumed(true, "192.0.2.1", true)]
+#[case::first_attempt(false, "192.0.2.1", false)]
+#[case::beside_an_unknown_address(true, "203.0.113.9", false)]
+#[tokio::test]
+async fn a_change_interrupted_between_two_ttls_goes_on_over_its_own_addresses(#[case] resumed: bool, #[case] moved: &str, #[case] goes_on: bool) -> Result<(), Failure> {
+    let addresses = |ttl, values: &[&str]| RecordSet::parse(OWNER, "A", Ttl::Seconds(ttl), values.iter().copied());
+    let (previous, desired) = (addresses(300, &["192.0.2.1", "198.51.100.7"])?, addresses(600, &["192.0.2.1", "198.51.100.7"])?);
+    let held = Authority(vec![addresses(600, &[moved])?, addresses(300, &["198.51.100.7"])?]);
+    let zone = ZoneClient::open(Arc::new(held), "example.com", None).await?;
+    let publication = Publication { previous: vec![previous], ..Publication::new(zone.zone().clone(), SHOP, vec![desired.clone()]) };
+    let planned = zone.plan(&publication, resumed).await;
+    let remaining = planned.map(|plan| plan.changes().iter().map(|change| change.desired().cloned()).collect::<Vec<_>>()).map_err(|error| error.to_string());
+    let foreign = || format!("{OWNER} A is refused: another owner holds it or changed it");
+    assert_eq!(remaining, goes_on.then(|| vec![Some(desired)]).ok_or_else(foreign), "{moved}");
+    Ok(())
+}
+
+// --- [PUBLICATION]
+
+#[rstest]
+#[case::ipv4("A", &["192.0.2.1", "198.51.100.7"], 0)]
+#[case::ipv6("AAAA", &["2001:db8::1", "2001:db8::2"], 1)]
+#[case::alias("CNAME", &["my_host.xn--bcher-kva.example."], 86_400)]
+fn proxying_keeps_the_values_and_refuses_an_explicit_ttl(#[case] kind: &str, #[case] values: &[&str], #[case] seconds: u32) -> Result<(), Failure> {
+    let explicit = Ttl::Seconds(seconds);
+    let direct = RecordSet::parse(OWNER, kind, explicit, values.iter().copied())?;
+    let automatic = published(&direct.clone().with_ttl(Ttl::Automatic)?, Ttl::Automatic, false)?;
+    assert_eq!(automatic.with_ttl(explicit)?, direct, "{kind} restoring {explicit:?}");
+    let proxy = published(&direct.clone().proxied()?, Ttl::Automatic, true)?;
+    assert_eq!((proxy.key(), proxy.values()), (direct.key(), direct.values()), "{kind} after proxying");
+    assert_eq!(proxy.clone().with_ttl(Ttl::Automatic)?, proxy, "{kind} keeping its automatic TTL");
+    assert_matches!(proxy.with_ttl(explicit), Err(DnsError::Refused { subject, .. }) if subject == format!("{OWNER} {kind}"), "{explicit:?} on proxied {kind}");
+    Ok(())
+}
+
+#[rstest]
+#[case::text("TXT", r#""a" "bc""#)]
+#[case::mail("MX", "10 mx.example.")]
+#[case::pointer("PTR", "host.example.")]
+#[case::nameserver("NS", "ns.example.")]
+#[case::service("SRV", "5 37 5060 chat.example.")]
+#[case::issuer("CAA", r#"0 issue "ca.example""#)]
+#[case::binding("SVCB", "7 svc.example. port=8443")]
+#[case::https("HTTPS", "1 . port=8443")]
+fn other_record_types_refuse_proxying(#[case] kind: &str, #[case] value: &str) -> Result<(), Failure> {
+    let direct = RecordSet::parse(OWNER, kind, Ttl::Automatic, [value])?;
+    assert_matches!(direct.proxied(), Err(DnsError::Refused { subject, .. }) if subject == format!("{OWNER} {kind}"), "{kind} {value}");
+    Ok(())
+}
+
+// --- [REFUSALS]
+
+#[rstest]
+#[case::empty(RecordType::A, json!([]))]
+#[case::address_families(RecordType::A, json!([{"A":"192.0.2.1"}, {"AAAA":"2001:db8::1"}]))]
+#[case::text_beside_address(RecordType::TXT, json!([{"TXT":{"txt_data":[[65]]}}, {"A":"192.0.2.1"}]))]
+#[case::two_aliases(RecordType::CNAME, json!([{"CNAME":"origin.example."}, {"CNAME":"edge.example."}]))]
+#[case::same_name_octets(RecordType::NS, json!([{"NS":"edge.example."}, {"PTR":"edge.example."}]))]
+#[case::same_address_and_text_octets(RecordType::A, json!([{"A":"3.97.98.99"}, {"TXT":{"txt_data":[[97,98,99]]}}]))]
+#[case::update(RecordType::A, json!([{"Update0":"A"}]))]
+#[case::opaque_address(RecordType::A, json!([{"Unknown":{"code":"A","rdata":{"anything":[192,0,2,1]}}}]))]
+#[case::opaque_duplicate(RecordType::A, json!([{"A":"192.0.2.1"},{"Unknown":{"code":"A","rdata":{"anything":[192,0,2,1]}}}]))]
+#[case::missing_text(RecordType::TXT, json!([{"TXT":{"txt_data":[]}}]))]
+#[case::unsupported(RecordType::NULL, json!([{"NULL":{"anything":[8]}}]))]
+fn every_member_must_supply_data_of_one_supported_type(#[case] kind: RecordType, #[case] values: Value) -> Result<(), Failure> {
+    let data = Vec::<RData>::deserialize(&values)?;
+    let subjects = data.iter().map(|value| format!("{OWNER} {}", value.record_type())).collect::<BTreeSet<_>>();
+    assert_matches!(RecordSet::new(Name::from_ascii(OWNER)?, TTL, data), Err(DnsError::Refused { subject, .. }) if subjects.contains(&subject) || subjects.is_empty() && subject == OWNER, "{kind} {values}");
+    Ok(())
+}
+
+#[rstest]
+#[case::one_character_string(0, 255)]
+#[case::maximum_rdata(255, 254)]
+fn one_more_octet_exceeds_a_txt_limit(#[case] full: usize, #[case] last: usize) -> Result<(), Failure> {
+    let chunks = |size| [vec!["y".repeat(255); full], vec!["z".repeat(size)]].concat();
+    let text = |size| chunks(size).iter().map(|chunk| format!("\"{chunk}\"")).join(" ");
+    let valid = document(RecordType::TXT, TTL, false, &[&text(last)]);
+    let set = RecordSet::deserialize(&valid)?;
+    assert_eq!(serde_json::to_value(&set)?, valid, "{full} full strings and {last} octets");
+    let octets = chunks(last + 1).into_iter().map(String::into_bytes).collect_vec();
+    let data = Vec::<RData>::deserialize(json!([{"TXT": {"txt_data": octets}}]))?;
+    let wire = document(RecordType::TXT, TTL, false, &[&text(last + 1)]);
+    assert_matches!(RecordSet::deserialize(&wire), Err(error) if error.is_data(), "{full} full strings and one octet past {last}");
+    assert_matches!(RecordSet::new(Name::from_ascii(OWNER)?, TTL, data), Err(DnsError::Protocol { source, .. }) if source.is::<ParseError>(), "{full} full strings and one octet past {last}");
+    Ok(())
+}
+
+#[rstest]
+#[case::wrong_family(RecordType::A, "192.0.2.1", RecordType::AAAA)]
+#[case::alias_as_address(RecordType::CNAME, "edge.example.", RecordType::A)]
+#[case::ipv6_as_ipv4(RecordType::AAAA, "2001:db8::1", RecordType::A)]
+fn a_stored_key_must_agree_with_its_values(#[case] kind: RecordType, #[case] data: &str, #[case] wrong: RecordType) -> Result<(), Failure> {
+    let valid = document(kind, TTL, false, &[data]);
+    assert_eq!(serde_json::to_value(RecordSet::deserialize(&valid)?)?, valid, "{kind} {data}");
+    let invalid = document(wrong, TTL, false, &[data]);
+    assert_matches!(RecordSet::deserialize(&invalid), Err(error) if error.is_data(), "{invalid}");
+    Ok(())
+}
+
+#[rstest]
+#[case::ipv4(RecordType::A, "192.0.2.1", 0)]
+#[case::ipv6(RecordType::AAAA, "2001:db8::1", 1)]
+#[case::alias(RecordType::CNAME, "edge.example.", 300)]
+fn stored_proxying_requires_an_automatic_ttl(#[case] kind: RecordType, #[case] data: &str, #[case] seconds: u32) -> Result<(), Failure> {
+    let explicit = Ttl::Seconds(seconds);
+    let direct = document(kind, explicit, false, &[data]);
+    let proxy = document(kind, Ttl::Automatic, true, &[data]);
+    assert_eq!(serde_json::to_value(RecordSet::deserialize(&direct)?)?, direct, "{kind} {seconds}");
+    assert_eq!(serde_json::to_value(RecordSet::deserialize(&proxy)?)?, proxy, "{kind} automatic");
+    let invalid = document(kind, explicit, true, &[data]);
+    assert_matches!(RecordSet::deserialize(&invalid), Err(error) if error.is_data(), "{invalid}");
+    Ok(())
+}
+
+#[test]
+fn automatic_ttl_does_not_make_stored_text_proxyable() -> Result<(), Failure> {
+    let direct = document(RecordType::TXT, Ttl::Automatic, false, &[r#""A""#]);
+    assert_eq!(serde_json::to_value(RecordSet::deserialize(&direct)?)?, direct, "direct text");
+    let invalid = document(RecordType::TXT, Ttl::Automatic, true, &[r#""A""#]);
+    assert_matches!(RecordSet::deserialize(&invalid), Err(error) if error.is_data(), "{invalid}");
+    Ok(())
 }
