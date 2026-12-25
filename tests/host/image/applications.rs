@@ -2,7 +2,7 @@ use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use core::pin::pin;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use bollard::models::ContainerCreateBody;
 use futures::future::{Either, select};
@@ -33,13 +33,13 @@ def is_stale(path):
 loaded = {getattr(module, '__file__', None) or '' for module in list(sys.modules.values())}
 print(sorted(path for path in loaded if path.endswith('.py') and is_stale(path)))";
 
-fn node(folder: PathBuf) -> (Ecosystem, &'static str) { (Ecosystem::Node { folder }, "const proof = 37;\n") }
+fn node(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Node { folder: folder.into() }, "const proof = 37;\n") }
 
-fn python(folder: PathBuf) -> (Ecosystem, &'static str) { (Ecosystem::Python { folder }, "proof = 37\n") }
+fn python(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Python { folder: folder.into() }, "proof = 37\n") }
 
-fn rust(folder: PathBuf) -> (Ecosystem, &'static str) { (Ecosystem::Rust { folder, binary: None }, "pub const PROOF: u8 = 37;\n") }
+fn rust(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Rust { folder: folder.into(), binary: None }, "pub const PROOF: u8 = 37;\n") }
 
-fn dotnet(folder: PathBuf) -> (Ecosystem, &'static str) {
+fn dotnet(folder: &Path) -> (Ecosystem, &'static str) {
     (Ecosystem::Dotnet { project: folder.join("Api.csproj") }, "namespace Zirbana;\n\npublic static class Proof { public const int Value = 37; }\n")
 }
 
@@ -58,7 +58,7 @@ fn dotnet(folder: PathBuf) -> (Ecosystem, &'static str) {
 #[tokio::test]
 async fn an_app_is_built_from_its_own_closure_and_its_image_runs(
     #[case] fixture: &str,
-    #[case] app: fn(PathBuf) -> (Ecosystem, &'static str),
+    #[case] app: fn(&Path) -> (Ecosystem, &'static str),
     #[case] folder: &str,
     #[case] linked: &str,
     #[case] generated: &str,
@@ -66,7 +66,7 @@ async fn an_app_is_built_from_its_own_closure_and_its_image_runs(
     #[case] printed: &str,
 ) -> Result<(), Box<dyn Error>> {
     let docker = local_docker().await?;
-    let (ecosystem, proof) = app(Path::new(".").join(folder));
+    let (ecosystem, proof) = app(&Path::new(".").join(folder));
     let application = application(ecosystem);
     let inputs = application.inputs(working(fixture).await?.manifests().await?, evaluating(&docker, &docker.daemon().await?.platform)?).await?;
     assert_eq!(inputs.sources, [folder, linked].map(str::to_owned).into(), "the app and what it depends on");
