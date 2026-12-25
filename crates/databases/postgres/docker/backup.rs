@@ -17,7 +17,7 @@ use crate::backup::{Inventory, Snapshot, VerifiedRestore};
 use crate::connection::{ADMINISTRATOR, execute_formatted};
 use crate::errors::PostgresError;
 use crate::replica::Replica;
-use crate::server::Server;
+use crate::server::{MAX_IDENTIFIER_LENGTH, Server};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -175,7 +175,7 @@ impl Manifest {
             wal: u64,
         }
         let refused = |reason: String| PostgresError::refused(format_args!("database `{target}`"), reason);
-        (provisional.len() <= 63).ok_or_else(|| refused("needs a shorter name".to_owned()))?;
+        (provisional.len() <= MAX_IDENTIFIER_LENGTH).ok_or_else(|| refused("needs a shorter name".to_owned()))?;
         let held = sqlx::query_scalar::<_, Json<Held>>(
             "SELECT jsonb_build_object('is_locked', pg_try_advisory_lock(hashtextextended($1, 0)), 'databases', ARRAY(SELECT datname FROM pg_database WHERE datname IN ($1, $2)),
                 'roles', (SELECT coalesce(jsonb_object_agg(rolname, shobj_description(oid, 'pg_authid')), '{}') FROM pg_roles WHERE rolname = ANY($3)),

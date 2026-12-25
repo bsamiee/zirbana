@@ -8,6 +8,7 @@ use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::installation::{self, SchemaChange, SchemaObjects};
+use zirbana_postgres::server::MAX_IDENTIFIER_LENGTH;
 
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
@@ -126,7 +127,7 @@ impl fmt::Display for Schema {
 impl Schema {
     #[must_use]
     pub fn new(name: &str) -> Option<Self> {
-        let is_identifier = (1..=63).contains(&name.len()) && !name.starts_with("pg_") && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        let is_identifier = (1..=MAX_IDENTIFIER_LENGTH).contains(&name.len()) && !name.starts_with("pg_") && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
         is_identifier.then(|| Self(name.into()))
     }
 
