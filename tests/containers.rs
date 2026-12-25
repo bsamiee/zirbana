@@ -172,7 +172,8 @@ fn a_bare_container_starts_with_a_project_address_and_a_host_route(#[case] syste
 
 #[rstest]
 #[case::manual_and_never_stopped_by_int(r#","keep":{"start":"manual","restart":"never","stop":{"signal":"INT","within":"1s 1us"}}"#, Some(restarting(RestartPolicyNameEnum::NO, 0)), 2, Some("SIGINT"))]
-#[case::on_failure_thrice(r#","keep":{"start":"manual","restart":"on-failure","attempts":3,"stop":{"within":"1us"}}"#, Some(restarting(RestartPolicyNameEnum::ON_FAILURE, 3)), 1, None)]
+#[case::three_starts(r#","keep":{"start":"manual","restart":"on-failure","attempts":3,"stop":{"within":"1us"}}"#, Some(restarting(RestartPolicyNameEnum::ON_FAILURE, 2)), 1, None)]
+#[case::one_start(r#","keep":{"start":"manual","restart":"on-failure","attempts":1,"stop":{"within":"1us"}}"#, Some(restarting(RestartPolicyNameEnum::NO, 0)), 1, None)]
 fn supervision_reaches_docker_as_its_restart_policy_start_and_stop(
     #[case] fields: &str,
     #[case] policy: Option<RestartPolicy>,
