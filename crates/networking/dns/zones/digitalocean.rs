@@ -13,7 +13,7 @@ use zirbana_accounts::digitalocean::{Endpoint, Team};
 use zirbana_accounts::{Discovery, Kind, Lookup, Observation, Operation, Provider, ProviderError, Replay, Submission, Supplier};
 
 use super::{Zone, ZoneProvider, bare_name, unused};
-use crate::changes::{Capabilities, Record, RecordChange, concluded, row_changes};
+use crate::changes::{Capabilities, Record, RecordChange, row_changes, sequence};
 use crate::errors::DnsError;
 use crate::records::fields::{decode, encode};
 use crate::records::presentation::TextForm;
@@ -22,8 +22,6 @@ use crate::records::{RecordKey, RecordSet, Ttl, relative};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Digitalocean;
-
-const CONCURRENT_NAMES: usize = 8;
 
 const UNSUPPORTED: [RecordType; 3] = [RecordType::HTTPS, RecordType::PTR, RecordType::SVCB];
 
@@ -106,11 +104,10 @@ impl ZoneProvider for Team {
         let send = async |(row, body): (Option<&String>, Option<Value>)| {
             let path = records.into_iter().chain(row.map(String::as_str));
             let method = row.map_or(Method::POST, |_| Method::PUT);
-            if body.is_some() { self.client.submit(method, path, body.as_ref()).await } else { self.client.delete(path).await }.map(|()| None).map_err(DnsError::from)
+            if body.is_some() { self.client.submit(method, path, body.as_ref()).await } else { self.client.delete(path).await }.map(|()| None)
         };
         let names = rows.collect::<Result<Vec<_>, DnsError>>()?.into_iter().into_group_map().into_iter().sorted_unstable_by_key(|(name, _)| *name);
-        let requests = names.map(async |(_, requests)| stream::iter(requests).then(send).collect::<Vec<_>>().await).collect_vec();
-        concluded(stream::iter(requests).buffered(CONCURRENT_NAMES).concat().await)
+        sequence(names.map(|(_, requests)| requests.into_iter().map(send).collect()).collect()).await
     }
 }
 

@@ -94,7 +94,7 @@ impl ZoneProvider for Project {
             let change = client.create().set_project(&self.id).set_managed_zone(id).set_body(body).send().await.map_err(write_error("change Cloud DNS record sets"))?;
             Ok(Some(submitted(self, id, change)?))
         });
-        sequence(requests.collect()).await
+        sequence(vec![requests.collect()]).await
     }
 }
 

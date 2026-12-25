@@ -8,7 +8,7 @@ use futures::future::{OptionFuture, join_all};
 use oci_spec::image::Digest;
 use tokio::sync::{Mutex, OnceCell, Semaphore};
 use zirbana::container::Container;
-use zirbana::daemon::{Daemon, OUTBOX_RELAY};
+use zirbana::daemon::{BACKUP, Daemon, OUTBOX_RELAY};
 use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
 use zirbana::quantities::Size;
@@ -40,7 +40,7 @@ use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
 use crate::machines::bootstrap::{Destination, destination, install_remote};
 use crate::machines::connections::enrolled;
-use crate::machines::daemons::{located, manager, supervise};
+use crate::machines::daemons::{located, manager, service, service_prefix, supervise};
 use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
 use crate::record::assign_ports;
@@ -325,20 +325,25 @@ impl<'run> Deploying<'run> {
                 None => destination(&machine, name).await,
             }
         };
-        let mut relays = worker::routes(&host.target.instances, name)?;
-        let (destination, retained) = tokio::join!(locating, relays.retain((&runtime.docker, project), &state.services, self.bound));
-        let (destination, ()) = both(destination, retained)?;
-        let relay = runtime.installed.as_ref().map(|(_, version)| relays.daemon(&host.machine.id, &state.services, version)).transpose()?.flatten();
-        let wanted = self.placement.resources.daemons.iter().cloned().chain(relay).filter(|daemon| daemon.on == host.machine.id).map(|daemon| Daemon { on: (), ..daemon }).collect();
-        let is_included = |daemon: &Id<{ Kind::Daemon }>| daemon.name().as_ref() == OUTBOX_RELAY || self.includes(&daemon.into()) && !self.keeps(&daemon.into());
-        let supervising = async {
-            let wanted = located(&machine, Manager::Systemd.default_path().as_ref(), wanted, Some(target), self.bound).await?;
-            supervise(&manager(machine.clone(), &destination.home), &self.host.root, project, Some(target), &wanted, &is_included, self.bound).await
+        let relaying = async {
+            let mut relays = worker::routes(&host.target.instances, name)?;
+            relays.retain((&runtime.docker, project), &state.services, self.bound).await?;
+            Ok(runtime.installed.as_ref().map(|(_, version)| relays.daemon(&state.services, version)).transpose()?.flatten())
         };
-        let (instances, secrets) = (&host.target.instances, &self.operator.held.names);
-        let scheduling = continuity::schedule::schedule(&machine, &destination.home, &self.operator.document.backend, self.named, instances, &state.services, secrets);
-        let (supervised, scheduled) = tokio::join!(Box::pin(supervising), scheduling);
-        both(supervised, scheduled).map(drop)
+        let (destination, relay) = tokio::join!(locating, Box::pin(relaying));
+        let (destination, (relay, unrelayed)) = (destination?, parted(relay));
+        let here = self.placement.resources.daemons.iter().filter(|daemon| daemon.on == host.machine.id).cloned().map(|daemon| Daemon { on: (), ..daemon }).collect();
+        let (here, unlocated) = parted(located(&machine, Manager::Systemd.default_path().as_ref(), here, Some(target), self.bound).await);
+        let (archive, unscheduled) = parted(continuity::schedule::service(&self.operator, self.named, &host.target.instances, &state.services));
+        let is_included = |daemon: &Id<{ Kind::Daemon }>| match daemon.name().as_ref() {
+            BACKUP => unscheduled.is_none(),
+            OUTBOX_RELAY => unrelayed.is_none(),
+            _ => unlocated.is_none() && self.includes(&daemon.into()) && !self.keeps(&daemon.into()),
+        };
+        let prefix = service_prefix(project);
+        let services = here.iter().chain(&relay).map(|daemon| service(&prefix, daemon, &destination.home, &self.host.root)).chain(archive).collect::<Vec<_>>();
+        let supervised = supervise(&manager(machine, &destination.home), &prefix, Some(target), &services, &is_included, self.bound).await;
+        DeploymentError::all([unrelayed, unlocated, supervised.err(), unscheduled].into_iter().flatten())
     }
 
     // --- [CONTAINERS]
@@ -382,3 +387,5 @@ impl<'run> Deploying<'run> {
         Ok(())
     }
 }
+
+fn parted<Read: Default>(read: Result<Read, DeploymentError>) -> (Read, Option<DeploymentError>) { read.map_or_else(|error| (Read::default(), Some(error)), |held| (held, None)) }

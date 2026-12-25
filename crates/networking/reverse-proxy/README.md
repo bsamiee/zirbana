@@ -80,7 +80,7 @@ impl Host for Container {
 
     async fn peers(&self) -> Result<BTreeSet<SocketAddr>, Failure> {
         let table = String::from_utf8_lossy(&self.docker(&["exec", "traefik", "netstat", "-tn"]).await?).into_owned();
-        let peers = table.lines().filter(|line| line.contains("ESTABLISHED")).filter_map(|line| line.split_whitespace().nth(4));
+        let peers = table.lines().filter(|line| ["ESTABLISHED", "SYN_SENT"].iter().any(|state| line.contains(state))).filter_map(|line| line.split_whitespace().nth(4));
         let peers = peers.map(|peer| peer.trim_start_matches("::ffff:").parse::<SocketAddr>().map_err(io::Error::other));
         Ok(peers.collect::<Result<_, _>>()?)
     }
@@ -183,7 +183,8 @@ Mount the folder of `directory` at `routes`, here `/srv/traefik` at `/routes`, a
 - `write` replaces the file in one step, as Traefik also loads half of a file, and an empty one removes its routes
 - Write beside it under a name that does not end in `.toml`, `.yaml` or `.yml`, and rename. Deleting an absent file succeeds
 - `get` asks from inside the network of the proxy, as its administration listens on `127.0.0.1` there and has no password
-- `peers` returns every established TCP connection of the proxy. An address you leave out counts as drained
+- `peers` returns every TCP connection of the proxy that stands or is being opened. An address you leave out counts as drained
+- Answers have 30 seconds each, however short your wait is, so it can end that much later. Lost ones are asked for again
 
 ## [06]-[CERTIFICATES]
 
