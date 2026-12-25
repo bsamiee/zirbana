@@ -189,7 +189,16 @@ const explained = (error: unknown): string => {
 
 // --- [TELEMETRY]
 
-const telemetry = () => import('@opentelemetry/api').catch(() => null);
+const load = () => import('@opentelemetry/api').catch((error: unknown) => {
+    const cause = explained(error);
+    const isAbsent = Error.isError(error) && 'code' in error && String(error.code).endsWith('MODULE_NOT_FOUND') && !cause.includes('@opentelemetry/api/');
+    if (!isAbsent) process.emitWarning(`@opentelemetry/api is installed and does not load, so jobs carry no trace: ${cause}`);
+    return null;
+});
+
+let loaded: ReturnType<typeof load> | undefined;
+
+const telemetry = () => (loaded ??= load());
 
 const traced = async (handler: Handler): Promise<Handler> => {
     const found = await telemetry();
@@ -308,6 +317,33 @@ const attempted = (queue: string, delivered: Delivered, handler: Handler, write:
 
 // --- [WORKERS]
 
+const drains = new Set<() => void>();
+
+const listen = (): void => {
+    for (const event of ['SIGTERM', 'SIGINT']) {
+        process.off(event, drainAll);
+        if (drains.size > 0) process.on(event, drainAll);
+    }
+};
+
+const drainAll = (): void => {
+    const asked = [...drains];
+    drains.clear();
+    listen();
+    for (const drain of asked) drain();
+};
+
+const signalled = (drain: () => void): Disposable => {
+    drains.add(drain);
+    listen();
+    return {
+        [Symbol.dispose]: () => {
+            drains.delete(drain);
+            listen();
+        },
+    };
+};
+
 const run = async (
     { url, poolUrl, name }: Pick<QueueReceiver, 'url' | 'poolUrl' | 'name'>,
     handler: Handler,
@@ -315,19 +351,12 @@ const run = async (
     group?: object,
 ): Promise<void> => {
     if (stop?.aborted === true) return;
-    const { child, closed, messages, send: write } = exchange(engine, 'work');
+    const { child, closed, messages, send: write } = await exchange(engine, 'work')
+        .catch((cause: unknown) => { throw new Error(`The worker of ${name} could not start: ${explained(cause)}`, { cause }); });
     write({ protocol, source: { url, pool_url: poolUrl, name, group }, slots, worker: { ...worker, grace_period: grace } });
 
-    using listeners = new DisposableStack();
-    const drain = (): void => {
-        listeners.dispose();
-        write('shutdown');
-    };
-    if (stop !== undefined) listeners.use(addAbortListener(stop, drain));
-    for (const event of stop === undefined ? ['SIGTERM', 'SIGINT'] : []) {
-        process.on(event, drain);
-        listeners.defer(() => { process.off(event, drain); });
-    }
+    const drain = (): void => { write('shutdown'); };
+    using _stopping = stop === undefined ? signalled(drain) : addAbortListener(stop, drain);
 
     const running = new Map<string, ReturnType<typeof attempted>>();
     const receive = async (): Promise<'shutdown' | 'lost'> => {
@@ -353,7 +382,7 @@ const run = async (
     child.stdin.end();
     running.forEach(({ cancel }) => { cancel(ended === 'shutdown' ? ended : 'lost'); });
     await Promise.all(running.values().map(({ settled }) => settled));
-    const status = await closed.catch((cause: unknown) => { throw new Error(`The worker of ${name} could not start`, { cause }); });
+    const status = await closed;
     const failure =
         typeof ended === 'object' ? `stopped: ${explained(ended.cause)}`
         : ended === 'lost' ? `exited with ${status} before acknowledging shutdown`
