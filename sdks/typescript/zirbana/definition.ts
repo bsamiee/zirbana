@@ -18,6 +18,7 @@ export type AccountBucket = {
     readonly credential?: string;
 };
 
+/** ACME account that orders the TLS certificates of public routes. */
 declare class Acme extends Declared<"acme"> {
     /** The ACME directory URL over HTTPS. Omit it to use the ingress provider's default. */
     readonly directory?: string;
@@ -35,7 +36,7 @@ export type AddressFamily = "ipv4" | "ipv6";
 declare class App extends Declared<"app"> {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
-    /** Unique app name within the backend other than `pg`. The document writes it as `app:<name>`. */
+    /** Unique app name within the backend. The document writes it as `app:<name>`. */
     readonly id: `app:${string}`;
     /** Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process. */
     readonly processes?: { readonly [key: string]: ProcessHandle };
@@ -130,7 +131,7 @@ export type Bucket = {
     readonly aliases?: ReadonlyArray<Address>;
     /** Expire objects after this many whole days. Omit to keep objects until deleted. */
     readonly expire?: Days;
-    /** Prevent app credentials from deleting or replacing stored objects. Defaults to `false`. */
+    /** Keep app credentials from deleting or replacing stored objects. Each stays held until `expire`, for 36,500 days at most, even after `lock` is turned off. Defaults to `false`. */
     readonly lock?: boolean;
     /** Shared bucket name. Omit to create a bucket private to the app. */
     readonly name?: string;
@@ -171,7 +172,7 @@ declare class Container extends Declared<"container"> {
     readonly existing?: string;
     /** Unique container name within its environment. The document writes it as `container:<name>`. */
     readonly id: `container:${string}`;
-    /** Container image reference. */
+    /** Container image by tag or digest, such as `busybox:1.37.0`. Each deployment resolves a tag to the digest it names at that time. */
     readonly image: string;
     /** Startup, restart, readiness, and shutdown settings. */
     readonly keep?: Supervision;
@@ -186,9 +187,12 @@ declare class Container extends Declared<"container"> {
 }
 export type { Container };
 
+/** CPUs from 0.01 up, whole or in thousandths, such as `2` or `0.5`. */
+export type Cpus = number;
+
 /** Build settings for a Rust crate and its executable. */
 export type Crate = {
-    /** Name of the executable to run in the image. */
+    /** Cargo binary to build, and to run in a process without an `entry`. Omit to build every binary of the crate. */
     readonly bin?: string;
     /** Custom build command run after installing dependencies. Replaces the default build command. */
     readonly build?: readonly [string, ...ReadonlyArray<string>];
@@ -196,7 +200,7 @@ export type Crate = {
     readonly cache?: ReadonlyArray<string>;
     /** Build environment. Every environment deploys the same build, so state values that differ between them as app settings. */
     readonly env?: { readonly [key: string]: string };
-    /** Package folder, or a .NET project file, relative to the repository root. */
+    /** Path of the project relative to the repository root. */
     readonly path: string;
 };
 
@@ -210,7 +214,7 @@ declare class Daemon extends Declared<"daemon"> {
     readonly aliases?: ReadonlyArray<Address>;
     /** Executable source. Defaults to a program already installed on the host. */
     readonly binary?: Binary;
-    /** Executable and command arguments. */
+    /** Program and its arguments. The program is a name on the search path of the host, a path from `/`, or the name an uploaded `binary` gets there. */
     readonly command: readonly [string, ...ReadonlyArray<string>];
     /** Working directory. Defaults to the engine directory for the service's scope. */
     readonly cwd?: string;
@@ -238,7 +242,7 @@ export type { Daemon };
 /** PostgreSQL connection URI without a password, such as `postgresql://zirbana@state.internal/deployments?sslmode=verify-full`. */
 export type DatabaseUrl = string;
 
-/** Positive duration in whole 24-hour days, for policies such as bucket expiration. */
+/** Whole days from 1 to 65535, such as `30d`. A day is 24 hours, so `720h` and `P30D` state the same. */
 export type Days = string;
 
 export type Delivery = {
@@ -292,7 +296,7 @@ declare class DiskSnapshot extends Declared<"diskSnapshot"> {
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
-    /** Credential variable prefix for the snapshot. Omit to use the account selected by `source`. */
+    /** Credential variable prefix for a snapshot that a machine locates. Omit to use the account selected by `source`. A snapshot of a disk is in the account of the disk. */
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
@@ -317,7 +321,7 @@ export type Docker = {
 /** Automatic Docker startup policy for the development computer. */
 export type DockerStart = "login";
 
-/** Positive duration with microsecond precision. Accepts compact values such as `2d`, `30s`, and `1h 30m`, as well as ISO 8601 values such as `PT30S`. A day is 24 hours. Use fixed units such as days or hours. */
+/** Time above zero, such as `30s`, `1h 30m` or `2d`, or in ISO 8601 such as `PT30S`. Units run from weeks to microseconds. A day is 24 hours. */
 export type Duration = string;
 
 export type Edge = {
@@ -328,8 +332,8 @@ export type Edge = {
 declare class Environment extends Declared<"environment"> {
     /** Public addresses owned independently of any machine. */
     readonly addresses?: ReadonlyArray<ReservedAddress>;
-    /** Nonempty list of apps to run in this environment. Omit to run every app in the backend. */
-    readonly apps?: readonly [App, ...ReadonlyArray<App>];
+    /** Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons. */
+    readonly apps?: ReadonlyArray<App>;
     /** Destination and schedule of database recovery copies. */
     readonly backup?: Backups;
     /** Containers deployed in this environment. */
@@ -368,8 +372,6 @@ declare class Environment extends Declared<"environment"> {
     readonly retireMachines?: ReadonlyArray<RetireMachine>;
     /** Explicit hostname and path mappings for app processes, containers, and identity endpoints. */
     readonly routes?: ReadonlyArray<Route>;
-    /** Scheduling mode. The current engine supports `machine`, which runs workloads on Docker Engine. */
-    readonly scheduling?: Scheduling;
     /** Secrets configuration name. Defaults to the environment name. */
     readonly secretConfig?: string;
     /** Overrides for default self-hosted service implementations. */
@@ -385,7 +387,7 @@ declare class Environment extends Declared<"environment"> {
 }
 export type { Environment };
 
-/** An extension name from the server catalog, optionally pinned to a PostgreSQL extension version. */
+/** An extension name from the server catalog, optionally pinned to one of its versions. */
 export type Extension = string | {
     readonly name: string;
     readonly version: string;
@@ -445,13 +447,15 @@ export type Image = {
 /** Repository of an image registry without a tag or digest, such as `ghcr.io/acme/shop`. */
 export type ImageRepository = string;
 
+/** Machine that receives the requests for every route, and the addresses that DNS records lead to. */
 declare class Ingress extends Declared<"ingress"> {
-    /** Stable IPv4 and IPv6 addresses. An empty list asks for the machine's observed public addresses. */
+    /** Stable IPv4 and IPv6 addresses that DNS records lead to. Omit to use the IP address the engine reaches the machine at. */
     readonly addresses?: ReadonlyArray<string>;
+    /** Account that orders TLS certificates for public routes. Omit to answer them over HTTP. */
     readonly certificates?: Acme;
     /** The machine holding the stable route endpoint. */
     readonly machine: Machine;
-    /** Time to live for managed DNS records, in seconds. */
+    /** Time to live for managed DNS records, in seconds. Amazon Route 53, Cloud DNS, Azure DNS and DigitalOcean need one. */
     readonly ttl?: number;
 }
 export type { Ingress };
@@ -464,7 +468,7 @@ declare class Instance extends Declared<"instance"> {
     readonly aliases?: ReadonlyArray<Address>;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Hosted service that runs this instance. Omit to use the environment's hosted service for the category, or its machines. */
+    /** Hosted service that runs this instance. Omit to use the hosted service of the environment or backend for the category, or a machine. */
     readonly hosted?: HostedService;
     /** Unique instance name within its environment. The document writes it as `instance:<name>`. */
     readonly id: `instance:${string}`;
@@ -472,7 +476,7 @@ declare class Instance extends Declared<"instance"> {
     readonly major?: number;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
-    /** Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. Named queues with their own database can be assigned to PostgreSQL. */
+    /** Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. A PostgreSQL instance takes a named queue whose receiving app has no database. */
     readonly serves?: readonly [App | {
         readonly queue: Queue;
     }, ...ReadonlyArray<App | {
@@ -497,14 +501,6 @@ export type Ipv4Net = string;
 /** An IPv6 address with prefix length */
 export type Ipv6Net = string;
 
-/** Isolated keys and channels on a shared key-value server. */
-export type KeySpace = {
-    /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<Address>;
-    /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
-    readonly protect?: boolean;
-};
-
 /** Readiness and shutdown settings for an application process. */
 export type Lifecycle = {
     /** Readiness probe. A running process is ready by default unless its source supplies a probe. */
@@ -516,8 +512,8 @@ export type Lifecycle = {
 /** When the engine removes a container. */
 export type Lifetime = "ephemeral" | {
     readonly expiring: {
-        /** Event that renews the container's lifetime. */
-        readonly renew?: Renew;
+        /** Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use. */
+        readonly renew?: boolean;
         /** Lifetime before automatic removal. */
         readonly time: Duration;
     };
@@ -593,7 +589,7 @@ export type MachineConnection = {
     readonly keepalive?: Duration;
     /** SSH port on a provider's server. Defaults to 22. */
     readonly port?: number;
-    /** Use a private address reachable from the engine. Defaults to the kind of address the server has. */
+    /** Use a private address reachable from the engine. Defaults to the kind a new server launches with. On a server that exists, a public address comes before a private one. */
     readonly private?: boolean;
     /** Maximum concurrent commands on the connection. Defaults to 10, the limit of an OpenSSH server that states none. */
     readonly sessions?: number;
@@ -636,6 +632,7 @@ export type Mesh = {
     };
 };
 
+/** Gateway through which the machines of a DigitalOcean subnet reach the internet. */
 declare class Nat extends Declared<"nat"> {
     /** An allocated, unassigned public IPv4 address from the provider account. */
     readonly address?: string;
@@ -692,6 +689,7 @@ export type Origin = {
     readonly existing?: string;
 };
 
+/** OTLP endpoint that receives one signal in place of the collector. */
 export type Otlp = {
     /** Exact endpoint for this signal, including its complete path for OTLP over HTTP. */
     readonly endpoint: string;
@@ -720,13 +718,19 @@ export type Package = {
     readonly cache?: ReadonlyArray<string>;
     /** Build environment. Every environment deploys the same build, so state values that differ between them as app settings. */
     readonly env?: { readonly [key: string]: string };
-    /** Package folder, or a .NET project file, relative to the repository root. */
+    /** Path of the project relative to the repository root. */
     readonly path: string;
 };
 
-/** Placement rule for a workload or service instance, including its eligible machines and replica count. */
+/** Placement rule for a workload or service instance, including its eligible machines, replica count and process size. */
 declare class Place extends Declared<"place"> {
-    /** Eligible machines. Omit to use every machine in the environment. */
+    /** CPUs requested and limited per replica of a process here. Omit to use what the process states for every environment. */
+    readonly cpus?: Cpus;
+    /** GPUs required per replica of a process here. Omit to use what the process states for every environment. */
+    readonly gpus?: number;
+    /** Memory requested and limited per replica of a process here. Omit to use what the process states for every environment. */
+    readonly memory?: Size;
+    /** Eligible machines. Omit to use every machine in the environment. An instance with `hosted` takes no machine. */
     readonly on?: Machine | ReadonlyArray<Machine>;
     /** Copies of a continuous process. Defaults to 1. Other workloads support one copy. Hosted services manage their own replicas. */
     readonly replicas?: Replicas;
@@ -739,7 +743,7 @@ export type { Place };
 export type Postgres = {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
-    /** PostgreSQL extensions to install. List each extension once. */
+    /** PostgreSQL extensions to install. List each extension once, by its name or with one version. */
     readonly extensions?: ReadonlyArray<Extension>;
     /** Limits for this database's use of its PostgreSQL server. */
     readonly limits?: PostgresLimits;
@@ -769,8 +773,8 @@ export type PostgresStore = {
 
 /** Application process or one-time task. Continuous processes restart after exit. */
 export type Process = {
-    /** CPUs requested and limited per replica. Omit for no limit. */
-    readonly cpus?: number;
+    /** CPUs requested and limited per replica, such as `2` or `0.5`. Omit for no limit. */
+    readonly cpus?: Cpus;
     /** Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command. */
     readonly entry?: readonly [string, ...ReadonlyArray<string>];
     /** Number of GPUs required per replica. Omit to request none. */
@@ -787,6 +791,8 @@ export type Process = {
             readonly postgres: Postgres;
         };
     };
+    /** Time one run of a task may take before it is stopped and counts as failed. Omit for no limit. Continuous processes take none. */
+    readonly timeout?: Duration;
 };
 
 /** Address of an app's process, such as `app:shop/process:web`. */
@@ -827,11 +833,20 @@ export type Receive = {
         readonly postgres: Postgres;
     };
     /** Named queue this app receives from. */
-    readonly queue: Queue;
+    readonly queue: ReceivedQueue;
 };
 
-/** Events that renew the lifetime of an expiring container. */
-export type Renew = "activity";
+/** Named queue as its receiver states it. Name, retention and options match those of the apps that send to it. */
+export type ReceivedQueue = {
+    /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
+    readonly aliases?: ReadonlyArray<Address>;
+    /** Name shared by sending and receiving apps. */
+    readonly name: string;
+    /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
+    readonly protect?: boolean;
+    /** Retention of completed and dead-letter jobs. Defaults to 7 days. */
+    readonly retention?: Duration;
+};
 
 /** Number of copies, or `each` for one on every eligible machine. */
 export type Replicas = "each" | number;
@@ -842,9 +857,9 @@ export type Request = {
 } | {
     readonly bucket: Bucket;
 } | {
-    readonly cache: KeySpace;
+    readonly cache: ResourceOptions;
 } | {
-    readonly kv: KeySpace;
+    readonly kv: ResourceOptions;
 } | {
     readonly stream: Stream;
 } | {
@@ -887,15 +902,24 @@ export type { ReservedAddress };
 /** Resource category used to declare or place service instances. PostgreSQL hosts queues, so queues have no separate category. */
 export type ResourceKind = "postgres" | "bucket" | "cache" | "kv" | "stream" | "identity";
 
+export type ResourceOptions = {
+    /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
+    readonly aliases?: ReadonlyArray<Address>;
+    /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
+    readonly protect?: boolean;
+};
+
 /** Restart policy after a daemon or container exits. */
 export type Restart = "never" | "on-failure" | "always";
 
+/** Server to remove from its provider account, declared where its machine was. */
 declare class RetireMachine extends Declared<"retireMachine"> {
     /** Account and location of the server to retire. */
     readonly capacity: Capacity;
     readonly machine: Machine;
     /** Provider-assigned ID of the server to retire. The environment must already manage it. */
     readonly providerId: string;
+    /** What becomes of its disks. DigitalOcean and Incus delete the root disk with the server, so state `delete` there. */
     readonly storage?: StorageDisposition;
 }
 export type { RetireMachine };
@@ -904,6 +928,7 @@ export type { RetireMachine };
 declare class Route extends Declared<"route"> {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
+    /** Edge network that publishes the route without opening a port of the ingress machine. Every public route of one hostname states the same edge. */
     readonly edge?: Edge;
     /** URL path prefix that matches the path and its descendants. Defaults to `/`. */
     readonly path?: string;
@@ -913,8 +938,9 @@ declare class Route extends Declared<"route"> {
     readonly subdomain?: string;
     /** Process, container, or identity endpoint that receives matching requests. */
     readonly target: "identity" | App | ProcessHandle | Container;
-    /** Time the reverse proxy waits for an upstream response. Omit to use the proxy's default. */
+    /** Time the reverse proxy waits for an upstream response. Omit for no limit. */
     readonly timeout?: Duration;
+    /** Who the route answers. `public` publishes its hostname in the DNS zone. `private` answers only at the ingress machine's addresses in the environment's networks. */
     readonly visibility?: Visibility;
     /** DNS zone override for this route. Defaults to the environment's zone. */
     readonly zone?: Zone;
@@ -925,12 +951,11 @@ export type S3Compatible = {
     readonly bucket: string;
     /** Credential variable prefix for the S3-compatible store. */
     readonly credential?: string;
+    /** URL of the S3 API without the bucket, such as `https://fra1.digitaloceanspaces.com`. */
     readonly endpoint: string;
+    /** Region that signs the requests, as the store documents it. */
     readonly region: string;
 };
-
-/** Scheduling mode for environment workloads. */
-export type Scheduling = "machine" | "cluster";
 
 export type SchemaRisk = "drop-schema" | "drop-table" | "drop-column" | "drop-sequence" | "drop-type" | "alter-column-type" | "restart-sequence" | "expose-rows";
 
@@ -941,11 +966,11 @@ export type Scope = "user" | "system";
 declare class Scrape extends Declared<"scrape"> {
     /** Exact HTTP or HTTPS metrics endpoint, including its path. */
     readonly endpoint: string;
-    /** Maximum response size to ingest from this endpoint. */
+    /** Maximum response size to ingest from this endpoint. Defaults to 16 MiB. */
     readonly maximum?: Size;
-    /** Name identifying the service in the captured metrics. */
+    /** Service name in the captured metrics, and any name for a service outside this environment. Use an app's own name to read its metrics beside its containers. */
     readonly service: string;
-    /** Time allowed for one scrape before recording the endpoint as unavailable. */
+    /** Time allowed for one scrape before recording the endpoint as unavailable. Defaults to the backend's `timeout`, then to one minute. */
     readonly timeout?: Duration;
 }
 export type { Scrape };
@@ -964,7 +989,7 @@ export type SettingValue = string | number | boolean;
 /** Shutdown signal name without the `SIG` prefix. */
 export type Signal = "HUP" | "INT" | "QUIT" | "KILL" | "USR1" | "USR2" | "TERM" | "WINCH";
 
-/** Positive byte count. Accepts bytes or SI and IEC units such as `50 MB` and `8GiB`. */
+/** Bytes above zero and below 8 EiB, as a plain count or with an SI or IEC unit such as `50 MB` or `8GiB`. */
 export type Size = string;
 
 /** Disk to capture. For a snapshot that already exists, a machine in its account and location also locates it. */
@@ -1014,6 +1039,7 @@ export type SshIdentity = {
 /** When a daemon or container starts. */
 export type Start = "boot" | "login" | "manual";
 
+/** Range of addresses that a subnet reaches through a machine of its network. */
 declare class StaticRoute extends Declared<"staticRoute"> {
     readonly to: IpNet;
     /** The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet. */
@@ -1056,8 +1082,8 @@ export type Stream = {
     readonly database?: string | {
         readonly postgres: Postgres;
     };
-    /** Entries per partition. Retention removes whole partitions. Defaults to 200,000. */
-    readonly partition?: number;
+    /** Entries stored together in one partition. Retention and `size` remove whole partitions. Defaults to 200,000. */
+    readonly entriesPerPartition?: number;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     /** Retention for unread entries. Defaults to 7 days. */
@@ -1076,16 +1102,19 @@ export type Structure = {
     readonly lockTimeout?: Duration;
 };
 
+/** Address range of a network, with the machines and routes in it. */
 declare class Subnet extends Declared<"subnet"> {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
+    /** Range of the subnet inside a block of its network. New subnets take `/16` to `/28` at AWS and DigitalOcean, and up to `/29` at Azure and Google Cloud. */
     readonly cidr: IpNet;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Provider availability zone or region for this subnet. */
+    /** AWS Availability Zone or Google Cloud region of the subnet, required for a new one. Omit it at other providers. */
     readonly location?: string;
+    /** Machines with an address in the subnet. A provider's machine joins one subnet. */
     readonly machines?: ReadonlyArray<Machine>;
     /** DigitalOcean NAT gateway for outbound traffic from this IPv4 subnet. */
     readonly nat?: Nat;
@@ -1109,10 +1138,13 @@ export type Supervision = {
     readonly stop?: Stop;
 };
 
+/** OpenTelemetry collector that receives the metrics, logs and traces of every app. */
 declare class Telemetry extends Declared<"telemetry"> {
     /** Collector base URL. HTTP exporters append the path for each signal. */
     readonly endpoint: string;
+    /** Destination of logs. Defaults to the collector. */
     readonly logs?: Otlp;
+    /** Destination of metrics. Defaults to the collector. */
     readonly metrics?: Otlp;
     /** Export transport. Defaults to OTLP over HTTP with binary protobuf. */
     readonly protocol?: OtlpProtocol;
@@ -1120,13 +1152,14 @@ declare class Telemetry extends Declared<"telemetry"> {
     readonly request?: Size;
     /** Maximum collector response size. Defaults to 4 MiB. */
     readonly response?: Size;
+    /** Destination of traces. Defaults to the collector. */
     readonly traces?: Otlp;
 }
 export type { Telemetry };
 
 export type Visibility = "public" | "private";
 
-/** Docker volume that outlives the containers using it. Declared volumes are unavailable. */
+/** Docker volume for the data of a service instance. It outlives the containers using it. Declared volumes are unavailable. */
 declare class Volume extends Declared<"volume"> {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
@@ -1136,7 +1169,7 @@ declare class Volume extends Declared<"volume"> {
     readonly existing?: string;
     /** Unique volume name within its environment. The document writes it as `volume:<name>`. */
     readonly id: `volume:${string}`;
-    /** Machine holding the volume. Omit to use the machine of the workload that mounts it. */
+    /** Machine holding the volume. Omit to use the machine of the service instance that keeps its data there. */
     readonly on?: Machine;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
@@ -1149,7 +1182,7 @@ declare class Vpc extends Declared<"vpc"> {
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
-    /** Nonoverlapping IPv4 or IPv6 CIDR blocks for the network. */
+    /** Nonoverlapping IPv4 or IPv6 CIDR blocks for the network. A new AWS VPC takes IPv4 blocks from `/16` to `/28`. */
     readonly blocks: readonly [IpNet, ...ReadonlyArray<IpNet>];
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
@@ -1161,12 +1194,13 @@ declare class Vpc extends Declared<"vpc"> {
     readonly peers?: ReadonlyArray<Vpc>;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
+    /** Provider, account and location of the network. Omit it for a private network that already connects the machines. */
     readonly provider?: NetworkProvider;
     readonly subnets?: ReadonlyArray<Subnet>;
 }
 export type { Vpc };
 
-/** DNS zone at its provider. Without `existing` or `adopt`, the engine reads the zone the account serves for this domain. */
+/** DNS zone at its provider. Without `existing` or `adopt`, the engine reads the one public zone the account holds for this domain. */
 export type Zone = {
     readonly "cloudflare.zone": import("#providers/cloudflare").Zone;
 } | {
@@ -1186,8 +1220,8 @@ export type Zone = {
 
 /** Application process or one-time task. Continuous processes restart after exit. */
 declare class ProcessHandle extends Declared<"process"> {
-    /** CPUs requested and limited per replica. Omit for no limit. */
-    readonly cpus?: number;
+    /** CPUs requested and limited per replica, such as `2` or `0.5`. Omit for no limit. */
+    readonly cpus?: Cpus;
     /** Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command. */
     readonly entry?: readonly [string, ...ReadonlyArray<string>];
     /** Number of GPUs required per replica. Omit to request none. */
@@ -1204,10 +1238,16 @@ declare class ProcessHandle extends Declared<"process"> {
             readonly postgres: Postgres;
         };
     };
+    /** Time one run of a task may take before it is stopped and counts as failed. Omit for no limit. Continuous processes take none. */
+    readonly timeout?: Duration;
 }
 export type { ProcessHandle };
 
-/** @param email Contact address for the ACME account. */
+/**
+ * ACME account that orders the TLS certificates of public routes.
+ *
+ * @param email Contact address for the ACME account.
+ */
 export function acme(email: string, options?: Pick<Acme, "directory">): Acme;
 export function acme(...stated: unknown[]): unknown {
     return build({"arguments":["email"],"builder":"acme","kind":"acme"}, stated);
@@ -1216,7 +1256,7 @@ export function acme(...stated: unknown[]): unknown {
 /**
  * Deployable application with a source, processes, resource requests, and settings.
  *
- * @param name Unique app name within the backend other than `pg`. The document writes it as `app:<name>`.
+ * @param name Unique app name within the backend. The document writes it as `app:<name>`.
  * @param source Application build input, static files, or prebuilt image.
  */
 export function app<Processes extends string = never, Resources extends string = never, Settings extends { readonly [key: string]: Setting } = never>(name: string, source: Source, options?: Pick<App, "aliases" | "protect"> & {
@@ -1267,9 +1307,9 @@ export function backups(...stated: unknown[]): unknown {
 }
 
 /**
- * A package folder of a Node project locked by pnpm, npm, Yarn or Bun.
+ * A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`.
  *
- * @param path Package folder, or a .NET project file, relative to the repository root.
+ * @param path Path of the project relative to the repository root.
  */
 export function node(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
     readonly node: Package;
@@ -1279,9 +1319,9 @@ export function node(...stated: unknown[]): unknown {
 }
 
 /**
- * A project folder of a uv workspace.
+ * A project folder of a uv workspace. Each process states its `entry`.
  *
- * @param path Package folder, or a .NET project file, relative to the repository root.
+ * @param path Path of the project relative to the repository root.
  */
 export function python(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
     readonly python: Package;
@@ -1291,9 +1331,9 @@ export function python(...stated: unknown[]): unknown {
 }
 
 /**
- * A .NET project file.
+ * A .NET project file. A process without an `entry` runs the executable named after the file, unless `build` replaces the build.
  *
- * @param path Package folder, or a .NET project file, relative to the repository root.
+ * @param path Path of the project relative to the repository root.
  */
 export function dotnet(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
     readonly dotnet: Package;
@@ -1303,9 +1343,9 @@ export function dotnet(...stated: unknown[]): unknown {
 }
 
 /**
- * A crate folder of a Cargo workspace.
+ * A crate folder of a Cargo workspace. A process without an `entry` runs `bin`, unless `build` replaces the build.
  *
- * @param path Package folder, or a .NET project file, relative to the repository root.
+ * @param path Path of the project relative to the repository root.
  */
 export function rust(path: string, options?: Pick<Crate,
     | "bin"
@@ -1319,7 +1359,7 @@ export function rust(...stated: unknown[]): unknown {
     return build({"arguments":["path"],"builder":"rust","kind":"Base","tag":"rust"}, stated);
 }
 
-/** Upload an executable from the specified file path. */
+/** Upload an executable from a path relative to the project. It gets the name the daemon's command starts with. */
 export function binary(file: string): {
     readonly file: string;
 };
@@ -1426,7 +1466,6 @@ export type EnvironmentOptions = Pick<Environment,
     | "label"
     | "postgres"
     | "registry"
-    | "scheduling"
     | "secretConfig"
     | "selfHosted"
     | "zone"
@@ -1465,6 +1504,8 @@ export function environment(...stated: unknown[]): unknown {
 export type IngressOptions = Pick<Ingress, "addresses" | "ttl"> & Undeclared;
 
 /**
+ * Machine that receives the requests for every route, and the addresses that DNS records lead to.
+ *
  * @param machine The machine holding the stable route endpoint.
  * @param declarations What it holds, as the builders return it, and one object with its options.
  */
@@ -1494,17 +1535,17 @@ export function instance(...stated: unknown[]): unknown {
 }
 
 /**
- * Remove when the lifetime expires. The renewal rule can extend it.
+ * Remove once the time has passed.
  *
  * @param time Lifetime before automatic removal.
  */
 export function expiring(time: Duration, options?: {
-    /** Event that renews the container's lifetime. */
-    readonly renew?: Renew;
+    /** Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use. */
+    readonly renew?: boolean;
 }): {
     readonly expiring: {
-        /** Event that renews the container's lifetime. */
-        readonly renew?: Renew;
+        /** Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use. */
+        readonly renew?: boolean;
         /** Lifetime before automatic removal. */
         readonly time: Duration;
     };
@@ -1563,6 +1604,7 @@ export function machineImage(...stated: unknown[]): unknown {
     return build({"arguments":["id","machine"],"builder":"machineImage","identity":["id","image"],"kind":"machineImage"}, stated);
 }
 
+/** Gateway through which the machines of a DigitalOcean subnet reach the internet. */
 export function nat(options?: Pick<Nat,
     | "address"
     | "adopt"
@@ -1575,7 +1617,11 @@ export function nat(...stated: unknown[]): unknown {
     return build({"builder":"nat","kind":"nat"}, stated);
 }
 
-/** @param endpoint Exact endpoint for this signal, including its complete path for OTLP over HTTP. */
+/**
+ * OTLP endpoint that receives one signal in place of the collector.
+ *
+ * @param endpoint Exact endpoint for this signal, including its complete path for OTLP over HTTP.
+ */
 export function otlp(endpoint: string, options?: Pick<Otlp, "protocol">): Otlp;
 export function otlp(...stated: unknown[]): unknown {
     return build({"arguments":["endpoint"],"builder":"otlp","kind":"otlp"}, stated);
@@ -1597,11 +1643,17 @@ export function override(...stated: unknown[]): unknown {
 }
 
 /**
- * Placement rule for a workload or service instance, including its eligible machines and replica count.
+ * Placement rule for a workload or service instance, including its eligible machines, replica count and process size.
  *
  * @param workload Process, container, daemon, named instance, or resource category to place.
  */
-export function place(workload: ResourceKind | App | ProcessHandle | Container | Daemon | Instance, options?: Pick<Place, "on" | "replicas">): Place;
+export function place(workload: ResourceKind | App | ProcessHandle | Container | Daemon | Instance, options?: Pick<Place,
+    | "cpus"
+    | "gpus"
+    | "memory"
+    | "on"
+    | "replicas"
+>): Place;
 export function place(...stated: unknown[]): unknown {
     return build({"arguments":["workload"],"builder":"place","converted":{"workload":{"sole":{"builder":"app","field":"processes","implied":"web","kind":"process","row":"Process"}}},"kind":"place"}, stated);
 }
@@ -1641,16 +1693,16 @@ export function bucket(...stated: unknown[]): unknown {
 }
 
 /** Cache with isolated keys and pub/sub channels. The server can evict cached keys. */
-export function cache(options?: KeySpace): {
-    readonly cache: KeySpace;
+export function cache(options?: ResourceOptions): {
+    readonly cache: ResourceOptions;
 };
 export function cache(...stated: unknown[]): unknown {
     return build({"builder":"cache","kind":"Request","tag":"cache"}, stated);
 }
 
 /** Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired. */
-export function kv(options?: KeySpace): {
-    readonly kv: KeySpace;
+export function kv(options?: ResourceOptions): {
+    readonly kv: ResourceOptions;
 };
 export function kv(...stated: unknown[]): unknown {
     return build({"builder":"kv","kind":"Request","tag":"kv"}, stated);
@@ -1730,6 +1782,8 @@ export function reservedAddress(...stated: unknown[]): unknown {
 }
 
 /**
+ * Server to remove from its provider account, declared where its machine was.
+ *
  * @param capacity Account and location of the server to retire.
  * @param providerId Provider-assigned ID of the server to retire. The environment must already manage it.
  */
@@ -1761,7 +1815,7 @@ export function route(...stated: unknown[]): unknown {
  * An application or service endpoint that publishes Prometheus metrics in this environment.
  *
  * @param endpoint Exact HTTP or HTTPS metrics endpoint, including its path.
- * @param service Name identifying the service in the captured metrics.
+ * @param service Service name in the captured metrics, and any name for a service outside this environment. Use an app's own name to read its metrics beside its containers.
  */
 export function scrape(endpoint: string, service: string, options?: Pick<Scrape, "maximum" | "timeout">): Scrape;
 export function scrape(...stated: unknown[]): unknown {
@@ -1834,7 +1888,11 @@ export function sshCertificate(...stated: unknown[]): unknown {
     return build({"arguments":["certificate"],"builder":"sshCertificate","kind":"SshIdentity","tag":"sshCertificate"}, stated);
 }
 
-/** @param via The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet. */
+/**
+ * Range of addresses that a subnet reaches through a machine of its network.
+ *
+ * @param via The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet.
+ */
 export function staticRoute(to: IpNet, via: Machine): StaticRoute;
 export function staticRoute(...stated: unknown[]): unknown {
     return build({"arguments":["to","via"],"builder":"staticRoute","kind":"staticRoute"}, stated);
@@ -1865,13 +1923,22 @@ export type SubnetOptions = Pick<Subnet,
     | "protect"
 > & Undeclared;
 
-/** @param declarations What it holds, as the builders return it, and one object with its options. */
+/**
+ * Address range of a network, with the machines and routes in it.
+ *
+ * @param cidr Range of the subnet inside a block of its network. New subnets take `/16` to `/28` at AWS and DigitalOcean, and up to `/29` at Azure and Google Cloud.
+ * @param declarations What it holds, as the builders return it, and one object with its options.
+ */
 export function subnet(cidr: IpNet, ...declarations: (Declared<"nat" | "staticRoute"> | SubnetOptions)[]): Subnet;
 export function subnet(...stated: unknown[]): unknown {
     return build({"arguments":["cidr"],"builder":"subnet","declarations":{"nat":"nat","staticRoute":["routes"]},"kind":"subnet"}, stated);
 }
 
-/** @param endpoint Collector base URL. HTTP exporters append the path for each signal. */
+/**
+ * OpenTelemetry collector that receives the metrics, logs and traces of every app.
+ *
+ * @param endpoint Collector base URL. HTTP exporters append the path for each signal.
+ */
 export function telemetry(endpoint: string, options?: Pick<Telemetry,
     | "logs"
     | "metrics"
@@ -1885,7 +1952,7 @@ export function telemetry(...stated: unknown[]): unknown {
 }
 
 /**
- * Docker volume that outlives the containers using it. Declared volumes are unavailable.
+ * Docker volume for the data of a service instance. It outlives the containers using it. Declared volumes are unavailable.
  *
  * @param name Unique volume name within its environment. The document writes it as `volume:<name>`.
  */
@@ -1914,7 +1981,7 @@ export type VpcOptions = Pick<Vpc,
  * Private address space with its subnets and routes.
  *
  * @param name Unique network name within its environment. The document writes it as `network:<name>`.
- * @param blocks Nonoverlapping IPv4 or IPv6 CIDR blocks for the network.
+ * @param blocks Nonoverlapping IPv4 or IPv6 CIDR blocks for the network. A new AWS VPC takes IPv4 blocks from `/16` to `/28`.
  * @param declarations What it holds, as the builders return it, and one object with its options.
  */
 export function vpc(name: string, blocks: readonly [IpNet, ...ReadonlyArray<IpNet>], ...declarations: (Declared<"subnet"> | VpcOptions)[]): Vpc;

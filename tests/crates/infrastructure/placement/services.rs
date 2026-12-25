@@ -7,13 +7,12 @@ use proptest::property_test;
 use rstest::rstest;
 use zirbana::app::App;
 use zirbana::environment::Environment;
-use zirbana::hosting::{HostedService, Replicas, ServiceKind, Workload};
+use zirbana::hosting::{HostedService, Replicas, ResourceKind, ServiceKind, Workload};
 use zirbana::project::Document;
 use zirbana::provider::{aws, digitalocean};
 use zirbana::reference::Address;
 use zirbana::resource::Request;
 use zirbana::resource::queue::Role;
-use zirbana::route::Target;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::Bindings;
@@ -120,7 +119,7 @@ fn a_resource_counts_each_copy_of_the_apps_that_connect_to_it(#[strategy = backe
 fn each_machine_that_stores_buckets_runs_one_proxy_and_no_other_does(#[strategy = backends()] backend: Backend) {
     let instances = solved(&backend.document, &backend.environment, observed(&backend.environment))?.resources.instances;
     let on = |category| instances.iter().filter(move |instance| instance.category == category).filter_map(|instance| instance.placed.machine());
-    let storing = on(ServiceKind::ObjectStorage).collect::<BTreeSet<_>>();
+    let storing = on(ServiceKind::Resource(ResourceKind::Bucket)).collect::<BTreeSet<_>>();
     prop_assert_eq!(on(ServiceKind::ReverseProxy).sorted().collect::<Vec<_>>(), storing.into_iter().collect::<Vec<_>>());
 }
 
@@ -133,12 +132,12 @@ fn each_machine_that_stores_buckets_runs_one_proxy_and_no_other_does(#[strategy 
 #[case::supplier_of_the_environment_over_the_backends(
     backend(r#","hosted":[{"digitalocean.postgres":{"region":"fra1","size":"db-s-1vcpu-1gb"}}]"#, &["web"], &[app("shop", DB)],
         r#","hosted":[{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}]"#),
-    || Ok((Hosting::Provider(HostedService::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned(), credential: None })), None))
+    || Ok((Hosting::Provider(HostedService::AwsRds(aws::Rds { region: "eu-west-1".parse()?, class: "db.t4g.medium".parse()?, credential: None })), None))
 )]
 #[case::supplier_and_major_version_of_the_instance_over_the_environments(
     production(&[app("shop", DB)], r#","hosted":[{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}],
         "instances":[{"service":"postgres","id":"instance:main","major":18,"hosted":{"digitalocean.postgres":{"region":"fra1","size":"db-s-1vcpu-1gb"}}}]"#),
-    || Ok((Hosting::Provider(HostedService::DigitaloceanPostgres(digitalocean::Postgres { region: "fra1".to_owned(), size: "db-s-1vcpu-1gb".to_owned(), credential: None })), Some(18)))
+    || Ok((Hosting::Provider(HostedService::DigitaloceanPostgres(digitalocean::Postgres { region: "fra1".parse()?, size: "db-s-1vcpu-1gb".parse()?, .. })), Some(18)))
 )]
 #[case::machine_of_the_instance_over_the_one_of_its_category(
     backend("", &["box", "web"], &[app("shop", DB)], r#","instances":[{"service":"postgres","id":"instance:main"}],
@@ -159,8 +158,8 @@ fn the_nearest_statement_chooses_who_serves_a_request(#[case] text: String, #[ca
 #[case::an_engine_whose_category_a_supplier_serves(backend(R2, &["web"], &[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), &["`environment:production` selfHosted[0]"])]
 #[case::workloads_without_a_machine(backend("", &[], &[app("shop", DB)], ""), &["`environment:production` machines", "`environment:production` machines"])]
 #[case::every_fault_of_one_environment(
-    production(&[], r#","scheduling":"cluster","daemons":[{"id":"daemon:sync","command":["sync"],"keep":{"start":"login"}}]"#),
-    &["`environment:production` scheduling", "`daemon:sync` keep.start"]
+    production(&[app("shop", FILES)], r#","selfHosted":["rustfs"],"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":1}}]"#),
+    &["`app:shop/bucket:files`", "`daemon:sync` logs"]
 )]
 fn a_choice_nothing_can_honor_is_refused_where_it_is_stated(#[case] text: String, #[case] want: &[&str]) -> Result<(), Failure> {
     assert_refused(planned(&text)?, want, &text);
@@ -180,9 +179,9 @@ fn a_choice_nothing_can_honor_is_refused_where_it_is_stated(#[case] text: String
 #[case::under_the_label_of_its_environment(r#"{"web":{"port":3000}}"#, r#","label":"live""#, &[("live.example.com", "app:shop/process:web")])]
 fn an_app_answers_at_its_zone_until_a_route_takes_the_host(#[case] processes: &str, #[case] fields: &str, #[case] want: &[(&str, &str)]) -> Result<(), Failure> {
     let shop = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"processes":{processes}}}"#);
-    let surroundings = r#","zone":{"cloudflare.zone":{"id":"zone:example.com"}},"containers":[{"id":"container:search","image":"busybox:1.37.0","port":8080}]"#;
+    let surroundings = r#","zone":{"cloudflare.zone":{"id":"zone:example.com"}},"containers":[{"id":"container:search","image":"busybox:1.37.0","port":8080}],"ingress":{"machine":"machine:web","addresses":["203.0.113.7"]}"#;
     let routes = realized(&production(&[shop], &format!("{surroundings}{fields}")))?.routes;
-    let got = routes.iter().filter_map(|routed| if let Target::Declared(target) = &routed.route.target { Some((routed.address.fqdn.to_string(), target.to_string())) } else { None });
+    let got = routes.iter().filter_map(|routed| Some((routed.address.fqdn.to_string(), routed.route.target.declared()?.to_string())));
     assert_eq!(got.sorted().collect::<Vec<_>>(), want.iter().map(|(host, target)| ((*host).to_owned(), (*target).to_owned())).collect::<Vec<_>>(), "{processes}{fields}");
     Ok(())
 }

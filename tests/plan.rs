@@ -170,8 +170,8 @@ fn planned(production: &Value, peer: impl Cloud + 'static, read: impl FnOnce(&Pl
     })
 }
 
-fn hosting(existing: Option<&str>) -> Value {
-    let mut server = json!({ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb" } } });
+fn hosting(existing: Option<&str>, operators: &[&str]) -> Value {
+    let mut server = json!({ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb", "operators": operators } } });
     server.as_object_mut().into_iter().for_each(|stated| stated.extend(existing.map(|id| ("existing".to_owned(), id.into()))));
     server
 }
@@ -207,11 +207,12 @@ fn hostinger(request: &Request<Bytes>) -> Option<Value> {
 }
 
 #[rstest]
-#[case::ordered(None, "  accepts: connections from every address", 1)]
-#[case::standing_without_a_rule(Some("open"), "note: instance:main accepts connections from every address", 1)]
-#[case::standing_with_a_rule(Some("closed"), "", 0)]
-fn a_plan_says_once_that_every_address_reaches_a_managed_database(#[case] existing: Option<&str>, #[case] want: &str, #[case] times: usize) -> Outcome {
-    planned(&json!({ "id": "environment:production", "instances": [hosting(existing)] }), Answers(digitalocean), |plan, _| {
+#[case::ordered(None, &[], "  accepts: connections from every address", 1)]
+#[case::ordered_for_stated_ranges(None, &["203.0.113.0/24"], "", 0)]
+#[case::standing_without_a_rule(Some("open"), &[], "note: instance:main accepts connections from every address", 1)]
+#[case::standing_with_a_rule(Some("closed"), &[], "", 0)]
+fn a_plan_says_once_that_every_address_reaches_a_managed_database(#[case] existing: Option<&str>, #[case] operators: &[&str], #[case] want: &str, #[case] times: usize) -> Outcome {
+    planned(&json!({ "id": "environment:production", "instances": [hosting(existing, operators)] }), Answers(digitalocean), |plan, _| {
         let shown = plan.to_string();
         let told = shown.lines().filter(|line| line.contains("every address")).collect::<Vec<_>>();
         assert_eq!((told.len(), told.iter().all(|line| line.starts_with(want))), (times, true), "{shown}");
@@ -233,7 +234,7 @@ fn what_a_supplier_does_not_report_holds_no_order_back() -> Outcome {
 #[test]
 fn what_depends_on_an_unreachable_supplier_says_so_once_after_one_look() -> Outcome {
     let edge = json!({ "id": "machine:edge", "adopt": "7", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } } });
-    planned(&json!({ "id": "environment:production", "machines": [edge], "instances": [hosting(None)] }), Unplugged, |plan, waited| {
+    planned(&json!({ "id": "environment:production", "machines": [edge], "instances": [hosting(None, &[])] }), Unplugged, |plan, waited| {
         let shown = plan.to_string();
         let told = shown.lines().skip_while(|line| *line != "Inventory").filter(|line| line.contains("DigitalOcean cannot be reached")).collect::<Vec<_>>();
         let once = ["machine:edge", "instance:main"].map(|subject| told.iter().filter(|line| line.contains(subject)).count());

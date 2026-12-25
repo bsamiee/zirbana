@@ -4,12 +4,11 @@ use nonempty_collections::{NEBTreeMap, NEVec};
 use serde::Serialize;
 use validated::Validated;
 use zirbana::app::App;
-use zirbana::app::process::{Probe, Process, Ready, Restart, Start, Supervision, Trigger};
+use zirbana::app::process::{Cpus, Probe, Process, Ready, Restart, Start, Supervision, Trigger};
 use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::errors::{Refusal, Site, Subject, repeated};
-use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::reference::{Id, Kind, ProcessReference};
@@ -42,7 +41,7 @@ pub struct Run<Assignment = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
     pub port: Option<NonZero<u16>>,
     pub published: Option<NonZero<u16>>,
     pub memory: Option<Size>,
-    pub cpus: Option<NonZero<u16>>,
+    pub cpus: Option<Cpus>,
     pub gpus: Option<NonZero<u16>>,
     #[serde(rename = "run")]
     pub trigger: Trigger,
@@ -67,13 +66,13 @@ impl<Assignment> Run<Assignment> {
 
 impl Run<()> {
     #[must_use]
-    pub fn of(app: &App, name: &Name, process: &Process, start: Start) -> Self {
+    pub fn of(app: &App, reference: ProcessReference, process: &Process, start: Start) -> Self {
         let port = app.serving_port(process);
         let (start, restart) = if process.run.is_task() { (Start::Manual, Restart::Never) } else { (start, Restart::Always) };
         let listening = || Some(Ready::Probe { probe: Probe::Tcp(app.source.default_port().and(port)?), .. });
         let ready = process.keep.ready.clone().or_else(listening);
         Self {
-            process: ProcessReference { app: app.id.clone(), process: name.clone() },
+            process: reference,
             entry: process.entry.clone(),
             port,
             published: process.port,
@@ -90,19 +89,18 @@ impl Run<()> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn runs<'app>(apps: impl IntoIterator<Item = &'app App>, start: Start) -> impl Iterator<Item = Run<()>> {
-    apps.into_iter().flat_map(move |app| app.processes().map(move |(name, process)| Run::of(app, name, process, start)))
+    apps.into_iter().flat_map(move |app| app.processes().map(move |(name, process)| Run::of(app, ProcessReference { app: app.id.clone(), process: name.clone() }, process, start)))
 }
 
 pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result<Resources, NEVec<Refusal>> {
     let local = &document.local;
-    let supervised = local.daemons.iter().map(|stated| daemon(stated, &local.daemons, system, Scope::User));
+    let supervised = local.daemons.iter().map(|stated| daemon(stated, system, Scope::User));
     let ports = runs(&document.apps, Start::Manual).filter_map(|run| Some((run.published?, Site::from(&run.process).key("port"))));
     let ports = repeated(ports, |port| format!("port {port} is stated more than once on this computer"));
     let (mut instances, unavailable) = local_instances(document, native);
     let fronted = instances.iter().any(|instance| interface(instance.category).routing == Routing::Proxied);
-    let front = fronted.then(|| reverse_proxy(None, |engine| engine)).transpose();
-    instances.extend(front.iter().flatten().cloned());
-    let refused = unavailable.into_iter().chain(ports).chain(front.err()).chain(collisions(&instances, &Subject::Local));
+    instances.extend(fronted.then(|| reverse_proxy(None, |engine| engine)));
+    let refused = unavailable.into_iter().chain(ports).chain(collisions(&instances, &Subject::Local));
     let refused = refused.map(Err).collect::<Validated<(), _>>();
     refused.map2(supervised.collect(), |(), daemons| Resources { containers: local.containers.iter().map(container).collect(), daemons, instances }).ok()
 }

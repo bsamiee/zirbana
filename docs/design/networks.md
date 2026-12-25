@@ -6,9 +6,9 @@ Zirbana creates a network where you declare a `vpc` with a `provider`. All other
 import { app, backend, environment, machine, node, subnet, vpc } from 'zirbana';
 import { digitalocean } from 'zirbana/digitalocean';
 
-const image = 'ubuntu-26-04-x64';
-const front = machine('front', digitalocean.droplet({ region: 'fra1', size: 's-1vcpu-1gb', image }), { connection: { user: 'deploy' } });
-const data = machine('data', digitalocean.droplet({ region: 'fra1', size: 's-2vcpu-4gb', image }), { connection: { user: 'deploy' } });
+const launch = { image: 'ubuntu-26-04-x64' };
+const front = machine('front', digitalocean.droplet({ region: 'fra1', size: 's-1vcpu-1gb', launch }), { connection: { user: 'deploy' } });
+const data = machine('data', digitalocean.droplet({ region: 'fra1', size: 's-2vcpu-4gb', launch }), { connection: { user: 'deploy' } });
 const main = vpc('main', ['10.20.0.0/16'], subnet('10.20.1.0/24', { machines: [front, data] }), {
     provider: digitalocean.vpc('fra1'),
     operators: ['198.51.100.0/24'],

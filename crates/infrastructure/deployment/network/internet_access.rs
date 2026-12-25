@@ -1,5 +1,4 @@
 use core::fmt;
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
@@ -8,6 +7,7 @@ use serde::Serialize;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::network::{INTERNET, Vpc};
+use zirbana::provider::ProviderName;
 use zirbana::route::Ingress;
 use zirbana_accounts::Observation;
 use zirbana_virtual_networks::resources::{Firewall, IngressRule, Protocol, Resource};
@@ -22,7 +22,7 @@ pub struct InternetAccess {
     pub ready: bool,
     pub observed: Firewall,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub guarded: BTreeMap<Name, Vec<String>>,
+    pub guarded: BTreeMap<Name, Vec<ProviderName>>,
 }
 
 impl InternetAccess {
@@ -37,8 +37,7 @@ impl InternetAccess {
 
     fn strangers(&self) -> BTreeSet<IpNet> {
         let reaches = |rule: &&IngressRule| self.operators.iter().any(|operator| rule.protocol.covers(operator.protocol));
-        let sources = self.observed.unmanaged.iter().filter(reaches).map(|rule| rule.source).collect::<BTreeSet<_>>();
-        sources.into_iter().filter(|source| self.operators.iter().all(|rule| !rule.source.contains(source))).collect()
+        self.observed.unmanaged.iter().filter(reaches).map(|rule| rule.source).filter(|source| self.operators.iter().all(|rule| !rule.source.contains(source))).collect()
     }
 }
 
@@ -59,7 +58,7 @@ impl fmt::Display for InternetAccess {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn operators(environment: &Environment, network: &Vpc) -> BTreeSet<IngressRule> {
-    let ports = environment.public_ssh_ports(network).map(NonZero::get).collect::<BTreeSet<_>>();
+    let ports = environment.public_ssh(network).map(|(_, port)| port.get()).collect::<BTreeSet<_>>();
     ports.into_iter().cartesian_product(network.operators.iter().map(IpNet::trunc)).map(|(port, source)| IngressRule { protocol: Protocol::Tcp(port.into()), source }).collect()
 }
 

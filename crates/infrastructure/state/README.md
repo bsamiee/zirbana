@@ -91,8 +91,6 @@ Nothing tells a holder that it lost its claim. It learns so from `StateFailure::
 
 If `set` returns `StateFailure::Store`, the store did not answer or refused, and the value may be stored or not. The claim keeps it and sends it again before anything else, at your next write or at `release`. Repeat the call until it succeeds. If you want another value there by now, set that one: it is written after the first.
 
-After an error, `release` can be called again. If the first call did succeed, the second one answers `Ended`, and nothing is lost.
-
 ## [03]-[STORES]
 
 | [INDEX] | [STORE]              | [VALUE]                                                       | [NEEDS]                                    |
@@ -112,7 +110,6 @@ This package keeps no earlier version of a value. `release` merges the writes in
 
 - Buckets: turn on versioning. Every write and every renewal leaves an old version, so let a lifecycle rule delete those after some weeks
 - To go back, stop every program and restore one version of `head` with the objects it names: `checkpoints/<id>` and all of `claims/<id>/`
-- PostgreSQL: back up the database that holds the table
 - Files: copy the folder while no program holds a claim
 
 Older state does not know what was made since. Compare it with the real servers before a program acts on it.
@@ -161,7 +158,7 @@ Encryption hides the values from those who can read the store. Whoever can write
 
 `origin.transfer(&destination, &holder)` moves one environment into another store. It needs an origin that nobody else has claimed and a destination without state. It copies the state, closes the origin and then opens the destination, so at most one of them accepts writes. Of the origin, only a note of where the state went is left.
 
-After an interruption, call it again with the same stores. Until then the origin answers as before, or both refuse claims: the origin with `Moved`, the destination with `Arriving`, which names who began the move. State can return to a store it left. An older copy of it cannot.
+After an interruption, call it again with the same stores. Until then the origin answers as before, or both refuse claims: the origin with `Moved`, the destination with `Arriving`, which names who began the move.
 
 Encryption depends on the destination. With a key, it takes the readers of the origin, or those of a new environment if the origin was plain. Without a key, it holds plain text.
 
@@ -175,6 +172,5 @@ When a person reviews a plan before it runs, nobody should hold a claim meanwhil
 
 - Every claim and every `inspect` reads the whole environment. Keep files and logs elsewhere
 - If one stored value no longer fits your type, they all fail with `Unread` and change nothing. Give a new field `#[serde(default)]`
-- Each write costs one write and one read at the store, however much state there is
 
 [Releases](../../../docs/design/releases.md#04-claims_and_state) describes what a Zirbana deployment does with claims, and [`zirbana-provisioning`](../provisioning/README.md) runs changes that survive an interruption on top of them.
