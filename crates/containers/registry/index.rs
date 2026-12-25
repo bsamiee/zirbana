@@ -80,9 +80,7 @@ pub(crate) trait Content: Sync {
 
     fn referrers(&self, _subject: &Digest, _artifact_type: Option<&str>) -> impl Future<Output = Result<Vec<Descriptor>, RegistryError>> + Send { async { Ok(Vec::new()) } }
 
-    fn bytes(&self, id: &Digest) -> impl Future<Output = Result<Vec<u8>, RegistryError>> + Send {
-        async { verified(self.blob(id).await?, id.clone()).map_ok(Vec::<u8>::from).try_concat().await }
-    }
+    fn bytes(&self, id: &Digest) -> impl Future<Output = Result<Vec<u8>, RegistryError>> + Send { async { verified(self.blob(id).await?, id.clone()).map_ok(Vec::<u8>::from).try_concat().await } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

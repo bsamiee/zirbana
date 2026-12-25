@@ -242,19 +242,22 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
         if every.iter().any(|parameter| python_identifier(parameter.argument) == item) { import.qualified() } else { import }
     };
     let address = |kind: &str, name: &str| -> python::Tokens { quote!(f$(quoted(format!("{kind}:{{{name}}}")))) };
-    let (stated, fields): (Vec<_>, Vec<_>) = every.iter().map(|parameter| -> (python::Tokens, python::Tokens) {
-        let (name, (accepted, conversion)) = (&python_identifier(parameter.argument), read.accepted(built, parameter));
-        let given: python::Tokens = match (&parameter.node.role, conversion) {
-            (Some(Annotation::Kind { word, .. }), _) => address(word, name),
-            (_, Some(Conversion::Sole(_))) => quote!($(helper("sole"))($name)),
-            (_, Some(Conversion::Linked { tag, child, .. })) => quote!($(helper("linked"))($name, $(quoted(tag)), $(named(site, &child.handle)))),
-            (_, Some(Conversion::Copied { dropped, .. })) => {
-                quote!($(helper("copied"))($name, ($(for key in &dropped join (, ) => $(quoted(*key)))$(if dropped.len() == 1 { , }))))
-            }
-            (_, Some(Conversion::Children(_)) | None) => quote!($name),
-        };
-        (quote!($name: $(annotated(site, &accepted))$(if !parameter.node.required { $[' ']| None = None })), quote!($(quoted(parameter.key)): $given))
-    }).unzip();
+    let (stated, fields): (Vec<_>, Vec<_>) = every
+        .iter()
+        .map(|parameter| -> (python::Tokens, python::Tokens) {
+            let (name, (accepted, conversion)) = (&python_identifier(parameter.argument), read.accepted(built, parameter));
+            let given: python::Tokens = match (&parameter.node.role, conversion) {
+                (Some(Annotation::Kind { word, .. }), _) => address(word, name),
+                (_, Some(Conversion::Sole(_))) => quote!($(helper("sole"))($name)),
+                (_, Some(Conversion::Linked { tag, child, .. })) => quote!($(helper("linked"))($name, $(quoted(tag)), $(named(site, &child.handle)))),
+                (_, Some(Conversion::Copied { dropped, .. })) => {
+                    quote!($(helper("copied"))($name, ($(for key in &dropped join (, ) => $(quoted(*key)))$(if dropped.len() == 1 { , }))))
+                }
+                (_, Some(Conversion::Children(_)) | None) => quote!($name),
+            };
+            (quote!($name: $(annotated(site, &accepted))$(if !parameter.node.required { $[' ']| None = None })), quote!($(quoted(parameter.key)): $given))
+        })
+        .unzip();
     let fields = fields.into_iter().chain(built.constants.iter().map(|parameter| quote!($(quoted(parameter.key)): $(quoted(site.version))))).collect::<Vec<_>>();
     let members = built.declarations.iter().map(|&(field, shape, single)| (annotated(site, &SchemaNode::bare(SchemaType::Named(shape))), field, single)).collect::<Vec<_>>();
     let rest = match members.as_slice() {

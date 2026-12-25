@@ -69,9 +69,7 @@ pub(super) fn supplied<C: Cloud + 'static>(purpose: &str, cloud: impl FnOnce(&Ma
     })
 }
 
-fn listening(machine: &Machine) -> [String; 5] {
-    ["/usr/sbin/sshd".to_owned(), "-o".to_owned(), format!("ListenAddress={}:2222", machine.private), "-o".to_owned(), format!("PidFile={LISTENER}")]
-}
+fn listening(machine: &Machine) -> [String; 5] { ["/usr/sbin/sshd".to_owned(), "-o".to_owned(), format!("ListenAddress={}:2222", machine.private), "-o".to_owned(), format!("PidFile={LISTENER}")] }
 
 async fn droplet(machine: &Machine, supplier: &Client) -> Outcome<Value> {
     machine.exec(&listening(machine).each_ref().map(String::as_str))?;
