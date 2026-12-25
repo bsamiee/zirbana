@@ -28,7 +28,7 @@ const MARK: &str = "confidential-";
 
 const PROBED: [&str; 8] = ["--name", "cart", "--location", "office", "--namespace", "tools", "--environment", "production"];
 
-const REQUESTS: [(&str, &[&str]); 30] = [
+const REQUESTS: [(&str, &[&str]); 31] = [
     ("apply", &["production"]),
     ("backup create", &["production"]),
     ("backup list", &["production"]),
@@ -59,6 +59,7 @@ const REQUESTS: [(&str, &[&str]); 30] = [
     ("telemetry releases", &["production", "--otlp"]),
     ("telemetry retention", &[]),
     ("telemetry slo", &["--target", "0.9", "--alert", "fast=0.02:5m:1h", "--webhook", "http://127.0.0.1:1/confidential-webhook"]),
+    ("up", &[]),
 ];
 
 // --- [FIXTURES] ------------------------------------------------------------------------

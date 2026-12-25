@@ -85,7 +85,7 @@ async fn a_private_image_is_written_and_pulled_only_with_the_credential_of_its_r
     let anonymous = PinnedImage { credential: None, ..image.clone() };
     docker.prune_images(None, |held, _| !held.has_digest(&digest), NonZero::<usize>::MIN).await.map_err(shown)?;
     assert_matches!(docker.acquire(&anonymous, None).await, Err(DockerError::Operation { operation: "pull", .. }));
-    assert_eq!(docker.acquire(&anonymous.with_credentials(&signed).await?, None).await?.id, image.digest);
+    assert_eq!(docker.acquire(&Client::new(signed).authorize(anonymous).await?, None).await?.id, image.digest);
     Ok(())
 }
 
