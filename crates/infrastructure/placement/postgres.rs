@@ -1,4 +1,3 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use strum::VariantArray;
@@ -6,18 +5,9 @@ use zirbana::app::source::ImageDigest;
 use zirbana::resource::postgres::{Extension, Setting};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 use zirbana_postgres::roles::RoleNames;
+use zirbana_postgres::server::MAX_IDENTIFIER_LENGTH;
 
 use crate::catalog::{IMAGES, ServiceEngine};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const MAX_IDENTIFIER_LENGTH: usize = 63;
-
-pub const POOLER: &str = "pgbouncer";
-
-pub const PORT: NonZero<u16> = NonZero::new(5432).unwrap();
-
-pub const POOLER_PORT: NonZero<u16> = NonZero::new(6432).unwrap();
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
