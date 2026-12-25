@@ -5,8 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use validated::Validated;
+use zirbana::daemon::BACKUP;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
+use zirbana::literal;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::project::Document;
@@ -108,7 +110,7 @@ impl<'definition> Inputs<'definition> {
         let units = match selection {
             Selection::Obsolete { .. } => Vec::new(),
             Selection::Workloads if outcomes.iter().any(Outcome::blocks_retirement) => vec![Segment::Daemons],
-            Selection::Workloads => vec![Segment::Daemons, Segment::Daemon(zirbana::literal!(Name, crate::continuity::schedule::TIMER))],
+            Selection::Workloads => vec![Segment::Daemons, Segment::Daemon(literal!(Name, BACKUP))],
         };
         let supervised = machines.keys().cartesian_product(units).map(|(machine, unit)| (Target::Resource(changes::machine(machine, Some(unit))), Effect::Units));
         let actions = found.into_iter().chain(supervised).chain(workloads.into_iter().flatten()).chain(objects).collect();
