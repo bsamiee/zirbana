@@ -102,7 +102,7 @@ impl Dependencies {
 
     fn addresses(&self) -> impl Iterator<Item = &Address> { self.links.iter().flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
 
-    pub fn declared(&self) -> impl Iterator<Item = &Address> { self.addresses().filter(|address| address.kind() != Kind::Machine) }
+    pub fn declared(&self) -> impl Iterator<Item = &Address> { self.links.iter().filter(|link| link.relation != Relation::RunsOn).flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
 
     #[must_use]
     pub fn declares(&self, address: &Address) -> bool { self.declared().any(|declared| declared == address) }

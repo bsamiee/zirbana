@@ -92,9 +92,11 @@ export type Backend = {
 /** An explicit schedule and retention policy for database recovery copies in the selected bucket. */
 export type BackupSchedule = {
     /** Time between scheduled backup attempts for one database. */
-    readonly every: Duration;
+    readonly every: Interval;
     /** Number of completed recovery copies kept for each database. */
     readonly keep: number;
+    /** Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed. */
+    readonly within?: Duration;
 };
 
 /** Bucket and schedule for database recovery copies. */
@@ -483,6 +485,9 @@ declare class Instance extends Declared<"instance"> {
 }
 export type { Instance };
 
+/** Time between two runs that every day or every week repeats, so that no restart moves it. Accepts whole minutes that divide a day, such as `15m` and `6h`, and whole hours that divide a week, such as `7d`. */
+export type Interval = string;
+
 /** An IPv4 or IPv6 address with prefix length */
 export type IpNet = Ipv4Net | Ipv6Net;
 
@@ -596,7 +601,7 @@ export type MachineConnection = {
     readonly timeout?: Duration;
     /** Consecutive unanswered keepalives before disconnecting. Defaults to 3. */
     readonly unanswered?: number;
-    /** Login on a provider's server. Defaults to `root`. AWS, Azure and Google need the login their image or launch supplies. */
+    /** Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script. */
     readonly user?: string;
 };
 
