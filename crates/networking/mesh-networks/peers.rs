@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use futures::future::try_join_all;
+use futures::future::join_all;
 use ipnet::IpNet;
 use jiff::Timestamp;
 use secrecy::SecretString;
@@ -98,7 +98,6 @@ pub trait Peers: Supplier<Peer> {
     async fn delete_enrollment_keys(&self, request: Uuid) -> Result<Vec<EnrollmentKey>, ProviderError> {
         let mark = request.simple().to_string();
         let held = self.enrollment_keys().await?.into_iter().filter(|key| key.name.ends_with(&mark)).collect::<Vec<_>>();
-        try_join_all(held.iter().map(|key| self.revoke_key(&key.id))).await?;
-        Ok(held)
+        join_all(held.iter().map(|key| self.revoke_key(&key.id))).await.into_iter().collect::<Result<(), _>>().map(|()| held)
     }
 }

@@ -9,7 +9,7 @@ use futures::TryStreamExt;
 use reqwest::{StatusCode, Url};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Lookup, ProviderError, Recorded, Supplier};
+use zirbana_accounts::{Lookup, ProviderError, Recorded, Supplier, http};
 use zirbana_accounts_tests::{Answers, Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, online, reply, swept};
 use zirbana_faults::Fault;
 use zirbana_mesh_networks::peers::{EnrollmentKeySpec, Peer, Peers};
@@ -111,7 +111,8 @@ struct ControlPlane {
 #[async_trait]
 impl Cloud for ControlPlane {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
-        let stated = serde_json::from_slice::<Value>(request.body()).unwrap_or_default();
+        let stated = http::parse::<BTreeMap<String, Value>>(request.body()).unwrap_or_default();
+        let stated = |field: &str| stated.get(field).cloned().unwrap_or_default();
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         let mut grants = self.grants.lock().unwrap_or_else(PoisonError::into_inner);
         let is_ended = *grants < 2 && request.headers().get("authorization").is_some_and(|held| held == "Bearer grant-1");
@@ -124,7 +125,7 @@ impl Cloud for ControlPlane {
             ("GET", "tailnet/shop/keys") => json!({ "keys": *keys }),
             ("POST", "tailnet/shop/keys") => {
                 let id = format!("k{}", Uuid::new_v4().simple());
-                keys.push(json!({ "keyType": "auth", "id": id, "description": stated["description"], "expires": "2027-01-01T00:00:00Z" }));
+                keys.push(json!({ "keyType": "auth", "id": id, "description": stated("description"), "expires": "2027-01-01T00:00:00Z" }));
                 json!({ "id": id, "expires": "2027-01-01T00:00:00Z", "key": "tskey-auth" })
             }
             ("DELETE", path) => {
@@ -132,7 +133,7 @@ impl Cloud for ControlPlane {
                 json!({})
             }
             ("POST", "device/n1/routes") => {
-                *self.routes.lock().unwrap_or_else(PoisonError::into_inner) = stated["routes"].clone();
+                *self.routes.lock().unwrap_or_else(PoisonError::into_inner) = stated("routes");
                 json!({})
             }
             ("GET", "device/n1") => {
@@ -160,9 +161,9 @@ fn an_enrollment_survives_a_lost_answer_and_an_ended_grant() -> Outcome {
             let peers = tailscale::Client::connect(tailscale::Credential::OauthClient { id: "id", secret: "secret" })?.tailnet("shop");
             let spec = EnrollmentKeySpec { request: Uuid::new_v4(), description: "web", groups: &groups, lifetime: Duration::from_mins(10), ephemeral: false };
             let first = internet.losing_writes(line, Loss::Closed, peers.create_enrollment_key(&spec)).await;
-            let key = peers.create_enrollment_key(&spec).await?;
+            let issued = peers.create_enrollment_key(&spec).await?;
             let held = peers.enrollment_keys().await?;
-            assert_eq!(held.iter().map(|key| &key.id).collect::<Vec<_>>(), [&key.id], "{line}: the key nobody received is gone, after {:?}", first.err());
+            assert_eq!(held.iter().map(|key| &key.id).collect::<Vec<_>>(), [&issued.id], "{line}: the key nobody received is gone, after {:?}", first.err());
             assert_eq!(peers.delete_enrollment_keys(spec.request).await?.len(), 1);
             Ok(())
         })

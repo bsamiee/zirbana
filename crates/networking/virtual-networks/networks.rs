@@ -1,6 +1,8 @@
 use core::future::ready;
 
 use futures::{StreamExt, TryStreamExt, stream};
+#[cfg(any(feature = "aws", feature = "digitalocean"))]
+use itertools::Itertools;
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
 use zirbana_accounts::{Owner, Provider, Standing};
 use zirbana_accounts::{Discovery, Observation, ProviderError, Supplier};
@@ -47,8 +49,12 @@ pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + 
 
 impl dyn Networks + '_ {
     pub fn discover(&self) -> Discovery<'_, Resource> {
-        let held = [listed::<Network>(self), listed::<Firewall>(self), listed::<RouteTable>(self), listed::<IpForwarding>(self)];
-        stream::select_all(held).chain(self.parts()).boxed()
+        fn placed<T: zirbana_accounts::Resource>(supplier: &dyn Supplier<T>) -> Discovery<'_, Resource>
+        where Resource: From<T> {
+            supplier.discover().map_ok(|found| found.map(Resource::from)).boxed()
+        }
+        let held = [placed::<Network>(self), placed::<Subnet>(self), placed::<Firewall>(self), placed::<Peering>(self), placed::<RouteTable>(self), placed::<IpForwarding>(self)].into_iter().chain(self.nat_gateways().map(placed));
+        stream::select_all(held).boxed()
     }
 
     pub async fn contents(&self, network: &str) -> Result<Vec<Observation<Resource>>, ProviderError> {
@@ -58,23 +64,29 @@ impl dyn Networks + '_ {
             Resource::NatGateway(gateway) => gateway.placements.iter().any(|placement| placement.network == network),
             _ => false,
         };
-        self.parts().try_filter(|found| ready(is_inside(found))).try_collect().await
+        let parts = [listed::<Subnet>(self), listed::<Peering>(self)].into_iter().chain(self.nat_gateways().map(listed));
+        stream::select_all(parts).try_filter(|found| ready(is_inside(found))).try_collect().await
     }
-
-    fn parts(&self) -> Discovery<'_, Resource> { stream::select_all([listed::<Subnet>(self), listed::<Peering>(self)].into_iter().chain(self.nat_gateways().map(listed))).boxed() }
 }
 
-fn listed<T>(supplier: &dyn Supplier<T>) -> Discovery<'_, Resource>
-where
-    T: zirbana_accounts::Resource,
-    Resource: From<T>,
-{
-    supplier.discover().map_ok(|found| found.map(Resource::from)).boxed()
+fn listed<T: zirbana_accounts::Resource>(supplier: &dyn Supplier<T>) -> Discovery<'_, Resource>
+where Resource: From<T> {
+    supplier.list().map_ok(|found| found.map(Resource::from)).boxed()
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
 fn held<T: zirbana_accounts::Resource>(found: Observation<T>, wanted: &T::Change<'_>, provider: Provider) -> Option<Observation<T>> {
     Some(found).filter(|found| found.owner.is_some() || T::compare(found, wanted, provider) == Standing::Settled)
+}
+
+#[cfg(any(feature = "aws", feature = "digitalocean"))]
+fn each(is_begun: bool, writes: impl IntoIterator<Item = impl Future<Output = Result<(), ProviderError>>>) -> impl Future<Output = Result<bool, ProviderError>> {
+    let written = futures::future::join_all(writes);
+    async move {
+        let (done, refused): (Vec<()>, Vec<_>) = written.await.into_iter().partition_result();
+        let has_begun = is_begun || !done.is_empty();
+        refused.into_iter().next().map_or(Ok(has_begun), |error| Err(if has_begun { error.unconfirmed() } else { error }))
+    }
 }
 
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]

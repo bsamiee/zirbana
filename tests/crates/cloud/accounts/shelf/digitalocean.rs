@@ -52,7 +52,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         ),
         ("GET", [.., collection]) => {
             let is_asked = |held: &&Value| match *collection {
-                "droplets" => call.asks("type") != Some("gpus"),
+                "droplets" => held["size_slug"].as_str().is_some_and(|size| size.starts_with("gpu-")) == (call.asks("type") == Some("gpus")),
                 "snapshots" => call.asks("resource_type").is_none_or(|kind| held["resource_type"] == kind),
                 "records" => {
                     let zone = path.get(1).copied().unwrap_or_default();

@@ -10333,6 +10333,7 @@ dependencies = [
  "uuid",
  "zirbana-accounts",
  "zirbana-accounts-tests",
+ "zirbana-faults",
 ]
 
 [[package]]
@@ -10817,6 +10818,7 @@ dependencies = [
  "zirbana-accounts",
  "zirbana-accounts-tests",
  "zirbana-docker-tests",
+ "zirbana-faults",
  "zirbana-provisioning",
 ]
 

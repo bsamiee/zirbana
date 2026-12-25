@@ -56,17 +56,22 @@ pub struct Network {
     pub prefixes: BTreeSet<IpNet>,
     pub account: Option<String>,
     pub region: Option<String>,
+    #[serde(default)]
+    pub default: bool,
 }
 
 impl zirbana_accounts::Resource for Network {
     type Change<'input> = &'input NetworkSpec;
     type Request<'input> = &'input NetworkSpec;
 
-    fn compare(found: &Observation<Self>, wanted: &&NetworkSpec, _: Provider) -> Standing {
+    fn compare(found: &Observation<Self>, wanted: &&NetworkSpec, provider: Provider) -> Standing {
         let held = &found.observed.prefixes;
         let is_kept = held.iter().all(|range| wanted.prefixes.iter().any(|wanted| wanted.contains(range)));
-        standing((!is_kept).then_some(Refusal::Unsupported("its address ranges can grow and not shrink")), found.ready, held.is_empty() || wanted.prefixes.is_subset(held))
+        let is_whole = held.is_empty() || provider == Provider::Digitalocean || wanted.prefixes.is_subset(held);
+        standing((!is_kept).then_some(Refusal::Unsupported("its address ranges can grow and not shrink")), found.ready, is_whole)
     }
+
+    fn removal(found: &Observation<Self>) -> Standing { if found.observed.default { Standing::Settled } else { Standing::Differs } }
 }
 
 impl From<&NetworkSpec> for &'static str {
@@ -163,14 +168,15 @@ impl zirbana_accounts::Resource for Firewall {
     type Change<'input> = Perimeter<'input>;
     type Request<'input> = Perimeter<'input>;
 
-    fn compare(found: &Observation<Self>, wanted: &Perimeter<'_>, _: Provider) -> Standing {
+    fn compare(found: &Observation<Self>, wanted: &Perimeter<'_>, provider: Provider) -> Standing {
         let held = &found.observed;
-        standing(None, found.ready, held.covers(wanted.subnets.keys()) && held.opens(wanted).is_empty() && held.closes(wanted).is_empty())
+        let is_exposed = provider == Provider::Digitalocean && held.subnets.is_some();
+        standing(None, found.ready, !is_exposed && held.covers(wanted.subnets.keys()) && held.opens(wanted).is_empty() && held.closes(wanted).is_empty())
     }
 }
 
 impl Firewall {
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+    #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
     pub(crate) fn new(owner: Option<uuid::Uuid>, subnets: Option<BTreeSet<IpNet>>, rules: impl IntoIterator<Item = (Option<uuid::Uuid>, Result<IngressRule, String>)>) -> Self {
         let mut firewall = Self { subnets, ..Self::default() };
         for (mark, rule) in rules {
@@ -214,7 +220,7 @@ impl IngressRule {
             source => Some(vec![source.parse().or_else(|_| source.parse::<IpAddr>().map(IpNet::from)).ok()?.trunc()]),
         });
         let sources = sources.collect::<Option<Vec<_>>>()?.concat();
-        Some(itertools::iproduct!(protocols, sources).map(|(protocol, source)| Self { protocol, source }).collect())
+        Some(itertools::iproduct!(protocols, sources).map(|(admitted, source)| Self { protocol: admitted, source }).collect())
     }
 }
 

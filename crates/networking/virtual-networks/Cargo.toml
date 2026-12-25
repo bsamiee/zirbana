@@ -55,6 +55,7 @@ zirbana-provisioning = { workspace = true, features = ["suppliers"] }
 
 [dev-dependencies]
 zirbana-accounts-tests.workspace = true
+zirbana-faults.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 zirbana-docker-tests.workspace = true
 
