@@ -88,6 +88,7 @@ Apps reach databases and other services on another machine, and the proxy reache
 
 ## [06]-[NOT_BUILT]
 
+- Machines keep forwarding while a route table that left the definition leads to them. Today the next `apply` ends it, and what still stands in that subnet loses its way out
 - Firewall rules on a host go in Docker's `DOCKER-USER` chain. Rules elsewhere do not see traffic to published ports
 - With plain WireGuard, each machine makes its own key pair, and the engine receives the public key alone. State that leaks then opens no tunnel
 - Machines stay in the old mesh until every connection uses the new one, as the engine can otherwise lose its own way to them

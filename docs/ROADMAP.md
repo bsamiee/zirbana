@@ -18,9 +18,6 @@ Each company stands at the phase that closes its last gap, and phases without on
 
 Entries of a phase proceed in parallel unless one names another under `Needs`. `Within reach` lists library operations that already do a part of the work, and that no definition, command or tool uses for it. They need a caller and no new mechanism, so they can precede the rest of their phase. Paths start at `crates/` unless they name a repository root, and `deployment/` means `infrastructure/deployment/`. Decisions that bind this work stand in the [designs](design/).
 
-Existing operations still lack these points, which precede phase 1:
-- No command, plan or log prints a secret
-
 ## [01]-[ONE_MACHINE]
 
 Teams install Zirbana, deploy the app they already have to one machine, and have app and data back after losing that machine.
@@ -36,7 +33,7 @@ Works: `.github/workflows/release.yml` builds the engine for Linux and Apple sil
 Within reach: fixtures find their project from any folder below it (`source_root` in `deployment/development/fixtures.rs`). Commands look in the current folder alone.
 
 Missing:
-- First version on npm, PyPI, NuGet and GitHub
+- First version on npm, PyPI, NuGet and GitHub. npm accepts the login of the workflow only for packages that exist, so its owner publishes each once by hand
 - Libraries on crates.io, for which the workflow has no step, each without clients that its user does not call
 - `init`, which finds the apps of a repository by the files that builds read, and writes a definition for this computer and one machine
 - Version range between engine and SDK. They refuse each other unless equal (`Version` in `definition/project/project.rs`)
@@ -106,7 +103,7 @@ Missing:
 - Declared volumes on a disk, mounted in processes, containers and service instances, with placement that keeps them together
 - Memory, processors, settings and volume per service instance
 - Limits for containers, and memory and ports that other programs of a host hold, counted by placement
-- Reports that name the volumes a removal deletes. `destroy` lists anonymous volumes of a container as kept and deletes them
+- Plans that name the files a container loses when it moves to another machine
 
 Done when PostgreSQL runs on a declared disk, the disk grows without a restart, and a replaced machine opens the same database from it.
 
@@ -127,9 +124,9 @@ Done when a killed process, a restarted Docker and a rebooted machine each serve
 
 Archives that nobody can put into service protect no company. Ledger, marketplace and tenant SaaS answer for their data to others.
 
-Works: timers on the machine archive PostgreSQL without a client, and `backup test` rehearses a restore in an isolated server (`deployment/continuity.rs`). No command returns an archive to service. After a volume is lost, its environment refuses a new one, and its service cannot be applied again (`deployment/record.rs`).
+Works: timers on the machine archive PostgreSQL without a client, and `backup test` rehearses a restore in an isolated server (`deployment/continuity.rs`). No command returns an archive to service. `backup remove` deletes a chosen one. After a volume is lost, its service starts again only once `destroy --delete` gave its data up.
 
-Within reach: `Server::recover` restores an archive beside the live database, and `Server::switch` exchanges both names in one transaction (`databases/postgres/docker/backup.rs`). `copy_dataset` in `databases/valkey/snapshot.rs` copies a live `kv()` server, and a new server starts from the copy. `Capture::retain_until` and `Repository::remove` in `storage/backup` lock an archive and delete chosen ones.
+Within reach: `Server::recover` restores an archive beside the live database, and `Server::switch` exchanges both names in one transaction (`databases/postgres/docker/backup.rs`). `copy_dataset` in `databases/valkey/snapshot.rs` copies a live `kv()` server, and a new server starts from the copy. `Capture::retain_until` in `storage/backup` locks an archive. Every object at a supplier holds the ID of its order as a mark (`cloud/accounts/supplier.rs`).
 
 Missing:
 - `backup restore`, which shows what differs, pauses writers and relay, exchanges the databases and keeps the former one until a stated end
@@ -137,6 +134,7 @@ Missing:
 - Archives of `kv()`, declared volumes and buckets, and a warning for durable data without any
 - Retention by age, manual archives counted apart, a lock, and a credential for deletion that writers do not hold
 - Receipts of relayed messages kept as long as the oldest archive. They last one day, and an older restore can repeat or lose messages
+- Environments whose state is lost, taken back from the marks of their objects and from volumes without a known password
 
 Done when the only machine is deleted at its supplier, and one `apply` and one restore bring back every app with the data of the last archive.
 
@@ -150,15 +148,14 @@ Shops with steady traffic and developer platforms with their own key handling ca
 
 People, agents and the controller below need to see what a run does and ask about it later.
 
-Works: each change records its request and result at its address, and the next `apply` continues after an interruption (`infrastructure/provisioning`, `infrastructure/state`). Through MCP a failure states its class, its position and the next step.
+Works: each change records its request and result at its address, and the next `apply` continues after an interruption (`infrastructure/provisioning`, `infrastructure/state`). Through MCP a client can follow each change as it starts and ends, and a failure states its class, its position and the next step.
 
-Within reach: executions emit an `Event` for each change they start, order, complete and withhold, and `deployment/apply.rs` sends them to a log that the CLI hides. `requests::each` lists every request with the schema of its input, and `definition/bindings` generates SDK code from a schema.
+Within reach: executions emit an `Event` for each change they start, order, complete and withhold, and `deployment/apply.rs` sends them to MCP and to a log that the CLI shows with `-v` alone. `requests::each` lists every request with the schema of its input, and `definition/bindings` generates SDK code from a schema.
 
 Missing:
-- Each change as it starts, waits and ends, in the CLI, as MCP progress and in the SDKs
+- Each change as it starts, waits and ends, in the CLI and the SDKs
 - Identity of a run, by which another client follows, resumes or cancels it. Closing an MCP connection cancels its `apply`
 - Schemas for answers and failures, and typed calls in TypeScript, Python and .NET in place of an exit status and text
-- `up` as a request
 
 Done when an agent starts an `apply` and loses its connection, and another client names the run, sees what it waits for and receives the typed result.
 
@@ -182,7 +179,7 @@ Done when a laptop closes during an `apply` and the release completes, and when 
 
 Ledger and tenant SaaS have to show that production is what was reviewed. Every team wants to know who changed the DNS record.
 
-Works: `plan` shows databases and daemons field by field. It shows nothing for DNS records, loaded routes or a container changed in place, and `apply` repairs them without a word. `delivery drift` prints the plan and fails when it finds a difference (`deployment/delivery.rs`).
+Works: `plan` shows databases and daemons field by field, and names a public route whose DNS records have to change. It shows nothing for loaded routes or a container changed in place, and `apply` repairs them without a word. `delivery drift` prints the plan and fails when it finds a difference (`deployment/delivery.rs`).
 
 Within reach: `ZoneClient::plan` in `networking/dns`, `Bucket::changes` in `storage/object-storage`, `Proxy::loaded` in `networking/reverse-proxy` and the container comparison in `containers/docker` each name what differs.
 
@@ -218,7 +215,7 @@ Within reach: `Destinations::headers` authenticates to a receiver, and no defini
 
 Missing:
 - Collector on each machine for samples, container output, journals and declared Prometheus endpoints, with a queue that survives a restart
-- Store that the whole team reads, with retention per signal from the definition, or a hosted receiver with its credential
+- Store that the whole team reads, with retention per signal by age and size from the definition, or a hosted receiver with its credential
 - Logs that outlive container and release
 - Requests, errors and latency per route, and samples of queues, daemons, certificates and hosted databases
 - Age of each value, and a failed sample as a fact of its own
@@ -326,7 +323,6 @@ Missing:
 - Records of the current and the former credential, and a `rotate` request that issues, moves consumers, retires and resumes
 - Second PostgreSQL login per app, as a role has one password
 - SSH keys of machines
-- Account of each object in its record. Under a token of another account it looks deleted, and `destroy` forgets it
 
 Done when every credential of an environment is replaced under load and no request fails.
 
@@ -347,7 +343,7 @@ Missing:
 - New images when a dependency or build input changes, while the running one stays until its successor is built
 - Changes of schema, settings and definition in a running session
 - `release` tasks that run when their own input changed
-- One process outside its container under a debugger, reached by the others. `exec` sets no `PORT` and starts in the project folder
+- One process outside its container under a debugger, reached by the others
 
 Done when an edit in a Node, Python, .NET and Rust app answers without a new image, and a failed build leaves the last good version running.
 
@@ -422,14 +418,14 @@ Shop is complete: it stands a traffic peak, and [single effects](#028-single_eff
 
 AI product sends work from a web machine to a GPU host at another supplier. Ledger and tenant SaaS may not send customer data unencrypted.
 
-Works: apps reach a database on another machine over a declared network, a peering or a mesh that both machines already joined (`infrastructure/placement/network.rs`). The engine tests each address from the app's own network first. Only a mesh encrypts, and nothing says so. Apps can call a process of another app on the same machine alone.
+Works: apps reach a database on another machine over a declared network, a peering or a mesh that both machines already joined (`infrastructure/placement/network.rs`). The engine tests each address from the app's own network first. Only a mesh encrypts, and no plan says so. Apps can call a process of another app on the same machine alone.
 
 Within reach: `Peers::create_enrollment_key` in `networking/mesh-networks` issues a single-use key for Tailscale and NetBird, and `Supplier<Peer>` removes a machine.
 
 Missing:
 - Process references that work across machines
 - Encryption between any machines of an environment: enrollment, removal, and a network that needs no account
-- Names and certificates for private routes. On a machine with a mesh alone, a private route is applied and served nowhere
+- Names and certificates for private routes, which answer plain HTTP to callers that resolve the name themselves
 - Outbound traffic from a stated address at AWS, Google Cloud and Azure as at DigitalOcean, for partners that admit addresses
 - Plans that name each path that carries data unencrypted
 
@@ -469,13 +465,13 @@ Done when one machine of an environment loses power at night, every route answer
 
 Shop and developer platform learn from customers that a release is broken. Marketplace cuts live sessions with each one.
 
-Works: releases start all copies beside the old ones and switch each app once. Open connections get `keep.stop.within`, then they are cut. After the switch nothing is measured. Deploying one checkout to a second environment reuses the image in a shared `registry`, except for Rust apps and builds with a cache (`containers/build/definition.rs`).
+Works: releases start all copies beside the old ones and switch each app once. Open connections get `keep.stop.within`, then they are cut. After the switch nothing is measured. Deploying one checkout to a second environment reuses the image in a shared `registry`.
 
 Within reach: `Proxy::restore` returns the earlier routes. `observability/telemetry` compares latency and errors between deployments.
 
 Missing:
 - Observation after the switch, in which errors, latency or restarts return the app to its predecessor
-- Batches, for apps that cannot run twice at once because of memory, a GPU or a volume
+- Batches, for apps that cannot run twice at once because of memory, a GPU, a volume or database connections
 - Time to drain connections apart from the time to stop
 - Release of one environment as the input of another, with that environment's settings, routes and approval
 
@@ -487,9 +483,9 @@ Done when a release that fails one request in twenty goes back by itself, and a 
 
 Marketplace, tenant SaaS, shop and developer platform change tables that never rest.
 
-Works: `databases/postgres/schema` compares catalogs, shows each statement with the locks PostgreSQL took in a trial, builds indexes concurrently and validates constraints later. Renames count as a drop and a creation, and approving one loses the data. Approval covers a kind of change for the whole database. Rows and grants in the schema folder reach the trial server alone, and nothing says so. Any schema change ends the possibility to roll back.
+Works: `databases/postgres/schema` compares catalogs, shows each statement with the locks PostgreSQL took in a trial, builds indexes concurrently and validates constraints later. Renames count as a drop and a creation, and approving one loses the data. Approval covers a kind of change for the whole database. Any schema change ends the possibility to roll back.
 
-Within reach: `Server::repack` rewrites a table online, and `vacuum_priorities` lists what needs it (`databases/postgres/maintenance.rs`).
+Within reach: `Server::repack` rewrites a table online, and `vacuum_priorities` lists what needs it. `extension_indexes` and `rebuild_indexes` find and rebuild what an extension update left behind (`databases/postgres/maintenance.rs`).
 
 Missing:
 - Renames that keep the object, and approval for one object at a time
@@ -498,7 +494,6 @@ Missing:
 - Rollback across additions that the earlier release tolerates
 - Sizes, disk needs and a window for long work
 - Partitions that are made and retired, and indexes rebuilt after an extension update that asks for it
-- Refusal or application of rows and grants in the folder
 
 Done when a column of a large table is renamed and filled under load, no query waits longer than the stated lock time, and both releases work until the old one is gone.
 
@@ -724,14 +719,15 @@ Changing suppliers while the app keeps its request is a promise of the brief. No
 
 ### [06.1]-[HOSTED_POSTGRES]
 
-Works: `databases/managed-databases` orders, resizes, restores and removes servers at RDS, Cloud SQL, Azure and DigitalOcean. No order was ever sent to a real account. Definitions price all four and deploy DigitalOcean alone, without schema, queues, streams or extensions on a new server, and open to every address (`deployment/hosted.rs`).
+Works: `databases/managed-databases` orders, resizes, restores and removes servers at RDS, Cloud SQL, Azure and DigitalOcean. Definitions price all four and deploy DigitalOcean alone, without schema, queues, streams or extensions on a new server (`deployment/hosted.rs`). `operators` states the address ranges that reach it, and without them it is open to all.
 
-Within reach: the same library takes a private network, allowed sources, standby nodes and disk size, lists backups and creates a server from one or from a moment. No deployment passes any of it.
+Within reach: the same library admits a Droplet by its ID and takes a private network, standby nodes and disk size, lists backups and creates a server from one or from a moment. No deployment passes any of it.
 
 Missing:
-- Who reaches a server, by default the machines of its environment and the computer that applies
+- Servers that admit the machines of their environment without a stated range, and nobody else
 - All four suppliers, with a pooler where the supplier has none and an administrator the engine draws and records
-- Schema, queues and streams on a hosted server, compared on a server the engine starts elsewhere. Queues need PostgreSQL 19
+- Schema, queues and streams on a hosted server. Queues need PostgreSQL 19
+- Place where hosted schemas are compared: a server the engine starts elsewhere, or a scratch database on the same server. This is open
 - Restore of a hosted server, and its apps moved over
 - Databases that the team runs elsewhere, by address and secret
 - One trial of each operation on a real account
@@ -774,16 +770,16 @@ Done when a database under load moves to a hosted server and back, writers pause
 
 Teams that replace Terraform arrive with an account and have to begin with what is there.
 
-Works: `existing` and `adopt` take one object by its ID, after a plan that lists what the account holds.
+Works: `existing` and `adopt` take one object by its ID, after a plan that lists what the account holds. Orders of machines, disks, networks and databases follow the published interfaces of their suppliers, and none was ever sent to a real account.
 
 Within reach: `Supplier::survey` in `cloud/accounts` and `Stock::survey` in `cloud/compute` list everything in an account with its owner, and only a first adoption calls them. `AssumeRole` in `cloud/accounts/aws.rs` reaches a role in another account.
 
 Missing:
 - Command that lists an account and writes declarations for it
-- Accounts by name, each with its kind of login. Another account cannot use the login of the computer
+- Accounts by name, each with its kind of login. Another account cannot use the login of the computer, and no login is a user-assigned identity of Azure
 - Resources that Zirbana has no model for, with plan, drift and removal
 - Rules of an organization: OS Login at Google Cloud, Trusted Launch at Azure, open capacity reservations at AWS
-- Machines that can only be terminated, regional disks and global addresses, which are listed and cannot be managed
+- Regional disks and global addresses, which are listed and cannot be managed
 - Quotas of disks, addresses and snapshots before an order
 
 Done when an account with ten servers, a network and a zone becomes a definition whose first plan changes nothing.
@@ -924,6 +920,7 @@ Works: each environment has its own machines, stores and secrets, and restates w
 
 Missing:
 - One declaration for many cells, with what differs
+- References to an output of another backend, which its producer keeps while somebody refers to it
 - Releases that proceed cell by cell and stop at the first that fails its judgment
 - Commands and reports over all cells
 
