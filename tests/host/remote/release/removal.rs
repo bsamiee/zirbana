@@ -2,7 +2,7 @@ use core::error::Error;
 use core::iter;
 use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Output;
 
 use bollard::models::ExecConfig;
@@ -81,6 +81,14 @@ impl Trial {
             let held = definition.pointer_mut(at).and_then(Value::as_object_mut).ok_or("the definition states no environment")?;
             held.extend(stated.into_iter().map(|(key, stated)| (key.to_owned(), json!(stated))));
         }
+        Ok(fs_err::write(path, format!("export default {definition};\n"))?)
+    }
+
+    fn state_environment(&self, key: &str, stated: &Value) -> Result<(), Box<dyn Error>> {
+        let path = self.author.path().join("backend.ts");
+        let mut definition = read::<Value>(fs_err::read_to_string(&path)?.trim_start_matches("export default ").trim_end_matches(";\n").as_bytes())?;
+        let held = definition.pointer_mut("/environments/0").and_then(Value::as_object_mut).ok_or("the definition states no environment")?;
+        held.insert(key.to_owned(), stated.clone());
         Ok(fs_err::write(path, format!("export default {definition};\n"))?)
     }
 
@@ -302,6 +310,61 @@ async fn a_docker_that_stops_answering_after_the_release_leaves_the_result_of_th
         let output = trial.run(&["apply", "--json", trial.environment.as_ref()]).await?;
         let report = read::<Partial>(&output.stdout).map_err(|error| format!("{error}: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)))?;
         assert_eq!((output.status.success(), report.released, report.failures.is_empty()), (false, BTreeSet::from(["web".to_owned()]), false));
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn what_a_dropped_container_stored_stays_and_both_plans_name_it() -> Result<(), Box<dyn Error>> {
+    let web = json!([{ "id": "app:web", "source": source(), "processes": { "serve": { "entry": ENTRY } } }]);
+    Box::pin(prepared("remove-container", (web, json!([]), None), async |trial| {
+        let command = ["sh", "-c", "hostname > /data/mark; exec sleep infinity"];
+        let stored = |name: &&str| json!({ "id": format!("container:{name}"), "image": ServiceEngine::Valkey.image().to_string(), "command": command });
+        let declare = |names: &[&str]| trial.state_environment("containers", &names.iter().map(stored).collect());
+        let volume = async |name: &str| {
+            let held = trial.docker.container(&trial.project.container_name(name)).await?.ok_or("the container does not stand")?;
+            Ok::<_, Box<dyn Error>>(held.mounts.into_iter().flatten().find_map(|mount| mount.name).ok_or("the container stores in no volume")?)
+        };
+        declare(&["first", "second"])?;
+        trial.converge().await?;
+        let volumes = [volume("first").await?, volume("second").await?];
+        let [destroying, applying] = [("first", &["second"][..], ["destroy", trial.environment.as_ref(), "--apply"].as_slice()), ("second", &[], &["apply", trial.environment.as_ref()])];
+        for ((name, left, removal), volume) in [destroying, applying].into_iter().zip(&volumes) {
+            declare(left)?;
+            let plan = trial.run(&[if name == "first" { "destroy" } else { "plan" }, trial.environment.as_ref()]).await?;
+            let removed = trial.run(removal).await?;
+            let printed = [&plan.stdout, &removed.stdout].map(|printed| String::from_utf8_lossy(printed));
+            let stands = trial.docker.container(&trial.project.container_name(name)).await?.is_some();
+            let is_kept = trial.docker.volume(volume).await?.is_some();
+            assert_eq!((stands, is_kept), (false, true), "`{}` removes {name} and keeps volume {volume}\n{}{}", removal[0], printed[1], String::from_utf8_lossy(&removed.stderr));
+            assert!(printed[0].contains(volume.as_str()), "the plan before `{}` names volume {volume} of {name}: {}", removal[0], printed[0]);
+            trial.docker.remove_volume(volume).await?;
+        }
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn a_removed_cache_leaves_nothing_behind() -> Result<(), Box<dyn Error>> {
+    let app = |name: &str, resources: Value| json!({ "id": format!("app:{name}"), "source": source(), "resources": resources, "processes": { "serve": { "entry": ENTRY } } });
+    let (web, shop) = (app("web", json!({})), app("shop", json!({ "hot": { "cache": {} } })));
+    Box::pin(prepared("remove-cache", (json!([web, shop]), json!([]), None), async |trial| {
+        trial.converge().await?;
+        let state = trial.state().await?;
+        let (name, held) = state.services.instances.iter().find(|(_, held)| !held.shares.is_empty()).ok_or("no record of the cache")?;
+        let (unit, user) = (trial.project.container_name(name), held.shares.keys().next().ok_or("the cache has no login")?);
+        let password = held.share_secret(user, Generated::Password).ok_or("the login has no password")?.expose_secret();
+        native(&["restart", &unit], "").await?;
+        let answer = trial.inside(&unit, &format!("until valkey-cli -e ping > /dev/null; do sleep 0.1; done; valkey-cli --no-auth-warning --user {user} -a {password} SET {user}:entry 1")).await?;
+        assert_eq!(answer.trim(), "OK", "a restart keeps the login of the app");
+
+        trial.define(core::slice::from_ref(&web), &[], &[])?;
+        trial.converge().await?;
+        let after = trial.state().await?;
+        let left = (trial.docker.container(&unit).await?.is_some(), trial.volumes().await?, after.volumes, after.services.instances.into_keys().collect::<Vec<_>>());
+        assert_eq!(left, (false, BTreeSet::new(), BTreeMap::new(), Vec::new()), "container, volumes, machines that hold a volume, and records after the app left");
         Ok(())
     }))
     .await
