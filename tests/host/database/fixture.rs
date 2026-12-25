@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::io;
@@ -8,19 +9,21 @@ use std::process::Stdio;
 
 use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions, RemoveContainerOptions};
 use itertools::Itertools;
+use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Join, Lines, join};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use zirbana::app::App;
 use zirbana_configuration::Target;
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::{Docker, Label};
+use zirbana_leases::{Client, Isolation, Lease, LeaseError, LeaseRequest};
 use zirbana_postgres::pgbouncer;
 
 use super::server::sqlstate;
@@ -94,6 +97,30 @@ impl Borrower {
     async fn leave(&mut self) -> io::Result<()> { self.input.write_all(b"\n").await }
 }
 
+struct Holder {
+    child: Child,
+    client: Client<Join<ChildStdout, ChildStdin>>,
+}
+
+impl Holder {
+    async fn start(home: &Path) -> Result<Self, Box<dyn Error>> {
+        let mut command = Command::new(ENGINE);
+        let mut child = command.args(["internal", "hold"]).env("HOME", home).env("DOCKER_HOST", docker_host()?).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
+        let (output, input) = child.stdout.take().zip(child.stdin.take()).ok_or("the engine opened no streams")?;
+        let (client, _) = Client::attach(join(output, input), const { NonZero::new(1 << 20).unwrap() }).await?;
+        Ok(Self { child, client })
+    }
+
+    async fn acquire(&mut self, instance: Isolation) -> Result<Lease<HashMap<String, String>>, LeaseError> {
+        self.client.acquire([LeaseRequest::new(json!({"postgres": {}}), instance)]).await.pop().unwrap_or(Err(LeaseError::Closed))
+    }
+
+    async fn leave(mut self) -> Result<(), Box<dyn Error>> {
+        drop(self.client);
+        Ok(self.child.wait().await?.exit_ok()?)
+    }
+}
+
 async fn standing(docker: &Docker, home: &str) -> Result<Vec<String>, bollard::errors::Error> {
     let filters = Some(HashMap::from([("label".to_owned(), vec![format!("{}={home}", NAMESPACE.key(Label::Home))]), ("name".to_owned(), vec!["fixture".to_owned()])]));
     let containers = docker.api().list_containers(Some(ListContainersOptions { all: true, filters: filters.clone(), ..ListContainersOptions::default() })).await?;
@@ -165,4 +192,54 @@ async fn borrowers_share_a_server_and_no_row_and_the_last_one_killed_leaves_noth
     timeout(Duration::from_secs(90), leases.wait()).await.map_err(|_elapsed| "the lease process outlives its last borrower")??.exit_ok()?;
     assert_eq!(standing(&docker, &scope).await?, Vec::<String>::new(), "containers and networks after the last borrower");
     Ok(())
+}
+
+#[rstest]
+#[case::while_its_network_is_new(1)]
+#[case::while_its_server_is_new(2)]
+#[case::while_its_server_starts(3)]
+#[tokio::test]
+async fn a_server_withdrawn_before_it_is_granted_is_gone_when_its_engine_ends_though_the_session_lives_on(#[case] objects: usize) -> Result<(), Box<dyn Error>> {
+    let (docker, home) = (local_docker().await?, home()?);
+    let scope = own_home(&docker, home.path())?;
+    let _leases = session(home.path()).await?;
+    let (staying, mut leaving) = (Holder::start(home.path()).await?, Holder::start(home.path()).await?);
+    let beginning = async {
+        while standing(&docker, &scope).await?.len() < objects {
+            sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<_, bollard::errors::Error>(())
+    };
+    tokio::select! {
+        begun = beginning => begun?,
+        granted = leaving.acquire(Isolation::Exclusive) => return Err(format!("{granted:?} before {objects} objects stood").into()),
+    }
+    leaving.leave().await?;
+    assert_eq!(standing(&docker, &scope).await?, Vec::<String>::new(), "what the withdrawn fixture left beside a session that lives on");
+    staying.leave().await
+}
+
+#[tokio::test]
+async fn databases_withdrawn_at_any_moment_of_their_copy_leave_a_shared_server() -> Result<(), Box<dyn Error>> {
+    let (docker, home) = (local_docker().await?, home()?);
+    own_home(&docker, home.path())?;
+    let _leases = session(home.path()).await?;
+    let (mut staying, mut leaving) = (Holder::start(home.path()).await?, Holder::start(home.path()).await?);
+    let kept = staying.acquire(Isolation::Shared).await?;
+    let mut observer = PgConnection::connect(kept.values.get("URL").ok_or("a fixture has a URL")?).await?;
+    let held = "SELECT (SELECT array_agg(datname::text ORDER BY datname) FROM pg_database), (SELECT array_agg(rolname::text ORDER BY rolname) FROM pg_roles)";
+    let before = sqlx::query_as::<_, (Vec<String>, Vec<String>)>(held).fetch_one(&mut observer).await?;
+    let mut withdrawn = 0;
+    let granted = loop {
+        match timeout(Duration::from_millis(10 * withdrawn), leaving.acquire(Isolation::Shared)).await {
+            Ok(granted) => break granted?,
+            Err(_) => withdrawn += 1,
+        }
+    };
+    leaving.client.return_lease(granted.handle).await?;
+    leaving.leave().await?;
+    let after = sqlx::query_as::<_, (Vec<String>, Vec<String>)>(held).fetch_one(&mut observer).await?;
+    assert_eq!(after, before, "databases and roles after {withdrawn} withdrawals");
+    observer.close().await?;
+    staying.leave().await
 }

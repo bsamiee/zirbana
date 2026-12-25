@@ -75,7 +75,7 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 
 ## [03]-[DISPOSABLE_DATABASES]
 
-`Fixture::lease` starts a server in memory and returns a database with the declared extensions, settings and schema. `Isolation::Shared` keeps the server for later leases and copies each database from a template. `Isolation::Exclusive` removes the server on release. Release a shared server by removing its project.
+`Fixture::lease` starts a server in memory and returns a database with the declared extensions, settings and schema. `Isolation::Shared` keeps the server for later leases and copies each database from a template. `Isolation::Exclusive` removes the server on release. Release a shared server by removing its project. A lease or fixture that is dropped is released in the background, and `Docker::finished` of the client it was leased with returns afterwards.
 
 `Fixture::describe` returns the parameters and columns of named SQL statements as the application role.
 

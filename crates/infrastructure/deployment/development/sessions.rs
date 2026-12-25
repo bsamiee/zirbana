@@ -74,7 +74,9 @@ pub async fn attach(home: &Path, engine: &Engine, key: &LeaseKey, stream: impl A
         };
         DeploymentError::Session { exchange, source }
     });
-    DeploymentError::all(ended.err().into_iter().chain(outcome.unreleased.into_iter().map(|(_, _, failure)| failure)))
+    let ended = DeploymentError::all(ended.err().into_iter().chain(outcome.unreleased.into_iter().map(|(_, _, failure)| failure)));
+    docker.finished().await;
+    ended
 }
 
 pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, reaper: bool, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {

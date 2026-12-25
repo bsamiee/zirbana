@@ -37,7 +37,7 @@ Candidates start beside their predecessor when their ports, storage, devices and
 
 Leaving predecessors first give up their aliases and keep their addresses. New connections through an alias reach the candidate, and accepted ones go on for up to `ContainerSpec::drain`. The predecessor then receives its stop signal. `Retention` keeps a predecessor instead, until `Docker::settle` completes, archives or rolls back the handover. Until then an alias resolves to both. An archived container has its aliases back for a later start.
 
-Container names record each step. A caller that stops waiting, as at a deadline, leaves the replacement to itself: it returns to the predecessors, or goes forward once the first of them leaves. `Docker::finished` returns when that has ended. After a killed process, the next plan or `recover_replacements` settles what was interrupted. It finishes when the candidates have their names and are still ready, and brings the predecessors back otherwise.
+Container names record each step. A caller that stops waiting, as at a deadline, leaves the replacement to itself: it returns to the predecessors, or goes forward once the first of them leaves. `Docker::finished` returns when that has ended. `Docker::child` returns a client whose `finished` waits for its own work alone, and the parent's waits until the child and its clones are dropped. After a killed process, the next plan or `recover_replacements` settles what was interrupted. It finishes when the candidates have their names and are still ready, and brings the predecessors back otherwise.
 
 Files in the volume of an image move to the new version when it declares the same path. When it declares another one, the volume stays and a warning names it.
 

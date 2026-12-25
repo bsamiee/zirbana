@@ -74,14 +74,16 @@ pub struct Fixture {
     pub password: SecretString,
     pub reader_password: SecretString,
     held: Option<Allocation>,
+    project: Project,
     docker: Docker,
     runtime: Handle,
 }
 
-#[derive(Debug, Clone)]
-struct Allocation {
-    project: Project,
-    clone: Option<(String, Ports, SecretString)>,
+#[derive(Debug)]
+enum Allocation {
+    Preparation { _lock: Lock },
+    Server,
+    Database { name: String, ports: Ports, administrator: SecretString },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -91,26 +93,28 @@ struct Allocation {
 impl Fixture {
     pub async fn lease(docker: &Docker, project: &Project, configuration: &Configuration<'_>, declared: &FixtureDatabase<'_>, isolation: Isolation<'_>) -> Result<Self, PostgresError> {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
-        let (scope, lock) = match isolation {
-            Isolation::Exclusive => (format!("{:032x}", UnwrapErr(SysRng).random::<u128>()), None),
-            Isolation::Shared { lock } => (format!("{:.16}", digest([configuration.image.reference.clone(), serde_json::json!(configuration.settings).to_string()])), Some(lock)),
+        let (scope, held) = match isolation {
+            Isolation::Exclusive => (format!("{:032x}", UnwrapErr(SysRng).random::<u128>()), Allocation::Server),
+            Isolation::Shared { lock } => {
+                let scope = digest([configuration.image.reference.clone(), serde_json::json!(configuration.settings).to_string()]);
+                (format!("{scope:.16}"), Allocation::Preparation { _lock: Lock::acquire_async(lock, Access::Exclusive).await? })
+            }
         };
-        let project = Project { name: format!("{project}.{scope}"), ..project.clone() };
-        let guard = OptionFuture::from(lock.map(|path| Lock::acquire_async(path, Access::Exclusive))).await.transpose()?;
         let mut fixture = Self {
             database: declared.name.to_owned(),
             ports: Ports { server: server::PORT, pooler: pgbouncer::PORT },
             password: draw(),
             reader_password: draw(),
-            held: lock.is_none().then(|| Allocation { project: project.clone(), clone: None }),
-            docker: docker.clone(),
+            held: Some(held),
+            project: Project { name: format!("{project}.{scope}"), ..project.clone() },
+            docker: docker.child(),
             runtime,
         };
         let prepared = async {
-            let (ports, administrator) = start(docker, &project, configuration).await?;
+            let (ports, administrator) = start(&fixture.docker, &fixture.project, configuration).await?;
             fixture.ports = ports;
-            let server = Server { reserved_schemas: declared.reserved_schemas, ..server(docker, &project, ports, &administrator) };
-            if guard.is_none() {
+            let server = Server { reserved_schemas: declared.reserved_schemas, ..server(&fixture.docker, &fixture.project, ports, &administrator) };
+            if matches!(fixture.held, Some(Allocation::Server)) {
                 return provision(&server, declared, declared.name, [&fixture.password, &fixture.reader_password]).await;
             }
             let template = declared.template();
@@ -120,9 +124,8 @@ impl Fixture {
                 provision(&server, declared, &template, [&draw(), &draw()]).await?;
                 maintained(&server, async |connection| execute(connection, format!("ALTER DATABASE {} IS_TEMPLATE true ALLOW_CONNECTIONS false", identifier(&template))).await).await?;
             }
-            drop(guard);
             fixture.database = format!("{template}_{:08x}", UnwrapErr(SysRng).random::<u32>());
-            fixture.held = Some(Allocation { project: project.clone(), clone: Some((fixture.database.clone(), ports, administrator.clone())) });
+            fixture.held = Some(Allocation::Database { name: fixture.database.clone(), ports, administrator: administrator.clone() });
             copy(&server, declared, &template, &fixture).await?;
             Ok(())
         };
@@ -133,14 +136,13 @@ impl Fixture {
     }
 
     pub async fn release(&mut self) -> Result<(), PostgresError> {
-        OptionFuture::from(self.held.as_ref().map(|held| release(&self.docker, held))).await.transpose()?;
+        OptionFuture::from(self.held.as_ref().map(|held| release(&self.docker, &self.project, held))).await.transpose()?;
         self.held = None;
         Ok(())
     }
 
     pub async fn describe(&self, statements: BTreeMap<String, String>, lock_timeout: Duration) -> Result<Vec<(String, Description)>, PostgresError> {
-        let container = self.held.as_ref().map(|held| Container { docker: &self.docker, project: &held.project, name: NAME });
-        let endpoints = Endpoints { server: self.ports.server, password: &self.password, container, .. };
+        let Server { endpoints, .. } = server(&self.docker, &self.project, self.ports, &self.password);
         let limits = [("statement_timeout", STATEMENT_TIMEOUT), ("lock_timeout", lock_timeout.min(STATEMENT_TIMEOUT))].map(|(name, limit)| (name, format!("{}ms", milliseconds(limit))));
         let options = endpoints.login(&self.database, &self.password, &self.database)?.statement_cache_capacity(0).options(limits);
         let describing = endpoints.opened((self.ports.server, options), (&self.database, &self.database), async |connection| {
@@ -158,9 +160,9 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         if let Some(held) = self.held.take() {
-            let docker = self.docker.clone();
+            let (docker, project) = (self.docker.clone(), self.project.clone());
             drop(self.runtime.spawn(async move {
-                release(&docker, &held).await.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not release the abandoned fixture"));
+                release(&docker, &project, &held).await.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not release the abandoned fixture"));
             }));
         }
     }
@@ -225,15 +227,17 @@ async fn copy(server: &Server<'_>, declared: &FixtureDatabase<'_>, template: &st
     server.endpoints.with_session(database, initialize).await
 }
 
-async fn release(docker: &Docker, Allocation { project, clone }: &Allocation) -> Result<(), PostgresError> {
-    match clone {
-        Some((database, ports, administrator)) => server(docker, project, *ports, administrator).drop_database(database, &RoleNames::derived(database)).await,
-        None => {
+async fn release(docker: &Docker, project: &Project, held: &Allocation) -> Result<(), PostgresError> {
+    docker.finished().await;
+    match held {
+        Allocation::Preparation { .. } => Ok(()),
+        Allocation::Database { name, ports, administrator } => server(docker, project, *ports, administrator).drop_database(name, &RoleNames::derived(name)).await,
+        Allocation::Server => {
             docker.stop_and_remove(&containers::pooler(project, NAME)).await?;
             docker.stop_and_remove(&project.container_name(NAME)).await?;
             let network = project.network().name;
-            let held = docker.network(&network).await?.map(|_| docker.api().remove_network(&network));
-            Ok(OptionFuture::from(held).await.transpose().map(drop).map_err(DockerError::from)?)
+            let removing = docker.network(&network).await?.map(|_| docker.api().remove_network(&network));
+            Ok(OptionFuture::from(removing).await.transpose().map(drop).map_err(DockerError::from)?)
         }
     }
 }

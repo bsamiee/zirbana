@@ -13,6 +13,7 @@ use oci_spec::image::Platform;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{sleep, timeout};
 use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use tracing::Instrument;
 use zirbana_registry::platforms;
 
@@ -44,14 +45,17 @@ pub struct Docker {
     api: bollard::Docker,
     dialer: Dialer,
     effects: TaskTracker,
+    _parent: Option<TaskTrackerToken>,
 }
 
 impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
-        let (dialer, effects) = (Dialer::new(host), TaskTracker::new());
-        effects.close();
-        Ok(Self { api: transport::connect(dialer.clone())?, dialer, effects })
+        let dialer = Dialer::new(host);
+        Ok(Self { api: transport::connect(dialer.clone())?, dialer, effects: TaskTracker::new(), _parent: None })
     }
+
+    #[must_use]
+    pub fn child(&self) -> Self { Self { effects: TaskTracker::new(), _parent: Some(self.effects.token()), ..self.clone() } }
 
     #[must_use]
     pub const fn api(&self) -> &bollard::Docker { &self.api }
@@ -78,7 +82,10 @@ impl Docker {
         joined(self.effects.spawn(effect.in_current_span()).await)?
     }
 
-    pub async fn finished(&self) { self.effects.wait().await; }
+    pub async fn finished(&self) {
+        self.effects.close();
+        self.effects.wait().await;
+    }
 
     pub async fn open_stream(&self) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> { Ok(self.dialer.dial().await?) }
 

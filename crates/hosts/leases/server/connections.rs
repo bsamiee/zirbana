@@ -64,7 +64,6 @@ impl Requests {
         });
         lines
             .chain(withdrawn)
-            .take_until(self.closed.cancelled())
             .filter_map(move |line| ready(line.map(&mut admit).transpose()))
             .map(async move |admitted| {
                 let (id, accepted) = admitted?;
