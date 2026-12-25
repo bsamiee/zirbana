@@ -4,6 +4,7 @@ mod generate;
 mod interruption;
 mod mcp;
 mod outcomes;
+mod plan;
 mod prune;
 mod secrets;
 mod session;
