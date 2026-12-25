@@ -33,6 +33,8 @@ pub mod http;
 #[cfg(feature = "incus")]
 pub mod incus;
 mod kind;
+#[cfg(feature = "object-store")]
+pub mod object_store;
 mod provider;
 mod resource;
 #[cfg(feature = "aws-dns")]

@@ -1,12 +1,14 @@
 #![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 use core::assert_matches;
+use core::error::Error;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::{NonZero, TryFromIntError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::TcpListener;
 
+use aws_credential_types::provider::error::CredentialsError;
 use bollard::models::Volume;
 use jiff::Timestamp;
 use proptest::array::{uniform2, uniform4};
@@ -22,8 +24,9 @@ use zirbana::decoding::read;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana_accounts::{Provider, ProviderError};
 use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
-use zirbana_deployment::{DeploymentError, RecordError, site_configuration};
+use zirbana_deployment::{DeploymentError, FailureClass, RecordError, site_configuration};
 use zirbana_placement::catalog::Generated;
 use zirbana_state::StateFailure;
 
@@ -235,4 +238,14 @@ fn a_wanted_port_moves_only_when_docker_a_stranger_or_a_neighbor_has_it(
 fn a_server_starts_on_the_volume_it_wrote(#[case] created: Option<Timestamp>, #[case] cluster: Option<u64>, #[case] found: Option<Volume>, #[case] is_refused: bool) {
     let instance = Instance { volume_created_at: created, system_identifier: cluster, ..Instance::default() };
     assert_eq!(instance.volume_conflict("studio.postgres", found.as_ref()).is_some(), is_refused, "recorded {created:?} and {cluster:?}, found {found:?}");
+}
+
+// --- [FAILURES]
+
+#[rstest]
+#[case::its_token_was_refused(ProviderError::sdk(Provider::Aws, "issue credentials")(CredentialsError::not_loaded("the login ended")).into(), FailureClass::Forbidden)]
+#[case::its_connection_was_lost("connection reset by peer".into(), FailureClass::Unavailable)]
+fn an_unread_state_says_whether_a_credential_or_time_helps(#[case] source: Box<dyn Error + Send + Sync>, #[case] class: FailureClass) {
+    let failure = DeploymentError::from(StateFailure::from(object_store::Error::Generic { store: "account", source }));
+    assert_eq!(failure.class(), class, "{failure}");
 }
