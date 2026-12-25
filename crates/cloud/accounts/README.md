@@ -53,13 +53,14 @@ Each provider is a feature, and no feature is on by default. Features with a lon
 |  [04]   | `digitalocean` | `digitalocean::Client`, `Team`         | API token                                                             |
 |  [05]   | `incus`        | `incus::Client`, `incus::Project`      | Unix socket, or client certificate with its key in PEM                |
 |  [06]   | `hostinger`    | `hostinger::Client`                    | API token, which has every right of its user                          |
-|  [07]   | `cloudflare`   | `cloudflare::Client`                   | API token                                                             |
+|  [07]   | `cloudflare`   | `cloudflare::Client`, `Account`        | API token                                                             |
 
 Rights depend on what you do with the account, and each package lists them for its kinds. Connecting asks the provider nothing, so a wrong token shows at the first request. To try one on AWS or DigitalOcean, call `Scope::account`, which asks whose it is.
 
 - `Location` limits an account to a region and zone. Without a region, reads cover the whole account, and orders that need one are refused
 - On AWS, the region can come from the configuration. Reading every region needs `ec2:DescribeRegions`
 - `azure::Credential::AccessToken` and session tokens of AWS are never renewed. Others are, before they end
+- `cloudflare::Account` can leave its ID out. A request that needs one asks which accounts the token lists, and is refused unless there is exactly one
 - `aws::Credential::AssumeRole` assumes the role with the credential of the SDK's default chain
 
 `azure::Credential::Environment` takes the first of these: client secret, workload identity, managed identity, login of the developer tools. On a virtual machine with a managed identity, set `AZURE_TOKEN_CREDENTIALS=prod`, or the identity is passed over. `AZURE_CLIENT_ID` alone selects a user-assigned identity. `AZURE_AUTHORITY_HOST` selects the cloud, unless you pass one to `Client::connect`.

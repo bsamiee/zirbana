@@ -16,7 +16,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
-use zirbana_accounts::cloudflare::Client;
+use zirbana_accounts::cloudflare::{Account, Client};
 use zirbana_accounts::{ProviderError, Recorded, Refusal};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, bought, connected, converges, keeps_the_contract, online, reply};
 use zirbana_edge::cloudflare::{CacheRules, Tunnels};
@@ -24,7 +24,7 @@ use zirbana_edge::Tunnel;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const ACCOUNT: Uuid = Uuid::from_u128(4);
+const ACCOUNT: &str = "00000000000000000000000000000004";
 const OWNER: Uuid = Uuid::from_u128(7);
 const HOSTS: [&str; 6] = ["shop.example.com", "api.example.com", "v1.api.example.com", "*.example.com", "*.api.example.com", "*.v1.api.example.com"];
 
@@ -86,11 +86,11 @@ impl Cloud for Connectors {
     }
 }
 
-fn shelf() -> Shelf { Shelf::cloudflare(|objects| objects.stock("cfd_tunnel", &format!("accounts/{}/cfd_tunnel/other", ACCOUNT.simple()), &json!({ "id": "other" }))) }
+fn shelf() -> Shelf { Shelf::cloudflare(|objects| objects.stock("cfd_tunnel", &format!("accounts/{ACCOUNT}/cfd_tunnel/other"), &json!({ "id": "other" }))) }
 
-fn account() -> Result<(Client, Tunnels), ProviderError> {
+async fn account() -> Result<(Client, Tunnels), ProviderError> {
     let client = Client::connect("token")?;
-    Ok((client.clone(), Tunnels::new(client, ACCOUNT)))
+    Ok((client.clone(), Tunnels::open(Account { client, id: Some(ACCOUNT.to_owned()) }).await?))
 }
 
 fn origin(port: u16) -> String { format!("http://10.0.0.7:{port}") }
@@ -115,7 +115,7 @@ fn answering<'rules>(rules: impl IntoIterator<Item = &'rules Value>, visitor: &s
 #[test]
 fn a_tunnel_keeps_the_contract_and_every_route_of_changes_made_together() -> Outcome {
     online(shelf(), async |internet| {
-        let (_, tunnels) = account()?;
+        let (_, tunnels) = account().await?;
         keeps_the_contract::<Tunnel, _>(internet, &tunnels, async || Ok(()), |()| ()).await?;
         let (shop, old) = (changed([("shop.example.com", Some(8000))])?, changed([("old.example.com", Some(8001))])?);
         let next = changed([("api.example.com", Some(8002)), ("old.example.com", None)])?;
@@ -137,9 +137,9 @@ fn a_change_reaches_its_visitors_and_leaves_every_other_rule() -> Outcome {
     connected(shelf(), |internet, runtime| {
         let routed = async |held: Vec<(&str, &str, u16)>, change: BTreeMap<&'static str, Option<u16>>| -> Outcome {
             internet.reset().await?;
-            let (client, tunnels) = account()?;
+            let (client, tunnels) = account().await?;
             let recorded = Recorded { identity: bought::<Tunnel>(&*tunnels, (), OWNER).await?.identity, owner: Some(OWNER) };
-            let at = |method| client.request(method, ["accounts", &ACCOUNT.simple().to_string(), "cfd_tunnel", &recorded.identity.id, "configurations"]);
+            let at = |method| client.request(method, ["accounts", ACCOUNT, "cfd_tunnel", &recorded.identity.id, "configurations"]);
             let stated = held.iter().map(|(host, path, port)| json!({ "hostname": host, "path": path, "service": origin(*port), "originRequest": { "connectTimeout": 10 } }));
             let last = if held.is_empty() { "http_status:404" } else { "http_status:503" };
             let before = stated.chain([json!({ "service": last })]).collect::<Vec<_>>();
@@ -180,7 +180,7 @@ fn a_change_reaches_its_visitors_and_leaves_every_other_rule() -> Outcome {
 #[case::another_process_wrote_in_between(&[Look::Raced], Some(discriminant(&Refusal::State(""))))]
 fn a_hostname_is_served_once_every_connector_runs_its_route(#[case] looks: &'static [Look], #[case] refused: Option<Discriminant<Refusal>>) -> Outcome {
     online(Connectors { shelf: shelf(), seen: AtomicUsize::new(0), looks }, async |_| {
-        let (tunnels, owner) = (account()?.1, Uuid::new_v4());
+        let (tunnels, owner) = (account().await?.1, Uuid::new_v4());
         let held = Recorded { identity: bought::<Tunnel>(&*tunnels, (), owner).await?.identity, owner: Some(owner) };
         let routes = changed([("shop.example.com", Some(8000))])?;
         let served = tunnels.serve(&held, &routes, Duration::from_mins(1), async |_| Ok::<_, ProviderError>(())).await;

@@ -97,6 +97,9 @@ impl Client {
         Ok(url)
     }
 
+    #[cfg(feature = "cloudflare")]
+    pub(crate) fn at<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Self, ProviderError> { Ok(Self { endpoint: self.url(path)?, ..self.clone() }) }
+
     pub fn within(&self, link: &str) -> Result<Url, ProviderError> {
         let url = self.endpoint.join(link).map_err(ProviderError::sdk(self.provider, "follow a link"))?;
         let is_own = url.origin() == self.endpoint.origin() && url.username().is_empty() && url.password().is_none();
