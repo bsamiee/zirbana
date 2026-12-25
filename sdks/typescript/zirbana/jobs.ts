@@ -1,7 +1,7 @@
 import { addAbortListener, once } from 'node:events';
 import type { Readable } from 'node:stream';
 import type { ISql } from 'postgres';
-import { Engine } from '#/engine';
+import { Engine } from '#engine';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
