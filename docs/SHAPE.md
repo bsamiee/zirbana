@@ -92,7 +92,7 @@ Work with each resource through its own interface.
 
 - Open a Redis client with the generated URL and apply its prefix to keys and channels
 - Pass the bucket endpoint, credentials, region, addressing and checksum options to an S3 client
-- Publish inside an app transaction with [`send`](design/jobs-and-streams.md). Run `work` in a process with receiver access
+- Publish inside an app transaction with [`send`](design/jobs-and-streams.md), or `SendAsync` in C#. Run `work` or `WorkAsync` in a process with receiver access
 - Manage installed daemons through [host services](../crates/hosts/service-manager/README.md). Apps use the protocol their daemon serves
 
 `zirbana/testing` in TypeScript and `zirbana.testing` in Python start an isolated PostgreSQL database for one scope. A generated fixture includes the declared schema, settings and extensions.
@@ -104,7 +104,7 @@ import { fixtures } from './zirbana/resources.ts';
 await using db = await fixture(fixtures.db);
 ```
 
-In Python, import `fixtures` from the generated app package and run from the project root. Set `engine=Engine(directory=project_root)` to run from elsewhere. Pass `instance="own"` for a dedicated server. Pass `postgres(extensions=["pg_trgm"])` in place of a generated fixture for a database without an app.
+In Python, import `fixtures` from the generated app package and run from the project root. Set `engine=Engine(directory=project_root)` to run from elsewhere. Pass `instance="own"` for a dedicated server. Pass `postgres(extensions=["pg_trgm"])` in place of a generated fixture for a database without an app. In C#, `await engine.FixtureAsync(Resources.Db)` of [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/README.md#02-test) takes the generated resource itself.
 
 ```python
 import psycopg
