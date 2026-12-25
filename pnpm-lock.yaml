@@ -185,15 +185,25 @@ snapshots:
 		"dedupeInjectedDeps": true,
 		"excludeLinksFromLockfile": false,
 		"linkWorkspacePackages": false,
+		"catalogs": {
+			"default": {
+				"@opentelemetry/api": "1.10.0",
+				"@types/node": "26.6.12",
+				"postgres": "4.3.0",
+				"typescript": "7.2.0-dev.20261217.1",
+			},
+		},
 	},
 
 	"projects": {
 		".": {
 			"devDependencies": {
-				"@types/node": "26.6.12",
+				"@opentelemetry/api": "catalog:",
+				"@types/node": "catalog:",
 				"oxlint": "1.99.0",
 				"oxlint-tsgolint": "7.1.2000",
-				"typescript": "7.2.0-dev.20261217.1",
+				"postgres": "catalog:",
+				"typescript": "catalog:",
 				"zirbana": "workspace:*",
 			},
 		},
@@ -207,14 +217,20 @@ snapshots:
 		"sdks/typescript/zirbana": {
 			"name": "zirbana",
 			"devDependencies": {
-				"@types/node": "26.6.12",
-				"postgres": "4.3.0",
-				"typescript": "7.2.0-dev.20261217.1",
+				"@opentelemetry/api": "catalog:",
+				"@types/node": "catalog:",
+				"postgres": "catalog:",
+				"typescript": "catalog:",
 			},
 		},
 	},
 
 	"packages": {
+		"@opentelemetry/api@1.10.0": {
+			"integrity": "sha512-lMkyes8iHrG+mk6WH7X70MdCLI2RS0FwNBY1PyQ8UemaijE2m5mv5A0Niy3HtbYTFrgkUEQjFMXmSAk2hQDuPQ==",
+			"engines": {"node": ">=8.0.0"},
+		},
+
 		"@oxlint-tsgolint/darwin-arm64@7.1.2000": {
 			"integrity": "sha512-9HsBJhnfuM/om/Dv6Slh1YQI0zNQ5JWEMqyD3/FhhefyCJRgY6UM1mYy1yRU27nE14ZGtkEN3dA8aRSRjYcikw==",
 			"cpu": ["arm64"],

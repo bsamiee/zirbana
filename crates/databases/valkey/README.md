@@ -25,7 +25,7 @@ async fn run_carts(administrator: &SecretString, former: &SecretString, next: &S
     let image = docker.image("ghcr.io/valkey-io/valkey:9.2.1", None).await?.ok_or("pull the image first")?;
     let carts = ServerConfig { engine: Engine::Valkey, storage: Storage::Durable, max_memory: NonZero::new(1 << 30), administrator };
     let observed = docker.observe_project(&project, bound).await.map_err(|failures| failures.first().to_string())?;
-    let plan = Plan::new(&project, &[carts.container(&project, "carts", image.reference(), port)], &[], &observed)?;
+    let plan = Plan::new(&project, &[carts.container(&project, "carts", image.reference(), Some(port))], &[], &observed)?;
     docker.apply_plan(&project, plan, bound).await.map_err(|failures| failures.first().to_string())?;
 
     let server = Server::connect(port, administrator, Duration::from_secs(5)).await?;
@@ -66,6 +66,4 @@ async fn run_carts(administrator: &SecretString, former: &SecretString, next: &S
 
 - `Server::statistics` reads every field of `INFO` with the key counts of each database
 - `ServerSample::from_info` reads the same from text
-- `ServerSample::get` parses one field by its native name
-- `ServerSample::troubles` lists the fields that report a failed write or rewrite, a lost primary, loading or memory over its limit
 - `opentelemetry` maps the sample to metrics

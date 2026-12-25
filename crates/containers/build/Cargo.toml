@@ -61,7 +61,6 @@ zirbana-registry = { workspace = true, features = ["layout"] }
 zirbana-terminal.workspace = true
 
 [dev-dependencies]
-cargo_metadata.workspace = true
 rstest.workspace = true
 
 [lints]

@@ -3,8 +3,7 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 
 use futures::FutureExt;
-use proptest::collection::vec;
-use proptest::prelude::{any, prop_assert_eq};
+use proptest::prelude::prop_assert_eq;
 use proptest::property_test;
 use proptest::sample::Index;
 use rstest::rstest;
@@ -12,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use zirbana_accounts::{Observation, Recorded, Replay};
-use zirbana_faults::{Broken, Fault, interleaved, paused, sweep};
+use zirbana_faults::{Broken, Fault, interleaved, order, paused, sweep};
 use zirbana_provisioning::execution::{ChangeError, Execution, Failure, Fault as Refused, Outputs, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph, Input, Output};
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::{Claim, Environment, Scope, StateFailure};
 use zirbana_state_tests::{Memory, holder, over};
 
@@ -37,7 +36,15 @@ impl Stage {
             basis: state.get(address).and_then(Record::basis),
             outputs: if self == Self::Remove { [].into() } else { [("made".to_owned(), Output::of::<Recorded>())].into() },
             scope: Some("account".to_owned()),
-            ..change(address.clone(), match self { Self::Create => Action::Create, Self::Resize => Action::Update, Self::Remove => Action::Remove }, self)
+            ..change(
+                address.clone(),
+                match self {
+                    Self::Create => Action::Create,
+                    Self::Resize => Action::Update,
+                    Self::Remove => Action::Remove,
+                },
+                self,
+            )
         };
         let inputs = if self == Self::Remove { [].into() } else { [("disk".to_owned(), Input::of::<Recorded>(disk.clone(), "made"))].into() };
         Ok(Graph::new([Change { inputs, ..planned(&server) }, planned(&disk)], state.iter())?)
@@ -104,11 +111,24 @@ async fn finished(environment: &Environment, cloud: &Cloud, graph: &Graph<String
         ended = run(environment, cloud, graph, &running).await?;
     }
     assert!(ended.failed.is_empty() && ended.withheld.is_empty(), "the next run ends what a cut one began: {ended:?}");
-    let before = (cloud.sent().len(), environment.inspect::<String, Record<String>>().await?.state.basis()?);
+    let stands = async || Ok::<_, Failed>((cloud.sent().len(), environment.inspect::<String, Record<String>>().await?.state.basis()?));
+    let before = stands().await?;
     let again = run(environment, cloud, graph, &running).await?;
-    let after = (cloud.sent().len(), environment.inspect::<String, Record<String>>().await?.state.basis()?);
-    assert_eq!((again.completed.len(), after), (2, before), "the same graph again sends and records nothing");
+    assert_eq!((again.completed.len(), stands().await?), (2, before.clone()), "the same graph again sends and records nothing");
+    checked(environment).await?;
+    assert_eq!(stands().await?, before, "a check that finds everything as recorded writes nothing");
     Ok(())
+}
+
+async fn checked(environment: &Environment) -> Result<(), Failed> {
+    let claim: Held = environment.claim(Scope::everything(), &holder("ann")).await?;
+    let state = claim.state();
+    let standing = state.iter().filter_map(|(address, record)| Some((address, record.standing.as_ref()?)));
+    let check = |(address, held): (&String, &Request<String>)| Change { action: Action::Check, basis: Some(held.id), dependencies: held.dependencies.clone(), ..held.resumed(address.clone()) };
+    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: (&claim).into(), .. };
+    let execution = Graph::new(standing.map(check), state.iter())?.execute(&run, async |step, _| step.standing().cloned().ok_or(Failed::Drawn)).await;
+    assert!(execution.failed.is_empty() && execution.withheld.is_empty(), "{execution:?}");
+    Ok(claim.release().await?)
 }
 
 async fn reached(stage: Stage, replay: Replay) -> Result<(Memory, Cloud), Failed> {
@@ -175,7 +195,7 @@ async fn a_run_stopped_at_any_second_sends_nothing_more_and_keeps_the_late_answe
 }
 
 #[property_test]
-fn two_runs_of_one_graph_buy_once_when_the_second_takes_over_at_any_moment(#[strategy = vec(any::<Index>(), 0..400)] order: Vec<Index>, is_repeatable: bool) {
+fn two_runs_of_one_graph_buy_once_when_the_second_takes_over_at_any_moment(#[strategy = order()] order: Vec<Index>, is_repeatable: bool) {
     let cloud = paused(async {
         let (memory, cloud) = reached(Stage::Create, if is_repeatable { Replay::Name } else { Replay::Mark }).await?;
         let (environment, running) = (over(memory), CancellationToken::new());

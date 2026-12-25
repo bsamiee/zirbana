@@ -2,11 +2,9 @@ use core::error::Error;
 use core::iter;
 use core::net::SocketAddr;
 use std::collections::BTreeSet;
-use std::env;
-use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::OnceLock;
-use std::thread;
+use std::{env, io, thread};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -29,7 +27,7 @@ use zirbana_provisioning::graph::Action;
 use zirbana_state::StateKey;
 
 use super::mcp::Client;
-use super::{Answer, Project, answering};
+use super::{Answer, Project, answering, parsed};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -127,7 +125,7 @@ fn declared(peer: SocketAddr, state: &Value) -> Value {
             "instances": [{ "id": "instance:main", "service": "postgres", "serves": ["app:shop"] }],
             "daemons": [{ "id": "daemon:sync", "command": ["/bin/sh", "-c", "exit"], "env": { "TOKEN": format!("{MARK}daemon") } }],
             "backup": { "store": store("archives") },
-            "prometheus": [{ "endpoint": format!("http://{peer}/metrics"), "service": "web" }]
+            "prometheus": [{ "endpoint": format!("http://trial:{MARK}scrape@{peer}/metrics"), "service": "web" }]
         }]
     });
     if let Some(members) = document.as_object_mut().filter(|_| state.as_bool() == Some(true)) {
@@ -153,7 +151,11 @@ fn supplied(peer: SocketAddr) -> impl Iterator<Item = (&'static str, String)> {
     let account = json!({ "type": "service_account", "project_id": "trial", "client_email": "trial@example.com", "private_key_id": "trial", "private_key": format!("{MARK}google") });
     let documents = [("DOCKER_AUTH_CONFIG", json!({ "auths": { peer.to_string(): { "auth": login() } } })), ("GOOGLE_SERVICE_ACCOUNT_JSON", account)];
     let documents = documents.map(|(name, document)| (name, document.to_string()));
-    plain.into_iter().chain(secrets).chain(documents).chain([("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://{peer}")), ("OTEL_EXPORTER_OTLP_HEADERS", format!("authorization={MARK}exporter")), ("ZIRBANA_ROOT_KEY", root_key().to_owned())])
+    plain.into_iter().chain(secrets).chain(documents).chain([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://{peer}")),
+        ("OTEL_EXPORTER_OTLP_HEADERS", format!("authorization={MARK}exporter")),
+        ("ZIRBANA_ROOT_KEY", root_key().to_owned()),
+    ])
 }
 
 fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
@@ -169,13 +171,14 @@ fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::files_of_this_computer(false)]
-#[case::shared_store(true)]
-fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case] is_shared: bool) -> Result<(), Box<dyn Error>> {
+#[case::text(false, None)]
+#[case::json(false, Some("--json"))]
+#[case::shared_store(true, None)]
+fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case] is_shared: bool, #[case] form: Option<&str>) -> Result<(), Box<dyn Error>> {
     let peer = answering("403 Forbidden")?;
     let document = declared(peer, &is_shared.into());
-    let reports = REQUESTS.into_iter().filter(|(name, _)| !["config", "connect", "exec", "logs"].contains(name)).map(|asked| (asked, Some("--json")));
-    let asked = REQUESTS.into_iter().map(|asked| (asked, None)).chain(reports).map(|((name, arguments), form)| {
+    let is_offered = |name: &str| form.is_none() || !["config", "connect", "exec", "logs"].contains(&name);
+    let asked = REQUESTS.into_iter().filter(|(name, _)| is_offered(name)).map(|(name, arguments)| {
         let project = Project::declaring(&format!("...{document}"))?;
         fs_err::write(project.path("readers.txt"), format!("{MARK}reader"))?;
         if !is_shared {
@@ -186,7 +189,7 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
         let mut command = project.engine(&name.split(' ').collect::<Vec<_>>());
         command.args(form).args(PROBED.iter().filter(|_| ["telemetry probe", "telemetry slo"].contains(&name))).args(arguments).envs(supplied(peer));
         command.stdout(streams[0].reopen()?).stderr(streams[1].reopen()?);
-        Ok::<_, Box<dyn Error>>(((name, form, project, streams), Command::from(command)))
+        Ok::<_, Box<dyn Error>>(((name, project, streams), Command::from(command)))
     });
     let (asked, commands): (Vec<_>, Vec<_>) = asked.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
     let mut statuses = Vec::new();
@@ -198,8 +201,7 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
     })?;
     let stated = marked(document.to_string().as_bytes());
     let (mut leaks, mut unfinished) = (Vec::new(), Vec::new());
-    for ((name, form, project, streams), ended) in iter::zip(asked, statuses) {
-        let request = format!("{name} {}", form.unwrap_or_default());
+    for ((name, project, streams), ended) in iter::zip(asked, statuses) {
         let [stdout, stderr] = streams.each_ref().map(|stream| fs_err::read(stream.path()));
         let (stdout, stderr) = (stdout?, stderr?);
         let requested = match name {
@@ -209,7 +211,7 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
         };
         let is_whole = if requested.is_empty() { ended.code().is_some_and(|code| code != 64) } else { ended.success() };
         if !is_whole || !marked(&stdout).is_superset(&requested) {
-            unfinished.push((request.clone(), ended.to_string(), [&stdout, &stderr].map(|text| String::from_utf8_lossy(text.get(text.len().saturating_sub(400)..).unwrap_or_default()).into_owned())));
+            unfinished.push((name, ended.to_string(), [&stdout, &stderr].map(|text| String::from_utf8_lossy(text.get(text.len().saturating_sub(400)..).unwrap_or_default()).into_owned())));
         }
         let files = [&project.folder, &project.home].into_iter().flat_map(WalkDir::new).filter_ok(|entry| entry.file_type().is_file()).map(|entry| {
             let path = entry?.into_path();
@@ -219,7 +221,7 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
         });
         let printed = [("standard output".to_owned(), &marked(&stdout) - &requested), ("standard error".to_owned(), marked(&stderr))];
         let places = printed.into_iter().chain(files.collect::<Result<Vec<_>, _>>()?);
-        leaks.extend(places.flat_map(|(place, secrets)| secrets.into_iter().map(move |secret| (place.clone(), secret))).map(|(place, secret)| format!("`{request}` let `{secret}` out in {place}")));
+        leaks.extend(places.flat_map(|(place, secrets)| secrets.into_iter().map(move |secret| (place.clone(), secret))).map(|(place, secret)| format!("`{name}` let `{secret}` out in {place}")));
     }
     assert_eq!(leaks, Vec::<String>::new(), "secrets that left the engine");
     assert_eq!(unfinished, [], "requests that did not end, or did not show the secret they are asked for, with their status and the end of both streams");
@@ -231,6 +233,32 @@ fn every_tool_is_asked_with_secrets() -> io::Result<()> {
     let listed = Client::start(&Project::declaring("")?)?.request("tools/list", &json!({}))?;
     let tools = listed.pointer("/result/tools").and_then(Value::as_array).into_iter().flatten().filter_map(|tool| tool.get("name")?.as_str());
     assert_eq!(tools.map(str::to_owned).collect::<BTreeSet<_>>(), REQUESTS.map(|(name, _)| name.replace(' ', "-")).into());
+    Ok(())
+}
+
+#[rstest]
+#[case::before_the_first_apply(false)]
+#[case::beside_the_key_of_the_state(true)]
+fn a_saved_plan_without_readers_holds_no_recorded_secret_and_applies(#[case] is_recorded: bool) -> Result<(), Box<dyn Error>> {
+    let project = Project::declaring(r#"environments: [{ id: "environment:production" }]"#)?;
+    is_recorded.then(|| project.record("production", recorded)).transpose()?;
+    let planned = Answer::of(&mut project.engine(&["plan", "production", "--json", "--out", "release.json"]))?;
+    assert_eq!((planned.status, marked(planned.stdout.as_bytes()), marked(&fs_err::read(project.path("release.json"))?)), (Some(0), BTreeSet::new(), BTreeSet::new()), "{}", planned.stderr);
+    let applied = Answer::of(&mut project.engine(&["apply", "--plan", "release.json"]))?;
+    assert_eq!(applied.status, Some(0), "{}", applied.stderr);
+    Ok(())
+}
+
+#[test]
+fn one_secret_in_two_checkouts_has_no_digest_in_common() -> io::Result<()> {
+    let digests = || {
+        let project = Project::declaring(r#"local: { containers: [{ id: "container:cache", image: "busybox:1.37.0", env: { TOKEN: "guess" } }] }"#)?;
+        let planned = Answer::of(&mut project.engine(&["plan", "--json"]))?;
+        let changes = parsed(&planned.stdout)?.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
+        let work = changes.iter().find(|change| change.get("address").and_then(Value::as_str) == Some("container:cache")).and_then(|change| change.get("work"));
+        work.map(Value::to_string).ok_or_else(|| io::Error::other(planned.stdout.clone()))
+    };
+    assert_ne!(digests()?, digests()?, "whoever reads a report can try each value until its digest fits");
     Ok(())
 }
 

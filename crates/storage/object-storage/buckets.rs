@@ -1,6 +1,7 @@
 use core::num::NonZero;
 use core::{fmt, iter};
 use std::collections::BTreeSet;
+use std::error::Report;
 
 use async_trait::async_trait;
 use aws_sdk_s3::config::Builder;
@@ -171,7 +172,7 @@ impl Bucket {
         let Self { access, public_access_block: block, versioning, lifecycle, object_lock: lock, retained, encryption } = self;
         let access = [access.as_ref().err(), block.as_ref().err()];
         let failures = [versioning.as_ref().err(), lifecycle.as_ref().err(), lock.as_ref().err(), retained.as_ref().err(), encryption.as_ref().err()];
-        let unread = access.into_iter().chain(failures).flatten().filter(|error| !is_unsupported(error)).map(ToString::to_string);
+        let unread = access.into_iter().chain(failures).flatten().filter(|error| !is_unsupported(error)).map(|error| Report::new(error).to_string());
         unread.chain(self.expirations().1.into_iter().map(str::to_owned))
     }
 
