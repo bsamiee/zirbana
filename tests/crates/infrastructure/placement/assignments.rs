@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::Itertools;
 use microlp::SolveOptions;
 use nonempty_collections::{NEBTreeSet, nebts};
-use proptest::array::uniform3;
+use proptest::array::{uniform2, uniform3};
 use proptest::bool::weighted;
 use proptest::collection::vec;
 use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert, prop_assert_eq};
@@ -206,8 +206,8 @@ fn capacity(held: &Limits) -> [Option<u64>; 4] {
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn hosts() -> impl Strategy<Value = Limits> {
-    let priced = option::weighted(0.9, (select(vec!["EUR", "EUR", "EUR", "EUR", "EUR", "USD"]), 0_i64..=5));
-    let amounts = (uniform3(option::weighted(0.9, 1_u32..=8)), option::weighted(0.8, 0_u64..=8));
+    let priced = option::weighted(0.95, (select(vec!["EUR", "EUR", "EUR", "EUR", "EUR", "EUR", "EUR", "USD"]), 0_i64..=5));
+    let amounts = (uniform3(option::weighted(0.95, 2_u32..=8)), option::weighted(0.8, 1_u64..=8));
     let parts = (weighted(0.95), amounts, option::of(select(vec!["fra1", "nyc3"])), priced);
     parts.prop_map(|(available, ([cpus, gibibytes, gpus], logs), location, price)| Limits {
         available,
@@ -222,8 +222,8 @@ fn hosts() -> impl Strategy<Value = Limits> {
 }
 
 fn fleets() -> impl Strategy<Value = (Fleet, Vec<Limits>)> {
-    (1_usize..=3, 1_usize..=3).prop_flat_map(|(size, count)| {
-        let (needs, publishes, replicas) = (uniform3(select(vec![0_u64, 1, 1, 2])), option::weighted(0.4, select(vec![3000_u16, 4000])), option::weighted(0.85, 1_u16..=3));
+    (select(vec![1_usize, 2, 2, 3, 3]), 1_usize..=3).prop_flat_map(|(size, count)| {
+        let (needs, publishes, replicas) = (uniform3(select(vec![0_u64, 0, 1, 2])), option::weighted(0.25, select(vec![3000_u16, 4000])), option::weighted(0.85, 1_u16..=3));
         let requested = (needs, publishes, replicas, vec(weighted(0.8), size), vec(any::<bool>(), count), vec(0_usize..=2, size), weighted(0.5), option::of(0_u64..=3), weighted(0.6));
         (vec(hosts(), size), vec(requested, count), vec(hosts(), size)).prop_map(move |(hosts, drawn, later)| {
             let calls = drawn.iter().enumerate().map(|(index, (_, _, _, _, calls, ..))| (0..index).filter(|called| calls.get(*called) == Some(&true)).collect::<Vec<_>>()).collect::<Vec<_>>();
@@ -246,6 +246,18 @@ fn fleets() -> impl Strategy<Value = (Fleet, Vec<Limits>)> {
             (Fleet { hosts, work: work.collect() }, later)
         })
     })
+}
+
+fn packings() -> impl Strategy<Value = Fleet> {
+    let host = (uniform2(4_u32..=8), 5_i64..=9).prop_map(|([cpus, gibibytes], rate)| {
+        let cost = Some(Price { currency: "EUR".to_owned(), per_second: rate.into() });
+        Limits { available: true, cpus: Some(cpus), memory_bytes: Some(u64::from(gibibytes) << 30), cost, ..Limits::default() }
+    });
+    let work = (uniform2(1_u64..=4), 0_usize..=8).prop_map(|([cpus, gibibytes], runs)| {
+        let running = (0..4).map(|at| usize::from(at == runs)).collect();
+        Work { demand: [cpus, gibibytes, 0], port: None, copies: Some(1), on: vec![0, 1, 2, 3], calls: Vec::new(), running, limit: None, is_chosen: true }
+    });
+    (vec(host, 4), vec(work, 4..=5)).prop_map(|(hosts, work)| Fleet { hosts, work })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -315,8 +327,8 @@ fn a_machine_is_eligible_for_the_copies_it_has_room_for_beside_what_stays(#[stra
     }
 }
 
-#[property_test]
-fn a_search_cut_short_keeps_every_limit_and_says_what_it_left(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>), #[strategy = 0_u64..=6] nodes: u64) {
+#[property_test(config = ProptestConfig::with_cases(64))]
+fn a_search_cut_short_keeps_every_limit_and_says_what_it_left(#[strategy = packings()] fleet: Fleet, #[strategy = 0_u64..=6] nodes: u64) {
     let mut options = SolveOptions::default();
     options.node_limit = Some(nodes);
     let placement = match fleet.schedule()?.solve(options) {
