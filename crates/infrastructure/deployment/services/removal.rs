@@ -3,10 +3,10 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::models::{ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, HostConfig, PortBinding};
+use bollard::models::{ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, HostConfig};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
-use zirbana_docker::containers::ports::bindings;
+use zirbana_docker::containers::ports::{PublishedPort, publish, served};
 use zirbana_docker::expiry::Lifetime;
 use zirbana_docker::{ContainerSpec, DockerError, Gateway, Project};
 use zirbana_placement::PlanError;
@@ -102,8 +102,7 @@ impl ServiceTarget<'_> {
             docker.upload(&id, &spec.uploads).await?;
             docker.start(&spec, &id).await?;
             let started = docker.container(&id).await?.ok_or_else(|| DockerError::Missing { subject: format!("container {}", spec.name) })?;
-            let live = bindings(started.network_settings.as_ref().and_then(|network| network.ports.as_ref()));
-            let ports = live.filter_map(|(inside, _, outside)| Some((inside.strip_suffix("/tcp")?.parse().ok()?, outside?))).collect();
+            let ports = served(&started).filter_map(|published| Some((published.container.number, published.port?))).collect();
             work(ServiceTarget { stored: InstanceRecord { name, instance: &Instance { ports, ..instance.clone() } }, ..self }).await
         };
         DeploymentError::cleaned(worked.await, docker.stop_and_remove(&spec.name).await.map_err(DeploymentError::from))
@@ -125,11 +124,10 @@ impl ServiceTarget<'_> {
         };
         let recorded = ServiceInstance { name: name.clone(), image, category, engine, volume: requirements.volume, containers, ports: &instance.ports };
         let server = specs(project, vec![recorded], &[], gateway, ServiceLifetime::Durable)?.into_iter().flatten().next().ok_or_else(unsupported)?;
-        let loopback = PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: None };
-        let published = instance.ports.keys().map(|port| (format!("{port}/tcp"), Some(vec![loopback.clone()]))).collect::<HashMap<_, _>>();
+        let published = publish(instance.ports.keys().map(|&port| PublishedPort::tcp(port, Ipv4Addr::LOCALHOST.into(), None)));
         let body = ContainerCreateBody {
             exposed_ports: Some(published.keys().cloned().sorted().collect()),
-            labels: Some(expiring(project, &server.identity, within(&instance.address(name)))?),
+            labels: Some(expiring(project, within(&instance.address(name)))?),
             host_config: Some(HostConfig { network_mode: None, port_bindings: Some(published), restart_policy: None, ..server.body.host_config.unwrap_or_default() }),
             networking_config: None,
             ..server.body
@@ -138,7 +136,7 @@ impl ServiceTarget<'_> {
     }
 }
 
-fn expiring(project: &Project, identity: &str, within: Duration) -> Result<HashMap<String, String>, DockerError> {
+fn expiring(project: &Project, within: Duration) -> Result<HashMap<String, String>, DockerError> {
     let time = SignedDuration::try_from(within)?;
-    Ok(Lifetime::new(time, false)?.labels(project, identity, Timestamp::now().checked_add(time)?))
+    Ok(Lifetime::new(time, false)?.labels(&project.namespace, Timestamp::now().checked_add(time)?))
 }

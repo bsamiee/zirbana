@@ -29,8 +29,7 @@ use zirbana_placement::resources::Resources;
 use zirbana_provisioning::graph::Graph;
 use zirbana_service_manager::ServiceError;
 
-use self::graph::Reading;
-use self::graph::here;
+use self::graph::{Reading, here};
 use self::start::Starting;
 use crate::application::process::Launch;
 use crate::apply::execute;
@@ -300,7 +299,7 @@ impl<'run> LocalEnvironment<'run> {
         };
         let operations =
             services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;
-        let operations = if operations.unread.is_empty() { operations } else { operations.without_removals() };
-        Ok((record, replaced, operations))
+        let plan = if operations.unread.is_empty() { operations.plan } else { operations.plan.without_removals() };
+        Ok((record, replaced, Operations { plan, ..operations }))
     }
 }

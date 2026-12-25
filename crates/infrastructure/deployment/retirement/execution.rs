@@ -153,7 +153,10 @@ impl Removing<'_> {
             before.iter().all(|user| !standing.contains(user.as_str())).ok_or_else(|| RemovalError::refused("a container that uses it still stands"))?;
             let is_service = matches!(effect, Effect::Container { stage: Stage::Service | Stage::ServiceFrontend, .. });
             (!(self.is_blocked && is_service)).ok_or_else(in_use)?;
-            runtime.docker.remove_owned(self.suppliers.connections.project, id).await?;
+            match target {
+                Target::Network { .. } => runtime.docker.remove_owned_network(self.suppliers.connections.project, id).await,
+                _ => runtime.docker.remove_owned(self.suppliers.connections.project, id).await,
+            }?;
             Ok::<_, DeploymentError>(Settlement::Removed)
         };
         let removed = removing.await;

@@ -9,7 +9,7 @@ const server = instance('postgres', 'accounts', {
     serves: [accounts, letters],
 });
 
-const live = environment('production', route(store.processes.web), place(accounts.processes.work, { on: host }), server, host, {
+const live = environment('production', route(store.processes.web), place(accounts, { on: host }), server, host, {
     apps: [accounts, store, post],
     zone: cloudflare.zone('example.com'),
 });

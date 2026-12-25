@@ -12,7 +12,7 @@ use zirbana::local::DockerStart;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana_docker::client::hosts::{SYSTEM_SOCKET, configured, desktop, rootless};
-use zirbana_docker::{Daemon, Docker, DockerError, Host};
+use zirbana_docker::{ConnectionError, Daemon, Docker, DockerError, Host};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_lima::configuration::{DEBIAN_13, Provision, SocketForward};
 use zirbana_lima::{Change, Configuration, Instance, Lima, LimaError};
@@ -51,10 +51,10 @@ impl Needed {
 
 pub fn endpoint(home: EngineHome<'_>) -> Result<Option<PathBuf>, DockerError> {
     match (configured()?, SYSTEM, home) {
-        (Some(socket), _, _) => Ok(Some(socket)),
+        (Some(socket), ..) => Ok(Some(socket)),
         (None, Os::Macos, EngineHome::User(path)) if !fs_err::exists(home.path(Location::Guest))? => desktop(path),
         (None, Os::Linux, EngineHome::User(_)) => rootless(),
-        (None, _, _) => Ok(None),
+        (None, ..) => Ok(None),
     }
 }
 
@@ -66,13 +66,7 @@ pub fn host(home: EngineHome<'_>) -> Result<Host, DockerError> {
     })
 }
 
-pub async fn connect(home: EngineHome<'_>) -> Result<Docker, DockerError> {
-    let host = host(home)?;
-    host.clone().answer().await?.ok_or_else(|| match host {
-        Host::Socket(socket) | Host::VirtualMachine(socket) => DockerError::Stopped { socket: socket.to_path_buf() },
-        _ => DockerError::Missing { subject: "a local socket".to_owned() },
-    })
-}
+pub async fn connect(home: EngineHome<'_>) -> Result<Docker, DockerError> { host(home)?.answer().await }
 
 pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DockerError> {
     match connect(home).await {
@@ -113,7 +107,7 @@ async fn is_answered(home: EngineHome<'_>) -> Result<bool, DockerError> {
     }
 }
 
-fn is_denied(failure: &DockerError) -> bool { matches!(failure, DockerError::Unreachable { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied) }
+fn is_denied(failure: &DockerError) -> bool { matches!(failure, DockerError::Unreachable(ConnectionError::Socket { source, .. }) if source.kind() == std::io::ErrorKind::PermissionDenied) }
 
 // --- [VIRTUAL_MACHINE]
 
@@ -161,11 +155,11 @@ pub fn provision(installer: String) -> Vec<Provision> {
          *) apt-get update && exec env DEBIAN_FRONTEND=noninteractive apt-get install --yes --allow-downgrades \"docker-ce=$version*\" \"docker-ce-cli=$version*\" ;;\n\
          esac\n"
     );
-    vec![
-        Provision::Data { path: INSTALL.to_owned(), content: installer, permissions: "755".to_owned() },
-        Provision::System { script: update },
-        Provision::Yq { path: "/etc/systemd/system/docker.socket.d/override.conf".to_owned(), format: "ini".to_owned(), expression: ".Socket.SocketUser=\"{{.User}}\"".to_owned() },
-    ]
+    vec![Provision::Data { path: INSTALL.to_owned(), content: installer, permissions: "755".to_owned() }, Provision::System { script: update }, Provision::Yq {
+        path: "/etc/systemd/system/docker.socket.d/override.conf".to_owned(),
+        format: "ini".to_owned(),
+        expression: ".Socket.SocketUser=\"{{.User}}\"".to_owned(),
+    }]
 }
 
 async fn provisioned(settings: &zirbana::local::Docker, held: Option<&Instance>) -> Result<Configuration, LimaError> {

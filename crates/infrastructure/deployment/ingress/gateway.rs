@@ -10,8 +10,9 @@ use futures::future::OptionFuture;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Acme, Ingress};
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
-use zirbana_docker::containers::{is_running, labels, name_of};
+use zirbana_docker::containers::{is_running, labels, name_of, ports};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::{Handover, Retention};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Label, Project};
@@ -22,7 +23,7 @@ use zirbana_reverse_proxy::traefik::{Host, Proxy, Routes};
 
 use super::{LOADS_WITHIN, Publication, refused};
 use crate::DeploymentError;
-use crate::containers::{pinned, read_file, write_file};
+use crate::containers::{pinned, write_file};
 use crate::host::paths::RESOURCE_PREFIX;
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
 use crate::services::traefik::{ADMINISTRATION, USER};
@@ -75,7 +76,7 @@ impl ProxyContainer<'_> {
 impl Host for ProxyContainer<'_> {
     type Error = DeploymentError;
 
-    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, DeploymentError> { Ok(read_file(self.docker, &self.container, path).await?) }
+    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, DeploymentError> { Ok(self.docker.read_file(&self.container, path, Limits { .. }).await?) }
 
     async fn write(&self, path: &str, contents: Option<&[u8]>) -> Result<(), DeploymentError> {
         match contents {
@@ -93,7 +94,7 @@ impl Host for ProxyContainer<'_> {
         }
     }
 
-    async fn log(&self) -> Result<Vec<u8>, DeploymentError> { Ok(self.docker.tail_logs(&self.container, 1_000, 1 << 20, LOADS_WITHIN).await?.into_bytes()) }
+    async fn log(&self) -> Result<Vec<u8>, DeploymentError> { Ok(self.docker.tail_logs(&self.container, 1_000, Limits { within: LOADS_WITHIN, bytes: 1 << 20 }).await?.into_bytes()) }
 }
 
 struct Retained<'docker> {
@@ -217,10 +218,9 @@ impl<'deployment> Gateway<'deployment> {
         }
     }
 
-    pub(super) async fn probe(&self, proxy: &str, routes: &Routes, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-        let reached = self.docker.reachable_from(proxy, &routes.upstreams().collect(), bound, LOADS_WITHIN).await;
-        let failed = reached.into_iter().find_map(|(endpoint, result)| Some((endpoint, result.err()?)));
-        failed.map_or(Ok(()), |(endpoint, source)| Err(refused(self.owner.name(), format!("the ingress network cannot reach its backend {endpoint}: {source}"))))
+    pub(super) async fn probe(&self, proxy: &str, routes: &Routes) -> Result<(), DeploymentError> {
+        let unreached = self.docker.unreachable_from(proxy, &routes.upstreams().collect(), LOADS_WITHIN).await?;
+        unreached.into_iter().next().map_or(Ok(()), |(endpoint, source)| Err(refused(self.owner.name(), format!("the ingress network cannot reach its backend {endpoint}: {source}"))))
     }
 
     pub(super) async fn endpoint(&self, (docker, origin): (&Docker, Option<IpAddr>), machine: &Name, id: &str, port: NonZero<u16>) -> Result<(SocketAddr, (Name, String)), DeploymentError> {
@@ -232,11 +232,7 @@ impl<'deployment> Gateway<'deployment> {
     fn address(&self, held: &ContainerInspectResponse, origin: Option<IpAddr>, port: NonZero<u16>) -> Option<SocketAddr> {
         let network = held.network_settings.as_ref().filter(|_| self.project.owns(labels(held)) && is_running(held))?;
         match origin {
-            Some(ip) => {
-                let target = format!("{port}/tcp");
-                zirbana_docker::containers::ports::bindings(network.ports.as_ref())
-                    .find_map(|(key, address, published)| (key == target && address == Some(ip.to_canonical())).then_some(SocketAddr::new(ip, published?.get())))
-            }
+            Some(ip) => ports::endpoint(held, port, |address| *address == ip.to_canonical()),
             None => {
                 let attached = network.networks.as_ref()?.get(&self.bridge)?;
                 let ip = attached.ip_address.iter().chain(&attached.global_ipv6_address).find_map(|address| address.parse::<IpAddr>().ok())?;
@@ -256,7 +252,7 @@ pub(crate) async fn account(docker: &Docker, project: &Project) -> Result<Option
 }
 
 async fn read_account(docker: &Docker, proxy: &str) -> Result<Option<Vec<u8>>, DeploymentError> {
-    Ok(read_file(docker, proxy, &account_file()).await?.filter(|account| !account.trim_ascii().is_empty()))
+    Ok(docker.read_file(proxy, &account_file(), Limits { .. }).await?.filter(|account| !account.trim_ascii().is_empty()))
 }
 
 pub(crate) async fn close(docker: &Docker, project: &Project, bound: NonZero<usize>) -> Result<(), DeploymentError> {

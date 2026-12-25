@@ -2,7 +2,7 @@ use core::net::{IpAddr, SocketAddr};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
-use bollard::models::{ContainerInspectResponse, MountType, Network, NetworkSettings};
+use bollard::models::{ContainerInspectResponse, MountType, Network, NetworkSettings, PortSummaryTypeEnum};
 use itertools::{Either, Itertools};
 use zirbana::errors::grouped;
 use zirbana::names::Name;
@@ -158,7 +158,7 @@ impl<'run> Observing<'run> {
     fn is_routed(&self, held: &ContainerInspectResponse, id: &str) -> bool {
         let is_reached = |network: &NetworkSettings, upstreams: &BTreeSet<SocketAddr>| {
             let endpoints = network.networks.iter().flat_map(HashMap::values).flat_map(|endpoint| endpoint.ip_address.iter().chain(&endpoint.global_ipv6_address));
-            let mut published = ports::bindings(network.ports.as_ref()).filter(|(key, ..)| key.ends_with("/tcp")).filter_map(|(_, address, port)| Some(SocketAddr::new(address?, port?.get())));
+            let mut published = ports::served(held).filter(|published| published.container.protocol == PortSummaryTypeEnum::TCP).filter_map(|published| published.socket());
             let mut addresses = endpoints.filter_map(|address| address.parse::<IpAddr>().ok()).map(|address| address.to_canonical());
             addresses.any(|address| self.runtime.upstreams.iter().any(|socket| socket.ip() == address)) || published.any(|socket| upstreams.contains(&socket))
         };

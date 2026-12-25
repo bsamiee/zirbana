@@ -1,20 +1,21 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::sync::nonpoison::Mutex;
 
 use bollard::models::Volume;
+use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use oci_spec::distribution::Reference;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::SecretString;
+use tokio::sync::Mutex;
 use zirbana::app::process::{Probe, Ready};
 use zirbana::errors::{Site, Subject};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
+use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Segment};
 use zirbana::resource::postgres::Setting;
@@ -34,8 +35,10 @@ use self::ports::{Installing, Operations};
 use self::postgres::queues::{QueueRequest, roles};
 use self::postgres::schemas::{SchemaInput, SchemaInputs};
 use self::postgres::{DatabaseRequest, InstalledServer};
+use crate::application::task::intend_seeds;
 use crate::containers::{ContainerHost, pinned, planned};
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
+use crate::state::Claim;
 use crate::worker::{draining_receivers, exchanges};
 use crate::{DeploymentError, FailureClass, RecordError};
 
@@ -62,7 +65,12 @@ pub(crate) struct ServiceTarget<'target> {
 impl<'target> ServiceTarget<'target> {
     pub(crate) fn container(self) -> String { self.project.container_name(self.stored.name) }
 
-    fn shares(self, wanted: impl IntoIterator<Item = &'target str>) -> BTreeSet<&'target str> { iter::chain(wanted, self.stored.instance.shares.keys().map(String::as_str)).collect() }
+    fn shares<'request>(self, requests: &'request [ShareRequest<'_>]) -> BTreeSet<&'request str>
+    where 'target: 'request {
+        let unselected = requests.iter().filter(|request| !request.is_selected).map(|request| request.share.native_name.as_str()).collect::<BTreeSet<_>>();
+        let known = requests.iter().map(|request| request.share.native_name.as_str()).chain(self.stored.instance.shares.keys().map(String::as_str));
+        known.filter(|name| !unselected.contains(name)).collect()
+    }
 
     pub(crate) async fn unrecorded(self) -> Result<BTreeSet<String>, DeploymentError> {
         let ownership = self.stored.instance.ownership.as_deref();
@@ -78,7 +86,8 @@ impl<'target> ServiceTarget<'target> {
 
 struct ShareRequest<'definition> {
     share: &'definition Share,
-    schema: Option<Arc<SchemaInput>>,
+    is_selected: bool,
+    schema: Option<SchemaInput>,
     queues: QueueRequest,
 }
 
@@ -89,16 +98,16 @@ impl<'definition> ShareRequest<'definition> {
             ShareKind::Database { structure, queues, streams, .. } => {
                 let captured = |requested| inputs.get(instance, owner, requested).ok_or_else(|| std::io::Error::other(format!("no matching captured schema for {owner} on {instance}")));
                 let queued = QueueRequest::resolve(&share.native_name, queues, streams, bindings, relay_targets)?;
-                Ok(Self { share, schema: structure.as_ref().map(captured).transpose()?, queues: queued })
+                Ok(Self { share, is_selected: true, schema: structure.as_ref().map(captured).transpose()?, queues: queued })
             }
             ShareKind::Identity(_) => Err(Site::from(owner.clone()).refuse(format!("requests a {}, which this engine cannot provision", source.category)).into()),
-            ShareKind::Bucket(_) | ShareKind::Prefix => Ok(Self { share, schema: None, queues: QueueRequest::default() }),
+            ShareKind::Bucket(_) | ShareKind::Prefix => Ok(Self { share, is_selected: true, schema: None, queues: QueueRequest::default() }),
         }
     }
 
     fn database(&self) -> Option<DatabaseRequest<'_>> {
         let ShareKind::Database { extensions, settings, limits, .. } = &self.share.kind else { return None };
-        Some(DatabaseRequest { schema: self.schema.as_deref(), queues: &self.queues, ..DatabaseRequest::new(self.share, (extensions, settings), *limits) })
+        Some(DatabaseRequest { is_selected: self.is_selected, schema: self.schema.as_ref(), queues: &self.queues, ..DatabaseRequest::new(self.share, (extensions, settings), *limits) })
     }
 
     fn logins(&self) -> impl Iterator<Item = (String, CredentialKind)> {
@@ -135,7 +144,6 @@ pub(crate) struct Services<'definition> {
     bound: NonZero<usize>,
     instances: &'definition [Instance],
     entries: Vec<ServicePlan<'definition>>,
-    unselected: BTreeSet<String>,
     overwritable: Vec<(Name, String)>,
     postgres: &'definition BTreeMap<String, Setting>,
 }
@@ -201,17 +209,15 @@ impl<'definition> Services<'definition> {
             shares.map(|share| (instance.name().clone(), share.object().to_owned()))
         });
         let failures = refused.into_iter().flatten().chain(unplanned).map(|failure| *failure).collect();
-        (Self { project, bound, instances, entries, unselected: BTreeSet::new(), overwritable: overwritable.collect(), postgres }, failures)
+        (Self { project, bound, instances, entries, overwritable: overwritable.collect(), postgres }, failures)
     }
 
     pub(crate) fn contents(self, instance: &Name, is_included: impl Fn(&Address) -> bool) -> Self {
         let is_proxied = self.entries.iter().any(|plan| plan.source.name() == instance && interface(plan.source.category).routing == Routing::Proxied);
-        let entries = self.entries.into_iter().filter(|plan| if plan.is_proxy() { is_proxied } else { plan.source.name() == instance }).collect::<Vec<_>>();
-        let unselected = entries.iter().flat_map(|plan| &plan.source.shares).filter(|share| !is_included(&share.owner)).map(|share| share.object().to_owned()).collect();
-        Self { entries, unselected, ..self }
+        let consulted = self.entries.into_iter().filter(|plan| if plan.is_proxy() { is_proxied } else { plan.source.name() == instance });
+        let selected = |requests: Vec<ShareRequest<'definition>>| requests.into_iter().map(|request| ShareRequest { is_selected: is_included(&request.share.owner), ..request }).collect();
+        Self { entries: consulted.map(|plan| ServicePlan { requests: selected(plan.requests), ..plan }).collect(), ..self }
     }
-
-    pub(crate) fn shares_a_proxy(&self) -> bool { self.entries.iter().any(ServicePlan::is_proxy) }
 
     pub(crate) fn address(&self, instance: &Name) -> Address {
         self.entries.iter().find(|plan| plan.source.name() == instance).map_or_else(|| Segment::Instance(instance.clone()).into(), |plan| plan.source.address())
@@ -340,67 +346,45 @@ impl<'definition> Services<'definition> {
 
     pub(crate) async fn reconcile(
         &self,
+        document: &Document,
         docker: &Docker,
-        record: &Record,
+        proxies: &Mutex<()>,
+        claim: &Claim,
         retires: bool,
-        before: impl AsyncFn(&Name, &BTreeSet<String>) -> Result<(), DeploymentError>,
         settled: impl Fn(&Address, Result<(), DeploymentError>),
-    ) -> Result<Vec<(Address, DeploymentError)>, DeploymentError> {
-        let kept = self.entries.iter().filter(|_| !retires).fold(record.clone(), |mut kept, plan| {
-            let wanted = plan.requests.iter().flat_map(ShareRequest::logins).map(|(login, _)| login).collect::<BTreeSet<_>>();
-            kept.instances.entry(plan.source.name().clone()).and_modify(|held| held.shares.retain(|login, _| wanted.contains(login)));
-            kept
-        });
-        let is_exchanging = self.entries.iter().any(|plan| exchanges(plan.source, record));
-        let is_own = |instance: &Instance| self.entries.iter().any(|plan| plan.source.name() == instance.name());
-        let consulted = self.instances.iter().filter(|instance| is_own(instance) || is_exchanging && exchanges(*instance, record));
-        let draining = &draining_receivers((docker, self.project), consulted, record, self.bound).await?;
-        let targets = self.entries.iter().map(|plan| Ok((plan, ServiceTarget { docker, project: self.project, stored: kept.stored(plan.source.name())?, bound: self.bound })));
-        let (proxies, stores): (Vec<_>, Vec<_>) = targets.collect::<Result<Vec<_>, DeploymentError>>()?.into_iter().partition(|(plan, _)| plan.is_proxy());
-        let tightening = stream::iter(proxies).then(async |(plan, target)| match traefik::tighten_buckets(target, &self.overwritable).await {
-            Ok(retained) => Ok((plan, target, retained)),
-            Err(error) => Err((plan.source.address(), error)),
-        });
-        let (fronts, unfenced): (Vec<_>, Vec<_>) = tightening.collect::<Vec<_>>().await.into_iter().partition_result();
-        let independent = stores.into_iter().filter(|(plan, _)| unfenced.is_empty() || plan.source.placed != ServiceEngine::Seaweedfs);
-        let (before, settled) = (&before, &settled);
-        let reconciling = stream::iter(independent).map(async |(plan, target)| {
-            let reconciled = match plan.source.placed {
-                ServiceEngine::Redis | ServiceEngine::Valkey => valkey::reconcile(target, &plan.requests).await,
-                ServiceEngine::Seaweedfs => seaweedfs::reconcile(target, &plan.requests).await,
-                ServiceEngine::Postgres => self.databases(plan, target, draining.get(plan.source.name()), before, settled).await,
-                ServiceEngine::Traefik | ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => Ok(Vec::new()),
-            };
-            Ok::<_, DeploymentError>((plan, DeploymentError::contained(reconciled)?.unwrap_or_else(|error| vec![error])))
-        });
-        let reconciled = reconciling.buffered(self.bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let ready = reconciled.iter().filter(|(_, errors)| errors.is_empty()).map(|(plan, _)| plan.source.name()).collect::<BTreeSet<_>>();
-        let opening = stream::iter(fronts).filter_map(async |(plan, target, retained)| {
-            let enabled = self.overwritable.iter().filter(|entry| ready.contains(&entry.0) || retained.contains(entry)).collect::<Vec<_>>();
-            let loading = (enabled.len() != retained.len()).then(|| traefik::load_buckets(target, enabled));
-            futures::future::OptionFuture::from(loading).await?.err().map(|error| (plan.source.address(), error))
-        });
-        let unopened = opening.collect::<Vec<_>>().await;
-        let failed = reconciled.into_iter().flat_map(|(plan, errors)| errors.into_iter().map(|error| (plan.source.address(), error)));
-        Ok(unfenced.into_iter().chain(failed).chain(unopened).collect())
-    }
-
-    async fn databases(
-        &self,
-        plan: &ServicePlan<'_>,
-        target: ServiceTarget<'_>,
-        draining: Option<&BTreeSet<String>>,
-        before: &impl AsyncFn(&Name, &BTreeSet<String>) -> Result<(), DeploymentError>,
-        settled: &impl Fn(&Address, Result<(), DeploymentError>),
-    ) -> Result<Vec<DeploymentError>, DeploymentError> {
-        let databases = plan.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>();
-        let undeclared = Mutex::new(Vec::new());
-        let finished = async |database: &str, result: Result<(), DeploymentError>| match plan.requests.iter().find(|request| request.share.object() == database) {
-            Some(request) => settled(&request.share.owner, result),
-            None => undeclared.lock().extend(result.err()),
+    ) -> Result<(), DeploymentError> {
+        let (fronting, stores): (Vec<_>, Vec<_>) = self.entries.iter().partition(|plan| plan.is_proxy());
+        let Some(plan) = stores.first() else { return Ok(()) };
+        let _writing = OptionFuture::from(fronting.first().map(|_| proxies.lock())).await;
+        let state = claim.state();
+        let (record, name) = (&state.services, plan.source.name());
+        let wanted = plan.requests.iter().flat_map(ShareRequest::logins).map(|(login, _)| login).collect::<BTreeSet<_>>();
+        let mut held = record.stored(name)?.instance.clone();
+        held.shares.retain(|login, _| retires || wanted.contains(login));
+        let target = |stored| ServiceTarget { docker, project: self.project, stored, bound: self.bound };
+        let store = target(InstanceRecord { name, instance: &held });
+        let front = fronting.first().map(|proxy| record.stored(proxy.source.name()).map(target)).transpose()?;
+        let fenced = OptionFuture::from(front.map(async |proxy| Ok::<_, DeploymentError>((proxy, traefik::tighten_buckets(proxy, &self.overwritable).await?)))).await.transpose()?;
+        let reconciled = match plan.source.placed {
+            ServiceEngine::Redis | ServiceEngine::Valkey => valkey::reconcile(store, &plan.requests).await,
+            ServiceEngine::Seaweedfs => seaweedfs::reconcile(store, &plan.requests).await,
+            ServiceEngine::Postgres => {
+                let is_exchanging = exchanges(plan.source, record);
+                let consulted = self.instances.iter().filter(|instance| instance.name() == name || is_exchanging && exchanges(*instance, record));
+                let draining = draining_receivers((docker, self.project), consulted, record, self.bound).await?;
+                let databases = plan.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>();
+                let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
+                postgres::reconcile(&store.postgres()?, store.stored, &databases, draining.get(name), created, async |_, _| Ok(()), settled).await
+            }
+            ServiceEngine::Traefik | ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => Ok(Vec::new()),
         };
-        let left = postgres::reconcile(target, &databases, &self.unselected, draining, async |created| before(plan.source.name(), created).await, finished).await?;
-        Ok(left.into_iter().chain(undeclared.into_inner()).collect())
+        let failed = DeploymentError::contained(reconciled)?.unwrap_or_else(|error| vec![error]);
+        let opening = fenced.map(async |(proxy, retained)| {
+            let enabled = self.overwritable.iter().filter(|entry| failed.is_empty() && entry.0 == *name || retained.contains(entry)).collect::<Vec<_>>();
+            OptionFuture::from((enabled.len() != retained.len()).then(|| traefik::load_buckets(proxy, enabled))).await.unwrap_or(Ok(()))
+        });
+        let unopened = OptionFuture::from(opening).await.and_then(Result::err);
+        DeploymentError::all(failed.into_iter().chain(unopened))
     }
 }
 

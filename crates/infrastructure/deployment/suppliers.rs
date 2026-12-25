@@ -109,7 +109,8 @@ impl Suppliers<'_> {
             ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(project, accounts, |machine| self.dockers.get(machine), step, state)).await,
             ([Segment::Route(_)], _) => Box::pin(dns::confirm(accounts, step)).await,
             ([Segment::App(_), Segment::Process(_)], _) => {
-                let machine = state.record(address).and_then(Attempt::latest).and_then(|attempt| attempt.machine);
+                let attempt = state.record(address).and_then(Attempt::latest).filter(|attempt| attempt.container.is_some());
+                let machine = attempt.ok_or_else(|| refused(address, "has not started. Run `apply` to continue it"))?.machine;
                 let docker = machine.and_then(|machine| self.dockers.get(&machine)).ok_or_else(|| refused(address, "ran on a machine that is unavailable"))?;
                 Box::pin(task::observe(docker, step)).await
             }

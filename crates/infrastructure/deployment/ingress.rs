@@ -29,11 +29,10 @@ use zirbana_reverse_proxy::{Listener, Route};
 
 use self::gateway::{Entry, RESOLVER, running_proxy, serving};
 use self::publication::handed_over;
-use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::network::connectivity::Paths;
-use crate::ownership;
 use crate::state::{Snapshot, claimed};
+use crate::{DeploymentError, ownership};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -232,7 +231,7 @@ impl<'deployment> Ingress<'deployment> {
         }
         let serving = serving(self.gateway.docker, container);
         let unfinished = open.filter(|held| held.gateway == *owner).map(|held| held.change);
-        let (reached, prepared) = tokio::join!(self.gateway.probe(container, &configured, self.bound), serving.prepare(file, &configured, loaded, unfinished.as_ref()));
+        let (reached, prepared) = tokio::join!(self.gateway.probe(container, &configured), serving.prepare(file, &configured, loaded, unfinished.as_ref()));
         if let Err(error) = reached {
             let restored = OptionFuture::from(unfinished.as_ref().map(|change| serving.restore(change, LOADS_WITHIN))).await.transpose();
             return DeploymentError::cleaned(Err(error), restored.map(drop));
