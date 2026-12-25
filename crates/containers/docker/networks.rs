@@ -133,7 +133,11 @@ impl Docker {
             Box::pin(self.rejoin(container, network, joined.is_some(), endpoint)).await?;
         }
         let moved = !missing.is_empty() && is_running(held) && self.container(container).await?.filter(is_running).is_some_and(|now| addresses(&now) != addresses(held));
-        if moved { self.api().restart_container(container, None).await.map_err(DockerError::operation("restart", container)) } else { Ok(()) }
+        if moved {
+            self.stop(container).await?;
+            self.launch(container).await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn withdraw_aliases(&self, held: &ContainerInspectResponse) -> Result<(), DockerError> {
