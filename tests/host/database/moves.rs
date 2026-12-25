@@ -313,7 +313,7 @@ async fn a_recorded_database_that_was_dropped_by_hand_is_named_by_the_next_comma
         Ok(status.success().then_some(told.clone()).ok_or(told)?)
     };
     let before = relayed().await?;
-    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let address = endpoints(&held)?;
     sqlx::raw_sql("DROP DATABASE api_db WITH (FORCE)").execute(&mut login(address.server, "postgres", address.password, "postgres").await?).await?;
     let after = relayed().await?;
