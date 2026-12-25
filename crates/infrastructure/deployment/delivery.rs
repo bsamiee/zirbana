@@ -8,7 +8,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::TempDir;
-use zirbana::app::process::{CronExpression, Stop};
+use zirbana::app::process::CronExpression;
 use zirbana::decoding::read;
 use zirbana::names::Name;
 use zirbana::provider::github;
@@ -261,7 +261,7 @@ impl Delivery<'_> {
         .await
     }
 
-    async fn checkout(&self, source: Commit) -> Result<TempDir, GitHubError> { self.github.checkout(source, self.credential.as_ref(), self.scratch.path(), Stop::within().into()).await }
+    async fn checkout(&self, source: Commit) -> Result<TempDir, GitHubError> { self.github.checkout(source, self.credential.as_ref(), self.scratch.path()).await }
 
     async fn prepare(&self, source: Commit, held: Option<Prepared>) -> Result<Prepared, DeploymentError> {
         if let Some(prepared) = held.filter(|prepared| prepared.source == source) {

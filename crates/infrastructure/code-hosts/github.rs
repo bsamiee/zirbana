@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use core::time::Duration;
 use std::path::Path;
 
 use gix::ObjectId;
@@ -15,7 +14,7 @@ use tempfile::TempDir;
 use url::Url;
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::http::Client;
-use zirbana_terminal::process::ExitStatus;
+use zirbana_terminal::process::CommandError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -92,8 +91,8 @@ pub enum GitHubError {
     Commit { sha: String, source: <ObjectId as core::str::FromStr>::Err },
     #[error("source belongs to repository {source_id}, but the selected repository is {available}")]
     WrongOrigin { source_id: NonZero<u64>, available: NonZero<u64> },
-    #[error("Git could not check out {commit}: {stderr}")]
-    Clone { commit: ObjectId, status: ExitStatus, stderr: String },
+    #[error("Git could not check out {commit}")]
+    Clone { commit: ObjectId, source: CommandError },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -139,9 +138,9 @@ impl GitHub {
         Ok(Commit { repository: self.repository.id, id })
     }
 
-    pub async fn checkout(&self, source: Commit, credential: Option<&SecretString>, scratch: &Path, stop_within: Duration) -> Result<TempDir, GitHubError> {
+    pub async fn checkout(&self, source: Commit, credential: Option<&SecretString>, scratch: &Path) -> Result<TempDir, GitHubError> {
         (source.repository == self.repository.id).ok_or(GitHubError::WrongOrigin { source_id: source.repository, available: self.repository.id })?;
-        crate::checkout::clone(&self.repository.clone_url, source.id, credential, scratch, stop_within).await
+        crate::checkout::clone(&self.repository.clone_url, source.id, credential, scratch).await
     }
 
     async fn read<'path, T>(&'path self, path: impl IntoIterator<Item = &'path str>) -> Result<T, GitHubError>
