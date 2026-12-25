@@ -19,7 +19,7 @@ Named environments build on their own machines, and `up` on the Docker of this c
 
 ## [01]-[SOURCES]
 
-Paths start at the folder of the definition, which has to hold the lockfile too. The nearest lockfile at or above the project decides the workspace and the package manager. A project without one is refused, except in .NET, and so is a folder with the lockfiles of two Node package managers.
+Paths start at the folder of the definition, which has to hold the lockfile too. The nearest lockfile at or above the project decides the workspace and the package manager. A project without one is refused, except in .NET, and so is a folder in which different Node package managers left their lockfiles.
 
 | [INDEX] | [SOURCE] | [LOCKFILE]                                                       | [VERSION]                            |
 | :-----: | :------- | :--------------------------------------------------------------- | :----------------------------------- |
@@ -106,7 +106,7 @@ Failed builds stop the release of their app. The version that runs keeps running
 Builds are not retried. Run the same command again, also after a runner died and [its claim](releases.md#04-claims_and_state) expired. Finished steps come from the build cache, and finished platforms from the registry or the machine. Runners that build one capture at the same time [end with one image](../../crates/containers/registry/README.md#02-write).
 
 - No lockfile found -> Create it with the package manager, and remove it from the ignore rules
-- Lockfiles of two package managers -> Remove the one you do not install with
+- Lockfiles of different package managers -> Keep the one you install with
 - Version refused -> State a version that the engine pins, or build elsewhere and use `image(...)`
 - File holds a Git LFS pointer -> Run `git lfs pull`
 - Submodule without a checkout -> Run `git submodule update --init --recursive`
