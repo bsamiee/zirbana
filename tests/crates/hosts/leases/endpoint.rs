@@ -84,8 +84,9 @@ async fn one_server_serves_all_its_callers_and_cleans_up_after_a_killed_one_unti
     };
     let held = |keys: &[&str]| keys.iter().map(|key| Ok((LeaseKey::try_new(key)?, LeaseState::Held { holders: 1, expires_in_ms: None }))).collect::<Result<BTreeMap<_, _>, LeaseError>>();
     let work = async {
+        assert_matches!(hold(&"long".repeat(1 << 20)).await, Err(LeaseError::Admission(_)));
         let mut callers = join_all(["catalog", "ledger", "search"].map(&hold)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(servers.borrow().len(), 1, "callers that start at once share one server");
+        assert_eq!(servers.borrow().len(), 2, "callers that start at once share one server, and a refused start leaves none");
 
         let mut holder = acting(CASE, "holder", folder.path())?.kill_on_drop(true).spawn()?;
         assert_eq!(heard(&events).await?, "held");
@@ -94,19 +95,13 @@ async fn one_server_serves_all_its_callers_and_cleans_up_after_a_killed_one_unti
         let mut observer = endpoint.connect().await?.ok_or("the server left its callers")?;
         assert_eq!(observer.status().await?.leases, held(&["catalog", "ledger", "search"])?);
 
-        kill_process(running(servers.borrow().first().copied().flatten())?, Signal::KILL)?;
+        kill_process(running(servers.borrow().last().copied().flatten())?, Signal::KILL)?;
         for caller in &mut callers {
             assert_matches!(caller.closed().await, LeaseError::Closed);
         }
-        drop(Lock::acquire_async(&endpoint.session_lock, Access::Exclusive).await?);
-        let mut next = hold("jobs").await?;
-        let leases = next.status().await?.leases;
-        assert_eq!((servers.borrow().len(), leases), (2, held(&["jobs"])?), "a server takes the place of a killed one");
-
-        drop(next);
+        let leases = hold("jobs").await?.status().await?.leases;
+        assert_eq!((servers.borrow().len(), leases), (3, held(&["jobs"])?), "a server takes the place of a killed one");
         assert_eq!(heard(&events).await?, "cleaned jobs");
-        drop(Lock::acquire_async(&endpoint.session_lock, Access::Exclusive).await?);
-        assert!(!fs_err::exists(&endpoint.socket)?, "an idle server takes its socket with it");
         Ok::<_, Box<dyn Error>>(())
     };
     timeout(DEADLINE, work).await?
@@ -117,7 +112,7 @@ async fn one_server_serves_all_its_callers_and_cleans_up_after_a_killed_one_unti
     r#"echo '{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"no space"}}'"#,
     |error: &LeaseError| matches!(error, LeaseError::Refused(refusal) if refusal.message == "no space")
 )]
-#[case::ends_without_a_word("exit 1", |error: &LeaseError| matches!(error, LeaseError::Closed))]
+#[case::ends_without_a_word("exit 1", |error: &LeaseError| matches!(error, LeaseError::Start(source) if source.to_string().contains("exit status: 1")))]
 #[case::is_ready_beside_another_listener(
     r#"echo '{"jsonrpc":"2.0","id":null,"result":"listening"}'"#,
     |error: &LeaseError| matches!(error, LeaseError::Peer { actual, .. } if *actual == Some(id()))
@@ -160,30 +155,37 @@ async fn an_idle_server_stays_for_a_client_on_its_way_and_keeps_its_place_until_
     assert_eq!(outcome.stop?, Stop::Idle);
     assert_matches!(endpoint.try_reclaim(), Ok(None), "the stopped server still owns its endpoint");
     drop(locks?);
+    assert!(!fs_err::exists(&endpoint.socket)?, "a stopped server takes its socket with it");
     assert_matches!(endpoint.try_reclaim(), Ok(Some(_)));
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_caller_waits_for_the_start_of_another_up_to_its_own_deadline() -> Result<(), Box<dyn Error>> {
+async fn a_caller_waits_out_a_stopping_server_up_to_its_own_deadline_and_starts_the_next() -> Result<(), Box<dyn Error>> {
     let folder = TempDir::new()?;
-    let endpoint = endpoint(folder.path());
-    let (_starting, called) = (Lock::acquire(&endpoint.socket_lock, Access::Exclusive)?, Instant::now());
-    let refused = endpoint.hold_or_start(&LeaseKey::try_new("catalog")?, DEADLINE, async |_| Err(io::Error::other("a second server was started"))).await;
-    assert_matches!(refused, Err(LeaseError::Timeout { limit, .. }) if limit == DEADLINE);
+    let (endpoint, key) = (endpoint(folder.path()), LeaseKey::try_new("catalog")?);
+    let (stopping, called) = (endpoint.claim()?, Instant::now());
+    let start = async |_: OwnedFd| Err(io::Error::from(ErrorKind::QuotaExceeded));
+    assert_matches!(endpoint.hold_or_start(&key, DEADLINE, start).await, Err(LeaseError::Timeout { limit, .. }) if limit == DEADLINE);
     assert_eq!(called.elapsed(), DEADLINE);
+    let ending = async {
+        sleep(DEADLINE / 2).await;
+        drop(stopping);
+    };
+    let (started, ()) = tokio::join!(endpoint.hold_or_start(&key, DEADLINE, start), ending);
+    assert_matches!(started, Err(LeaseError::Start(source)) if source.kind() == ErrorKind::QuotaExceeded);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_command_knows_the_process_that_called_its_parent_by_that_process_own_key() -> Result<(), Box<dyn Error>> {
+async fn a_key_names_the_process_that_called_the_parent() -> Result<(), Box<dyn Error>> {
     if let Ok(caller) = env::var(ROLE) {
-        assert_eq!(LeaseKey::of_caller()?, LeaseKey::try_new(&caller)?);
-        assert_ne!(LeaseKey::of_this_process()?, LeaseKey::try_new(caller)?, "a process and its caller differ");
+        let named = LeaseKey::of_caller()?;
+        assert!(named.as_ref().starts_with(&format!("{caller}-")), "{named} called, expected {caller}");
         return Ok(());
     }
     let mut command = Command::new("sh");
-    command.args(["-c", r#""$@"; exit $?"#, "sh"]).arg(env::current_exe()?).args(["--exact", "endpoint::a_command_knows_the_process_that_called_its_parent_by_that_process_own_key"]);
+    command.args(["-c", r#""$@"; exit $?"#, "sh"]).arg(env::current_exe()?).args(["--exact", "endpoint::a_key_names_the_process_that_called_the_parent"]);
     let called = command.env(ROLE, LeaseKey::of_this_process()?.to_string()).kill_on_drop(true).output().await?;
     assert!(called.status.success(), "{}", String::from_utf8_lossy(&called.stdout));
     Ok(())

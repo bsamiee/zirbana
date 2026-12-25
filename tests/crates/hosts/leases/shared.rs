@@ -1,9 +1,9 @@
+use core::assert_matches;
 use core::cell::RefCell;
 use core::error::Error;
 use core::future::pending;
 use core::num::NonZero;
 use core::time::Duration;
-use core::{assert_matches, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 use std::iter;
@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use proptest::{option, property_test};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
 use tokio::runtime::Builder;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout};
@@ -31,9 +31,6 @@ const DELAY: u64 = 30;
 const RETRIES: u32 = 2;
 const PEERS: usize = 3;
 const REASON: &str = "the folder is busy";
-const FOREVER: u64 = u64::MAX;
-
-// --- [STEPS]
 
 #[derive(Debug, Clone, Copy)]
 enum Call {
@@ -44,50 +41,54 @@ enum Call {
 
 #[derive(Debug, Clone)]
 enum Step {
-    Ask(usize, LeaseKey, Call),
-    Leave(usize, Option<LeaseKey>),
+    Ask(LeaseKey, Call),
+    Cancel,
+    Leave,
     Settle(bool),
+    FailAccept(ErrorKind),
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Ending {
-    Idle,
-    Shutdown { cleans: bool },
-}
-
-fn steps() -> impl Strategy<Value = Vec<(Step, u64)>> {
-    let key = || "[abc]".prop_filter_map("a key", |text| LeaseKey::try_new(text).ok());
+fn steps() -> impl Strategy<Value = Vec<(usize, Step, u64)>> {
     let lasts = || select(vec![40_u64, 140, 440]);
     let release = select(vec![ReleaseMode::Grace, ReleaseMode::Immediate, ReleaseMode::Timed]);
     let call = prop_oneof![6 => option::weighted(0.3, lasts()).prop_map(Call::Hold), 1 => lasts().prop_map(Call::Renew), 4 => release.prop_map(Call::Release)];
     let step = prop_oneof![
-        8 => (0..PEERS, key(), call).prop_map(|(who, key, call)| Step::Ask(who, key, call)),
-        2 => (0..PEERS, option::of(key())).prop_map(|(who, asked)| Step::Leave(who, asked)),
+        8 => ("[abc]".prop_filter_map("a key", |text| LeaseKey::try_new(text).ok()), call).prop_map(|(key, call)| Step::Ask(key, call)),
+        2 => Just(Step::Cancel),
+        2 => Just(Step::Leave),
         4 => any::<bool>().prop_map(Step::Settle),
+        1 => select(vec![ErrorKind::NetworkUnreachable, ErrorKind::OutOfMemory]).prop_map(Step::FailAccept),
     ];
-    vec((step, 1_u64..4), 1..40)
+    vec((0..PEERS, step, 1_u64..4), 1..40)
 }
-
-// --- [MODEL]
 
 #[derive(Debug, Default)]
 struct Use {
-    claims: BTreeMap<Option<usize>, (u64, u64)>,
-    waiting: Vec<(Option<u64>, usize, Call)>,
+    holders: BTreeSet<usize>,
+    until: Option<u64>,
+    timed: bool,
+    owed: bool,
     cleaning: Option<u64>,
     failures: u32,
+    waiting: Vec<(u64, usize, Call)>,
 }
 
 impl Use {
-    fn last(&self) -> (u64, u64) { self.claims.values().copied().max().unwrap_or((0, FOREVER)) }
-
-    fn claim(&mut self, who: usize, lasts: Option<u64>, now: u64) {
-        let (holder, until) = lasts.map_or((Some(who), FOREVER), |lasts| (None, now + lasts));
-        let held = self.claims.entry(holder).or_default();
-        *held = (*held).max((until, until));
+    fn hold(&mut self, who: usize, lasts: Option<u64>, now: u64) {
+        self.until = self.until.filter(|at| *at > now && (self.timed || lasts.is_some())).max(lasts.map(|lasts| now + lasts));
+        self.timed = self.until.is_some();
+        self.holders.extend(lasts.is_none().then_some(who));
     }
 
-    fn end(&mut self, holder: Option<usize>, now: u64, due: u64) -> bool { self.claims.get_mut(&holder).filter(|claim| claim.0 > now).map(|claim| *claim = (now, due)).is_some() }
+    fn leave(&mut self, who: usize, now: u64) -> bool {
+        let is_left = self.holders.remove(&who);
+        if is_left && self.holders.is_empty() {
+            (self.timed, self.until) = (self.until.is_some(), self.until.max(Some(now + GRACE)));
+        }
+        is_left
+    }
+
+    fn is_due(&self, at: u64) -> bool { self.holders.is_empty() && self.until.is_some_and(|until| until <= at) }
 }
 
 #[derive(Debug, Default)]
@@ -101,127 +102,117 @@ struct Model {
 }
 
 impl Model {
-    fn ask(&mut self, id: u64, who: usize, key: &LeaseKey, call: Call) {
+    fn ask(&mut self, id: u64, who: usize, key: LeaseKey, call: Call) {
         let now = self.now;
-        let held = self.uses.entry(key.clone()).or_default();
-        let answer = match call {
-            Call::Hold(_) if held.cleaning.is_some() || held.failures > 0 || !held.waiting.is_empty() => {
-                if held.cleaning.is_none() && held.last().1 > now {
-                    held.claims = BTreeMap::from([(None, (now, now))]);
-                }
-                None
+        let held = self.uses.entry(key).or_default();
+        let is_limited = (held.timed || !held.holders.is_empty()) && held.until.is_some_and(|at| at > now);
+        let is_taken = match call {
+            Call::Hold(_) if held.owed => {
+                held.until = held.until.filter(|at| *at <= now).or(held.cleaning.is_none().then_some(now));
+                return held.waiting.push((id, who, call));
             }
             Call::Hold(lasts) => {
-                held.claim(who, lasts, now);
-                Some(Ok(()))
+                held.hold(who, lasts, now);
+                true
             }
-            Call::Renew(lasts) if held.claims.get(&None).is_some_and(|claim| claim.0 > now) => {
-                held.claim(who, Some(lasts), now);
-                Some(Ok(()))
+            Call::Renew(lasts) => {
+                held.until = held.until.max(is_limited.then_some(now + lasts));
+                is_limited
             }
-            Call::Release(mode) if held.end((mode != ReleaseMode::Timed).then_some(who), now, if mode == ReleaseMode::Grace { now + GRACE } else { now }) =>
-                (held.last().0 > now || mode == ReleaseMode::Grace).then_some(Ok(())),
-            Call::Renew(_) | Call::Release(_) => Some(Err(-32602)),
+            Call::Release(ReleaseMode::Grace) => held.leave(who, now),
+            Call::Release(ReleaseMode::Immediate) => held.holders.remove(&who),
+            Call::Release(ReleaseMode::Timed) => {
+                held.until = held.until.filter(|_| !is_limited);
+                is_limited
+            }
         };
-        match answer {
-            Some(answer) => self.answers.push((id, answer)),
-            None => held.waiting.push((Some(id), who, call)),
+        if is_taken && held.holders.is_empty() && held.until.is_none() {
+            (held.owed, held.timed, held.until) = (true, false, Some(now));
+            held.waiting.push((id, who, call));
+        } else {
+            self.answers.push((id, is_taken.ok_or(-32602)));
         }
     }
 
+    fn cancel(&mut self, who: usize) -> Option<u64> {
+        let id = self.uses.values_mut().find_map(|held| {
+            let at = held.waiting.iter().position(|(_, waiter, _)| *waiter == who)?;
+            Some(held.waiting.remove(at).0)
+        })?;
+        self.answers.push((id, Err(-32800)));
+        Some(id)
+    }
+
     fn leave(&mut self, who: usize) {
-        let now = self.now;
-        self.answers.clear();
         self.uses.values_mut().for_each(|held| {
-            held.waiting.retain(|(_, waiter, call)| *waiter != who || matches!(call, Call::Release(_)));
-            held.waiting.iter_mut().filter(|(_, waiter, _)| *waiter == who).for_each(|(id, ..)| *id = None);
-            held.end(Some(who), now, now + GRACE);
+            held.waiting.retain(|(_, waiter, _)| *waiter != who);
+            held.leave(who, self.now);
         });
     }
 
     fn settle(&mut self, passes: bool) -> Option<(u64, LeaseKey)> {
-        let (now, (started, key)) = (self.now, self.uses.iter().filter_map(|(key, held)| Some((held.cleaning?, key.clone()))).min()?);
-        let Use { waiting, failures, .. } = self.uses.remove(&key)?;
-        let answer = if passes { Ok(()) } else { Err(-32603) };
-        self.answers.extend(waiting.iter().filter_map(|(id, ..)| Some(((*id)?, answer))));
-        let mut next = Use { failures: if passes { 0 } else { failures + 1 }, ..Use::default() };
+        let start = self.uses.iter().filter_map(|(key, held)| Some((held.cleaning?, key.clone()))).min()?;
+        let Use { waiting, failures, .. } = self.uses.remove(&start.1)?;
+        let mut next = Use { owed: !passes, failures: failures + 1, until: (failures < self.retries).then(|| self.now + (DELAY << failures)), ..Use::default() };
         if passes {
-            waiting.into_iter().for_each(|(_, who, call)| {
-                if let Call::Hold(lasts) = call {
-                    next.claim(who, lasts, now);
-                }
-            });
+            next = Use::default();
+            waiting.iter().filter_map(|&(_, who, call)| if let Call::Hold(lasts) = call { Some((who, lasts)) } else { None }).for_each(|(who, lasts)| next.hold(who, lasts, self.now));
         } else {
-            self.failed.insert(key.clone());
-            next.claims.extend((failures < self.retries).then(|| (None, (now, now + (DELAY << failures)))));
+            self.failed.insert(start.1.clone());
         }
-        if !passes || !next.claims.is_empty() {
-            self.uses.insert(key.clone(), next);
-        }
-        Some((started, key))
+        self.answers.extend(waiting.into_iter().map(|(id, ..)| (id, passes.ok_or(-32603))));
+        self.uses.insert(start.1.clone(), next);
+        Some(start)
     }
 
     fn pass(&mut self, time: u64, concurrency: usize) {
         let later = self.now + time;
         while self.uses.values().filter(|held| held.cleaning.is_some()).count() < concurrency
-            && let Some((due, key)) = self.uses.iter().map(|(key, held)| (held.last().1, key.clone())).min()
-            && due <= later
-            && let Some(held) = self.uses.get_mut(&key)
+            && let Some((key, held)) = self.uses.iter_mut().filter(|(_, held)| held.is_due(later)).min_by_key(|(_, held)| held.until)
         {
-            let start = due.max(self.now);
-            held.claims.clear();
-            held.cleaning = Some(start);
-            self.cleaned.insert((start, key));
+            let start = held.until.take().max(Some(self.now));
+            (held.owed, held.timed, held.cleaning) = (true, false, start);
+            self.cleaned.extend(start.map(|at| (at, key.clone())));
         }
-        self.uses.retain(|_, held| held.cleaning.is_some() || held.failures > 0 || !held.claims.is_empty());
+        self.uses.values_mut().filter(|held| !held.holders.is_empty()).for_each(|held| held.until = held.until.filter(|at| *at > later));
         self.now = later;
     }
 
     fn stop(&mut self, cleans: bool) {
-        let now = self.now;
+        let (now, standing) = (self.now, self.leases());
         self.retries = 0;
-        self.uses.values_mut().for_each(|held| {
-            held.waiting.clear();
-            match (held.cleaning, held.last().1 > now) {
-                (None, true) if cleans => held.claims = BTreeMap::from([(None, (now, now))]),
-                (None, true) if held.failures > 0 => held.claims.clear(),
-                _ => (),
-            }
+        self.uses.retain(|key, _| standing.contains_key(key));
+        self.uses.values_mut().for_each(|held| held.waiting.clear());
+        self.uses.values_mut().filter(|held| held.cleaning.is_none() && !held.is_due(now) && (cleans || held.owed)).for_each(|held| {
+            held.holders.clear();
+            (held.timed, held.until) = (false, cleans.then_some(now));
         });
     }
 
-    fn is_busy(&self, until: u64) -> bool { self.uses.values().any(|held| held.cleaning.is_some() || held.last().1 <= until) }
-
     fn leases(&self) -> BTreeMap<LeaseKey, LeaseState> {
-        let left = |at: u64| (at != FOREVER).then(|| at.saturating_sub(self.now));
-        let states = self.uses.iter().map(|(key, held)| {
-            let ((end, due), waiters) = (held.last(), held.waiting.iter().filter(|(.., call)| matches!(call, Call::Hold(_))).count());
+        let states = self.uses.iter().filter_map(|(key, held)| {
+            let left = held.until.map(|at| at.saturating_sub(self.now));
+            let waiters = held.waiting.iter().filter(|(.., call)| matches!(call, Call::Hold(_))).count();
             let state = match held.cleaning {
                 Some(_) => LeaseState::Cleaning { waiters },
-                None if due <= self.now => LeaseState::Queued { waiters },
-                None if held.failures > 0 => LeaseState::Failed { attempts: held.failures, retry_in_ms: left(due), reason: REASON.to_owned() },
-                None if end > self.now => LeaseState::Held {
-                    holders: held.claims.values().filter(|claim| claim.0 == FOREVER).count(),
-                    expires_in_ms: held.claims.get(&None).filter(|claim| claim.0 > self.now).and_then(|claim| left(claim.0)),
-                },
-                None => LeaseState::Grace { expires_in_ms: left(due) },
+                None if held.is_due(self.now) => LeaseState::Queued { waiters },
+                None if held.owed => LeaseState::Failed { attempts: held.failures, retry_in_ms: left, reason: REASON.to_owned() },
+                None if held.timed || !held.holders.is_empty() => LeaseState::Held { holders: held.holders.len(), expires_in_ms: left },
+                None => LeaseState::Grace { expires_in_ms: Some(left?) },
             };
-            (key.clone(), state)
+            Some((key.clone(), state))
         });
         states.collect()
     }
 }
 
-// --- [WIRE]
-
-async fn ask(peer: &mut Lines<BufReader<DuplexStream>>, id: u64, key: &LeaseKey, call: Call) -> io::Result<()> {
-    let (method, params) = match call {
-        Call::Hold(lasts) => ("hold", json!({"key": key, "ttl_ms": lasts})),
-        Call::Renew(lasts) => ("renew", json!({"key": key, "ttl_ms": lasts})),
-        Call::Release(mode) => ("release", json!({"key": key, "mode": mode})),
+fn request(id: u64, key: &LeaseKey, call: Call) -> String {
+    let (method, field, value) = match call {
+        Call::Hold(lasts) => ("hold", "ttl_ms", json!(lasts)),
+        Call::Renew(lasts) => ("renew", "ttl_ms", json!(lasts)),
+        Call::Release(mode) => ("release", "mode", json!(mode)),
     };
-    let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    peer.get_mut().write_all(format!("{request}\n").as_bytes()).await
+    format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {"key": key, field: value}}))
 }
 
 fn answers(peers: &mut [Lines<BufReader<DuplexStream>>]) -> Result<Vec<(u64, Result<(), i64>)>, Box<dyn Error>> {
@@ -234,9 +225,9 @@ fn answers(peers: &mut [Lines<BufReader<DuplexStream>>]) -> Result<Vec<(u64, Res
     answers.collect()
 }
 
-async fn follow(steps: Vec<(Step, u64)>, concurrency: NonZero<usize>, ending: Ending, passes: bool) -> Result<(), Box<dyn Error>> {
+async fn follow(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize>, shutdown: Option<bool>, passes: bool) -> Result<(), Box<dyn Error>> {
     let (started, stopping, cleanups) = (Instant::now(), Notify::new(), RefCell::new(BTreeMap::<(u64, LeaseKey), Option<oneshot::Sender<bool>>>::new()));
-    let at = || u64::try_from(started.elapsed().as_millis()).unwrap_or(FOREVER);
+    let at = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let policy = Policy {
         grace: Duration::from_millis(GRACE),
         idle: Some(Duration::from_millis(IDLE)),
@@ -244,81 +235,74 @@ async fn follow(steps: Vec<(Step, u64)>, concurrency: NonZero<usize>, ending: En
         max_pending: const { NonZero::new(64).unwrap() },
         cleanup_retries: RETRIES,
         retry_delay: Duration::from_millis(DELAY),
-        clean_on_shutdown: matches!(ending, Ending::Shutdown { cleans: true }),
+        clean_on_shutdown: shutdown == Some(true),
         ..
     };
     let clean = async |key: &LeaseKey| {
         let (finish, finished) = oneshot::channel();
         cleanups.borrow_mut().insert((at(), key.clone()), Some(finish));
-        finished.await.unwrap_or_default().then_some(()).ok_or_else(|| io::Error::other(REASON))
+        finished.await.unwrap_or_default().ok_or_else(|| io::Error::other(REASON))
     };
-    let settle = |start: &(u64, LeaseKey), is_clean: bool| cleanups.borrow_mut().get_mut(start).and_then(Option::take).is_some_and(|finish| finish.send(is_clean).is_ok());
+    let finish = |start: Option<(u64, LeaseKey)>, is_clean| start.is_none_or(|start| cleanups.borrow_mut().get_mut(&start).and_then(Option::take).is_some_and(|finish| finish.send(is_clean).is_ok()));
     let (dial, dialled) = mpsc::unbounded_channel();
     let connect = || {
         let (near, far) = duplex(4096);
-        dial.send(far).map(|()| BufReader::new(near).lines())
+        dial.send(Ok(far)).map(|()| BufReader::new(near).lines())
     };
-    let serving = serve(UnboundedReceiverStream::new(dialled).map(Ok), policy, clean, async || Ok(()), stopping.notified());
-
+    let serving = serve(UnboundedReceiverStream::new(dialled), policy, clean, async || Ok(()), stopping.notified());
     let work = async {
         let mut model = Model { retries: RETRIES, ..Model::default() };
         let mut observer = Client::new(connect()?.into_inner().into_inner());
         let mut peers = iter::repeat_with(connect).take(PEERS).collect::<Result<Vec<_>, _>>()?;
-        for (id, (step, ticks)) in (0..).zip(steps) {
+        for (id, (who, step, ticks)) in (0..).zip(steps) {
+            let peer = peers.get_mut(who).ok_or("a drawn peer")?;
             match step {
-                Step::Ask(who, key, call) => {
-                    ask(peers.get_mut(who).ok_or("a drawn peer")?, id, &key, call).await?;
-                    model.ask(id, who, &key, call);
+                Step::Ask(key, call) => {
+                    peer.get_mut().write_all(request(id, &key, call).as_bytes()).await?;
+                    model.ask(id, who, key, call);
                 }
-                Step::Leave(who, asked) => {
-                    let mut leaving = mem::replace(peers.get_mut(who).ok_or("a drawn peer")?, connect()?);
-                    if let Some(key) = asked {
-                        ask(&mut leaving, id, &key, Call::Hold(None)).await?;
-                        model.ask(id, who, &key, Call::Hold(None));
-                    }
+                Step::Cancel => {
+                    let cancellation = json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": model.cancel(who)}});
+                    peer.get_mut().write_all(format!("{cancellation}\n").as_bytes()).await?;
+                }
+                Step::Leave => {
+                    *peer = connect()?;
                     model.leave(who);
                 }
-                Step::Settle(is_clean) => {
-                    let is_settled = model.settle(is_clean).is_none_or(|start| settle(&start, is_clean));
-                    assert!(is_settled, "step {id} found no such cleanup beside {model:?}");
-                }
+                Step::Settle(is_clean) => assert!(finish(model.settle(is_clean), is_clean), "step {id} finds no such cleanup beside {model:?}"),
+                Step::FailAccept(kind) => dial.send(Err(kind.into()))?,
             }
             sleep(Duration::from_millis(TICK * ticks)).await;
             model.pass(TICK * ticks, concurrency.get());
-            let (mut answered, mut expected) = (answers(&mut peers)?, mem::take(&mut model.answers));
+            let mut answered = answers(&mut peers)?;
             answered.sort_unstable();
-            expected.sort_unstable();
-            assert_eq!(answered, expected, "answers after step {id} beside {model:?}");
-            assert_eq!(cleanups.borrow().keys().cloned().collect::<BTreeSet<_>>(), model.cleaned, "cleanups after step {id} beside {model:?}");
+            model.answers.sort_unstable();
+            assert_eq!(answered, model.answers, "answers after step {id} beside {model:?}");
             assert_eq!(observer.status().await?, Status { connections: PEERS + 1, leases: model.leases() }, "leases after step {id} beside {model:?}");
+            assert_eq!(cleanups.borrow().keys().cloned().collect::<BTreeSet<_>>(), model.cleaned, "cleanups after step {id} beside {model:?}");
+            model.answers.clear();
         }
-        let (pause, until) = match ending {
-            Ending::Idle => {
-                drop((observer, peers));
-                (0..PEERS).for_each(|who| model.leave(who));
-                (TICK, FOREVER - 1)
-            }
-            Ending::Shutdown { cleans } => {
-                stopping.notify_one();
-                assert_matches!(observer.closed().await, LeaseError::Closed, "a shutdown closes live connections before it cleans");
-                model.stop(cleans);
-                (1, model.now)
-            }
+        let (pause, last) = if let Some(cleans) = shutdown {
+            stopping.notify_one();
+            assert_matches!(observer.closed().await, LeaseError::Closed, "a shutdown closes live connections before it cleans");
+            model.stop(cleans);
+            (1, model.now)
+        } else {
+            drop((observer, peers));
+            (0..PEERS).for_each(|who| model.leave(who));
+            (TICK, u64::MAX)
         };
-        while model.is_busy(until) {
+        while model.uses.values().any(|held| held.cleaning.is_some() || held.is_due(last)) {
             sleep(Duration::from_millis(pause)).await;
             model.pass(pause, concurrency.get());
             while let Some(start) = model.settle(passes) {
-                assert!(settle(&start, passes), "the ending found no such cleanup beside {model:?}");
+                assert!(finish(Some(start), passes), "the end finds no such cleanup beside {model:?}");
             }
         }
         Ok::<_, Box<dyn Error>>(model)
     };
     let (outcome, model) = timeout(Duration::from_hours(1), async { tokio::try_join!(serving.map(Ok), work) }).await??;
-    let (stop, rest) = match ending {
-        Ending::Idle => (Stop::Idle, IDLE),
-        Ending::Shutdown { .. } => (Stop::Shutdown, 0),
-    };
+    let (stop, rest) = if shutdown.is_some() { (Stop::Shutdown, 0) } else { (Stop::Idle, IDLE) };
     assert_eq!((outcome.stop?, at(), outcome.remaining), (stop, model.now + rest, model.leases()), "the end beside {model:?}");
     assert_eq!(
         (outcome.failed_cleanups.into_keys().collect::<BTreeSet<_>>(), cleanups.into_inner().into_keys().collect::<BTreeSet<_>>()),
@@ -332,50 +316,54 @@ async fn follow(steps: Vec<(Step, u64)>, concurrency: NonZero<usize>, ending: En
 
 #[property_test]
 fn a_key_stands_while_somebody_holds_it_and_is_cleaned_once_when_nobody_does(
-    #[strategy = steps()] steps: Vec<(Step, u64)>,
+    #[strategy = steps()] steps: Vec<(usize, Step, u64)>,
     #[strategy = 1_usize..4] concurrency: usize,
-    #[strategy = select(vec![Ending::Idle, Ending::Shutdown { cleans: false }, Ending::Shutdown { cleans: true }])] ending: Ending,
+    shutdown: Option<bool>,
     passes: bool,
 ) {
-    let run = || -> Result<(), Box<dyn Error>> { Builder::new_current_thread().enable_time().start_paused(true).build()?.block_on(follow(steps, NonZero::try_from(concurrency)?, ending, passes)) };
+    let run = || -> Result<(), Box<dyn Error>> { Builder::new_current_thread().enable_time().start_paused(true).build()?.block_on(follow(steps, NonZero::try_from(concurrency)?, shutdown, passes)) };
     run().map_err(|failure| TestCaseError::fail(failure.to_string()))?;
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_connection_that_holds_nothing_gives_its_place_to_the_next() -> Result<(), Box<dyn Error>> {
-    let (key, wait) = (LeaseKey::try_new("catalog")?, Duration::from_secs(1));
-    let ((silent, first), (holding, second)) = (duplex(4096), duplex(4096));
-    let policy = Policy { grace: Duration::ZERO, max_connections: Some(NonZero::<usize>::MIN), connection_timeout: Some(wait), .. };
-    let incoming = stream::iter([Err(ErrorKind::ConnectionAborted.into()), Ok(first), Ok(second)]);
-    let serving = serve(incoming, policy, async |_: &LeaseKey| Ok::<_, io::Error>(()), async || Ok(()), pending());
-    let calling = async move {
-        let (mut silent, mut holding) = (Client::new(silent), Client::new(holding));
-        silent.ping().await?;
-        let connected = Instant::now();
-        holding.hold(&key, None).await?;
-        assert_eq!(connected.elapsed(), wait);
-        assert_matches!(silent.closed().await, LeaseError::Closed);
-        sleep(wait * 2).await;
-        holding.ping().await
+async fn a_client_a_cleanup_and_a_shutdown_that_hang_keep_others_only_up_to_their_limits() -> Result<(), Box<dyn Error>> {
+    let (key, [silence, limit, drain]) = (LeaseKey::try_new("catalog")?, [1, 60, 5].map(Duration::from_secs));
+    let policy = Policy {
+        grace: Duration::ZERO,
+        max_connections: Some(NonZero::<usize>::MIN),
+        connection_timeout: Some(silence),
+        cleanup_timeout: Some(limit),
+        shutdown_drain: Some(drain),
+        clean_on_shutdown: true,
+        ..
     };
-    let (outcome, called) = timeout(Duration::from_hours(1), async { tokio::join!(serving, calling) }).await?;
-    called?;
-    assert_eq!((outcome.stop?, outcome.remaining), (Stop::Closed, BTreeMap::new()));
+    let ((silent, first), (holding, second)) = (duplex(4096), duplex(4096));
+    let (mut silent, mut holding, mut called, started) = (Client::new(silent), Client::new(holding), None, Instant::now());
+    let shutdown = async { called = Some((silent.ping().await, holding.hold(&key, None).await, started.elapsed(), holding.release(&key, ReleaseMode::Immediate).await, started.elapsed())) };
+    let incoming = stream::iter([Ok(first), Ok(second)]).chain(stream::pending());
+    let serving = serve(incoming, policy, async |_: &LeaseKey| pending::<io::Result<()>>().await, async || Ok(()), shutdown);
+    let outcome = timeout(Duration::from_hours(1), serving).await?;
+    assert_matches!(called, Some((Ok(()), Ok(()), admitted, Err(LeaseError::Refused(refusal)), refused)) if (admitted, refusal.code, refused) == (silence, -32603, silence + limit));
+    assert_matches!(outcome.stop, Err(LeaseError::Timeout { limit: within, .. }) if within == drain);
+    assert_eq!((outcome.remaining, started.elapsed()), (BTreeMap::from([(key, LeaseState::Cleaning { waiters: 0 })]), silence + limit + drain));
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_cleanup_that_hangs_keeps_its_caller_and_a_shutdown_only_up_to_their_limits() -> Result<(), Box<dyn Error>> {
-    let (key, limit, drain) = (LeaseKey::try_new("catalog")?, Duration::from_mins(1), Duration::from_secs(5));
-    let policy = Policy { grace: Duration::ZERO, cleanup_timeout: Some(limit), shutdown_drain: Some(drain), clean_on_shutdown: true, .. };
-    let (near, far) = duplex(4096);
-    let (mut client, mut called, started) = (Client::new(near), None, Instant::now());
-    let shutdown = async { called = Some((client.hold(&key, None).await, client.release(&key, ReleaseMode::Immediate).await, started.elapsed())) };
-    let incoming = stream::iter([Ok(far)]).chain(stream::pending());
-    let serving = serve(incoming, policy, async |_: &LeaseKey| pending::<io::Result<()>>().await, async || Ok(()), shutdown);
-    let outcome = timeout(Duration::from_hours(1), serving).await?;
-    assert_matches!(called, Some((Ok(()), Err(LeaseError::Refused(refusal)), waited)) if refusal.code == -32603 && waited == limit);
-    assert_matches!(outcome.stop, Err(LeaseError::Timeout { limit: within, .. }) if within == drain);
-    assert_eq!((outcome.remaining, started.elapsed()), (BTreeMap::from([(key, LeaseState::Cleaning { waiters: 0 })]), limit + drain));
+#[tokio::test]
+async fn a_client_that_never_pauses_delays_no_cleanup() -> Result<(), Box<dyn Error>> {
+    const PINGS: u64 = 5_000;
+    let (key, cleaned, (mut busy, stream)) = (LeaseKey::try_new("catalog")?, Notify::new(), duplex(1 << 20));
+    let pings = (0..PINGS).map(|id| format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": "ping"}))).collect::<String>();
+    let calls = [request(PINGS, &key, Call::Hold(None)), request(PINGS + 1, &key, Call::Release(ReleaseMode::Immediate)), pings].concat();
+    busy.write_all(calls.as_bytes()).await?;
+    let clean = async |_: &LeaseKey| {
+        cleaned.notify_one();
+        Ok::<_, io::Error>(())
+    };
+    let incoming = stream::iter([Ok(stream)]).chain(stream::pending());
+    let outcome = serve(incoming, Policy { grace: Duration::ZERO, .. }, clean, async || Ok(()), cleaned.notified()).await;
+    let mut answered = String::new();
+    busy.read_to_string(&mut answered).await?;
+    assert_eq!((outcome.stop?, answered.contains(&(PINGS - 1).to_string())), (Stop::Shutdown, false), "the cleanup waited for the last ping");
     Ok(())
 }

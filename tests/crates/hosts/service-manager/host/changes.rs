@@ -57,7 +57,7 @@ fn service() -> impl Strategy<Value = Service> {
 
 #[tokio::test]
 async fn whatever_was_applied_leaves_nothing_to_change() -> Result<(), Box<dyn Error>> {
-    let (_container, client) = Container::start().await?;
+    let (container, client) = Container::start().await?;
     let services = manager(Machine::from(client)).await?;
     let mut runner = TestRunner::deterministic();
     let drawn = proptest::collection::vec(service(), 40).new_tree(&mut runner).map_err(|reason| reason.to_string())?.current();
@@ -73,10 +73,16 @@ async fn whatever_was_applied_leaves_nothing_to_change() -> Result<(), Box<dyn E
         let units = iter::once(manager.to_owned()).chain(ending(scope).map(|service| format!("{}.service", service.id.name)));
         timeout(DEADLINE, services.machine.exec(shell(ENDED, units), &[], Privilege::User)).await??;
     }
-    let planned = services.plan(PREFIX, &wanted, &services.observe(PREFIX, &wanted).await.map_err(first)?).map_err(first)?;
+    let observed = services.observe(PREFIX, &wanted).await.map_err(first)?;
+    let planned = services.plan(PREFIX, &wanted, &observed).map_err(first)?;
     let changed = planned.stages().flatten().filter(|change| change.action != Action::Unchanged);
     let changed = changed.map(|change| (wanted.iter().find(|service| service.id == change.service), &change.action)).collect::<Vec<_>>();
     assert!(changed.is_empty(), "{changed:#?}");
+
+    services.reconcile(PREFIX, &[], PARALLEL).await.map_err(first)?;
+    let left = services.observe(PREFIX, &[]).await.map_err(first)?;
+    assert_eq!((left.files, left.services), (BTreeMap::new(), BTreeMap::new()), "withdrawn services leave nothing");
+    assert_eq!(container.exec(&["ls", "/var/lib/systemd/linger"])?, "", "no login setting changed");
     Ok(())
 }
 
@@ -87,10 +93,10 @@ enum Fault {
 }
 
 #[rstest]
-#[case::no_place_for_its_file(Fault::NoPlaceForItsFile)]
-#[case::never_ready(Fault::NeverReady)]
+#[case::no_place_for_its_file(Fault::NoPlaceForItsFile, "NotLoaded")]
+#[case::never_ready(Fault::NeverReady, "/usr/bin/sleep 600\n")]
 #[tokio::test]
-async fn a_failed_service_holds_back_its_dependents_and_nobody_else(#[case] fault: Fault) -> Result<(), Box<dyn Error>> {
+async fn a_failed_service_holds_back_its_dependents_and_nobody_else(#[case] fault: Fault, #[case] returned: &str) -> Result<(), Box<dyn Error>> {
     let (_container, client) = Container::start().await?;
     let services = manager(Machine::from(client)).await?;
     let named = |name, seconds| sleeper(name, Scope::System, seconds);
@@ -99,7 +105,9 @@ async fn a_failed_service_holds_back_its_dependents_and_nobody_else(#[case] faul
         ProcessState::Running { pid } => services.machine.exec(["ps", "-o", "args=", "-p", &pid.to_string()], &[], Privilege::User).await.map(String::from_utf8_lossy_owned),
         ended => Ok(format!("{ended:?}")),
     };
-    services.reconcile(PREFIX, &[named("api", "600"), named("web", "600")], PARALLEL).await.map_err(first)?;
+    let before = ["api", "web", "db"].map(|name| named(name, "600"));
+    let installed = if matches!(fault, Fault::NeverReady) { &before[..] } else { &before[..2] };
+    services.reconcile(PREFIX, installed, PARALLEL).await.map_err(first)?;
     let api = running("api").await?;
 
     let db = match fault {
@@ -109,7 +117,7 @@ async fn a_failed_service_holds_back_its_dependents_and_nobody_else(#[case] faul
         }
         Fault::NeverReady => {
             let readiness = Readiness::Check { check: Check::Tcp(const { NonZero::new(9).unwrap() }), within: Duration::from_secs(1), runner: Vec::new() };
-            Service { readiness: Some(readiness), ..named("db", "600") }
+            Service { readiness: Some(readiness), ..named("db", "700") }
         }
     };
     let dependent = Service { after: BTreeSet::from([db.id.name.clone()]), ..named("api", "700") };
@@ -119,7 +127,7 @@ async fn a_failed_service_holds_back_its_dependents_and_nobody_else(#[case] faul
         _ => None,
     });
     assert_eq!(held.collect::<Vec<_>>(), [("example.api", vec!["example.db"])], "{failures:?}");
-    assert_eq!((running("api").await?, running("db").await?), (api, ProcessState::NotLoaded), "a dependent keeps its process, the failed service leaves");
+    assert_eq!((running("api").await?, words(running("db").await?).await?.as_str()), (api, returned), "a dependent keeps its process, the failed service returns to what it was");
     assert_eq!(words(running("web").await?).await?, "/usr/bin/sleep 700\n", "the independent service runs its new unit");
     Ok(())
 }

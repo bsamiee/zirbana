@@ -45,6 +45,7 @@ async fn answers(frame: Vec<u8>) -> Result<[(Option<Value>, Option<i64>); 2], Bo
 #[case::longer_than_the_limit(|frame: &str| format!("{frame:<width$}", width = LIMIT.get() + 1).into_bytes(), Value::Null, Some(-32007), is_oversized)]
 #[case::cut_in_half(|frame: &str| frame.split_at(frame.len() / 2).0.as_bytes().to_vec(), Value::Null, Some(-32700), is_foreign)]
 #[case::beside_utf8(|frame: &str| [frame.as_bytes(), b"\xff"].concat(), Value::Null, Some(-32700), is_foreign)]
+#[case::beside_another_on_its_line(|frame: &str| [frame, frame].concat().into_bytes(), Value::Null, Some(-32700), is_foreign)]
 #[case::of_no_version(|frame: &str| frame.replace(r#""jsonrpc":"2.0","#, "").into_bytes(), json!(1), Some(-32600), is_foreign)]
 #[case::of_nobody(|frame: &str| frame.replace(r#""id":1"#, r#""id":null"#).replace(r#""id":0"#, r#""id":null"#).into_bytes(), Value::Null, Some(-32600), is_foreign)]
 #[case::of_another_request(|frame: &str| frame.replace(r#""id":"#, r#""id":4"#).into_bytes(), json!(41), None, is_foreign)]

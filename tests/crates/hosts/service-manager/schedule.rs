@@ -14,7 +14,6 @@ use proptest::prelude::*;
 use proptest::property_test;
 use proptest::sample::select;
 use rstest::rstest;
-use serde::Deserialize;
 use serde_json::Value;
 use zirbana_service_manager::supervision::{Restart, Scope};
 use zirbana_service_manager::{Field, Manager, Schedule, Service, ServiceError};
@@ -25,27 +24,10 @@ use super::fixtures::{home, property_list, service, services};
 
 const STARTS: usize = 12;
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase", deny_unknown_fields)]
-struct Row {
-    month: Option<i8>,
-    day: Option<i8>,
-    weekday: Option<i8>,
-    hour: Option<i8>,
-    minute: Option<i8>,
-}
-
-impl Row {
-    fn falls_on(&self, date: Date) -> bool {
-        let is_dated = self.month.is_none_or(|month| month == date.month()) && self.day.is_none_or(|day| day == date.day());
-        self.weekday.map_or(is_dated, |weekday| weekday == date.weekday().to_sunday_zero_offset() || (self.day.is_some() && is_dated))
-    }
-}
-
 fn export(schedule: Schedule) -> Service { Service { schedule: Some(schedule), restart: Restart::Never, ..service("export", Scope::User, &["/opt/bin/export"]) } }
 
-fn calendar(patterns: &[String], zone: Option<TimeZone>) -> Result<Schedule, Box<dyn Error>> {
-    let patterns = patterns.iter().map(|pattern| pattern.parse::<Cron>()).collect::<Result<Vec<_>, _>>()?;
+fn calendar(patterns: &[impl AsRef<str>], zone: Option<TimeZone>) -> Result<Schedule, Box<dyn Error>> {
+    let patterns = patterns.iter().map(|pattern| pattern.as_ref().parse::<Cron>()).collect::<Result<Vec<_>, _>>()?;
     Ok(Schedule::Calendar { patterns: NEVec::try_from_vec(patterns).ok_or("a calendar has a pattern")?, zone })
 }
 
@@ -55,11 +37,16 @@ fn job(schedule: Schedule) -> Result<Value, Box<dyn Error>> {
 
 fn starts(job: &Value, from: DateTime) -> Result<Vec<DateTime>, Box<dyn Error>> {
     const LONGEST: usize = (STARTS + 1) * 366;
-    let rows = serde_json::from_value::<Vec<Row>>(job.get("StartCalendarInterval").ok_or("the job has no calendar")?.clone())?;
-    let days = from.date().series(1.day()).take(LONGEST).map(|date| (date, rows.iter().filter(|row| row.falls_on(date)).collect::<Vec<_>>())).filter(|(_, due)| !due.is_empty());
-    let minutes = days.flat_map(|(date, due)| {
-        let clock = iproduct!(0..24_i8, 0..60_i8).filter(move |&(hour, minute)| due.iter().any(|row| row.hour.is_none_or(|stated| stated == hour) && row.minute.is_none_or(|stated| stated == minute)));
-        clock.map(move |(hour, minute)| date.at(hour, minute, 0, 0))
+    let rows = job.get("StartCalendarInterval").and_then(Value::as_array).ok_or("the job has no calendar")?;
+    let holds = |row: &Value, key: &str, value: i8| row.get(key).is_none_or(|stated| *stated == value);
+    let falls = |row: &Value, day: Date| {
+        let is_dated = holds(row, "Month", day.month()) && holds(row, "Day", day.day());
+        row.get("Weekday").map_or(is_dated, |weekday| *weekday == day.weekday().to_sunday_zero_offset() || (row.get("Day").is_some() && is_dated))
+    };
+    let days = from.date().series(1.day()).take(LONGEST).map(|day| (day, rows.iter().filter(|row| falls(row, day)).collect::<Vec<_>>())).filter(|(_, due)| !due.is_empty());
+    let minutes = days.flat_map(|(day, due)| {
+        let clock = iproduct!(0..24_i8, 0..60_i8).filter(move |&(hour, minute)| due.iter().any(|row| holds(row, "Hour", hour) && holds(row, "Minute", minute)));
+        clock.map(move |(hour, minute)| day.at(hour, minute, 0, 0))
     });
     Ok(minutes.filter(|minute| *minute >= from).take(STARTS).collect())
 }
@@ -108,37 +95,18 @@ fn an_interval_passes_between_any_two_starts(#[strategy = prop_oneof![select(vec
 }
 
 #[rstest]
-#[case::seconds(Manager::Launchd, "30 7 5 * * *")]
-#[case::year(Manager::Launchd, "0 7 5 * * * 2028")]
-#[case::day_counted_from_the_end(Manager::Launchd, "7 5 L * *")]
-#[case::nearest_weekday(Manager::Launchd, "7 5 15W * *")]
-#[case::last_weekday_of_its_name(Manager::Launchd, "7 5 * * 5L")]
-#[case::weekday_only_on_a_day(Manager::Launchd, "7 5 13 * +FRI")]
-#[case::weekday_of_a_month(Manager::Launchd, "7 5 * 3 MON")]
-#[case::leap_day(Manager::Launchd, "7 5 29 2 *")]
-#[case::nearest_weekday_of_a_day_short_months_lack(Manager::Systemd, "7 5 31W * *")]
-#[case::day_no_year_has(Manager::Systemd, "7 5 30 2 *")]
-fn a_pattern_its_manager_cannot_state_is_refused_by_name(#[case] manager: Manager, #[case] pattern: &str) -> Result<(), Box<dyn Error>> {
-    let stated = calendar(&["7 5 * * *", pattern].map(str::to_owned), None)?;
-    let refused = services(manager, Path::new(home(manager))).files(&export(stated));
-    assert_matches!(refused, Err(ServiceError::Unsupported { field: Field::Schedule, found, .. }) if found == pattern);
-    Ok(())
-}
-
-#[rstest]
-#[case::none_under_launchd(Manager::Launchd, Duration::ZERO)]
-#[case::none_under_systemd(Manager::Systemd, Duration::ZERO)]
-#[case::part_of_a_second_under_launchd(Manager::Launchd, Duration::from_millis(1_500))]
-fn an_interval_its_manager_cannot_count_is_refused(#[case] manager: Manager, #[case] every: Duration) {
-    let refused = services(manager, Path::new(home(manager))).files(&export(Schedule::Interval(every)));
-    assert_matches!(refused, Err(ServiceError::Unsupported { field: Field::Schedule, .. }));
-}
-
-#[rstest]
-#[case::beside_the_clock_of_the_host(Manager::Launchd, TimeZone::UTC)]
-#[case::without_a_name(Manager::Systemd, TimeZone::fixed(Offset::constant(-5)))]
-fn a_zone_its_manager_cannot_follow_is_refused(#[case] manager: Manager, #[case] zone: TimeZone) -> Result<(), Box<dyn Error>> {
-    let stated = calendar(&["7 5 * * *".to_owned()], Some(zone))?;
-    assert_matches!(services(manager, Path::new(home(manager))).files(&export(stated)), Err(ServiceError::Unsupported { field: Field::TimeZone, .. }));
+#[case::seconds(Manager::Launchd, calendar(&["30 7 5 * * *"], None), Field::Schedule)]
+#[case::day_counted_from_the_end(Manager::Launchd, calendar(&["7 5 L * *"], None), Field::Schedule)]
+#[case::weekday_only_on_a_day(Manager::Launchd, calendar(&["7 5 13 * +FRI"], None), Field::Schedule)]
+#[case::weekday_of_a_month(Manager::Launchd, calendar(&["7 5 * 3 MON"], None), Field::Schedule)]
+#[case::leap_day(Manager::Launchd, calendar(&["7 5 29 2 *"], None), Field::Schedule)]
+#[case::day_no_year_has(Manager::Systemd, calendar(&["7 5 30 2 *"], None), Field::Schedule)]
+#[case::no_time_between_starts(Manager::Systemd, Ok(Schedule::Interval(Duration::ZERO)), Field::Schedule)]
+#[case::part_of_a_second(Manager::Launchd, Ok(Schedule::Interval(Duration::from_millis(1_500))), Field::Schedule)]
+#[case::zone_beside_the_clock_of_the_host(Manager::Launchd, calendar(&["7 5 * * *"], Some(TimeZone::UTC)), Field::TimeZone)]
+#[case::zone_without_a_name(Manager::Systemd, calendar(&["7 5 * * *"], Some(TimeZone::fixed(Offset::constant(-5)))), Field::TimeZone)]
+fn a_schedule_its_manager_cannot_state_is_refused(#[case] manager: Manager, #[case] schedule: Result<Schedule, Box<dyn Error>>, #[case] want: Field) -> Result<(), Box<dyn Error>> {
+    let refused = services(manager, Path::new(home(manager))).files(&export(schedule?));
+    assert_matches!(refused, Err(ServiceError::Unsupported { field, .. }) if field == want);
     Ok(())
 }

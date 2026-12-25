@@ -10,6 +10,7 @@ use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, NetworkCreateRequest, VolumeCreateRequest};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions};
 use futures::TryStreamExt;
+use futures::future::join_all;
 use jsonrpsee_types::{Id, Response, ResponsePayload, TwoPointZero};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::json;
@@ -21,6 +22,7 @@ use zirbana_deployment::development::Session;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Engine, Run};
 use zirbana_deployment::ownership::{self, NAMESPACE};
+use zirbana_docker::projects::Owner;
 use zirbana_docker::{Docker, Label};
 use zirbana_docker_tests::Object;
 use zirbana_filesystem::locks::{Access, Lock};
@@ -28,7 +30,7 @@ use zirbana_leases::{Client, LeaseKey, LeaseState};
 
 use crate::support::endpoint::{docker_host, local_docker};
 use crate::support::services::{LocalServices, decoded};
-use crate::support::{home, own, removed, unique};
+use crate::support::{home, own, own_home, removed, unique};
 
 const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 const WAIT: Duration = Duration::from_secs(30);
@@ -234,4 +236,31 @@ async fn a_session_starts_while_the_former_session_of_its_checkout_ends() -> Res
     assert_ne!(started, replaced, "the next session starts its own container");
     drop(session);
     Ok(server.kill().await?)
+}
+
+#[tokio::test]
+async fn pruning_ends_each_session_whose_engine_is_gone_and_no_other() -> Result<(), Box<dyn core::error::Error>> {
+    let (docker, home, elsewhere) = (local_docker().await?, home()?, home()?);
+    docker.api().create_image(Some(CreateImageOptions { from_image: Some(IMAGE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
+    let [here, there] = [&home, &elsewhere].map(|folder| own_home(&docker, folder.path()));
+    let (here, there) = (here?, there?);
+    let labelled = |engine: &str, home: &str| Owner { home: home.to_owned(), session: "tools.local".to_owned(), engine: engine.to_owned() }.labels(&NAMESPACE);
+    let sessions = [
+        ("gone", labelled("1.4.2", &here), false),
+        ("gone-prerelease", labelled("1.5.1-rc.1", &here), false),
+        ("serving", labelled("1.5.0", &here), true),
+        ("of-another-home", labelled("1.4.2", &there), true),
+        ("of-no-version", labelled("../../other", &here), true),
+        ("of-no-engine", HashMap::from([(NAMESPACE.key(Label::Home), here.clone())]), true),
+    ];
+    let base = unique("host-prune");
+    let allocated = join_all(sessions.iter().map(async |(kind, labels, _)| allocate(&docker, &format!("{base}-{kind}"), labels.clone()).await)).await;
+    let allocated = allocated.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let _serving = Lock::acquire(&EngineHome::User(home.path()).path(Location::SessionLock { version: "1.5.0" }), Access::Exclusive)?;
+    let pruned = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("prune").env("HOME", home.path()).env("DOCKER_HOST", docker_host()?).output().await?;
+    assert!(pruned.status.success(), "{}", String::from_utf8_lossy(&pruned.stderr));
+    let left = join_all(sessions.iter().zip(&allocated).map(async |((kind, ..), anonymous)| present(&docker, &format!("{base}-{kind}"), anonymous).await)).await;
+    let left = left.into_iter().collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(left, sessions.iter().map(|&(_, _, stays)| [stays; 4]).collect::<Vec<_>>(), "{sessions:?}");
+    Ok(())
 }
