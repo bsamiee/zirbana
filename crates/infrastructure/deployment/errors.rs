@@ -246,6 +246,9 @@ impl DeploymentError {
     pub fn is_unfinished(&self) -> bool { self.leaves().all(|leaf| matches!(leaf, Self::Change(ChangeError { fault: Fault::Unfinished(_), .. }))) }
 
     #[must_use]
+    pub fn needs_group(&self) -> bool { self.leaves().any(|leaf| matches!(leaf, Self::Regroup)) && !self.leaves().any(|leaf| matches!(leaf, Self::Ended { .. })) }
+
+    #[must_use]
     pub fn class(&self) -> FailureClass {
         match self {
             Self::Failed(errors) => errors.iter().map(Self::class).max().unwrap_or(FailureClass::Unavailable),

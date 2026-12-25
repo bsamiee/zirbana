@@ -17,6 +17,7 @@ use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::errors::Cause;
+use zirbana_provisioning::execution::Fault;
 use zirbana_postgres::statements::DescribeError;
 use zirbana_provisioning::execution::Fault;
 use zirbana_registry::RegistryError;
@@ -227,6 +228,15 @@ pub(super) fn delivery(error: &ReconcileError) -> FailureClass {
         ReconcileError::GitHub(GitHubError::Origin | GitHubError::WrongOrigin { .. }) => FailureClass::Refused,
         ReconcileError::GitHub(_) => FailureClass::Unavailable,
         _ => FailureClass::Refused,
+    }
+}
+
+pub(super) fn change(fault: &Fault) -> FailureClass {
+    match fault {
+        Fault::Stale | Fault::Unfinished(_) => FailureClass::Retry,
+        Fault::Unrecorded(source) => source.downcast_ref().map_or(FailureClass::Unavailable, state),
+        Fault::Open | Fault::Unresolved(_) | Fault::Rejected(_) => FailureClass::Refused,
+        Fault::Unusable { .. } => FailureClass::Defect,
     }
 }
 
