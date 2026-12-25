@@ -79,6 +79,7 @@ Leave out `records` to run a graph without keeping any.
 Graphs hold one change per address. Give a part its own address when something else waits for it, such as `disk/data/attachment` beside `disk/data`.
 
 - `Change::work` states what a change orders, in any `Serialize` type. The review prints it, the record keeps it and the running change receives it
+- `Change::observed` holds what was seen before the change. The review prints it in place of the setting of the same name
 - `Change::inputs` names outputs of earlier changes that complete the work, such as a generated password
 - `Change::after` names changes that finish first, whatever their result. `Step::incomplete` lists those that did not complete
 - `Action::Keep` passes on what stands without running. `Action::Check` runs each time and tells the review that nothing changes
@@ -87,6 +88,7 @@ Graphs hold one change per address. Give a part its own address when something e
 - Unknown producers, mismatched output types and cycles are refused, and so is removal or replacement of a protected address
 - Removals wait for the changes that stop using them. One that would strand a consumer is refused
 - `select` returns the chosen changes with their dependencies and names the consumers they affect
+- `Change::interruption` states what a change holds up. `Queries` wait for a lock, `Connections` open again and `Service` stops
 - `cost` totals charges per currency and unit. One unknown price makes the total unknown
 - Graphs serialize as their changes in dependency order. They print the changes alone, with what each waits for
 
@@ -126,7 +128,7 @@ Requests answer a change when their action, basis, scope, work and inputs are eq
 - Requests are recorded before they are sent, and with their reason when they fail. Changes that leave everything as recorded write nothing
 - Requests that sent nothing to a supplier give way to a corrected plan. Work without supplier calls must read the live state before it acts
 - Such work can also record what it is about to do with `Step::submit`, and read it back after an interruption with `Step::receipt`
-- `Change::observed` holds the live state a plan was reviewed with. A different one at the first submission is `Fault::Stale`
+- Supplier calls compare the live resource with `Change::observed` before their first submission. A difference is `Fault::Stale`
 - Pass `Graph::carries` to `Claim::require_basis` to run a saved plan again, as it accepts what the plan has already changed or tried
 - Removals leave a settled record, which shows an interrupted plan that they are done
 - When a plan is complete, drop the records that `Record::is_vacant` names
