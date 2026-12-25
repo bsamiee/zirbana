@@ -1,6 +1,5 @@
 use core::error::Error;
 use core::iter;
-use core::num::NonZero;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::Path;
@@ -20,10 +19,10 @@ use tempfile::TempDir;
 use tokio::net::UnixListener;
 use tokio::runtime::Builder;
 use tokio_util::task::AbortOnDropHandle;
+use zirbana::decoding::read;
 use zirbana::literal;
 use zirbana::machine::{Capacity, Identity};
 use zirbana::project::Document;
-use zirbana::provider::incus;
 use zirbana::reference::{Address, Kind, Segment};
 use zirbana_deployment::development::guest::Needed;
 use zirbana_deployment::disclosure::Kept;
@@ -238,6 +237,8 @@ fn a_plan_for_one_app_changes_all_it_includes_and_no_other_record(#[strategy = b
         let supply = json!({ "cpu": { "architecture": "x86_64", "total": 16 }, "memory": { "total": 64_u64 << 30, "used": 0 }, "resources": {} });
         let answering = Router::new().fallback(Json(json!({ "type": "sync", "metadata": supply })));
         let _peer = AbortOnDropHandle::new(tokio::spawn(axum::serve(UnixListener::bind(&socket)?, answering).into_future()));
+        let unallocated = json!({ "incus.machine": { "endpoint": { "unix": socket }, "project": "studio", "cpus": 16, "memory": "64GiB", "launch": { "image": "debian/13" } } });
+        let unallocated = read::<Capacity>(unallocated.to_string().as_bytes())?;
         document.hosted.clear();
         for environment in &mut document.environments {
             (environment.zone, environment.ingress) = (None, None);
@@ -245,9 +246,7 @@ fn a_plan_for_one_app_changes_all_it_includes_and_no_other_record(#[strategy = b
             environment.containers.clear();
             environment.daemons.clear();
             for machine in &mut environment.machines {
-                let (cpus, memory_bytes) = (NonZero::new(16), NonZero::new(64 << 30));
-                let unallocated = incus::Machine { endpoint: incus::Endpoint::Unix(socket.clone()), project: "studio".to_owned(), cpus, memory_bytes, image: Some("debian/13".to_owned()), .. };
-                machine.capacity = Capacity::Incus(unallocated);
+                machine.capacity = unallocated.clone();
                 machine.connection.identity = Some(Identity::Agent { key: None, socket: None });
             }
         }
