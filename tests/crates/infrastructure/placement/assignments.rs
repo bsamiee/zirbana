@@ -304,7 +304,7 @@ fn a_price_that_cannot_be_compared_decides_nothing(#[case] prices: [Option<(&'st
 
 #[rstest]
 #[case::three_that_fit_alone_and_not_together(
-    [r#"{"cpus":3}"#; 3], "", &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Cpu, required: 6, held: 0, observed: Some(4), .. })
+    [r#"{"cpus":3}"#; 3], "", &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Cpu, needed, observed: Some(4), .. } if needed.values().copied().collect::<Vec<_>>() == [3, 3])
 )]
 #[case::a_port_that_the_ingress_opens(
     [r#"{"port":80}"#, "{}", "{}"], r#","ingress":{"machine":"machine:web"},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"container:search"}],

@@ -27,7 +27,6 @@ use crate::changes::change;
 use crate::host::{Host, Run};
 use crate::machines::connections::{Connections, enrolled};
 use crate::machines::servers;
-use crate::network::Topology;
 use crate::operator::Operator;
 use crate::release::Running;
 use crate::state::{Claim, DeploymentIdentity, Snapshot, claimed, is_released};
@@ -210,11 +209,10 @@ async fn settle(run: &Run, operator: &Operator<'_>, named: &Environment, claim: 
     let recovered = units.keys().map(|runtime| Change { recorded: false, basis: None, ..change(&state, runtime.clone(), Action::Run, Value::Null) });
     let graph = Graph::new(resumed.chain(recovered), []).map_err(|invalid| DeploymentError::Reported(invalid.to_string()))?;
     let suppliers = Suppliers {
-        topology: Topology { backend: &operator.document.backend, environment: recorded, accounts: &operator.accounts },
+        backend: &operator.document.backend,
         connections: &operator.connections(recorded),
-        project: &operator.project,
-        ingress: recorded.ingress.as_ref(),
         claim,
+        ingress: named.public_ingress(named.addressed_routes(&operator.document.apps).0.iter().map(|(_, route)| route)),
         dockers: engines,
     };
     let settling = execute(run, graph, BTreeMap::new(), claim, true, pending(), async |step| match (units.get(&step.change.address), step.change.address.segments()) {
@@ -226,9 +224,6 @@ async fn settle(run: &Run, operator: &Operator<'_>, named: &Environment, claim: 
         _ => Box::pin(suppliers.perform(step, None)).await,
     });
     let (Execution { completed, mut failed, .. }, _) = settling.await;
-    for address in open.iter().filter(|(address, request)| request.action == Action::Remove && completed.contains_key(**address)).map(|(address, _)| *address) {
-        suppliers.forget(address).await?;
-    }
     let mut outcome = |address: &Address| match failed.remove(address) {
         None if completed.contains_key(address) => Ok(()),
         None if is_released(address) => Err("its containers and routes are between two releases. Run `apply` to continue it".to_owned()),
@@ -275,15 +270,8 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
         let (connections, state) = (&operator.connections(named), claim.state());
         let is_held = is_direct || state.held(&address)?.is_some();
         if !is_direct {
-            let suppliers = Suppliers {
-                topology: Topology { backend: &document.backend, environment: named, accounts: &operator.accounts },
-                connections,
-                project: &operator.project,
-                ingress: None,
-                claim,
-                dockers: &BTreeMap::new(),
-            };
-            suppliers.settle(change(&state, address.clone(), if is_held { Action::Update } else { Action::Adopt }, servers::work(machine)?)).await?;
+            let suppliers = Suppliers { backend: &document.backend, connections, claim, .. };
+            suppliers.settle(run, change(&state, address.clone(), if is_held { Action::Update } else { Action::Adopt }, servers::work(machine)?)).await?;
         }
         let current = claim.state();
         let connection = run.bounded(async || if is_direct { connections.client(machine, &current).await } else { servers::first_login(connections, machine, &current).await }).await?;
