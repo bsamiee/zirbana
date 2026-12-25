@@ -165,8 +165,8 @@ impl<'run> Lookup<'run> {
     }
 
     fn found(&self, held: ContainerSummary, machine: &Name, docker: &Docker, services: &BTreeMap<Name, Service>, task: Option<&str>) -> Option<Container> {
-        let (project, labels, id) = (&self.operator.project, held.labels.as_ref(), held.id?);
-        let (actual, stored) = (names(held).next()?, labelled(labels, Label::Name)?);
+        let (project, labels, id) = (&self.operator.project, held.labels.as_ref(), held.id.clone()?);
+        let (actual, stored) = (names(&held).next()?, labelled(labels, Label::Name)?);
         let (address, service) = match labelled(labels, WorkloadLabel::Application) {
             Some(label) => {
                 let process = ProcessReference::from_hostname(label).ok()?;

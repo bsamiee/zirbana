@@ -4,8 +4,10 @@ use std::error::Report;
 
 use async_trait::async_trait;
 use bollard::container::LogOutput;
+use bollard::errors::Error;
 use bollard::query_parameters::LogsOptions;
 use futures::future::OptionFuture;
+use futures::stream::LocalBoxStream;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
 use tokio::time::sleep;
@@ -18,6 +20,14 @@ use crate::host::{Host, Run};
 use crate::requests::access::Logs;
 use crate::requests::{Command, Moment, Streams, defined};
 use crate::{Cancel, DeploymentError};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+struct Reading<'read> {
+    lines: LocalBoxStream<'read, Result<LogOutput, Error>>,
+    seen: Timestamp,
+    latest: Timestamp,
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -72,19 +82,23 @@ impl Logs {
 impl Container {
     fn lines<'read>(&'read self, options: &'read LogsOptions, is_named: bool) -> impl Stream<Item = Result<LogOutput, DeploymentError>> + 'read {
         let source = if is_named { format!("{} ", self.address) } else { String::new() };
-        let read = move |asked: LogsOptions| self.docker.api().logs(&self.id, Some(LogsOptions { timestamps: true, ..asked })).boxed_local();
-        let lines = stream::try_unfold((read(options.clone()), Timestamp::MIN, Timestamp::MIN), async move |(mut lines, seen, latest)| match lines.try_next().await? {
-            Some(line) => {
-                let at = stamped(line.as_ref()).map(|(at, _)| at);
-                Ok::<_, DeploymentError>(Some((at.is_none_or(|at| at > seen).then_some(line), (lines, seen, at.map_or(latest, |at| at.max(latest))))))
-            }
-            None => Ok(self.restarted(options).await?.map(|ended| {
-                let printed = ended.max(latest);
-                let since = i32::try_from(printed.as_second()).unwrap_or(options.since);
-                (None, (read(LogsOptions { since, tail: LogsOptions::default().tail, ..options.clone() }), printed, printed))
-            })),
-        });
+        let first = Reading { lines: self.asked(options.clone()), seen: Timestamp::MIN, latest: Timestamp::MIN };
+        let lines = stream::try_unfold(first, move |reading| self.next(options, reading));
         lines.try_filter_map(move |line| ready(Ok(line.map(|line| attributed(&source, options.timestamps, &line))))).map_err(move |error| error.at(self.address.clone()))
+    }
+
+    fn asked(&self, options: LogsOptions) -> LocalBoxStream<'_, Result<LogOutput, Error>> { self.docker.api().logs(&self.id, Some(LogsOptions { timestamps: true, ..options })).boxed_local() }
+
+    async fn next<'read>(&'read self, options: &LogsOptions, Reading { mut lines, seen, latest }: Reading<'read>) -> Result<Option<(Option<LogOutput>, Reading<'read>)>, DeploymentError> {
+        if let Some(line) = lines.try_next().await? {
+            let at = stamped(line.as_ref()).map(|(at, _)| at);
+            return Ok(Some((at.is_none_or(|at| at > seen).then_some(line), Reading { lines, seen, latest: at.map_or(latest, |at| at.max(latest)) })));
+        }
+        Ok(self.restarted(options).await?.map(|ended| {
+            let printed = ended.max(latest);
+            let since = i32::try_from(printed.as_second()).unwrap_or(options.since);
+            (None, Reading { lines: self.asked(LogsOptions { since, tail: LogsOptions::default().tail, ..options.clone() }), seen: printed, latest: printed })
+        }))
     }
 
     async fn restarted(&self, options: &LogsOptions) -> Result<Option<Timestamp>, DockerError> {

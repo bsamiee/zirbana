@@ -129,7 +129,7 @@ pub(crate) async fn describe(
     };
     let described = stream::iter(requests).map(async |(subject, postgres, statements)| {
         let schema = schema(ready(Ok(root.to_owned())), &postgres).await?;
-        let declared = schema.as_ref().map(SchemaInput::declared);
+        let declared = schema.as_ref().map(CapturedSchema::declared);
         let stated = Fingerprint::of(&(&host.engine.version, &postgres, declared.map(Declaration::digest), &statements))?;
         let produce = async || {
             let (docker, owner, _) = session.get_or_init(open).await.as_ref().map_err(|unopened| DeploymentError::Reported(Report::new(unopened).to_string()))?;
