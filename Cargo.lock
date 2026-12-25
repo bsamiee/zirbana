@@ -649,6 +649,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-secretsmanager"
+version = "1.134.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36373256a8f25d0494416b770710231d40c4d28f9920d2b2b85311382f13aa34"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-servicequotas"
 version = "1.129.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9718,6 +9741,7 @@ dependencies = [
  "aws-sdk-s3",
  "aws-smithy-http-client",
  "aws-types",
+ "axum",
  "bollard",
  "bollard-stubs",
  "clap",
@@ -9801,17 +9825,27 @@ dependencies = [
 name = "zirbana-code-hosts"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
+ "fs-err",
  "gix",
+ "http",
  "jiff 1.1.1",
+ "percent-encoding",
+ "rstest",
  "secrecy",
  "serde",
+ "serde_json",
  "serde_with",
+ "temp-env",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "url",
+ "walkdir 3.1.1",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
+ "zirbana-faults",
  "zirbana-terminal",
 ]
 
@@ -10289,7 +10323,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "aws-sdk-rds",
- "aws-smithy-types",
+ "aws-sdk-secretsmanager",
  "aws-smithy-types-convert",
  "axum",
  "azure_core",
@@ -10297,11 +10331,13 @@ dependencies = [
  "bytesize",
  "derive_more",
  "futures",
+ "google-cloud-gax",
  "google-cloud-sql-v1",
  "ipnet",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "reqwest",
+ "rstest",
  "rust_decimal",
  "secrecy",
  "serde",
@@ -10516,7 +10552,6 @@ dependencies = [
 name = "zirbana-provisioning"
 version = "0.0.0"
 dependencies = [
- "backon",
  "derive_more",
  "futures",
  "itertools 0.16.0",
@@ -10806,6 +10841,7 @@ name = "zirbana-valkey"
 version = "0.0.0"
 dependencies = [
  "bollard",
+ "bytesize",
  "derive_more",
  "futures",
  "hex",
@@ -10815,12 +10851,10 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "redis",
- "rstest",
  "secrecy",
  "serde",
  "thiserror 2.0.24",
  "tokio",
- "tokio-util",
  "zirbana-docker",
  "zirbana-registry",
  "zirbana-telemetry",
