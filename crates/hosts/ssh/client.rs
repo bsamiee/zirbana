@@ -145,6 +145,9 @@ impl Client {
     pub fn host_key(&self) -> &PublicKey { &self.0.key }
 
     #[must_use]
+    pub fn max_sessions(&self) -> Option<NonZero<usize>> { self.0.options.max_sessions }
+
+    #[must_use]
     pub fn is_closed(&self) -> bool { self.0.handle.is_closed() }
 
     pub async fn ping(&self) -> Result<(), SshError> {

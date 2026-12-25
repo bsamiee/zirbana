@@ -83,6 +83,7 @@ async fn served(socket: TcpSocket, replies: Option<&[Reply]>) -> io::Result<()> 
 #[case::ipv4_port(None, Some(&[][..]), None, Result::is_ok)]
 #[case::redirect_after_refusals_and_silence(None, Some(&[REFUSAL, Reply::Held(""), REDIRECT][..]), PAGE, Result::is_ok)]
 #[case::beside_another_program_on_ipv6(Some(&[REFUSAL][..]), Some(&[REDIRECT][..]), PAGE, Result::is_ok)]
+#[case::beside_a_silent_program_on_ipv6(Some(&[Reply::Held("")][..]), Some(&[REFUSAL, REDIRECT][..]), PAGE, Result::is_ok)]
 #[case::page_without_its_slash(None, None, Some("health"), |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Request(_))))]
 #[case::nobody_listens(None, None, PAGE, |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Connect(refused)) if refused.kind() == ErrorKind::ConnectionRefused))]
 #[case::silence(None, Some(&[][..]), PAGE, |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Stalled)))]
