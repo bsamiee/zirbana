@@ -21,6 +21,7 @@ use zirbana_leases::server::wait_ready;
 pub(crate) mod checkout;
 pub(crate) mod container;
 pub(crate) mod endpoint;
+#[cfg(target_os = "linux")]
 pub(crate) mod machine;
 pub(crate) mod registry;
 pub(crate) mod services;
