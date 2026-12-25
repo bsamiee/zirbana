@@ -33,8 +33,6 @@ pub use self::fixtures::{Fixture, FixtureDatabase, Isolation};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const FILE_LIMIT: usize = 16 << 20;
-
 const CHECK: &str = r#"staged=$(mktemp) && trap 'rm -f "$staged"' EXIT && cat >"$staged" && postgres -C config_file --config-file="$staged""#;
 
 const EARLIER_SESSIONS: &str = "SELECT array(SELECT pid FROM pg_stat_activity WHERE backend_type = 'client backend' AND backend_start < pg_conf_load_time())";
@@ -195,7 +193,7 @@ impl Server<'_> {
 
     async fn running(&self, spec: &ContainerSpec, configuration: &Configuration<'_>, observed: &Observation) -> Result<Option<(String, Running)>, PostgresError> {
         let live = |held: &&ContainerInspectResponse| name_of(held) == Some(&spec.name) && is_running(held) && spec.project.owns(labels(held));
-        let held = observed.containers.iter().find(live).filter(|held| self.system.is_some() || spec.differences(held).is_ok_and(|differences| differences.is_empty()));
+        let held = observed.containers.iter().find(live).filter(|held| self.system.is_some() || spec.compare(held).is_ok_and(|compared| compared.differences.is_empty()));
         let Some(held) = held else { return Ok(None) };
         let (id, running) = (id_of(held)?.to_owned(), self.read(configuration).await?);
         if running.restarts() {
@@ -216,7 +214,7 @@ impl Server<'_> {
     async fn install(&self, wanted: &[u8]) -> Result<Vec<i32>, PostgresError> {
         let container = self.container()?;
         let (docker, unit) = (container.docker, container.unit());
-        let (checked, held) = tokio::join!(container.check(wanted), docker.read_file(&unit, CONFIG, FILE_LIMIT));
+        let (checked, held) = tokio::join!(container.check(wanted), docker.read_file(&unit, CONFIG, Limits { .. }));
         checked?;
         let previous = held?.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?;
         let load = async |content: &[u8]| {

@@ -40,6 +40,7 @@ use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel, labelled, project, unit};
 use zirbana_deployment::record::Instance;
 use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_docker_tests::Object;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
@@ -501,7 +502,7 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
         own(&trial.docker, &[Object::Image(&format!("{NAMESPACE}/{backend}/web"))])?;
         let (applied, _) = trial.applied(&trial.runner).await?;
         let workloads = trial.workloads().await?;
-        let served = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
+        let served = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", Limits { .. }).await?;
         assert_eq!((workloads.len(), served.as_deref()), (2, Some(page.as_bytes())), "replicas of the release and what one serves");
         let running = async |place: &Reference| -> Result<(), Box<dyn Error>> {
             own(&trial.docker, &[Object::Image(&format!("{}/{}", place.registry(), place.repository()))])?;
@@ -528,7 +529,7 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
         assert_eq!((changed.failures.as_slice(), changed.release == applied.release), ([].as_slice(), false), "a changed page takes a release of its own");
         let returned = timeout(WITHIN, trial.command(&trial.author, &["rollback", trial.environment.as_ref(), "--apply", "--json"]).output()).await??;
         let returned: Report = read(&succeeded(returned)?)?;
-        let serving = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
+        let serving = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", Limits { .. }).await?;
         assert_eq!((returned.release.fingerprint, serving.as_deref()), (applied.release.fingerprint, Some(page.as_bytes())), "the rollback serves the first page from the image it kept");
 
         fs_err::write(&page_file, page.to_uppercase())?;
@@ -541,7 +542,7 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
         let printed = String::from_utf8_lossy(&older.stdout);
         let named = printed.contains("app:web") && printed.contains("the definition names no `registry`");
         assert_eq!((older.status.success(), named), (is_published, !is_published), "{printed} {}", String::from_utf8_lossy(&older.stderr));
-        let shown = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
+        let shown = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", Limits { .. }).await?;
         let want = if is_published { next } else { page.to_uppercase() };
         assert_eq!(
             (shown.as_deref(), is_published || trial.workloads().await? == held),
@@ -976,6 +977,23 @@ async fn data_outlasts_its_app_until_a_removal_names_it_and_protection_is_gone(#
         }
         apply(&gone).await
     }))
+    .await
+}
+
+#[tokio::test]
+async fn temporary_second_plan() -> Result<(), Box<dyn Error>> {
+    staged("second-plan", async |trial| {
+        let _ = trial.completed().await?;
+        let environment = trial.environment.to_string();
+        let planned = trial.command(&trial.author, &["plan", "--json", &environment]).output().await?;
+        fs_err::write("/tmp/second-plan.json", &planned.stdout)?;
+        fs_err::write("/tmp/second-plan.err", &planned.stderr)?;
+        let mut held = trial.administered("web_db").await?;
+        let marks = sqlx::query_scalar::<_, String>("SELECT string_agg(concat_ws(' ', datname, shobj_description(oid, 'pg_database')), '; ') FROM pg_database").fetch_one(&mut held).await?;
+        let settings = sqlx::query_scalar::<_, String>("SELECT string_agg(concat_ws(' ', setdatabase, setrole::regrole, setconfig::text), '; ') FROM pg_db_role_setting").fetch_one(&mut held).await?;
+        fs_err::write("/tmp/second-plan.marks", format!("{marks}\n{settings}\n"))?;
+        Ok(())
+    })
     .await
 }
 

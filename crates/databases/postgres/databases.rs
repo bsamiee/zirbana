@@ -453,7 +453,8 @@ impl Server<'_> {
             let mut privileges_current = true;
             for DatabaseSpec { roles, acquisition, .. } in declared() {
                 let reach = if *acquisition == Acquisition::Read { Reach::Access } else { Reach::Managed };
-                privileges_current &= self.pending_privileges(&mut *connection, roles, reach).await?.is_empty();
+                let exist = roles.runtime().iter().all(|role| cluster.roles.contains_key(*role));
+                privileges_current &= exist && self.pending_privileges(&mut *connection, roles, reach).await?.is_empty();
             }
             let drifted = OptionFuture::from(managed.map(|database| database_settings::pending(connection, name, database.settings))).await.transpose();
             let (is_drifted, refusal) = drifted.map_or_else(|failure| (false, Some(failure.within(self.endpoints.administrator, name))), |changes| (changes.flatten().is_some(), None));

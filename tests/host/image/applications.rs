@@ -9,6 +9,7 @@ use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use zirbana_build::{Application, BuildError, Content, Ecosystem};
 use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel};
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::images::Image;
 use zirbana_docker::{ContainerSpec, Project};
@@ -116,7 +117,7 @@ async fn a_folder_is_served_with_each_byte_mode_and_link_and_nothing_beside_it()
     let spec = ContainerSpec { identity: "files".to_owned(), name: project.container_name("files"), project, image, body, probe, .. };
     let id = docker.converge(&spec).await.map_err(|failures| format!("{failures:?}"))?;
     let words = include_bytes!("../fixtures/bases/files/apps/docs/public/words.bin");
-    assert_eq!(docker.read_file(&id, "/public/words.bin", words.len()).await?.as_deref(), Some(words.as_slice()), "a file longer than one chunk of the transfer");
+    assert_eq!(docker.read_file(&id, "/public/words.bin", Limits { .. }).await?.as_deref(), Some(words.as_slice()), "a file longer than one chunk of the transfer");
     let mode = async |path: &str| docker.file_status(&id, path).await.map(|held| held.map(|held| (held.file_mode & 0o777, held.link_target.is_empty())));
     assert_eq!((mode("/public/index.html").await?, mode("/public/words.bin").await?), (Some((0o644, true)), Some((0o755, true))));
     assert_eq!((mode("/public/home.html").await?.map(|(_, plain)| plain), mode("/public/notes.txt").await?), (Some(false), None));

@@ -17,7 +17,7 @@ use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, PgConnection};
 use tokio::runtime::Handle;
 use validated::Validated;
-use zirbana_docker::containers::ports::bindings;
+use zirbana_docker::containers::ports::endpoint;
 use zirbana_docker::containers::{is_running, labels, name_of};
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{Docker, DockerError, Project};
@@ -245,12 +245,8 @@ async fn serving(docker: &Docker, project: &Project, is_ready: impl Fn(&Containe
     let (server, pooler) = (project.container_name(NAME), containers::pooler(project, NAME));
     let (server, pooler) = tokio::join!(docker.container(&server), docker.container(&pooler));
     let ready = |held: Option<ContainerInspectResponse>| held.filter(|held| project.owns(labels(held)) && is_ready(held));
+    let published = |held: &ContainerInspectResponse, inside: NonZero<u16>| NonZero::new(endpoint(held, inside, |_| true)?.port());
     Ok(ready(server?).zip(ready(pooler?)).and_then(|(server, pooler)| Some((Ports { server: published(&server, server::PORT)?, pooler: published(&pooler, pgbouncer::PORT)? }, administrator(&server)?))))
-}
-
-fn published(held: &ContainerInspectResponse, inside: NonZero<u16>) -> Option<NonZero<u16>> {
-    let inside = format!("{inside}/tcp");
-    bindings(held.network_settings.as_ref()?.ports.as_ref()).find_map(|(target, _, port)| port.filter(|_| target == inside))
 }
 
 fn administrator(held: &ContainerInspectResponse) -> Option<SecretString> {

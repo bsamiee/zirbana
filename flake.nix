@@ -139,6 +139,11 @@
                   '';
                 }
                 {
+                  name = "disk";
+                  check = "findmnt -no OPTIONS / | grep -qw nobarrier";
+                  run = "sudo mount -o remount,barrier=0,lazytime /";
+                }
+                {
                   name = "sysctl";
                   run = "sudo sysctl -qw fs.inotify.max_user_instances=524288 fs.inotify.max_user_watches=524288";
                 }
