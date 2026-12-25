@@ -24,7 +24,7 @@ pub enum StateFailure {
     Arriving { environment: String, from: String, holder: Box<Holder> },
     #[error("{store} writes without checking the stated condition, so it cannot hold a claim")]
     Unconditional { store: String },
-    #[error("{at} was written in a format this version does not read. Nothing was changed. Continue with the version that wrote it, or start from an empty store and adopt what exists")]
+    #[error("{at} is damaged or in a format this version does not read. Nothing was changed. Continue with the version that wrote it, or restore all records of this environment from one copy")]
     Unread { at: String, source: Box<dyn Error + Send + Sync> },
     #[error("the state key {reason}")]
     Key { reason: String },

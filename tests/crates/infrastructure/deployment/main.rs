@@ -18,13 +18,17 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
+use serde_json::{Value, json};
 use zirbana::decoding::read;
 use zirbana::errors::InvalidValue;
+use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana_deployment::continuity::{Database, Recovery};
 use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
 use zirbana_deployment::{DeploymentError, RecordError, site_configuration};
 use zirbana_placement::catalog::Generated;
+use zirbana_postgres::backup::{InventoryDifference, Snapshot, VerifiedRestore};
 use zirbana_state::StateFailure;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -105,6 +109,24 @@ fn formed(secret: Generated, text: &SecretString) -> bool {
 fn volume(created: Option<Timestamp>) -> Volume { Volume { created_at: created.map(|created| created.to_string()), ..Volume::default() } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [RECOVERY]
+
+#[test]
+fn a_tested_backup_names_each_object_that_came_back_different() {
+    let difference = |object: &str, expected: Value, actual: Value| InventoryDifference { object: object.to_owned(), expected, actual };
+    let changed = vec![difference("extension postgis", json!(["3.5", null]), json!(["3.6", null])), difference("subscription orders", json!("orders"), Value::Null)];
+    let recovery = Recovery {
+        database: Database { instance: literal!(Name, "main"), name: "shop_db".to_owned() },
+        source: Snapshot { database: "shop_db".to_owned(), captured: CREATED, system: 7, image: "postgres".to_owned(), settings: BTreeMap::new() },
+        archive: None,
+        machine: None,
+        restored: VerifiedRestore { relations: 1, rows: 2, large_objects: 0, changed },
+    };
+    let printed = recovery.to_string();
+    let named = printed.lines().skip(1).collect::<Vec<_>>();
+    assert_eq!(named, [r#"restored extension postgis holds ["3.6",null], and its source ["3.5",null]"#, r#"restored subscription orders holds nothing, and its source "orders""#]);
+}
 
 // --- [SECRETS]
 

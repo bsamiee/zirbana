@@ -26,7 +26,7 @@ use zirbana_terminal::process::ExitStatus;
 
 use crate::accounts::requirements::Scope;
 use crate::application::container::process_name;
-use crate::application::task::Attempt;
+use crate::application::task::TaskRun;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::ownership::{WorkloadLabel, labelled};
@@ -208,8 +208,8 @@ fn task_log(subject: &[Segment], state: &Snapshot, machine: &Name) -> Option<Str
     let [Segment::App(_), Segment::Process(_), ..] = subject else { return None };
     let attempts = state.records.iter().filter(|(address, _)| address.segments().starts_with(subject)).filter_map(|(_, record)| {
         let at = record.latest.as_ref().or(record.standing.as_ref())?.at;
-        let attempt = Attempt::latest(record).filter(|attempt| attempt.machine.as_ref().is_some_and(|owner| owner.name() == machine))?;
-        Some((at, attempt.container?))
+        let run = TaskRun::latest(record).filter(|run| run.machine.as_ref().is_some_and(|owner| owner.name() == machine))?;
+        Some((at, run.container))
     });
     attempts.max().map(|(_, container)| container)
 }

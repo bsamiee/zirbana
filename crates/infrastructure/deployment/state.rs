@@ -22,7 +22,7 @@ use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 
-use crate::application::task::Attempt;
+use crate::application::task::TaskRun;
 use crate::development::checkouts::Checkout;
 use crate::ownership::unit;
 use crate::storage::refused;
@@ -54,6 +54,7 @@ pub struct DeploymentIdentity {
     pub revision: Revision,
     pub fingerprint: Fingerprint,
     pub source: Option<Commit>,
+    pub restores: Option<Uuid>,
 }
 
 #[serde_as]
@@ -97,7 +98,7 @@ pub struct Snapshot {
     releases: BTreeMap<Address, Vec<Committed>>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) last_runs: BTreeMap<Address, Attempt>,
+    pub(crate) last_runs: BTreeMap<Address, TaskRun>,
     #[serde_as(serialize_as = "Option<Exposed>")]
     release_key: Option<SecretString>,
     #[serde(skip)]
@@ -283,7 +284,7 @@ impl Snapshot {
 
     pub(crate) fn runs_of(&self, app: &Name) -> BTreeMap<Address, String> {
         let owner = Address::from(Segment::App(app.clone()));
-        self.last_runs.iter().filter(|(task, _)| owner.contains(task)).filter_map(|(task, run)| Some((task.clone(), run.container.clone()?))).collect()
+        self.last_runs.iter().filter(|(task, _)| owner.contains(task)).map(|(task, run)| (task.clone(), run.container.clone())).collect()
     }
 
     pub fn history(&self) -> impl DoubleEndedIterator<Item = Committed> + use<> {

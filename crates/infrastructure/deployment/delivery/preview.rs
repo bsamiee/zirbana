@@ -94,7 +94,7 @@ impl State {
                 claim.record(&address, |record| record.intend(Action::Create, Value::Null, receipt.clone())).await?;
             }
             let proposal = Proposal::prepare(run, &document, &target, &Apps::new(), host).await?;
-            let applied = Box::pin(proposal.apply(run, Some(Promotion { source: Some(preview.source), expected: None }))).await?;
+            let applied = Box::pin(proposal.apply(run, Some(Promotion { source: Some(preview.source), restores: None, expected: None }))).await?;
             if applied.outcome.failures.is_empty() {
                 let outputs = Outputs { values: BTreeMap::from([(ACTIVE.to_owned(), receipt)]), ..Outputs::default() };
                 claim.record(&address, |record| record.complete(outputs)).await?;

@@ -168,7 +168,8 @@ impl Environment {
 
     async fn changes<A: Address, V: Value>(&self, key: Path, seal: &Seal) -> Result<Option<(Path, Vec<Change<A, V>>)>, StateFailure> {
         let Some(found) = self.store.read(&key).await? else { return Ok(None) };
-        let changes = if found.bytes == CLOSED { Vec::new() } else { decode(&*self.store, &key, &seal.open(&key, &found.bytes)?)? };
+        let opened = |sealed: &[u8]| decode(&*self.store, &key, &seal.open(&key, sealed).map_err(|reason| StateFailure::unread(&*self.store, &key, reason))?);
+        let changes = if found.bytes == CLOSED { Vec::new() } else { opened(&found.bytes)? };
         Ok(Some((key, changes)))
     }
 

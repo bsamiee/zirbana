@@ -136,11 +136,11 @@ impl Seal {
         }
     }
 
-    pub(crate) fn open(&self, key: &Path, sealed: &[u8]) -> Result<Vec<u8>, StateFailure> {
+    pub(crate) fn open(&self, key: &Path, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
         match (&self.0, sealed.split_first_chunk::<24>()) {
             (None, _) => Ok(sealed.to_vec()),
-            (Some(cipher), Some((nonce, sealed))) => cipher.decrypt(nonce.into(), Payload { msg: sealed, aad: key.as_ref().as_bytes() }).map_err(StateFailure::key),
-            (Some(_), None) => Err(StateFailure::key("cannot open a truncated record")),
+            (Some(cipher), Some((nonce, sealed))) => cipher.decrypt(nonce.into(), Payload { msg: sealed, aad: key.as_ref().as_bytes() }).map_err(|_| "its contents do not match its seal"),
+            (Some(_), None) => Err("it is cut off"),
         }
     }
 }

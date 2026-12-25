@@ -1,5 +1,6 @@
 use core::future::pending;
 use core::num::NonZero;
+use core::slice;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::sync::nonpoison::Mutex;
@@ -241,7 +242,7 @@ impl<'run> Starting<'run> {
             };
             image((docker, daemon), host, (&self.project, app), capture, *bound).await
         };
-        let (acquired, settled) = tokio::join!(Box::pin(acquiring), settle_interrupted(docker, self.claim, Some(name), false));
+        let (acquired, settled) = tokio::join!(Box::pin(acquiring), settle_interrupted(docker, self.claim, Some(slice::from_ref(*app)), false));
         let (image, ()) = both(acquired, settled)?;
         drop(cell.set(image));
         Ok(())
@@ -267,8 +268,9 @@ impl<'run> Starting<'run> {
     }
 
     async fn run(&self, step: &mut Step<'_, Address, DeploymentError>, app: &App, name: &Name, process: &Process) -> Result<Outputs, DeploymentError> {
-        let task = Task { host: self.host()?, app, name, process, machine: None, device: process.gpus.map(gpu_request), last: self.claim.state().last_runs.get(&step.change.address).cloned() };
-        Box::pin(task.run(self.purpose(app, process), async { self.configured(app) }, step)).await
+        let host = self.host()?;
+        let task = Task { host, app, name, process, machine: None, device: process.gpus.map(gpu_request), last: self.claim.state().last_runs.get(&step.change.address).cloned() };
+        Box::pin(task.run(|_| Ok(host.docker), self.purpose(app, process), async { self.configured(app) }, step)).await
     }
 
     async fn purpose(&self, app: &App, process: &Process) -> Result<Purpose, DeploymentError> {

@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 use std::error::Report;
 
 use bollard::errors::Error;
-use bollard::models::{ContainerState, ContainerStateStatusEnum, DeviceRequest};
+use bollard::models::{ContainerStateStatusEnum, DeviceRequest};
 use futures::future::{OptionFuture, join_all};
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -16,13 +16,14 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::containers::exec::{Exit, Limits};
-use zirbana_docker::containers::labels;
-use zirbana_docker::{Conflict, ConflictOwner, Docker, DockerError, Label, Project};
+use zirbana_docker::containers::name_of;
+use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::services::{Instance, Share, ShareKind};
 use zirbana_postgres::docker::{Identity, identity};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::Request;
 use zirbana_state::records::Fingerprint;
 
 use super::AppHost;
@@ -30,7 +31,6 @@ use super::configuration::Configuration;
 use super::container::{Mode, ProcessContainer, Workload};
 use super::image::Runnable;
 use crate::DeploymentError;
-use crate::ownership::labelled;
 use crate::record::Record;
 use crate::state::Claim;
 use crate::storage::refused;
@@ -50,32 +50,38 @@ pub(crate) enum Purpose {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Attempt {
+pub(crate) struct TaskRun {
     pub(crate) purpose: Purpose,
     pub(crate) machine: Option<Id<{ Kind::Machine }>>,
-    pub(crate) name: Option<String>,
-    pub(crate) container: Option<String>,
+    pub(crate) container: String,
     pub(crate) exit: Option<i64>,
 }
 
-impl Attempt {
-    pub(crate) const fn new(purpose: Purpose, machine: Option<Id<{ Kind::Machine }>>) -> Self { Self { purpose, machine, name: None, container: None, exit: None } }
-
+impl TaskRun {
     pub(crate) fn latest(record: &zirbana_provisioning::record::Record<Address>) -> Option<Self> {
-        let held = match &record.latest {
-            Some(request) => request.receipt.as_ref(),
-            None => record.outputs()?.values.get(ATTEMPT),
-        };
-        Self::deserialize(held?).ok()
-    }
-
-    pub(crate) fn release_run(record: &zirbana_provisioning::record::Record<Address>) -> Option<Self> {
-        Self::latest(record).filter(|attempt| attempt.container.is_some() && matches!(attempt.purpose, Purpose::Release { .. }))
+        let Some(request) = &record.latest else { return Self::deserialize(record.outputs()?.values.get(ATTEMPT)?).ok() };
+        if let Attempt::Started(run) = Attempt::read(request).ok()?? { Some(run) } else { None }
     }
 
     pub(crate) fn has_finished(&self, contents: Fingerprint) -> bool { self.exit == Some(0) && matches!(self.purpose, Purpose::Release { contents: held, .. } if held == contents) }
+}
 
-    fn renewed(self) -> Self { Self::new(self.purpose, self.machine) }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Attempt {
+    Due(Address),
+    Started(TaskRun),
+}
+
+impl Attempt {
+    pub(crate) fn read(request: &Request<Address>) -> Result<Option<Self>, serde_path_to_error::Error<serde_json::Error>> { request.receipt.as_ref().map(serde_path_to_error::deserialize).transpose() }
+
+    const fn seed(&self) -> Option<&Address> {
+        match self {
+            Self::Due(database) | Self::Started(TaskRun { purpose: Purpose::Seed(database), .. }) => Some(database),
+            Self::Started(TaskRun { purpose: Purpose::Release { .. }, .. }) => None,
+        }
+    }
 }
 
 pub(crate) struct Task<'run> {
@@ -85,7 +91,7 @@ pub(crate) struct Task<'run> {
     pub process: &'run Process,
     pub machine: Option<Id<{ Kind::Machine }>>,
     pub device: Option<DeviceRequest>,
-    pub last: Option<Attempt>,
+    pub last: Option<TaskRun>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -118,87 +124,67 @@ pub(crate) async fn data_identity<'held, P: 'held>(
 }
 
 impl Task<'_> {
-    pub(crate) async fn run<I: Borrow<Runnable>>(
+    pub(crate) async fn run<'engine, I: Borrow<Runnable>>(
         self,
+        engine: impl Fn(&TaskRun) -> Result<&'engine Docker, DeploymentError>,
         purpose: impl Future<Output = Result<Purpose, DeploymentError>>,
         prepare: impl Future<Output = Result<(I, Configuration), DeploymentError>>,
         step: &mut Step<'_, Address, DeploymentError>,
     ) -> Result<Outputs, DeploymentError> {
-        let due = match &self.process.run {
-            Trigger::Continuous => return Ok(Outputs::default()),
-            Trigger::Release => self.released(purpose.await?, step).await?,
-            Trigger::Seed(_) => match step.receipt::<Attempt>()? {
-                Some(due) => Either::Right(Attempt { machine: self.machine.clone(), ..due }),
-                None => Either::Left(step.standing().cloned().unwrap_or_default()),
-            },
+        let sent = step.receipt::<Attempt>()?;
+        let wanted = match &self.process.run {
+            Trigger::Continuous => None,
+            Trigger::Release => Some(purpose.await?),
+            Trigger::Seed(key) => self.app.address(key).filter(|database| sent.as_ref().and_then(Attempt::seed) == Some(database)).map(Purpose::Seed),
         };
-        match due {
-            Either::Left(outputs) => Ok(outputs),
-            Either::Right(attempt) => self.attempt(attempt, prepare, step).await,
+        let sent = if let Some(Attempt::Started(run)) = sent { Some(run) } else { None };
+        let is_wanted = |run: &TaskRun| wanted.as_ref() == Some(&run.purpose);
+        if let Some(finished) = sent.iter().chain(&self.last).find(|run| run.exit == Some(0) && is_wanted(run)) {
+            return Ok(Outputs::default().with(ATTEMPT, finished)?);
+        }
+        match sent {
+            Some(run) if is_wanted(&run) => return resume(engine(&run)?, run, step).await,
+            Some(earlier) if earlier.exit.is_none() => finish_earlier(engine(&earlier)?, earlier, step).await?,
+            _ => (),
+        }
+        match wanted {
+            Some(due) => self.start(due, prepare, step).await,
+            None => Ok(step.standing().cloned().unwrap_or_default()),
         }
     }
 
-    async fn released(&self, purpose: Purpose, step: &Step<'_, Address, DeploymentError>) -> Result<Either<Outputs, Attempt>, DeploymentError> {
-        let sent = step.receipt::<Attempt>()?.filter(|sent| sent.container.is_some() || sent.purpose == purpose && sent.machine == self.machine);
-        match (sent, &self.last) {
-            (Some(sent), _) if sent.purpose == purpose => Ok(Either::Right(sent)),
-            (None, Some(last)) if last.exit == Some(0) && last.purpose == purpose => Ok(Either::Left(Outputs::default().with(ATTEMPT, last)?)),
-            (earlier, _) => {
-                OptionFuture::from(earlier.as_ref().map(|earlier| finish_earlier(self.host.docker, &step.change.address, earlier))).await.transpose()?;
-                Ok(Either::Right(Attempt::new(purpose, self.machine.clone())))
-            }
-        }
-    }
-
-    async fn attempt<I: Borrow<Runnable>>(
+    async fn start<I: Borrow<Runnable>>(
         self,
-        mut attempt: Attempt,
+        purpose: Purpose,
         prepare: impl Future<Output = Result<(I, Configuration), DeploymentError>>,
         step: &mut Step<'_, Address, DeploymentError>,
     ) -> Result<Outputs, DeploymentError> {
-        let (address, AppHost { docker, project, .. }) = (&step.change.address.clone(), self.host);
-        if let Some(status) = attempt.exit {
-            return ended(docker, address, &attempt, Exit { status, cause: None }).await;
-        }
-        let (image, configuration) = prepare.await?;
+        let (docker, (image, configuration)) = (self.host.docker, prepare.await?);
         let workload = Workload { app: self.app, name: self.name, process: self.process, mode: Mode::Task(self.device.as_ref()), image: image.borrow(), configuration: &configuration };
         let ProcessContainer { mut spec, .. } = workload.container(self.host, None, 1)?;
-        let unique = attempt.name.get_or_insert_with(|| format!("{}.{}", spec.name, Uuid::new_v4().simple())).clone();
-        spec.name.clone_from(&unique);
-        spec.identity.clone_from(&unique);
-        step.submit(&attempt).await?;
-        let missing = || DockerError::Missing { subject: unique.clone() };
-        let (id, state) = match docker.container(attempt.container.as_deref().unwrap_or(&unique)).await? {
-            Some(found) if project.owns(labels(&found)) && labelled(labels(&found), Label::Name) == Some(&unique) && spec.compare(&found)?.differences.is_empty() =>
-                (found.id.ok_or_else(missing)?, found.state.ok_or_else(missing)?),
-            Some(found) => return Err(DockerError::from(Conflict { name: unique, owner: ConflictOwner::Container(found.id) }).into()),
-            None if attempt.container.is_some() => return Err(lost(address)),
-            None => (docker.create(&spec).await?, ContainerState { status: Some(ContainerStateStatusEnum::CREATED), ..ContainerState::default() }),
-        };
-        attempt.container = Some(id.clone());
-        step.submit(&attempt).await?;
-        let exit = match state.status {
-            Some(ContainerStateStatusEnum::EXITED) => Exit::from(&state),
-            Some(ContainerStateStatusEnum::CREATED) => {
-                docker.launch(&id).await?;
-                docker.wait_exit(&id, None).await?
-            }
-            Some(ContainerStateStatusEnum::RUNNING) => docker.wait_exit(&id, None).await?,
-            status => return Err(refused(address, format!("has an unresolved native status {status:?}"))),
-        };
-        settle(docker, attempt, exit, step).await
+        spec.name = format!("{}.{}", spec.name, Uuid::new_v4().simple());
+        spec.identity.clone_from(&spec.name);
+        step.remaining()?;
+        let run = TaskRun { purpose, machine: self.machine, container: docker.create(&spec).await?, exit: None };
+        step.submit(&Attempt::Started(run.clone())).await?;
+        docker.launch(&run.container).await?;
+        let (run, exit) = awaited(docker, run, step).await?;
+        ended(docker, &step.change.address, &run, exit).await
     }
 }
 
+// --- [SEEDS]
+
+fn seeds(app: &App) -> impl Iterator<Item = (Address, Address)> {
+    app.processes().filter_map(move |(name, process)| {
+        let Trigger::Seed(key) = &process.run else { return None };
+        Some((Address::from(&ProcessReference { app: app.id.clone(), process: name.clone() }), app.address(key)?))
+    })
+}
+
 pub(crate) async fn intend_seeds(document: &Document, created: &BTreeSet<&Address>, claim: &Claim) -> Result<(), DeploymentError> {
-    let seeds = document.apps.iter().flat_map(|app| {
-        app.processes().filter_map(move |(name, process)| {
-            let Trigger::Seed(key) = &process.run else { return None };
-            Some((app.address(key)?, ProcessReference { app: app.id.clone(), process: name.clone() }))
-        })
-    });
-    let due = seeds.filter(|(database, _)| created.contains(database)).map(|(database, seed)| Ok((Address::from(&seed), serde_json::to_value(Attempt::new(Purpose::Seed(database), None))?)));
-    let due = due.collect::<Result<Vec<_>, serde_json::Error>>()?;
+    let due = document.apps.iter().flat_map(seeds).filter(|(_, database)| created.contains(database));
+    let due = due.map(|(seed, database)| Ok((seed, serde_json::to_value(Attempt::Due(database))?))).collect::<Result<Vec<_>, serde_json::Error>>()?;
     let intending = (!due.is_empty()).then(|| {
         claim.update(|state| {
             due.into_iter().for_each(|(seed, attempt)| _ = state.records.entry(seed).or_default().intend(Action::Run, Value::Null, attempt));
@@ -208,71 +194,105 @@ pub(crate) async fn intend_seeds(document: &Document, created: &BTreeSet<&Addres
     OptionFuture::from(intending).await.unwrap_or(Ok(()))
 }
 
-pub(crate) async fn observe(docker: &Docker, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
-    let attempt = step.receipt::<Attempt>()?.ok_or_else(|| refused(address, "has no recorded attempt"))?;
-    if let Some(status) = attempt.exit {
-        return ended(docker, address, &attempt, Exit { status, cause: None }).await;
+// --- [RESULTS]
+
+pub(crate) async fn resume(docker: &Docker, run: TaskRun, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
+    let address = &step.change.address;
+    if let Some(status) = run.exit {
+        return ended(docker, address, &run, Exit { status, cause: None }).await;
     }
-    let id = attempt.container.as_deref().ok_or_else(|| lost(address))?;
-    let state = docker.container(id).await?.ok_or_else(|| lost(address))?.state.unwrap_or_default();
-    match state.status {
-        Some(ContainerStateStatusEnum::EXITED) => settle(docker, attempt, Exit::from(&state), step).await,
-        _ => Err(refused(address, "has no final exit status yet")),
+    let status = status(docker, address, &run).await?;
+    if status != Some(ContainerStateStatusEnum::EXITED) {
+        step.remaining()?;
     }
+    if status == Some(ContainerStateStatusEnum::CREATED) {
+        docker.launch(&run.container).await?;
+    }
+    let (run, exit) = awaited(docker, run, step).await?;
+    ended(docker, address, &run, exit).await
 }
 
-pub(crate) async fn settle_interrupted(docker: &Docker, claim: &Claim, app: Option<&Name>, is_over: bool) -> Result<(), DeploymentError> {
-    let state = claim.state();
-    let of_app = |address: &Address| matches!(address.segments(), [Segment::App(held), Segment::Process(_)] if app.is_none_or(|app| app == held));
-    let open = state.records.iter().filter(|(address, _)| of_app(address)).filter_map(|(address, record)| Some((address, record.open()?, Attempt::latest(record)?)));
-    for (address, request, attempt) in open.filter(|(.., attempt)| attempt.exit != Some(0)) {
-        let Some(container) = &attempt.container else { continue };
-        match OptionFuture::from(is_over.then(|| docker.api().kill_container(container, None))).await {
-            None | Some(Ok(()) | Err(Error::DockerResponseServerError { status_code: 404 | 409, .. })) => (),
-            Some(Err(refused)) => return Err(refused.into()),
-        }
-        let held = docker.container(container).await?.and_then(|held| held.state);
-        let settled = match held.as_ref().map(|held| (held.status, Exit::from(held))) {
-            Some((Some(ContainerStateStatusEnum::EXITED), Exit { status: 0, cause: None })) => Attempt { exit: Some(0), ..attempt },
-            Some((Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::RUNNING), _)) if !is_over => continue,
-            _ => attempt.renewed(),
-        };
-        let receipt = serde_json::to_value(settled)?;
-        let settling = claim.record(address, |record| record.intend(request.action, request.work.clone(), receipt));
-        settling.await?;
+async fn finish_earlier(docker: &Docker, earlier: TaskRun, step: &mut Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
+    let address = &step.change.address;
+    if status(docker, address, &earlier).await? == Some(ContainerStateStatusEnum::CREATED) {
+        return Ok(());
     }
-    Ok(())
-}
-
-async fn finish_earlier(docker: &Docker, address: &Address, attempt: &Attempt) -> Result<(), DeploymentError> {
-    let Attempt { container: Some(id), exit: None, .. } = attempt else { return Ok(()) };
-    docker.container(id).await?.ok_or_else(|| lost(address))?;
-    let exit = docker.wait_exit(id, None).await?;
-    match ended(docker, address, attempt, exit).await {
+    let (earlier, exit) = awaited(docker, earlier, step).await?;
+    match ended(docker, address, &earlier, exit).await {
         Err(error) => tracing::warn!(%address, error = %Report::new(error), "the task of the earlier release failed"),
         Ok(_) => tracing::info!(%address, "the task of the earlier release finished"),
     }
     Ok(())
 }
 
-async fn settle(docker: &Docker, attempt: Attempt, exit: Exit, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-    let attempt = Attempt { exit: Some(exit.status), ..attempt };
-    step.submit(&attempt).await?;
-    ended(docker, &step.change.address, &attempt, exit).await
+async fn status(docker: &Docker, address: &Address, run: &TaskRun) -> Result<Option<ContainerStateStatusEnum>, DeploymentError> {
+    let held = docker.container(&run.container).await?.ok_or_else(|| refused(address, "was started, and its container is gone. Its effects are unknown"))?;
+    Ok(held.state.and_then(|state| state.status))
 }
 
-async fn ended(docker: &Docker, address: &Address, attempt: &Attempt, exit: Exit) -> Result<Outputs, DeploymentError> {
-    let id = attempt.container.as_deref().unwrap_or_default();
-    let held = docker.container(id).await?;
-    if exit == (Exit { status: 0, cause: None }) {
-        OptionFuture::from(held.map(|_| docker.stop_and_remove(id))).await.transpose()?;
-        return Ok(Outputs::default().with(ATTEMPT, &Attempt { exit: Some(0), ..attempt.clone() })?);
+async fn awaited(docker: &Docker, run: TaskRun, step: &mut Step<'_, Address, DeploymentError>) -> Result<(TaskRun, Exit), DeploymentError> {
+    let exit = docker.wait_exit(&run.container, None).await?;
+    let run = TaskRun { exit: Some(exit.status), ..run };
+    step.submit(&Attempt::Started(run.clone())).await?;
+    Ok((run, exit))
+}
+
+async fn ended(docker: &Docker, address: &Address, run: &TaskRun, Exit { status, cause }: Exit) -> Result<Outputs, DeploymentError> {
+    let id = run.container.as_str();
+    if status == 0 {
+        docker.stop_and_remove(id).await?;
+        return Ok(Outputs::default().with(ATTEMPT, run)?);
     }
-    let cause = exit.cause.or_else(|| Exit::from(held?.state.as_ref()?).cause);
+    let held = docker.container(id).await?;
+    let container = held.as_ref().and_then(name_of).unwrap_or(id).to_owned();
+    let cause = cause.or_else(|| Exit::from(held?.state.as_ref()?).cause);
     let logs = docker.tail_logs(id, 10, Limits { within: Duration::from(Ready::within()) / 16, bytes: 8192 }).await.unwrap_or_default();
     let stderr = cause.map(|cause| cause.to_string()).into_iter().chain([logs]).filter(|line| !line.is_empty()).join("\n");
-    Err(DockerError::Exited { container: attempt.name.as_deref().unwrap_or(id).to_owned(), command: address.to_string(), status: exit.status, stderr }.into())
+    Err(DockerError::Exited { container, command: address.to_string(), status, stderr }.into())
 }
 
-fn lost(address: &Address) -> DeploymentError { refused(address, "was started, and its container is gone. Its effects are unknown") }
+// --- [REPETITION]
+
+pub(crate) async fn settle_interrupted(docker: &Docker, claim: &Claim, apps: Option<&[App]>, is_over: bool) -> Result<(), DeploymentError> {
+    let state = claim.state();
+    let is_included = |app: &Name| apps.is_none_or(|apps| apps.iter().any(|held| held.id.name() == app));
+    let tasks = state.records.iter().filter(|(address, _)| matches!(address.segments(), [Segment::App(app), Segment::Process(_)] if is_included(app)));
+    for (address, request) in tasks.filter_map(|(address, record)| Some((address, record.open()?))) {
+        let attempt = Attempt::read(request)?;
+        if let Some(Attempt::Started(run)) = &attempt {
+            if run.exit == Some(0) {
+                continue;
+            }
+            match OptionFuture::from(is_over.then(|| docker.api().kill_container(&run.container, None))).await {
+                None | Some(Ok(()) | Err(Error::DockerResponseServerError { status_code: 404 | 409, .. })) => (),
+                Some(Err(refused)) => return Err(refused.into()),
+            }
+            let held = docker.container(&run.container).await?.and_then(|held| held.state);
+            match held.map(|held| (held.status, held.exit_code)) {
+                Some((Some(ContainerStateStatusEnum::EXITED), Some(0))) => {
+                    keep(claim, address, request, Some(Attempt::Started(TaskRun { exit: Some(0), ..run.clone() }))).await?;
+                    continue;
+                }
+                Some((status, _)) if !is_over && status != Some(ContainerStateStatusEnum::EXITED) => continue,
+                _ => (),
+            }
+        }
+        run_again(claim, address, request, attempt.as_ref(), apps).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_again(claim: &Claim, address: &Address, request: &Request<Address>, attempt: Option<&Attempt>, apps: Option<&[App]>) -> Result<(), DeploymentError> {
+    let is_declared = |database: &Address| apps.is_none_or(|apps| apps.iter().flat_map(seeds).any(|(seed, held)| seed == *address && held == *database));
+    let owed = attempt.and_then(Attempt::seed).filter(|database| is_declared(database));
+    keep(claim, address, request, owed.cloned().map(Attempt::Due)).await
+}
+
+async fn keep(claim: &Claim, address: &Address, request: &Request<Address>, next: Option<Attempt>) -> Result<(), DeploymentError> {
+    let next = next.map(serde_json::to_value).transpose()?;
+    let keeping = claim.record(address, |record| match next {
+        Some(receipt) => _ = record.intend(request.action, request.work.clone(), receipt),
+        None => record.reject("its run is over, and the next one starts from the beginning".to_owned()),
+    });
+    Ok(keeping.await?)
+}

@@ -109,7 +109,9 @@ zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 zirbana apply production
 ```
 
-Failed seeds hold back every release of their app, also after you corrected them. Once the request is settled, the app is released without that seed, and you load the rows yourself. The next `up` does run a failed task or seed again.
+Failed seeds hold back every release of their app, also after you corrected them. Settle the request, and the next `apply` runs the seed as it is declared then. To load the rows yourself, take the seed out of the definition. The next `up` runs a failed task or seed again by itself. To turn a failed task into a process that serves, settle its request first.
+
+When the app moved to another machine, `apply` looks for the earlier task on the machine where it started, and waits there if it still runs. If that machine does not answer and nobody knows how the task ended, `apply` refuses. Settle a task only after its container has ended, because the next one does not wait for it.
 
 Rollbacks undo nothing a task did, and [refuse to return](releases.md#05-rollback) behind a release task that ran since.
 
