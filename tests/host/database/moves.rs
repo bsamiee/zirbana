@@ -68,7 +68,7 @@ impl Database {
 
     async fn access(&self, queue: &str) -> Result<[String; 2], sqlx::Error> {
         let send = sqlx::query("SELECT jobs.send($1, '0')").bind(queue).execute(&self.app).await;
-        let lease = sqlx::query("SELECT FROM jobs.lease($1, 5, 0, '1 min', NULL)").bind(queue).execute(&self.app).await;
+        let lease = sqlx::query("SELECT FROM jobs.lease($1, ARRAY[]::uuid[], 5, '1 min', NULL)").bind(queue).execute(&self.app).await;
         Ok([sqlstate(send)?, sqlstate(lease)?].map(|refusal| refusal.unwrap_or_else(|| "00000".to_owned())))
     }
 
@@ -157,22 +157,22 @@ async fn place(case: &LocalServices, receiver: Option<(&str, &str)>) -> Result<(
 // --- [UPGRADE]
 
 const FORMER: &str = "
-drop function jobs.holds_records, jobs.enqueue_scheduled;
-create function jobs.enqueue_scheduled(name text, due timestamptz, first boolean) returns timestamptz language sql as 'select due';
+drop function jobs.holds_records, jobs.recover_lease;
+create function jobs.recover_lease(name text) returns timestamptz language sql as 'select null::timestamptz';
 ";
 
 const REFUSE_GRANT: &str = "
-GRANT EXECUTE ON FUNCTION jobs.enqueue_scheduled TO media_inbox;
+GRANT EXECUTE ON FUNCTION jobs.recover_lease TO media_inbox;
 CREATE SCHEMA observed;
 CREATE FUNCTION observed.refuse() RETURNS event_trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF has_function_privilege('media_inbox', to_regprocedure('jobs.enqueue_scheduled(text, timestamptz, boolean, text)'), 'EXECUTE') THEN RAISE EXCEPTION 'refused'; END IF;
+    IF has_function_privilege('media_inbox', to_regprocedure('jobs.recover_lease(text, uuid[], interval, text)'), 'EXECUTE') THEN RAISE EXCEPTION 'refused'; END IF;
 END $$;
 CREATE EVENT TRIGGER refusing ON ddl_command_end WHEN TAG IN ('GRANT') EXECUTE FUNCTION observed.refuse();
 ";
 
-const SCHEDULE: &str = "SELECT jobs.enqueue_scheduled('uploads', now(), true)";
-const SCHEDULE_BY_NAME: &str = "SELECT jobs.enqueue_scheduled('uploads', now(), true, 'digest')";
+const RECOVER: &str = "SELECT jobs.recover_lease('uploads')";
+const RECOVER_BY_REQUEST: &str = "SELECT jobs.recover_lease('uploads', ARRAY[uuidv7()], '1 min')";
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -289,7 +289,7 @@ async fn an_upgrade_refused_at_a_grant_leaves_the_former_definition_serving_and_
     let mut producer = login(endpoints(&held)?.server, PRODUCER, credential(&held, PRODUCER, Generated::Password)?, INBOX).await?;
 
     let current = Schema::default().definition();
-    let former = Definition { routines: format!("{}{FORMER}", current.routines), ..current };
+    let former = Definition { declaration: format!("{}{FORMER}", current.declaration), ..current };
     let mut owner = PgConnection::connect_with(&inbox.mover).await?;
     assert_eq!(reconcile(&mut owner, &former.schema_objects()).await?, SchemaChange::Repaired, "installing the former definition");
     owner.close().await?;
@@ -304,11 +304,11 @@ async fn an_upgrade_refused_at_a_grant_leaves_the_former_definition_serving_and_
     let refusal = deployment_failure(deploy().await);
     assert_matches!(
         &refusal,
-        Some(DeploymentError::At { source: deref!(DeploymentError::Queues { database, source: JobsError::Store { source, .. } }), .. })
-            if database == INBOX && source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("P0001")
+        Some(DeploymentError::At { source: deref!(DeploymentError::Queues { database, source: JobsError::Store { cause, .. } }), .. })
+            if database == INBOX && cause.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("P0001")
     );
-    let scheduled = async |statement: &'static str| sqlstate(sqlx::query(statement).execute(&inbox.app).await);
-    assert_eq!([scheduled(SCHEDULE).await?, scheduled(SCHEDULE_BY_NAME).await?], [None, Some("42883".to_owned())], "schedules of the former definition after the refusal");
+    let recovered = async |statement: &'static str| sqlstate(sqlx::query(statement).execute(&inbox.app).await);
+    assert_eq!([recovered(RECOVER).await?, recovered(RECOVER_BY_REQUEST).await?], [None, Some("42883".to_owned())], "functions of the former definition after the refusal");
     assert_eq!(schema.send(&mut producer, UPLOADS, &waiting).await?, sent, "a repeated send after the refusal");
 
     sqlx::raw_sql("DROP EVENT TRIGGER refusing").execute(&inbox.admin).await?;
@@ -316,8 +316,8 @@ async fn an_upgrade_refused_at_a_grant_leaves_the_former_definition_serving_and_
     assert_eq!(schema.send(&mut producer, UPLOADS, &waiting).await?, sent, "a repeated send after the upgrade");
     worker.complete(running.lease.completion(Outcome::Completed)).await?;
     assert_eq!(handled(&worker, 1).await?, [2], "the job that waited through the upgrade");
-    assert_eq!(scheduled(SCHEDULE_BY_NAME).await?, None, "a schedule of the new definition by the worker");
-    assert_eq!(sqlstate(sqlx::query(SCHEDULE_BY_NAME).execute(&mut producer).await)?.as_deref(), Some("42501"), "a schedule by the producer");
+    assert_eq!(recovered(RECOVER_BY_REQUEST).await?, None, "a function of the new definition by the worker");
+    assert_eq!(sqlstate(sqlx::query(RECOVER_BY_REQUEST).execute(&mut producer).await)?.as_deref(), Some("42501"), "that function by the producer");
     producer.close().await?;
     Ok(())
 }

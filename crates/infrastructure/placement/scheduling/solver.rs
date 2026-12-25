@@ -170,9 +170,9 @@ impl Rows {
         let used = hosts.into_iter().map(|(machine, held)| {
             let used = self.whole(0, 1);
             held.iter().for_each(|slot| self.implies(slot.present, [used]));
-            let limits = model.evidence.machines.get(machine.name());
-            for (resource, available) in Resource::VARIANTS.iter().filter_map(|&resource| Some((resource, i128::from(model.available(machine, limits?, resource)?)))) {
-                let terms = held.iter().map(|slot| slot.copies(slot.demand.compute.amount(resource))).collect_vec();
+            for (limits, &resource) in model.evidence.machines.get(machine.name()).into_iter().cartesian_product(Resource::VARIANTS) {
+                let available = i128::from(model.available(machine, limits, resource));
+                let terms = held.iter().map(|slot| slot.copies(slot.demand.amount(limits, resource))).collect_vec();
                 let room = (peak(&terms) > available).then_some(Term { variable: used, weight: -available, most: 1 });
                 room.into_iter().for_each(|room| self.join(&terms.iter().copied().chain([room]).collect_vec(), 0));
             }

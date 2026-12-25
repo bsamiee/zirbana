@@ -9,6 +9,7 @@ use sqlx::postgres::PgConnectOptions;
 use sqlx::{PgConnection, PgPool};
 use tokio::runtime::Builder;
 use tokio::sync::OnceCell;
+use uuid::Uuid;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
 use zirbana_jobs::{DeadLetter, InitialPosition, JobStatus, JobsError, Lease, NewJob, PositiveDuration, Postgres, Replay, Worker, WorkerConfig};
@@ -59,11 +60,11 @@ impl Held {
 impl Store for Held {
     fn worker(&self, config: WorkerConfig) -> Worker { self.jobs.queue(self.name.clone(), config) }
 
-    async fn send(&self, job: &NewJob) -> Result<String, JobsError> { self.twice(async |connection| self.jobs.schema().send(connection, &self.name, job).await).await }
+    async fn send(&self, job: &NewJob) -> Result<Uuid, JobsError> { self.twice(async |connection| self.jobs.schema().send(connection, &self.name, job).await).await }
 
     async fn signal(&self, name: &str, payload: u32) -> Result<usize, JobsError> { self.twice(async |connection| self.jobs.schema().signal(connection, &self.name, name, &payload).await).await }
 
-    async fn replay(&self, id: &str) -> Result<Replay, JobsError> { self.twice(async |connection| self.jobs.schema().replay(connection, id).await).await }
+    async fn replay(&self, id: Uuid) -> Result<Replay, JobsError> { self.twice(async |connection| self.jobs.schema().replay(connection, id).await).await }
 
     async fn dead_letters(&self) -> Result<Vec<DeadLetter>, JobsError> { self.jobs.schema().dead_letters(&self.pool, &self.name, NonZero::<u16>::MAX).await }
 
@@ -84,11 +85,11 @@ impl Store for Held {
         Ok(alone.commit().await?)
     }
 
-    async fn cancel(&self, id: &str) -> Result<Option<bool>, JobsError> { self.twice(async |connection| self.jobs.schema().cancel(connection, &self.name, id).await).await.map(Some) }
+    async fn cancel(&self, id: Uuid) -> Result<Option<bool>, JobsError> { self.twice(async |connection| self.jobs.schema().cancel(connection, &self.name, id).await).await.map(Some) }
 
     async fn complete(&self, lease: &Lease) -> Option<Result<bool, JobsError>> { Some(self.twice(async |connection| self.jobs.schema().complete(connection, lease).await).await) }
 
-    async fn status(&self, id: &str) -> Result<Option<JobStatus>, JobsError> { self.jobs.schema().status(&self.pool, &self.name, id).await }
+    async fn status(&self, id: Uuid) -> Result<Option<JobStatus>, JobsError> { self.jobs.schema().status(&self.pool, &self.name, id).await }
 
     async fn counts(&self) -> Result<Option<Counts>, JobsError> {
         let held = self.jobs.schema().statistics(&self.pool).await?.queues.into_iter().find(|queue| queue.name == self.name);
@@ -111,7 +112,7 @@ impl Store for Streamed {
 
     fn worker(&self, config: WorkerConfig) -> Worker { self.0.jobs.stream(self.0.name.clone(), GROUP.to_owned(), InitialPosition::Start, config) }
 
-    async fn send(&self, job: &NewJob) -> Result<String, JobsError> {
+    async fn send(&self, job: &NewJob) -> Result<Uuid, JobsError> {
         let id = self.0.send(job).await?;
         while sqlx::query_scalar("SELECT EXISTS (SELECT FROM jobs.stream_buffer)").fetch_one(&self.0.pool).await? {
             self.0.jobs.schema().maintain(&self.0.pool).await?;
@@ -121,7 +122,7 @@ impl Store for Streamed {
 
     async fn signal(&self, name: &str, payload: u32) -> Result<usize, JobsError> { self.0.signal(name, payload).await }
 
-    async fn replay(&self, id: &str) -> Result<Replay, JobsError> { self.0.replay(id).await }
+    async fn replay(&self, id: Uuid) -> Result<Replay, JobsError> { self.0.replay(id).await }
 
     async fn dead_letters(&self) -> Result<Vec<DeadLetter>, JobsError> { self.0.dead_letters().await }
 
@@ -129,11 +130,9 @@ impl Store for Streamed {
 
     async fn maintain(&self) -> Result<(), JobsError> { self.0.maintain().await }
 
-    async fn cancel(&self, id: &str) -> Result<Option<bool>, JobsError> { self.0.cancel(id).await }
+    async fn cancel(&self, id: Uuid) -> Result<Option<bool>, JobsError> { self.0.cancel(id).await }
 
     async fn complete(&self, lease: &Lease) -> Option<Result<bool, JobsError>> { self.0.complete(lease).await }
-
-    async fn status(&self, id: &str) -> Result<Option<JobStatus>, JobsError> { self.0.status(id).await }
 
     async fn move_group(&self, to: Option<u64>) -> Result<bool, JobsError> {
         let (schema, stream) = (self.0.jobs.schema(), &self.0.name);
@@ -180,11 +179,11 @@ impl Store for Relayed {
 
     fn worker(&self, config: WorkerConfig) -> Worker { self.target.worker(config) }
 
-    async fn send(&self, job: &NewJob) -> Result<String, JobsError> { self.delivered(Schema::default().send(&self.source, &self.target.name, job).await).await }
+    async fn send(&self, job: &NewJob) -> Result<Uuid, JobsError> { self.delivered(Schema::default().send(&self.source, &self.target.name, job).await).await }
 
     async fn signal(&self, name: &str, payload: u32) -> Result<usize, JobsError> { self.delivered(Schema::default().signal(&self.source, &self.target.name, name, &payload).await).await }
 
-    async fn replay(&self, id: &str) -> Result<Replay, JobsError> { self.target.replay(id).await }
+    async fn replay(&self, id: Uuid) -> Result<Replay, JobsError> { self.target.replay(id).await }
 
     async fn dead_letters(&self) -> Result<Vec<DeadLetter>, JobsError> { self.target.dead_letters().await }
 
@@ -203,7 +202,7 @@ fn modelled<S: Store>(cases: u32, open: &impl AsyncFn(&Shared, Held) -> Result<S
         Ok::<_, Box<dyn Error>>((server, Postgres::new(pool.clone(), Schema::default()), pool))
     });
     let ((server, jobs, pool), queues) = (opening?, AtomicUsize::new(0));
-    TestRunner::new(ProptestConfig { max_shrink_time: 60_000, ..ProptestConfig::with_cases(cases) }).run(&commands(), |commands| {
+    TestRunner::new(ProptestConfig::with_cases(cases)).run(&commands(), |commands| {
         let held = Held { pool: pool.clone(), jobs: jobs.clone(), name: format!("orders-{}", queues.fetch_add(1, Ordering::Relaxed)) };
         runtime.block_on(async {
             let store = open(&server, held).await.map_err(|failure| TestCaseError::fail(failure.to_string()))?;

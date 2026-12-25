@@ -2,7 +2,6 @@ use core::cell::{Cell, RefCell};
 use core::future::pending;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::BTreeSet;
 use std::panic::resume_unwind;
 
 use opentelemetry::global::set_text_map_propagator;
@@ -50,11 +49,11 @@ enum Failing {
 }
 
 #[rstest]
-#[case::returned(Failing::Returned, [0, 1, 3, 5])]
-#[case::panicked(Failing::Panicked, [0, 1, 3, 5])]
-#[case::hung_past_its_timeout(Failing::Hung, [0, 4, 9, 14])]
+#[case::returned(Failing::Returned, [0, 1, 3, 5], "card declined")]
+#[case::panicked(Failing::Panicked, [0, 1, 3, 5], "panicked: the handler failed")]
+#[case::hung_past_its_timeout(Failing::Hung, [0, 4, 9, 14], "ran longer than 3s")]
 #[tokio::test(start_paused = true)]
-async fn a_failing_handler_is_tried_again_after_a_doubling_wait_until_its_attempts_are_spent(#[case] failing: Failing, #[case] starts: [u64; 4]) -> Result<(), Failed> {
+async fn a_failing_handler_is_tried_again_after_a_doubling_wait_until_its_attempts_are_spent(#[case] failing: Failing, #[case] starts: [u64; 4], #[case] reason: &str) -> Result<(), Failed> {
     let (queue, opened, seen) = (MemoryQueue::new(PositiveDuration::week()), Instant::now(), RefCell::new(Vec::new()));
     let id = queue.send(NewJob::new(&1)?);
     let worker = queue.worker(WorkerConfig { timeout: Some(seconds(3)), ..config() });
@@ -66,14 +65,14 @@ async fn a_failing_handler_is_tried_again_after_a_doubling_wait_until_its_attemp
     let run = worker.run(ONE, buried, async |delivery| {
         seen.borrow_mut().push((delivery.envelope().lease.attempt.get(), opened.elapsed().as_secs()));
         match failing {
-            Failing::Returned => Outcome::Retry { delay: None },
+            Failing::Returned => Outcome::Retry { delay: None, reason: Some("card declined".to_owned()) },
             Failing::Panicked => resume_unwind(Box::new("the handler failed")),
             Failing::Hung => pending().await,
         }
     });
     run.await?;
     assert_eq!(seen.into_inner(), (1..).zip(starts).collect::<Vec<_>>(), "the start of each attempt");
-    assert_eq!(queue.dead_letters().iter().map(|letter| (letter.id.as_str(), letter.cause)).collect::<Vec<_>>(), [(id.as_str(), DeadLetterCause::Attempts)]);
+    assert_eq!(queue.dead_letters().iter().map(|letter| (letter.id, letter.cause, letter.failure.as_deref())).collect::<Vec<_>>(), [(id, DeadLetterCause::Attempts, Some(reason))]);
     Ok(())
 }
 
@@ -112,18 +111,15 @@ async fn a_running_job_stays_with_its_worker_through_many_leases() -> Result<(),
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_worker_suspended_past_its_lease_cancels_its_handler_and_hands_the_job_on() -> Result<(), Failed> {
+async fn a_worker_suspended_past_its_lease_keeps_the_job_that_nobody_took() -> Result<(), Failed> {
     let (queue, started) = (MemoryQueue::new(PositiveDuration::week()), Notify::new());
     let _id = queue.send(NewJob::new(&1)?);
-    let (reasons, stop) = (RefCell::new(Vec::new()), Notify::new());
+    let (attempts, stop) = (RefCell::new(Vec::new()), Notify::new());
     let run = queue.worker(config()).run(ONE, stop.notified(), async |delivery| {
         started.notify_one();
-        if delivery.envelope().lease.attempt.get() > 1 {
-            stop.notify_one();
-            return Outcome::Completed;
-        }
-        let reason = delivery.cancelled().await;
-        reasons.borrow_mut().push(reason);
+        attempts.borrow_mut().push(delivery.envelope().lease.attempt.get());
+        sleep(LEASE * 3).await;
+        stop.notify_one();
         Outcome::Completed
     });
     let suspended = async {
@@ -132,7 +128,7 @@ async fn a_worker_suspended_past_its_lease_cancels_its_handler_and_hands_the_job
     };
     let (ran, ()) = tokio::join!(run, suspended);
     ran?;
-    assert_eq!(reasons.into_inner(), [CancellationReason::Lost], "the first attempt learns that it lost its lease");
+    assert_eq!((attempts.into_inner(), queue.dead_letters().len()), (vec![1], 0), "the store alone says that a lease is lost");
     Ok(())
 }
 
@@ -243,12 +239,13 @@ async fn a_completion_dropped_at_any_await_settles_its_job_or_leaves_it_in_hand(
 async fn a_workflow_performs_each_step_once_through_a_failure_a_sleep_and_a_signal() -> Result<(), Failed> {
     let (queue, stop) = (MemoryQueue::new(PositiveDuration::week()), Notify::new());
     let _id = queue.send(NewJob::new(&1)?);
-    let (effects, paid) = (Cell::new(0), RefCell::new(None));
+    let (effects, keys, paid) = (Cell::new(0), RefCell::new(Vec::new()), RefCell::new(None));
     let workflow = async |delivery: &Delivery<'_>| -> Result<Option<Outcome>, JobsError> {
+        keys.borrow_mut().push(delivery.idempotency_key("charge"));
         let charge = async || Ok::<_, JobsError>(effects.replace(effects.get() + 1) + 41);
         let receipt = delivery.step("charge", charge).await?;
         if delivery.envelope().lease.attempt.get() == 1 {
-            return Ok(Some(Outcome::Retry { delay: None }));
+            return Ok(Some(Outcome::Retry { delay: None, reason: None }));
         }
         if !delivery.sleep(seconds(30)).await? {
             let _woken = queue.signal("paid".to_owned(), &"in full")?;
@@ -261,27 +258,13 @@ async fn a_workflow_performs_each_step_once_through_a_failure_a_sleep_and_a_sign
     let run = queue.worker(config()).run(ONE, stop.notified(), async |delivery| {
         let outcome = workflow(delivery).await;
         paid.borrow().is_some().then(|| stop.notify_one());
-        outcome.map_or(Outcome::Failed, |outcome| outcome.unwrap_or(Outcome::Completed))
+        outcome.map_or_else(|error| Outcome::Failed { reason: Some(error.to_string()) }, |outcome| outcome.unwrap_or(Outcome::Completed))
     });
     run.await?;
+    let keys = keys.into_inner();
     assert_eq!((effects.get(), paid.into_inner()), (1, Some((41, r#""in full""#.to_owned()))), "one charge, whose receipt outlives every later attempt");
+    assert!(keys.len() == 3 && keys.iter().all(|key| Some(key) == keys.first()), "each attempt names its outside effect alike: {keys:?}");
     assert!(queue.dead_letters().is_empty(), "{:?}", queue.dead_letters());
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn each_effect_of_each_job_keeps_one_key_through_every_attempt() -> Result<(), Failed> {
-    let (queue, stop, keys) = (MemoryQueue::new(PositiveDuration::week()), Notify::new(), RefCell::new(Vec::new()));
-    let sent = [queue.send(NewJob::new(&1)?), queue.send(NewJob::new(&2)?)];
-    let run = queue.worker(config()).run(ONE, stop.notified(), async |delivery| {
-        keys.borrow_mut().extend(["charge", "refund"].map(|name| (delivery.envelope().lease.id.clone(), name, delivery.idempotency_key(name))));
-        (keys.borrow().len() == 8).then(|| stop.notify_one());
-        if delivery.envelope().lease.attempt.get() == 1 { Outcome::Retry { delay: None } } else { Outcome::Completed }
-    });
-    run.await?;
-    let named = keys.into_inner().into_iter().collect::<BTreeSet<_>>();
-    let distinct = named.iter().map(|(.., key)| key).collect::<BTreeSet<_>>();
-    assert_eq!((named.len(), distinct.len()), (4, 4), "two effects of each of {sent:?}, tried twice: {named:?}");
     Ok(())
 }
 

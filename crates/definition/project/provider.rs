@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use itertools::Itertools;
 use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
-use url::Url;
+use url::{Position, Url};
 
 use crate::errors::{InvalidValue, Refusal, Site};
 use crate::names::VariableName;
@@ -57,7 +57,7 @@ pub enum Store {
     Azure(azure::Blob),
     #[serde(rename = "s3Compatible")]
     #[schemars(description = "Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`.", transform = builder(&["bucket"]))]
-    #[display("bucket `{}` of {}", _0.bucket, _0.endpoint)]
+    #[display("bucket `{}` of {}", _0.bucket, &_0.endpoint.as_ref()[Position::BeforeHost..Position::AfterPort])]
     Compatible(CompatibleBucket),
     #[serde(rename = "postgresStore")]
     #[schemars(description = "Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`.", transform = builder(&["url"]))]

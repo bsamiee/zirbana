@@ -125,7 +125,7 @@ fn merged(base: &Value, stated: &Value) -> Value {
 
 fn completed(held: &Value) -> Value { json!({ "complete": { "id": held.get("id"), "delivery": held.get("delivery"), "outcome": "completed" } }) }
 
-async fn sent(pool: &PgPool, queue: &str, payload: &impl Serialize) -> Result<String, Box<dyn Error>> { Ok(Schema::default().send(pool, queue, &NewJob::new(payload)?).await?) }
+async fn sent(pool: &PgPool, queue: &str, payload: &impl Serialize) -> Result<String, Box<dyn Error>> { Ok(Schema::default().send(pool, queue, &NewJob::new(payload)?).await?.to_string()) }
 
 async fn states(pool: &PgPool) -> Result<Vec<(String, i32)>, sqlx::Error> {
     sqlx::query_as("SELECT coalesce(outcome::text, 'waiting'), attempt FROM jobs.job ORDER BY enqueued_at").fetch_all(pool).await

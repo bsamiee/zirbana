@@ -11,7 +11,7 @@ members = ["sdks/python/zirbana"]
 [tool.ruff]
 cache-dir      = ".cache/.build/ruff"
 extend         = ".cache/lint/ruff/ruff.toml"
-extend-exclude = ["sdks/python/zirbana/python/zirbana/{__init__,aws,azure,backblaze,cloudflare,database,digitalocean,doppler,github,google,hostinger,incus,netbird,tailscale}.py", "tests/host/fixtures/{bases,queries}", "tests/host/fixtures/borrow.py"]
+extend-exclude = ["sdks/python/zirbana/python/zirbana/{__init__,_records,aws,azure,backblaze,cloudflare,database,digitalocean,doppler,github,google,hostinger,incus,netbird,tailscale}.py", "tests/host/fixtures/{bases,queries}", "tests/host/fixtures/borrow.py"]
 target-version = "py315"
 
 [tool.ruff.lint.isort]
@@ -20,12 +20,16 @@ no-lines-before = ["third-party", "first-party"]
 [tool.ruff.lint.extend-per-file-ignores]
 "crates/definition/configuration/python/reading.py" = ["subclass-builtin", "undocumented-public-class", "undocumented-public-method", "undocumented-public-module", "unused-import"]
 "sdks/python/zirbana/python/zirbana/_values.py"     = ["private-member-access"]
-"sdks/python/zirbana/python/zirbana/evaluation.py"  = ["catch-exception-or-base-exception", "exec"]
+"sdks/python/zirbana/python/zirbana/evaluation.py"  = ["builtin-open", "catch-exception-or-base-exception", "exec", "os-path-isabs", "os-path-join"]
 "sdks/python/zirbana/python/zirbana/jobs.py"        = ["raise-within-try"]
 
 [tool.ty]
 analysis = { return-type-inference = "always", strict-equality-semantics = true, strict-generic-narrowing = true }
 rules    = { all = "error" }
+
+[[tool.ty.overrides]]
+include = ["sdks/python/zirbana/python/zirbana/_values.py"]
+rules   = { missing-override-decorator = "ignore" }
 
 [tool.ty.src]
 exclude = ["tests/host/fixtures/bases", "tests/host/fixtures/queries", "tests/host/fixtures/borrow.py"]

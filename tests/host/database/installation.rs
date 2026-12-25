@@ -20,9 +20,15 @@ use crate::support::shared::{self, Shared};
 const SEND: &str = "SELECT jobs.send('orders', to_json($1::text), $1)";
 
 const FORMER: &str = "
-DROP FUNCTION jobs.holds_records, jobs.enqueue_scheduled;
-CREATE FUNCTION jobs.enqueue_scheduled(name text, due timestamptz, first boolean) RETURNS timestamptz LANGUAGE sql AS 'SELECT due';
+DROP FUNCTION jobs.holds_records, jobs.recover_lease;
+CREATE FUNCTION jobs.recover_lease(name text) RETURNS timestamptz LANGUAGE sql AS 'SELECT NULL::timestamptz';
 CREATE FUNCTION jobs.refund(int) RETURNS int LANGUAGE sql AS 'SELECT 0';
+";
+
+const ADDED: &str = "
+ALTER TABLE jobs.job ADD COLUMN moved_at timestamptz;
+CREATE INDEX job_moved ON jobs.job (moved_at);
+CREATE FUNCTION jobs.refund(int, int) RETURNS int LANGUAGE sql AS 'SELECT 0';
 ";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -36,18 +42,14 @@ async fn number(pool: &PgPool, statement: &str) -> Result<i64, sqlx::Error> { sq
 #[tokio::test]
 async fn an_upgrade_cut_at_any_statement_leaves_the_former_schema_serving_and_its_retry_equals_a_new_installation() -> Result<(), Box<dyn Error>> {
     let (server, current) = (shared::postgres().await?, Schema::default().definition());
-    let former = Definition { routines: format!("{}{FORMER}", current.routines), ..current.clone() };
-    let next = Definition {
-        indexes: format!("{}ALTER TABLE jobs.job ADD COLUMN moved_at timestamptz; CREATE INDEX job_moved ON jobs.job (moved_at);", current.indexes),
-        routines: format!("{}CREATE FUNCTION jobs.refund(int, int) RETURNS int LANGUAGE sql AS 'SELECT 0';", current.routines),
-        ..current
-    };
+    let former = Definition { declaration: format!("{}{FORMER}", current.declaration), ..current.clone() };
+    let next = Definition { declaration: format!("{}{ADDED}", current.declaration), ..current };
     let (pool, fresh) = (server.pool("upgrade").await?, server.pool("fresh").await?);
     let mut owner = pool.acquire().await?;
     assert_eq!(reconcile(&mut owner, &former.schema_objects()).await?, SchemaChange::Created, "the former schema");
     sqlx::query("SELECT jobs.define_queue('orders', false, '7 days', '{}')").execute(&pool).await?;
     sqlx::query(SEND).bind("held").execute(&pool).await?;
-    let (id, delivery) = sqlx::query_as::<_, (String, String)>("SELECT id::text, delivery::text FROM jobs.lease('orders', 5, 1, '10 min', NULL)").fetch_one(&pool).await?;
+    let (id, delivery) = sqlx::query_as::<_, (String, String)>("SELECT id::text, delivery::text FROM jobs.lease('orders', ARRAY[uuidv7()], 5, '10 min', NULL)").fetch_one(&pool).await?;
     let mut open = pool.begin().await?;
     sqlx::query(SEND).bind("open").execute(&mut *open).await?;
     let refused = reconcile(&mut *pool.acquire().await?, &SchemaObjects { lock_timeout: Duration::from_nanos(1), ..next.schema_objects() }).await;
@@ -121,7 +123,7 @@ async fn an_installation_is_refused_before_it_touches_a_function_or_a_schema_of_
     billing.send(&pool, "orders", &NewJob::new(&"kept")?).await?;
     let reader = Postgres::new(pool.clone(), billing).stream("orders".to_owned(), "mail".to_owned(), InitialPosition::Start, WorkerConfig::default());
     assert_eq!(work(&reader).await?.decode::<&str>()?, "kept", "a record in the schema of another name");
-    let release = Definition { routines: format!("{}CREATE OR REPLACE FUNCTION jobs.refund(int) RETURNS bigint LANGUAGE sql AS 'SELECT 0::bigint';", current.routines), ..current };
+    let release = Definition { declaration: format!("{}CREATE OR REPLACE FUNCTION jobs.refund(int) RETURNS bigint LANGUAGE sql AS 'SELECT 0::bigint';", current.declaration), ..current };
     for (function, place) in [("total", "beside the installation"), ("refund", "under a name the release adds"), ("send", "as an overload")] {
         sqlx::raw_sql(AssertSqlSafe(format!("CREATE FUNCTION jobs.{function}(int) RETURNS bigint LANGUAGE sql AS 'SELECT 1999::bigint'"))).execute(&mut *owner).await?;
         assert_matches!(reconcile(&mut owner, &release.schema_objects()).await, Err(PostgresError::Refused { subject, .. }) if subject.contains(function), "a function {place}");

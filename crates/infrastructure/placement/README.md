@@ -93,6 +93,8 @@ Workloads outside the change keep the machines `Evidence` finds them on. They ho
 - `Placement::dependencies` orders app starts with `waves`
 - `Placement::connections` lists the instances that each machine reaches on another machine
 - `Limits::disk_bytes` is the space left to write, which excludes what neighbors store
+- An amount left out of `Limits` was not read. It refuses the `cpus`, `memory` and `gpus` a definition states
+- Log space and the memory of services are estimates of the engine, and an amount that was not read accepts them
 - Processes, containers and services reserve what their rotated logs can take
 - Ports that `Ingress` opens stay taken on its machine
 
@@ -106,3 +108,4 @@ Instances with `serves` select requests from listed apps and stand-alone named q
 - `shared_preload_libraries` and `output_plugin_libraries` settings list plain names, and extensions add their own
 - AWS bucket name reservations apply to the Amazon S3 global namespace
 - `connection::Bindings` resolves each app request to its connection values
+- `Bindings::authorities` lists the certificate files that the URLs of managed databases name
