@@ -255,6 +255,8 @@ impl Snapshot {
         self.pending.values().chain(self.releases.values().flatten().map(|committed| &committed.release)).find(|held| held.revision == revision)
     }
 
+    pub(crate) fn is_releasing(&self, revision: Revision) -> bool { self.pending.values().any(|held| held.revision == revision) }
+
     pub(crate) fn resumed(&self, covered: &BTreeSet<Address>) -> Option<&DeploymentIdentity> {
         covered.iter().map(|holder| self.pending.get(holder)).all_equal_value().ok().flatten().or_else(|| self.applied())
     }

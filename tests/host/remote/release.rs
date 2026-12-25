@@ -13,6 +13,7 @@ use bollard::models::ContainerSummaryStateEnum::{EXITED, RUNNING};
 use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum, EndpointSettings, ExecConfig, NetworkingConfig};
 use bollard::query_parameters::CreateContainerOptions;
 use itertools::Itertools;
+use jiff::Timestamp;
 use oci_spec::distribution::Reference;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -35,6 +36,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use zirbana::decoding::read;
 use zirbana::names::Name;
+use zirbana::reference::Address;
 use zirbana_build::{Artifact, Capture};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel, labelled, project, unit};
@@ -46,7 +48,7 @@ use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_postgres::pgbouncer;
 use zirbana_postgres::server::PORT;
 use zirbana_registry::{AuthConfig, Client};
-use zirbana_state::Files;
+use zirbana_state::{Files, Holder, Scope, StateFailure};
 use zirbana_state::records::Fingerprint;
 
 use crate::database::server::{login, sqlstate};
@@ -295,7 +297,7 @@ impl Trial {
 
     async fn insert(&self) -> Result<i64, Box<dyn Error>> {
         let mut database = self.database(PORT).await?;
-        sqlx::query("CREATE TABLE sentinel (project text NOT NULL)").execute(&mut database).await?;
+        sqlx::raw_sql("SET ROLE web_db; CREATE TABLE sentinel (project text NOT NULL); RESET ROLE").execute(&mut database).await?;
         Ok(sqlx::query_scalar("INSERT INTO sentinel VALUES ($1) RETURNING (SELECT system_identifier FROM pg_control_system())").bind(&self.project.name).fetch_one(&mut database).await?)
     }
 
@@ -589,8 +591,11 @@ async fn logs_read_every_replica_and_a_saved_removal_applies_from_another_checko
 
 // --- [INTERRUPTION]
 
+#[rstest]
+#[case::recorded(true)]
+#[case::not_yet_recorded(false)]
 #[tokio::test]
-async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it_created() -> Result<(), Box<dyn Error>> {
+async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it_created(#[case] is_recorded: bool) -> Result<(), Box<dyn Error>> {
     staged("release-resume", async |trial| {
         trial.machine.holding.send_replace(creates_application);
         let mut controller = trial.applying(&trial.author).spawn()?;
@@ -607,6 +612,14 @@ async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it
         let services = trial.workloads().await?;
         let expected = [trial.name(Role::Postgres, database)?, trial.name(Role::Pooler, database)?].map(|name| (name, RUNNING));
         assert_eq!((state.applied(), states(&services)), (None, BTreeMap::from(expected)), "only PostgreSQL and PgBouncer run before resumption");
+        if !is_recorded {
+            let [user, host, program, command] = ["1000", "laptop", "zirbana", "apply"].map(str::to_owned);
+            let claim = trial.store.open(&trial.environment, Scope::everything(), &Holder { user, host, program, command, started: Timestamp::now() }).await?;
+            let created = "app:web/database:db".parse::<Address>()?;
+            let forgotten = claim.update(|state| Ok::<_, StateFailure>(state.records.remove(&created))).await;
+            claim.release().await?;
+            assert!(forgotten?.is_some(), "the killed run had recorded its database");
+        }
 
         let (resumed, _) = trial.applied(&trial.runner).await?;
         assert_eq!(&resumed.release, pending, "the same plan completes the pending release");

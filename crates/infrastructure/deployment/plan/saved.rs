@@ -9,7 +9,7 @@ use zirbana::names::Name;
 use zirbana::project::{Document, Version};
 use zirbana::reference::{Address, Segment};
 use zirbana_provisioning::execution::Exposed;
-use zirbana_provisioning::graph::{Change, Graph, Reason};
+use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
 use zirbana_state::records::{Fingerprint, Revision};
 
 use super::{Apps, Proposal, Review, environment, observe};
@@ -75,29 +75,28 @@ impl Executable {
     fn stale(&self, reason: impl core::fmt::Display) -> DeploymentError { DeploymentError::Stale { environment: self.environment.clone(), reason: reason.to_string() } }
 
     pub(super) fn compare(&self, live: &Graph<Address, Value>, current: &BTreeMap<Address, Fingerprint>, state: &Snapshot) -> Result<(), DeploymentError> {
-        let changed = |address: &dyn core::fmt::Display| Err(self.stale(format_args!("{address} changed after the review")));
         let known = live.iter().map(|change| (&change.address, change)).collect::<BTreeMap<_, _>>();
         let is_carried = |saved: &Change<Address, Value>| !saved.recorded || state.record(&saved.address).is_none_or(|record| self.graph.carries(&saved.address, record));
         let is_ours = |saved: &Change<Address, Value>| saved.recorded && state.record(&saved.address).is_some_and(|record| record.has_begun(saved));
-        let has_begun = state.release(self.revision).is_some() || self.graph.changes().any(is_ours);
+        let is_held = state.release(self.revision).is_some();
+        let (is_released, has_begun) = (is_held && !state.is_releasing(self.revision), is_held || self.graph.changes().any(is_ours));
+        let is_repeated = |now: &Change<Address, Value>, saved: &Change<Address, Value>| {
+            let is_made = has_begun && (saved.action, &now.reason) == (Action::Create, &Reason::Unrecorded);
+            is_ours(saved) || (now.action == saved.action || is_made) && (now.basis == saved.basis || !saved.recorded)
+        };
         let is_reviewed = |now: &Change<Address, Value>, saved: &Change<Address, Value>| now.observed == saved.observed || has_begun && is_within(now.observed.as_ref(), saved.observed.as_ref());
-        let is_repeated = |now: &Change<Address, Value>, saved: &Change<Address, Value>| is_ours(saved) || now.action == saved.action && (now.basis == saved.basis || !saved.recorded);
         let holds = |saved: &Change<Address, Value>| match known.get(&saved.address).filter(|now| now.action.is_change() || !saved.action.is_change()) {
             None => !saved.action.is_change() || has_begun && is_carried(saved),
             Some(now) if now.reason == Reason::Unfinished => now.work == saved.work && is_carried(saved),
             Some(now) => now.work == saved.work && is_repeated(now, saved) && is_reviewed(now, saved),
         };
-        if let Some(saved) = self.graph.iter().find(|saved| !holds(saved)) {
-            return changed(&saved.address);
-        }
-        let is_listed = |address: &Address| self.graph.iter().any(|saved| saved.address == *address);
-        if let Some(added) = live.changes().find(|change| !is_listed(&change.address)) {
-            return changed(&added.address);
-        }
-        match current.keys().chain(self.basis.keys()).find(|part| !has_begun && current.get(*part) != self.basis.get(*part)) {
-            Some(part) => changed(part),
-            None => Ok(()),
-        }
+        let changed = self.graph.iter().find(|saved| !holds(saved)).map(|saved| &saved.address);
+        let added = || live.changes().map(|now| &now.address).find(|address| is_released || self.graph.iter().all(|saved| saved.address != **address));
+        let restated = || current.keys().chain(self.basis.keys()).find(|part| !has_begun && current.get(*part) != self.basis.get(*part));
+        changed.or_else(added).or_else(restated).map_or(Ok(()), |address| {
+            let reason = known.get(address).filter(|now| now.action.is_change()).map(|now| format!(", as {}", now.reason));
+            Err(self.stale(format_args!("{address} changed after the review{}", reason.unwrap_or_default())))
+        })
     }
 }
 
