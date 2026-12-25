@@ -104,6 +104,10 @@ fn databases<'definition>(instances: impl IntoIterator<Item = &'definition Insta
     })
 }
 
+fn homes<'definition>(instances: impl IntoIterator<Item = &'definition Instance>) -> BTreeMap<String, Database> {
+    databases(instances).flat_map(|(home, share)| share.kind.received().map(move |(message, _)| (message.native_name.clone(), home.clone()))).collect()
+}
+
 fn historical<'record>(instances: impl IntoIterator<Item = &'record Name>, record: &'record Record) -> impl Iterator<Item = (InstanceRecord<'record>, Vec<String>)> {
     instances.into_iter().filter_map(|name| {
         let stored = record.stored(name).ok()?;
@@ -174,6 +178,7 @@ pub(crate) async fn transfers<'record>(
     bound: NonZero<usize>,
 ) -> Result<Transfers, DeploymentError> {
     let declared = databases(instances.clone()).flat_map(|(database, share)| messages(&share.kind).map(move |(queue, delivery)| (database.clone(), queue, delivery))).collect::<Vec<_>>();
+    let homes = homes(instances.clone());
     let names = instances.into_iter().filter(|instance| instance.placed == ServiceEngine::Postgres).map(Instance::name);
     let observed = &observed(runtime, historical(names, record), bound).await?;
     let holders = declared.iter().flat_map(|(database, queue, delivery)| {
@@ -189,15 +194,15 @@ pub(crate) async fn transfers<'record>(
     let holders = holders.collect::<BTreeSet<_>>();
     match holders.first() {
         None => {
-            let sent = observed.iter().flat_map(|(source, work)| work.queues.iter().filter_map(move |(queue, held)| Some((source, receiver(observed, queue, held.destination.as_ref()?)?, held))));
-            let (stored, forwarded): (Vec<_>, Vec<_>) = declared.iter().partition(|(.., delivery)| matches!(delivery, DeliveryMode::Stored { .. }));
-            let homes = stored.into_iter().map(|(home, queue, _)| (queue, home)).collect::<BTreeMap<_, _>>();
-            let stated = forwarded.into_iter().filter_map(|(source, queue, _)| Some([source, homes.get(queue)?]));
-            let carried = sent.clone().filter(|(.., held)| held.retained || !held.retired).map(|(source, home, _)| [source, home]);
-            let pairs = stated.chain(carried).filter(|[source, home]| source != home).collect::<BTreeSet<_>>();
+            let stated = declared.iter().filter_map(|(source, queue, _)| Some([source, homes.get(queue)?])).filter(|[source, home]| source != home);
+            let carried = observed.iter().flat_map(|(source, work)| {
+                let sent = work.queues.iter().filter(|(_, held)| held.retained || !held.retired);
+                sent.filter_map(move |(queue, held)| Some(([source, receiver(observed, queue, held.destination.as_ref()?)?], held.publishing)))
+            });
+            let pairs = stated.chain(carried.clone().map(|(pair, _)| pair)).collect::<BTreeSet<_>>();
             let here = |database: &&Database| database.instance == *server;
             Ok(Transfers {
-                draining: sent.filter(|(.., held)| held.publishing).map(|(_, home, _)| home).filter(here).map(|home| home.name.clone()).collect(),
+                draining: carried.filter_map(|([_, home], is_publishing)| is_publishing.then_some(home)).filter(here).map(|home| home.name.clone()).collect(),
                 partners: pairs.into_iter().flatten().filter(here).map(|database| database.name.clone()).counts(),
             })
         }
@@ -214,9 +219,7 @@ pub(crate) async fn transfers<'record>(
 // --- [ROUTES]
 
 pub(crate) fn routes(instances: &[Instance], target: &Name) -> Result<Routes, DeploymentError> {
-    let receivers = databases(instances)
-        .flat_map(|(database, share)| messages(&share.kind).filter_map(move |(name, mode)| matches!(mode, DeliveryMode::Stored { .. }).then(|| (name, database.clone()))))
-        .collect::<BTreeMap<_, _>>();
+    let receivers = homes(instances);
     let bindings = databases(instances)
         .map(|(source, share)| {
             let homes = messages(&share.kind)

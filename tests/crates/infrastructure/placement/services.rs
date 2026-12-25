@@ -97,8 +97,7 @@ fn a_message_is_stored_with_its_receiver_and_forwarded_from_the_database_of_its_
         };
         (database.to_string(), message.name.to_string(), senders)
     });
-    let want = deliveries(&backend);
-    prop_assert_eq!(&got.collect::<BTreeSet<_>>(), &want, "messages at each database, with their senders where they are stored");
+    prop_assert_eq!(got.collect::<BTreeSet<_>>(), deliveries(&backend), "messages at each database, with their senders where they are stored");
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]

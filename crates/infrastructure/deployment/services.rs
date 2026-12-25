@@ -356,7 +356,8 @@ impl<'definition> Services<'definition> {
         let _writing = OptionFuture::from(fronting.first().map(|_| proxies.lock())).await;
         let state = claim.state();
         let (record, name) = (&state.services, plan.source.name());
-        let wanted = plan.requests.iter().flat_map(ShareRequest::logins).map(|(login, _)| login).collect::<BTreeSet<_>>();
+        let movers = plan.requests.iter().map(|request| engine_role(&request.share.native_name, EngineRole::Mover));
+        let wanted = plan.requests.iter().flat_map(ShareRequest::logins).map(|(login, _)| login).chain(movers).collect::<BTreeSet<_>>();
         let mut held = record.stored(name)?.instance.clone();
         held.shares.retain(|login, _| retires || wanted.contains(login));
         let target = |stored| ServiceTarget { docker, project: self.project, stored, bound: self.bound };
