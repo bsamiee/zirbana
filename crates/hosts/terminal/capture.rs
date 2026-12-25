@@ -13,7 +13,7 @@ pub struct Capture {
     limit: NonZero<usize>,
     first: Vec<u8>,
     last: VecDeque<u8>,
-    omitted: usize,
+    written: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,39 +24,33 @@ pub enum Contents {
 
 impl Capture {
     #[must_use]
-    pub const fn new(limit: NonZero<usize>) -> Self { Self { limit, first: Vec::new(), last: VecDeque::new(), omitted: 0 } }
+    pub const fn new(limit: NonZero<usize>) -> Self { Self { limit, first: Vec::new(), last: VecDeque::new(), written: 0 } }
 
     pub fn push(&mut self, bytes: &[u8]) {
         let limit = self.limit.get();
-        let (prefix, rest) = bytes.split_at(bytes.len().min(limit - self.first.len()));
-        self.first.extend_from_slice(prefix);
-        let discard = (self.last.len() + rest.len()).saturating_sub(limit);
-        let dropped = discard.min(self.last.len());
-        self.omitted = self.omitted.saturating_add(discard);
-        drop(self.last.drain(..dropped));
-        self.last.extend(rest.iter().skip(discard - dropped));
+        let (start, rest) = bytes.split_at(bytes.len().min(limit - self.first.len()));
+        let (_, end) = rest.split_at(rest.len().saturating_sub(limit));
+        self.first.extend_from_slice(start);
+        self.last.retain_back(limit - end.len());
+        self.last.extend(end);
+        self.written = self.written.saturating_add(bytes.len());
     }
 
     #[must_use]
-    pub fn finish(mut self) -> Contents {
-        match self.omitted {
+    pub fn finish(self) -> Contents {
+        let Self { mut first, mut last, written, .. } = self;
+        match written - first.len() - last.len() {
             0 => {
-                self.first.extend(self.last);
-                Contents::Whole(self.first)
+                first.append(&mut last.into());
+                Contents::Whole(first)
             }
-            omitted => {
-                let clipped = self.first.utf8_chunks().last().map_or(0, |chunk| match str::from_utf8(chunk.invalid()) {
-                    Err(incomplete) if incomplete.error_len().is_none() => chunk.invalid().len(),
-                    _ => 0,
-                });
-                let first = self.first.get(..self.first.len() - clipped).unwrap_or_default();
-                let last = self.last.make_contiguous();
-                let start = last.iter().take(3).take_while(|&&byte| byte & 0xC0 == 0x80).count();
-                Contents::Ends {
-                    first: String::from_utf8_lossy(first).into_owned(),
-                    last: String::from_utf8_lossy(last.get(start..).unwrap_or_default()).into_owned(),
-                    omitted: omitted.saturating_add(clipped).saturating_add(start),
-                }
+            _ => {
+                let begun = first.utf8_chunks().last().map_or(0, |chunk| chunk.invalid().len());
+                let ended = last.iter().take(char::MAX_LEN_UTF8 - 1).take_while(|byte| matches!(byte, 0x80..=0xBF)).count();
+                first.truncate(first.len() - begun);
+                last.retain_back(last.len() - ended);
+                let omitted = written - first.len() - last.len();
+                Contents::Ends { first: String::from_utf8_lossy_owned(first), last: String::from_utf8_lossy_owned(last.into()), omitted }
             }
         }
     }

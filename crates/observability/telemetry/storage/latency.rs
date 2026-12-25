@@ -18,8 +18,6 @@ pub struct RouteStatistics {
     pub kind: String,
     pub route: Option<String>,
     pub method: Option<String>,
-    pub deployment: Option<String>,
-    pub version: Option<String>,
     #[sqlx(json(nullable))]
     pub latency: Option<Latency>,
     #[sqlx(json(nullable))]

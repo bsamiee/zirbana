@@ -6,7 +6,7 @@ Current [DNS](../../crates/networking/dns/README.md), [Traefik](../../crates/net
 
 ## [01]-[ADDRESSES]
 
-With a default zone, each single-process app inherits the same hostname, including any environment label. An explicit route for that hostname replaces all inferred routes there. For single-process apps `web` and `api`, declare `route(web)` and `route(api, { subdomain: 'api' })` because leaving both implicit causes a conflict. Apps with more than one listening process select each routed process explicitly.
+With a default zone, the only process that listens in an environment answers at the zone, under the environment label if there is one. It stops doing so once a route names it, or another route takes that hostname. With several listening processes, state a route for each one that the outside reaches, such as `route(web)` and `route(api, { subdomain: 'api' })`. A process without a route stays internal. An environment that states a zone, several listening processes and no route is refused.
 
 Planned routing matches hostname, port, protocol, path and headers. Conflicts name both owners.
 

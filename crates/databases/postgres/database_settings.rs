@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
+use itertools::Itertools;
 use sqlx::types::Json;
-use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use sqlx::{Connection, PgConnection};
 
-use crate::connection::execute_formatted;
+use crate::connection::{execute, identifier};
 use crate::errors::PostgresError;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -29,14 +30,12 @@ pub(crate) async fn pending(connection: &mut PgConnection, database: &str, setti
 
 pub(crate) async fn apply(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<(), PostgresError> {
     if let Some(changes) = pending(connection, database, settings).await? {
-        sqlx::raw_sql(AssertSqlSafe(changes)).execute(connection).await?;
+        execute(connection, changes).await?;
     }
     Ok(())
 }
 
 pub(crate) async fn limit_temp_files(connection: &mut PgConnection, database: &str, roles: &[String], kibibytes: Option<i32>) -> Result<(), sqlx::Error> {
-    let statement = sqlx::query_scalar(
-        "SELECT string_agg(format('ALTER ROLE %I IN DATABASE %I %s', role, $1::text, coalesce('SET temp_file_limit = ' || $2::int, 'RESET temp_file_limit')), '; ') FROM unnest($3::text[]) role",
-    );
-    execute_formatted(connection, statement.bind(database).bind(kibibytes).bind(roles)).await
+    let limit = kibibytes.map_or_else(|| "RESET temp_file_limit".to_owned(), |limit| format!("SET temp_file_limit = {limit}"));
+    execute(connection, roles.iter().map(|role| format!("ALTER ROLE {} IN DATABASE {} {limit}", identifier(role), identifier(database))).join("; ")).await
 }
