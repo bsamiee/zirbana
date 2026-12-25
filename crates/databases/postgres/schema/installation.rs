@@ -164,6 +164,8 @@ impl SchemaObjects<'_> {
         })?;
         execute(connection, [changes.before, changes.together].concat().join(";\n")).await?;
         let repaired = self.record(connection, Some(&declared)).await?;
-        repaired.stated().eq(wanted.stated()).ok_or_else(|| Self::replaced(self.name))
+        let [held, stated] = [&repaired, &wanted].map(|catalog| catalog.stated().collect::<BTreeSet<_>>());
+        let differing = held.symmetric_difference(&stated).next().and_then(|object| object.split('\0').next());
+        differing.map_or(Ok(()), |object| Err(Self::replaced(object)))
     }
 }

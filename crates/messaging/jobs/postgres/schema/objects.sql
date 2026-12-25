@@ -50,10 +50,10 @@ create table jobs.job (
     enqueued_at     timestamptz not null,
     finished_at     timestamptz,
     outcome         jobs.job_outcome,
-    failure         text,
     stream_group    text not null default '',
     stream_position bigint,
     ordering_key    text,
+    failure         text,
     check ((stream_group = '') = (stream_position is null)),
     check (finished_at is null or delivery is null),
     check ((finished_at is null) = (outcome is null))

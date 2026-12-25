@@ -73,9 +73,10 @@ begin
     if paused or not jobs.has_unread(held) then
         return;
     end if;
-    batch := coalesce((select greatest(feed_group.wanted, 1000)
-                       from (select r.key from jobs.stream_record r where r.stream = held.stream and r.position >= held.position order by r.position limit 1) f
-                       where exists (select from jobs.job j where j.queue = held.stream and j.stream_group = held.name and j.ordering_key = f.key and j.finished_at is null)), feed_group.wanted);
+    batch := (select least(case when exists (select from jobs.job j join jobs.stream_record r on r.stream = held.stream and r.position = held.position
+                                             where j.queue = held.stream and j.stream_group = held.name and j.ordering_key = r.key and j.finished_at is null)
+                                then greatest(feed_group.wanted, 1000) else feed_group.wanted * 10 end, s.partition_size - held.position + jobs.finished_through(held))
+              from jobs.stream s where s.name = held.stream);
     with unread as materialized (
         select r.*, md5(r.id::text || '/' || held.name)::uuid as job
         from jobs.stream_record r where r.stream = held.stream and r.position >= held.position order by r.position limit batch
