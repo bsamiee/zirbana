@@ -17,6 +17,10 @@ pub struct InvalidSetting {
     pub reason: String,
 }
 
+impl InvalidSetting {
+    fn new(name: &str, reason: impl Into<String>) -> Self { Self { name: name.to_owned(), reason: reason.into() } }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{}", _0.iter().format(", "))]
 pub struct InvalidSettings(pub NEVec<InvalidSetting>);
@@ -57,18 +61,15 @@ impl Installation {
         let requests = requests.into_iter().flat_map(|(database, extensions)| extensions.into_iter().map(move |extension| (extension, database)));
         let required =
             requests.into_grouping_map().collect::<BTreeSet<_>>().into_iter().sorted_unstable().filter_map(|(name, databases)| Some((name, Requirement::of(name)?, databases))).collect_vec();
-        let owned = required.iter().filter_map(|(name, requirement, databases)| match requirement {
-            Requirement::Worker(setting) => Some(
-                databases
-                    .iter()
-                    .exactly_one()
-                    .map(|database| ((*setting).to_owned(), (*database).to_owned()))
-                    .map_err(|several| InvalidSetting { name: (*setting).to_owned(), reason: format!("names one database of a server, requested by {}", several.format(", ")) }),
-            ),
+        let dedicated = required.iter().filter_map(|(name, requirement, databases)| match requirement {
+            Requirement::Worker(setting) => {
+                let database = databases.iter().exactly_one().map(|database| ((*setting).to_owned(), (*database).to_owned()));
+                Some(database.map_err(|several| InvalidSetting::new(setting, format!("names one database of a server, requested by {}", several.format(", ")))))
+            }
             Requirement::Unavailable => Some(Err(unavailable(name))),
             Requirement::Preload | Requirement::Spatial => None,
         });
-        let (databases, conflicts): (BTreeMap<_, _>, Vec<_>) = owned.partition_result();
+        let (databases, conflicts): (BTreeMap<_, _>, Vec<_>) = dedicated.partition_result();
         accepted(conflicts)?;
         let loaded = required.iter().filter(|(_, requirement, _)| matches!(requirement, Requirement::Preload | Requirement::Worker(_)));
         Ok(Self { spatial: required.iter().any(|(_, requirement, _)| *requirement == Requirement::Spatial), libraries: loaded.map(|(name, ..)| (*name).to_owned()).collect(), databases })
@@ -85,7 +86,7 @@ impl Installation {
         self.libraries.extend(previous.into_iter().flat_map(|installed| installed.libraries.iter().cloned()));
         let conflicts = previous.into_iter().flat_map(|installed| &installed.databases).filter_map(|(key, owner)| {
             let requested = self.databases.entry(key.clone()).or_insert_with(|| owner.clone());
-            (requested != owner).then(|| InvalidSetting { name: key.clone(), reason: format!("already belongs to retained database {owner}, but is requested for {requested}") })
+            (requested != owner).then(|| InvalidSetting::new(key, format!("already belongs to retained database {owner}, but is requested for {requested}")))
         });
         let missing = self.libraries.iter().filter(|name| Requirement::of(name) == Some(Requirement::Unavailable)).map(|name| unavailable(name));
         accepted(conflicts.chain(missing))?;
@@ -93,28 +94,29 @@ impl Installation {
     }
 
     pub fn parameters(&self, settings: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, InvalidSettings> {
+        let settings = settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone())).collect::<BTreeMap<_, _>>();
         let setting = |name: &str| settings.get(name).map(|value| value.trim_ascii());
-        let active = self.libraries.contains("pgactive");
+        let replicator = self.libraries.get("pgactive").map(String::as_str);
+        let replication = replicator.map(|_| [("wal_level", "logical"), ("track_commit_timestamp", "on")]).into_iter().flatten();
+        let loaded =
+            [("output_plugin_libraries", "pgoutput,test_decoding", replicator.into_iter().collect_vec()), ("shared_preload_libraries", "", self.libraries.iter().map(String::as_str).collect())];
+        let loaded = loaded.into_iter().filter(|(.., added)| !added.is_empty()).map(|(name, supplied, added)| (name, setting(name).unwrap_or(supplied), added)).collect_vec();
         let owned = self.databases.iter().filter_map(|(key, database)| {
             let configured = settings.get(key).filter(|configured| *configured != database)?;
-            Some(InvalidSetting { name: key.clone(), reason: format!("names {configured}, but the extension belongs to {database}") })
+            Some(InvalidSetting::new(key, format!("names {configured}, but the extension belongs to {database}")))
         });
-        let replication = [
-            (active && setting("wal_level").is_some_and(|wal| !wal.eq_ignore_ascii_case("logical"))).then_some(("wal_level", "must be `logical` for pgactive")),
-            (active && setting("track_commit_timestamp").is_some_and(|enabled| !is_on(enabled))).then_some(("track_commit_timestamp", "must be `on` for pgactive")),
-        ];
-        let decoders = active.then_some("pgactive").into_iter().collect_vec();
-        let loaded = [("output_plugin_libraries", "pgoutput,test_decoding", decoders), ("shared_preload_libraries", "", self.libraries.iter().map(String::as_str).collect())];
-        let loaded = loaded.into_iter().filter(|(.., added)| !added.is_empty()).map(|(name, supplied, added)| (name, setting(name).unwrap_or(supplied), added)).collect_vec();
-        let quoted = loaded.iter().filter(|(_, listed, _)| listed.contains('"')).map(|(name, ..)| (*name, "must list library names without quotes when an extension adds its own"));
-        accepted(owned.chain(replication.into_iter().flatten().chain(quoted).map(|(name, reason)| InvalidSetting { name: name.to_owned(), reason: reason.to_owned() })))?;
+        let is_other = |held: &str, wanted: &str| !(held.eq_ignore_ascii_case(wanted) || wanted == "on" && is_on(held));
+        let differing = replication.clone().filter(|&(name, wanted)| setting(name).is_some_and(|held| is_other(held, wanted)));
+        let differing = differing.map(|(name, wanted)| InvalidSetting::new(name, format!("must be `{wanted}` for pgactive")));
+        let unquoted = "must list library names without quotes when an extension adds its own";
+        let quoted = loaded.iter().filter(|(_, listed, _)| listed.contains('"')).map(|(name, ..)| InvalidSetting::new(name, unquoted));
+        accepted(owned.chain(differing).chain(quoted))?;
 
-        let replicated = [("wal_level", "logical"), ("track_commit_timestamp", "on")].into_iter().filter(|_| active);
-        let defaults = replicated.chain([IDLE_IN_TRANSACTION]).chain(self.databases.iter().map(|(key, database)| (key.as_str(), database.as_str())));
         let libraries = loaded.iter().map(|(name, listed, added)| {
             let listed = listed.split(',').map(str::trim_ascii).filter(|library| !library.is_empty());
             ((*name).to_owned(), listed.chain(added.iter().copied()).unique().join(","))
         });
+        let defaults = replication.chain([IDLE_IN_TRANSACTION]).chain(self.databases.iter().map(|(key, database)| (key.as_str(), database.as_str())));
         Ok(defaults.map(|(name, value)| (name.to_owned(), value.to_owned())).chain(settings.clone()).chain(libraries).collect())
     }
 }
@@ -125,8 +127,6 @@ fn accepted(refused: impl IntoIterator<Item = InvalidSetting>) -> Result<(), Inv
     NEVec::try_from_vec(refused.into_iter().collect()).map_or(Ok(()), |refused| Err(InvalidSettings(refused)))
 }
 
-fn unavailable(name: &str) -> InvalidSetting {
-    InvalidSetting { name: "shared_preload_libraries".to_owned(), reason: format!("requires the `{name}` library, which the bundled PostgreSQL images do not contain") }
-}
+fn unavailable(library: &str) -> InvalidSetting { InvalidSetting::new("shared_preload_libraries", format!("requires the `{library}` library, which the bundled PostgreSQL images do not contain")) }
 
-fn is_on(value: &str) -> bool { ["true", "tru", "tr", "t", "yes", "ye", "y", "on", "1"].iter().any(|word| value.eq_ignore_ascii_case(word)) }
+fn is_on(value: &str) -> bool { ["true", "tru", "tr", "t", "yes", "ye", "y", "1"].iter().any(|word| value.eq_ignore_ascii_case(word)) }

@@ -370,7 +370,7 @@ impl<'definition> Services<'definition> {
             ServiceEngine::Seaweedfs => seaweedfs::reconcile(store, &plan.requests).await,
             ServiceEngine::Postgres => {
                 let draining = draining_receivers((docker, self.project), self.names(), self.instances, record, self.bound).await?;
-                let databases = plan.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>();
+                let databases = plan.requests.iter().filter_map(ShareRequest::database).map(|request| request.beside(&state)).collect::<Vec<_>>();
                 let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
                 postgres::reconcile(&store.postgres()?, store.stored, &databases, draining.get(name), created, async |_, _| Ok(()), settled).await
             }

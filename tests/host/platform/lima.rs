@@ -8,11 +8,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use axum::Router;
+use axum::routing::get;
 use bollard::models::VolumeCreateRequest;
 use tempfile::TempDir;
-use tiny_http::{Method, Response, Server};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
+use tokio_util::task::AbortOnDropHandle;
 use zirbana::local::Docker;
 use zirbana::quantities::Size;
 use zirbana_deployment::development::guest::{configuration, connect, provision};
@@ -180,22 +182,13 @@ async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_a
 // --- [NETWORK_PEERS] -------------------------------------------------------------------
 
 async fn guest_to_host(home: &GuestHome) -> io::Result<()> {
-    let peer = Server::http((Ipv4Addr::UNSPECIFIED, 0)).map_err(io::Error::other)?;
-    let address = peer.server_addr().to_ip().ok_or_else(|| io::Error::other("host peer did not open TCP"))?;
-    let challenge = unique("host");
-    let resource = format!("/{challenge}");
-    let url = format!("http://host.docker.internal:{}{resource}", address.port());
-    let answer = unique("mac-response");
-    let body = answer.clone();
-    let serving = tokio::task::spawn_blocking(move || {
-        let request = peer.recv_timeout(Duration::from_secs(25))?.ok_or_else(|| io::Error::new(ErrorKind::TimedOut, "no request from host.docker.internal"))?;
-        assert_eq!((request.method(), request.url()), (&Method::Get, resource.as_str()));
-        request.respond(Response::from_string(body))
-    });
-    let words = ["wget", "-q", "-O", "-", "-T", "20", &url];
-    let (asked, served) = tokio::join!(home.run(&[], &words), serving);
-    served??;
-    assert_eq!(completed(asked?)?, answer.as_bytes(), "a container reaches the Mac at host.docker.internal");
+    let peer = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+    let (resource, answer) = (format!("/{}", unique("host")), unique("mac-response"));
+    let url = format!("http://host.docker.internal:{}{resource}", peer.local_addr()?.port());
+    let served = Router::new().route(&resource, get(answer.clone()));
+    let _serving = AbortOnDropHandle::new(tokio::spawn(axum::serve(peer, served).into_future()));
+    let asked = home.run(&[], &["wget", "-q", "-O", "-", "-T", "20", &url]).await?;
+    assert_eq!(completed(asked)?, answer.as_bytes(), "a container reaches the Mac at host.docker.internal");
     Ok(())
 }
 

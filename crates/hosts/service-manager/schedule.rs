@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::errors::{ServiceError, duration};
 use crate::manager::ServiceManager;
 use crate::service::grouped;
-use crate::supervision::Field;
+use crate::supervision::{Field, Period};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -22,28 +22,28 @@ const WEEKDAYS: Range<u16> = 0..7;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Schedule {
-    Calendar { patterns: NEVec<Cron>, zone: Option<TimeZone> },
-    Interval(Duration),
+pub struct Schedule {
+    pub timing: Timing,
+    pub within: Duration,
 }
 
-impl Schedule {
-    pub(crate) fn timing<Rows>(&self, manager: &ServiceManager, name: &str, stated: impl Fn(Recurrence) -> Option<Rows>) -> Result<Either<BTreeSet<Rows::Item>, Duration>, ServiceError>
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Timing {
+    Calendar { patterns: NEVec<Cron>, zone: Option<TimeZone> },
+    Interval(Period),
+}
+
+impl Timing {
+    pub(crate) fn rows<Rows>(&self, manager: &ServiceManager, name: &str, stated: impl Fn(Recurrence) -> Option<Rows>) -> Result<BTreeSet<Rows::Item>, ServiceError>
     where Rows: IntoIterator<Item: Ord> {
+        let events = match self {
+            Self::Calendar { patterns, .. } => patterns.iter().map(|cron| (cron.to_string(), Recurrence::of(cron))).collect(),
+            Self::Interval(period) => vec![(duration((*period).into()), Some(Recurrence::every(name, *period)))],
+        };
         let lowered = |recurrences: Vec<Recurrence>| recurrences.into_iter().map(&stated).collect::<Option<Vec<_>>>();
-        let refused = |found| manager.unsupported(name, Field::Schedule, found);
-        match self {
-            Self::Calendar { patterns, .. } => {
-                let (rows, unsupported): (Vec<_>, Vec<_>) = patterns.iter().map(|cron| Recurrence::of(cron).and_then(lowered).ok_or_else(|| cron.to_string())).partition_result();
-                unsupported.is_empty().ok_or_else(|| refused(unsupported.join(", ")))?;
-                Ok(Either::Left(rows.into_iter().flatten().flatten().collect()))
-            }
-            Self::Interval(every) if every.is_zero() => Err(refused(duration(*every))),
-            Self::Interval(every) => {
-                let calendar = Recurrence::every(name, *every).and_then(lowered);
-                Ok(calendar.map_or(Either::Right(*every), |rows| Either::Left(rows.into_iter().flatten().collect())))
-            }
-        }
+        let (rows, unsupported): (Vec<_>, Vec<_>) = events.into_iter().map(|(text, held)| held.and_then(lowered).ok_or(text)).partition_result();
+        unsupported.is_empty().ok_or_else(|| manager.unsupported(name, Field::Schedule, unsupported.join(", ")))?;
+        Ok(rows.into_iter().flatten().flatten().collect())
     }
 }
 
@@ -102,25 +102,21 @@ impl Recurrence {
         Some(recurrences.collect::<Vec<_>>()).filter(|recurrences| !recurrences.is_empty())
     }
 
-    fn every(name: &str, period: Duration) -> Option<Vec<Self>> {
-        const HOUR: u16 = 60;
-        const DAY: u16 = 24 * HOUR;
-        const WEEK: u16 = 7 * DAY;
-        let step = u16::try_from(period.as_secs() / 60).ok().filter(|&step| Duration::from_mins(step.into()) == period)?;
-        let calendar = DAY.is_multiple_of(step) || (step.is_multiple_of(HOUR) && WEEK.is_multiple_of(step));
+    fn every(name: &str, period: Period) -> Vec<Self> {
+        let step = period.minutes();
         let [first, second, ..] = Sha256::digest(name.as_bytes()).0;
-        let slots = calendar.then(|| (u16::from_be_bytes([first, second]) % step..WEEK).step_by(step.into()))?;
-        let clocks = grouped::<_, _, Vec<_>>(slots.map(|slot| ((slot / DAY, slot % DAY / HOUR), [slot % HOUR])));
+        let slots = (u16::from_be_bytes([first, second]) % step..Period::WEEK).step_by(step.into());
+        let clocks = grouped::<_, _, Vec<_>>(slots.map(|slot| ((slot / Period::DAY, slot % Period::DAY / Period::HOUR), [slot % Period::HOUR])));
         let daily = grouped::<_, _, Vec<_>>(clocks.into_iter().map(|((weekday, hour), minutes)| ((weekday, minutes), [hour])));
         let weekly = grouped::<_, _, Vec<_>>(daily.into_iter().map(|((weekday, minutes), hours)| ((hours, minutes), [weekday])));
         let recurrences = weekly.into_iter().map(|((hours, minutes), weekdays)| Self {
             weekdays: restricted(weekdays, WEEKDAYS),
-            hours: restricted(hours, 0..DAY / HOUR),
-            minutes: restricted(minutes, 0..HOUR),
+            hours: restricted(hours, 0..Period::DAY / Period::HOUR),
+            minutes: restricted(minutes, 0..Period::HOUR),
             seconds: vec![0],
             ..Self::default()
         });
-        Some(recurrences.collect())
+        recurrences.collect()
     }
 }
 

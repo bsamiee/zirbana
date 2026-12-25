@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::errors::Error;
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Kind, Segment};
@@ -107,7 +108,10 @@ pub(crate) async fn start(
         let Progress { failed, withheld, .. } = progress;
         let is_complete = failed.is_empty();
         let owned_by = |resource: &Resource| operations.units.get(resource.name()).cloned();
-        let left = withheld.into_iter().map(|(resource, needs)| (owned_by(&resource), DockerError::Withheld { resource, needs }.into()));
+        let left = withheld.into_iter().map(|(resource, needs)| {
+            let needs = needs.iter().format(", ");
+            (owned_by(&resource), DeploymentError::Reported(format!("{resource} stays as it was, as it needs {needs}")))
+        });
         let unstarted = failed.into_iter().map(|(resource, error)| (owned_by(&resource), error.into())).chain(left);
         let unstarted = unstarted.chain(operations.unread.into_iter().map(|(address, error)| (Some(address), error))).collect::<Vec<_>>();
         let recording = stream::iter(operations.instances).map(async |(address, instance)| {
