@@ -101,7 +101,7 @@ using Zirbana;
 QueueConnection queue = new("postgres", args[0], args[0], "uploads", false);
 using CancellationTokenSource stop = new();
 using PosixSignalRegistration drain = PosixSignalRegistration.Create(PosixSignal.SIGTERM, signal => { signal.Cancel = true; stop.Cancel(); });
-WorkerOptions options = new() { Retry = new(Initial: TimeSpan.FromMilliseconds(10)) };
+WorkOptions options = new() { Retry = new(Initial: TimeSpan.FromMilliseconds(10)) };
 await new Engine { Executable = args[1] }.WorkAsync(queue, async (job, cancelled) =>
 {
     if (job.Payload.GetProperty("kind").GetString() == "reject") return Outcome.Failed("no such upload");

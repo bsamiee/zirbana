@@ -63,13 +63,13 @@ impl Kind<Project> for NatGateway {
         let send = async || {
             let (path, native) = current::<Router, _>(project, found).await?;
             let nats = native.nats.into_iter().map(|nat| if serves(&nat) { translating(nat, wanted, &addresses) } else { nat });
-            PatchRequest::new().set_region(path.place).set_router(path.name).set_body(Router::new().set_nats(nats)).submit(project).await
+            PatchRequest::new().set_region(path.place.name()).set_router(path.name).set_body(Router::new().set_nats(nats)).submit(project).await
         };
         uncontended(is_contended, send).await.map(Some)
     }
 }
 
-fn region<'input>(project: &'input Project, wanted: &Translation<'input>) -> Result<&'input str, ProviderError> { Ok(Subnetwork::path(project, &project.location, wanted.subnet)?.place) }
+fn region<'input>(project: &'input Project, wanted: &Translation<'input>) -> Result<&'input str, ProviderError> { Ok(Subnetwork::path(project, &project.location, wanted.subnet)?.place.name()) }
 
 async fn reserved(project: &Project, wanted: &Translation<'_>) -> Result<Vec<String>, ProviderError> {
     let region = region(project, wanted)?;

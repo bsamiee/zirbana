@@ -63,7 +63,7 @@ async fn demands(client: &Client, order: Order<'_>) -> Result<Vec<(&'static str,
             Ok(vec![("volume_count", volumes.len() as u64, 1), ("volume_global_capacity_bytes", gibibytes.saturating_mul(GIB), disk.bytes.get())])
         }
         Order::Address(AddressFamily::Ipv4) => counted(client, "floating_ip_count", "reserved_ips", None).await,
-        Order::Address(AddressFamily::Ipv6) => counted(client, "floating_ip_reserved_ipv6_count", "reserved_ipv6", None).await,
+        Order::Address(AddressFamily::Ipv6(_)) => counted(client, "floating_ip_reserved_ipv6_count", "reserved_ipv6", None).await,
         Order::Snapshot => Ok(Vec::new()),
     }
 }

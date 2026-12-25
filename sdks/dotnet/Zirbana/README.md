@@ -74,5 +74,14 @@ internal sealed record Order(string Id);
 - Without an open transaction, the job is sent at once and stays when a later statement fails
 - With Entity Framework Core, pass `context.Database.GetDbConnection()` after `BeginTransactionAsync`
 - Payloads keep the property names of C#, here `Id`. Pass `JsonSerializerOptions.Web` for a handler that expects `id`
+- Queues and streams that declare a `message` have connections such as `QueueSenderConnection<Order>`, and `SendAsync` takes that type alone
+- Trimmed apps and those compiled ahead of time pass the options of their own `JsonSerializerContext`, such as `ShopJson.Default.Options`
+- Streams take records with the same call. Records with one `Key` are handled one after another
+
+`SignalAsync` answers the jobs of a queue that [wait for a name](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md#05-workflows), once its transaction commits. It returns how many of them resume, and 0 for a queue in another database.
+
+```csharp
+await Resources.Receipts.Read().SignalAsync(connection, "approved ch_1", new { By = "ada" });
+```
 
 Jobs run at least once, so their handler has to stand a repeat. [Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) explains lost commits, duplicates, retries and dead letters.

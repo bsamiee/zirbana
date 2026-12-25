@@ -12,7 +12,7 @@ use sqlx::{PgConnection, PgPool};
 use tokio::runtime::Builder;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
-use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue, Schema, StreamStorage};
+use zirbana_jobs::postgres::schema::{Destination, QueueDefinition, QueueLocation, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
 use zirbana_jobs::{DeadLetter, GroupChange, InitialPosition, JobStatus, JobsError, Lease, NewJob, Operation, OperationKind, PositiveDuration, Postgres, Replay, Worker, WorkerConfig};
 use zirbana_jobs_tests::{Command, Counts, Leased, Store, commands, follows};
@@ -269,7 +269,7 @@ fn a_queue_behind_a_relay_follows_the_model() -> Result<(), Box<dyn Error>> {
         schema.define(&source, &remote(&held.name)).await?;
         let [from, to] = [&source, &held.pool].map(|pool| PgConnectOptions::clone(&pool.connect_options()));
         let mut relays = RelayGroup::default();
-        relays.start("source", OutboxRelay::new(from, Schema::default()).with_destination(to, Schema::default(), [held.name.as_str()])?).await;
+        relays.start("source", OutboxRelay::new(from, Schema::default()).with_destination(Destination::App("mail".to_owned()), to, Schema::default())).await;
         Ok(Relayed { source, target: held, _relays: relays })
     })
 }

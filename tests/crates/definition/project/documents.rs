@@ -99,6 +99,27 @@ fn a_text_with_two_answers_is_no_document(#[case] text: &str, #[case] place: &st
 #[case::fields_of_a_record_in_order(r#""apps":[{"id":"app:web","source":{"node":["./web"]}}]"#, "apps[0].source.node: found a list, expected an object")]
 #[case::kind_without_options(r#""state":"aws.s3""#, "state.aws.s3: this kind takes options. Write an object with the kind as its one key")]
 #[case::two_kinds(r#""state":{"aws.s3":{"bucket":"a"},"cloudflare.r2":{"bucket":"b"}}"#, "state: found an object, expected an object with one key, which names its kind")]
+#[case::message_keyword_no_type_states(
+    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"object","properties":{"id":{"type":"string","pattern":"^a"}}}}}}}]"#,
+    "apps[0].resources.sent.queue.message.properties.id.pattern: unknown field `pattern`, expected one of "
+)]
+#[case::message_of_any_value(
+    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"properties":{"id":{}}}}}}}]"#,
+    "apps[0].resources.sent.queue.message.properties.id: states no type. "
+)]
+#[case::message_of_any_fields(r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"object"}}}}}]"#, "apps[0].resources.sent.queue.message: is an object of any fields. ")]
+#[case::message_of_two_types(
+    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"string","items":{"type":"string"}}}}}}]"#,
+    "apps[0].resources.sent.queue.message: states a `type` that its other keywords contradict"
+)]
+#[case::message_whose_type_excludes_its_values(
+    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"integer","enum":["open"]}}}}}]"#,
+    "apps[0].resources.sent.queue.message: states a `type` that its other keywords contradict"
+)]
+#[case::message_without_a_required_field(
+    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"object","properties":{},"required":["id"]}}}}}]"#,
+    "apps[0].resources.sent.queue.message: lists a name under `required` that its `properties` lack"
+)]
 #[case::unknown_word(r#""state":"aws.s4""#, "state: unknown word `aws.s4`, expected one of `aws.s3`, ")]
 #[case::address_in_place_of_a_store(r#""state":"postgresql://studio:hush@state.internal/studio""#, "state: unknown word, expected one of `aws.s3`, ")]
 #[case::option_twice(r#""local":{"postgres":{"jit":true,"jit":false}}"#, "local.postgres: duplicate key `jit`")]

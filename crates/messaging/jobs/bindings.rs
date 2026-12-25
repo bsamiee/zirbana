@@ -79,18 +79,21 @@ pub enum Request {
     Complete(Completion),
     Step {
         delivery: Uuid,
+        request: u32,
         name: String,
         #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
         result: Option<Box<RawValue>>,
     },
     Sleep {
         delivery: Uuid,
+        request: u32,
         #[serde(deserialize_with = "As::<FixedLength>::deserialize")]
         #[schemars(with = "String")]
         duration: Duration,
     },
     Wait {
         delivery: Uuid,
+        request: u32,
         name: String,
         timeout: PositiveDuration,
     },
@@ -112,6 +115,7 @@ struct Addressed {
 pub enum Response {
     Recorded {
         delivery: Uuid,
+        request: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<Box<RawValue>>,
     },
@@ -255,12 +259,16 @@ async fn handle(
         pending().await
     };
     let answering = async {
+        let mut numbers = BTreeMap::new();
         loop {
-            let recorded = match requests.recv().await {
+            let (request, recorded) = match requests.recv().await {
                 Some(Ok(Request::Complete(Completion { outcome, .. }))) => break outcome,
-                Some(Ok(Request::Step { name, result, .. })) => delivery.worker.step(&lease, &name, result).await,
-                Some(Ok(Request::Sleep { duration, .. })) => delivery.sleep(duration).await.and_then(|woke| Ok(woke.then(|| to_raw_value(&true)).transpose()?)),
-                Some(Ok(Request::Wait { name, timeout, .. })) => delivery.wait(&name, timeout).await.and_then(|received| Ok(received.as_ref().map(to_raw_value).transpose()?)),
+                Some(Ok(Request::Step { request, name, result, .. })) => {
+                    let number = *numbers.entry(request).or_insert_with(|| delivery.steps.lock().begin(&name));
+                    (request, delivery.worker.step(&lease, &name, number, result).await)
+                }
+                Some(Ok(Request::Sleep { request, duration, .. })) => (request, delivery.sleep(duration).await.and_then(|woke| Ok(woke.then(|| to_raw_value(&true)).transpose()?))),
+                Some(Ok(Request::Wait { request, name, timeout, .. })) => (request, delivery.wait(&name, timeout).await.and_then(|received| Ok(received.as_ref().map(to_raw_value).transpose()?))),
                 Some(Err(malformed)) => {
                     let reason = Report::new(&malformed).to_string();
                     tracing::error!(job = %lease.id, delivery = %lease.delivery, reason, "Worker client sent a message that cannot be read");
@@ -271,7 +279,7 @@ async fn handle(
             };
             match recorded {
                 Ok(result) => {
-                    respond(Response::Recorded { delivery: lease.delivery, result });
+                    respond(Response::Recorded { delivery: lease.delivery, request, result });
                     if delivery.released.load(Ordering::Relaxed) {
                         break Outcome::Completed;
                     }

@@ -29,8 +29,7 @@ use zirbana::literal;
 use zirbana::machine::{Capacity, Identity};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Kind, Segment};
-use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Request, Unplugged, google_key, online};
-use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Reply, Request, Shelf, Unplugged, online, reply};
+use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Reply, Request, Shelf, Unplugged, google_key, online, reply};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::development::guest::Needed;
 use zirbana_deployment::disclosure::Kept;
@@ -109,7 +108,7 @@ async fn placed(home: &Path, document: &Document, apps: &Apps) -> Result<Option<
         started: Timestamp::now(),
     };
     let proposal = Proposal::prepare(&Run::new("plan", host.started), document, &literal!(Name, "production"), apps, &host).await?;
-    let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Count { .. });
+    let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Parted { .. } | PlacementConflict::Count { .. });
     let is_separated = |unplaced: &PlanError| matches!(unplaced, PlanError::Conflicts(conflicts) if conflicts.iter().all(is_apart));
     match proposal.report() {
         Plan { graph: Some(Kept(changes)), scope: report::Scope::Named { selection, .. }, .. } => Ok(Some((changes.clone(), selection.clone()))),

@@ -52,7 +52,7 @@ struct Job {
     attempt: u32,
     failure: Option<String>,
     run_version: Option<String>,
-    steps: Vec<Step>,
+    steps: BTreeMap<(Operation, NonZero<u32>), Record>,
 }
 
 #[derive(Debug)]
@@ -60,7 +60,6 @@ struct Held {
     job: Job,
     until: Instant,
     version: Option<String>,
-    replayed: usize,
 }
 
 #[derive(Debug)]
@@ -71,43 +70,47 @@ struct Dead {
 }
 
 #[derive(Debug)]
-struct Step {
-    operation: Operation,
+struct Record {
+    delivery: Uuid,
+    is_concurrent: bool,
     deadline: Option<Instant>,
     result: Option<Box<RawValue>>,
 }
 
 impl Job {
-    fn suspended(&self) -> Option<&Step> { self.steps.last().filter(|step| step.result.is_none()) }
-
     fn awaits(&self, signal: &str, now: Instant) -> bool {
-        self.suspended().is_some_and(|step| step.operation.kind == OperationKind::Wait && step.operation.name == signal && step.deadline >= Some(now))
+        self.steps.iter().any(|((operation, _), record)| record.result.is_none() && operation.kind == OperationKind::Wait && operation.name == signal && record.deadline >= Some(now))
     }
 }
 
 impl Held {
-    fn record(&mut self, StepRequest { lease, operation, result, delay, .. }: StepRequest, signal: Option<&(Instant, Box<RawValue>)>, now: Instant) -> Recorded {
-        let step = match self.job.steps.get_mut(self.replayed) {
-            Some(step) if step.operation != operation => return Err(JobsError::NonDeterministic { id: lease.id, recorded: step.operation.clone(), met: operation }),
-            Some(step) => step,
-            None if operation.kind == OperationKind::Step && result.is_none() => return Ok(None),
+    fn record(
+        &mut self,
+        StepRequest { lease, operation, number, is_concurrent, result, delay }: StepRequest,
+        signal: Option<&(Instant, Box<RawValue>)>,
+        now: Instant,
+    ) -> Result<(Option<Box<RawValue>>, Option<Instant>), JobsError> {
+        let (kind, step) = (operation.kind, (operation, number));
+        let record = match self.job.steps.get_mut(&step) {
+            Some(record) => record,
+            None if kind == OperationKind::Step && result.is_none() => return Ok((None, None)),
             None => {
                 self.job.run_version.clone_from(&self.version);
-                self.job.steps.push_mut(Step { operation, deadline: delay.map(|delay| now + delay), result: None })
+                self.job.steps.entry(step).or_insert(Record { delivery: lease.delivery, is_concurrent, deadline: delay.map(|delay| now + delay), result: None })
             }
         };
-        let is_due = step.deadline.is_some_and(|due| due <= now);
-        step.result = match (step.result.take(), step.operation.kind) {
+        record.delivery = lease.delivery;
+        let is_due = record.deadline.is_some_and(|due| due <= now);
+        record.result = match (record.result.take(), kind) {
             (Some(recorded), _) => Some(recorded),
             (None, OperationKind::Step) => result,
             (None, OperationKind::Sleep) => is_due.then(|| to_raw_value(&true)).transpose()?,
             (None, OperationKind::Wait) => {
-                let received = signal.filter(|(sent, _)| step.deadline >= Some(*sent)).map(|(_, payload)| SignalResult::Signal(payload.clone()));
+                let received = signal.filter(|(sent, _)| record.deadline >= Some(*sent)).map(|(_, payload)| SignalResult::Signal(payload.clone()));
                 received.or_else(|| is_due.then_some(SignalResult::Timeout)).map(|received| to_raw_value(&received)).transpose()?
             }
         };
-        self.replayed += usize::from(step.result.is_some());
-        Ok(step.result.clone())
+        Ok((record.result.clone(), record.deadline))
     }
 }
 
@@ -184,7 +187,7 @@ impl State {
         let holder = sent.key.clone().map_or(id, |key| *self.keys.entry(key).or_insert(id));
         if holder == id {
             let visible = now.at + sent.delay.map_or(Duration::ZERO, PositiveDuration::get);
-            self.enqueue(visible, Job { id, sent, enqueued: now, attempt: 0, failure: None, run_version: None, steps: Vec::new() });
+            self.enqueue(visible, Job { id, sent, enqueued: now, attempt: 0, failure: None, run_version: None, steps: BTreeMap::new() });
         }
         holder
     }
@@ -252,7 +255,7 @@ impl State {
         let lease = Lease { id: job.id, delivery, attempt: NonZero::<u32>::MIN.saturating_add(job.attempt) };
         let envelope = Envelope { lease, enqueued: job.enqueued.wall, position: None, headers: job.sent.headers.clone(), payload: job.sent.payload.clone() };
         let job = Job { attempt: lease.attempt.get(), ..job };
-        self.held.insert(delivery, Held { job, until: now.at + config.lease.get(), version: config.version.clone(), replayed: 0 });
+        self.held.insert(delivery, Held { job, until: now.at + config.lease.get(), version: config.version.clone() });
         Some(envelope)
     }
 
@@ -278,7 +281,7 @@ impl State {
 
     fn update(&mut self, lease: &Lease, change: &DeliveryChange, config: &WorkerConfig, now: Moment) -> LeaseStatus {
         let Some(held) = self.held.remove(&lease.delivery) else { return LeaseStatus::Lost };
-        let is_unread = held.replayed < held.job.steps.len();
+        let is_unread = held.job.steps.values().any(|record| !record.is_concurrent && record.delivery != lease.delivery);
         match change {
             DeliveryChange::Renew => {
                 let until = now.at + config.lease.get();
@@ -306,9 +309,9 @@ impl State {
         }
         let held = self.held.get_mut(&lease.delivery).ok_or_else(|| lease.lost())?;
         let signal = self.signals.get(&request.operation.name);
-        let recorded = held.record(request, signal, now)?;
-        let suspended = held.job.suspended().and_then(|step| step.deadline).filter(|_| recorded.is_none());
-        if let Some(visible) = suspended
+        let (recorded, deadline) = held.record(request, signal, now)?;
+        if recorded.is_none()
+            && let Some(visible) = deadline
             && let Some(Held { job, .. }) = self.held.remove(&lease.delivery)
         {
             self.enqueue(visible, Job { attempt: job.attempt - 1, ..job });

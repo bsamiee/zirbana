@@ -10,6 +10,7 @@ import zirbana._values
 
 lazy from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale
 lazy from zirbana._records import BackupSchedule, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, ExtensionNameVersion, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Origin, PostgresLimits, Process, ProcessRunSeed, ReadyExec, ReadyHttp, ReadyTcp, RegistryConnectionAuthority, RequestProcess, SshAlgorithms, Stop, Structure, Supervision
+lazy from zirbana._records import BackupSchedule, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, ExtensionNameVersion, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Message, Origin, PostgresLimits, Process, ProcessRunSeed, ReadyExec, ReadyHttp, ReadyTcp, RequestProcess, SshAlgorithms, Stop, Structure, Supervision
 lazy from typing import Literal
 lazy from zirbana._lists import ListOf
 
@@ -70,6 +71,7 @@ __all__ = [
     "IpNet",
     "Ipv4Net",
     "Ipv6Net",
+    "JsonType",
     "Kv",
     "Lifecycle",
     "Lifetime",
@@ -81,6 +83,7 @@ __all__ = [
     "MachineConnection",
     "MachineImage",
     "Mesh",
+    "Message",
     "Nat",
     "NetworkProvider",
     "Node",
@@ -306,6 +309,10 @@ type Ipv4Net = str
 
 type Ipv6Net = str
 """An IPv6 address with prefix length"""
+
+
+type JsonType = Literal["object", "array", "string", "number", "integer", "boolean", "null"]
+"""Type of a JSON value."""
 
 
 type Lifetime = Literal["stable"] | Expiring
@@ -1497,6 +1504,7 @@ def stream(
     aliases: ListOf[Address] | None = None,
     database: str | Postgres | None = None,
     entries_per_partition: int | None = None,
+    message: Message | None = None,
     protect: bool | None = None,
     retention: Duration | None = None,
     size: Size | None = None,
@@ -1507,6 +1515,7 @@ def stream(
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         database: The app's PostgreSQL request it publishes from. Omit to use the app's only PostgreSQL request.
         entries_per_partition: Entries stored together in one partition. Retention and `size` remove whole partitions. Defaults to 200,000.
+        message: Type of each record's payload, which the generated connection of each app carries. Without one, a payload is any JSON value.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         retention: Retention for unread entries. Defaults to 7 days.
         size: Maximum retained bytes. The stream removes its oldest partitions to meet this limit. Omit for no size limit.
@@ -1517,6 +1526,7 @@ def stream(
             "aliases": aliases,
             "database": database,
             "entriesPerPartition": entries_per_partition,
+            "message": message,
             "protect": protect,
             "retention": retention,
             "size": size,
@@ -1537,6 +1547,7 @@ def queue(
     *,
     aliases: ListOf[Address] | None = None,
     database: str | Postgres | None = None,
+    message: Message | None = None,
     protect: bool | None = None,
     retention: Duration | None = None,
 ) -> Queue:
@@ -1546,12 +1557,20 @@ def queue(
         name: Name shared by sending and receiving apps.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         database: The app's PostgreSQL request it sends from. It also stores a queue without a name. State it when the app has more than one.
+        message: Type of each job's payload, which the generated connection of each app carries. Without one, a payload is any JSON value.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         retention: Retention of completed and dead-letter jobs. Defaults to 7 days.
     """
     return build(
         Queue,
-        {"name": name, "aliases": aliases, "database": database, "protect": protect, "retention": retention},
+        {
+            "name": name,
+            "aliases": aliases,
+            "database": database,
+            "message": message,
+            "protect": protect,
+            "retention": retention,
+        },
         tag="queue",
         reference=None if name is None else f"queue:{name}",
     )
