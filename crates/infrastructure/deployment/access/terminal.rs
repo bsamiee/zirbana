@@ -7,7 +7,7 @@ use bollard::query_parameters::ResizeExecOptions;
 use futures::{Stream, StreamExt, TryStreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use zirbana_docker::containers::exec::Attached;
-use zirbana_docker::{Docker, DockerError};
+use zirbana_docker::Docker;
 use zirbana_terminal::console::{Console, OutputStreams};
 use zirbana_terminal::process::ExitStatus;
 use zirbana_terminal::raw_mode::Terminal;
@@ -87,6 +87,5 @@ pub(super) async fn attached(
             DeploymentError::from,
         )
         .await?;
-    let status = docker.exit_status(&id).await?;
-    u32::try_from(status).map(ExitStatus::Exited).map_err(|_| DockerError::Missing { subject: id }.into())
+    Ok(ExitStatus::Exited(docker.exit_status(&id).await?))
 }

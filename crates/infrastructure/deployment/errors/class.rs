@@ -2,7 +2,7 @@ use std::io::{self, ErrorKind};
 
 use http::StatusCode;
 use serde::Serialize;
-use zirbana_accounts::{ProviderError, Refusal};
+use zirbana_accounts::{ProviderError, Refusal, object_store};
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
 use zirbana_docker::devices::DeviceError;
@@ -182,9 +182,7 @@ pub(super) fn delivery(error: &ReconcileError) -> FailureClass {
 
 pub(super) fn state(error: &StateFailure) -> FailureClass {
     match error {
-        StateFailure::Store(object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. }) => FailureClass::Forbidden,
-        StateFailure::Store(object_store::Error::Generic { source, .. }) => source.downcast_ref::<object_store::RetryError>().and_then(object_store::RetryError::status).into(),
-        StateFailure::Store(_) => FailureClass::Unavailable,
+        StateFailure::Store(error) => object_store::status(error).into(),
         StateFailure::Encode(_) => FailureClass::Defect,
         StateFailure::Held { .. } | StateFailure::Ended { .. } | StateFailure::Changed { .. } | StateFailure::Arriving { .. } => FailureClass::Retry,
         _ => FailureClass::Refused,
