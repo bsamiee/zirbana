@@ -118,7 +118,7 @@ Take `main` and `shop_db` from `backup list`, and select one database for `creat
 
 ### [01.7]-[PROGRAMS_AND_AGENTS]
 
-`config` prints the evaluated definition as JSON, and `config --schema` the schema behind it. `mcp` serves the commands of this page to an agent over standard input and output, without `up`, `prune` and `telemetry serve`. Agents cannot pass `--apply` to `rollback` or `destroy`. They save the plan with `out` and give the file to `apply`, where your client can ask you. `internal` holds commands that services and libraries start.
+`config` prints the evaluated definition as JSON, and `config --schema` the schema behind it. `mcp` serves the commands of this page to an agent over standard input and output, without `prune` and `telemetry serve`. Agents cannot pass `--apply` to `rollback` or `destroy`. They save the plan with `out` and give the file to `apply`, where your client can ask you. `internal` holds commands that services and libraries start.
 
 ## [02]-[OPTIONS]
 
@@ -130,7 +130,7 @@ Take `main` and `shop_db` from `backup list`, and select one database for `creat
 |  [04]   | `--json`               | Text                   | Prints the report as one line of JSON                             |
 |  [05]   | `--parallel <number>`  | Your processors        | Limits how many changes of an `apply` run at once on each machine |
 
-`up`, `logs --follow` and `telemetry probe --watch` run until you stop them. Open `connect` and `exec` sessions outlast the declared `timeout`, but `--timeout` ends them.
+`up`, `logs --follow` and `telemetry probe --watch` run until you stop them. Open `connect` and `exec` sessions outlast both, as a limit bounds their start.
 
 Commands read credentials from their environment, and `plan` names each one that is missing.
 

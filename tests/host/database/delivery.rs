@@ -15,7 +15,7 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use zirbana_faults::{Fault, sweep, wire};
 use zirbana_jobs::postgres::schema::Schema;
-use zirbana_jobs::{JobStatus, JobsError, MissedTimes, NewJob, Outcome, PositiveDuration, Postgres, RetryPolicy, SignalResult, StepError, Worker, WorkerConfig};
+use zirbana_jobs::{JobStatus, JobsError, MissedTimes, NewJob, Outcome, PositiveDuration, Postgres, RetryPolicy, SignalResult, StepError, Worker, WorkerConfig, WorkerEvent};
 use zirbana_jobs_tests::schedules::replicas_send_missed_times_once;
 use zirbana_jobs_tests::work;
 
@@ -262,7 +262,7 @@ async fn a_worker_whose_connections_fall_silent_takes_the_next_job_over_new_ones
     let through = reached(&pool, falling_silent(server.port.get(), silent.clone()).await?);
     let working = PgPoolOptions::new().max_connections(1).connect_lazy_with(through.clone());
     let worker = Postgres::new(working, Schema::default()).with_notifications(through).queue(ORDERS.to_owned(), WorkerConfig { lease: seconds(4), ..WorkerConfig::default() });
-    let mut receiving = pin!(work(&worker));
+    let mut receiving = pin!(worker.poll(1));
     tokio::select! {
         early = &mut receiving => return Err(format!("{early:?} from an empty queue").into()),
         listening = until(&pool, "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'LISTEN%')") => listening?,
@@ -272,7 +272,8 @@ async fn a_worker_whose_connections_fall_silent_takes_the_next_job_over_new_ones
         () = sleep(Duration::from_secs(1)) => silent.cancel(),
     }
     let sent = Schema::default().send(&pool, ORDERS, &NewJob::new(&1)?).await?;
-    assert_eq!(timeout(Duration::from_secs(40), receiving).await??.lease.id, sent);
+    let received = timeout(Duration::from_secs(40), receiving).await??;
+    assert!(matches!(&received, WorkerEvent::Work(envelope) if envelope.lease.id == sent), "{received:?} in place of {sent}");
     Ok(server.dropped(&pool).await?)
 }
 

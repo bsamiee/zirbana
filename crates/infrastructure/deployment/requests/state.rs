@@ -85,7 +85,9 @@ impl FromStr for Location {
     type Err = InvalidValue;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let refused = |reason| InvalidValue::new(format!(r#"`{LOCAL}` or a store such as {{"aws.s3":{{"bucket":"studio-state"}}}} ({reason})"#), text);
+        let refused = |reason: serde_path_to_error::Error<serde_json::Error>| {
+            InvalidValue::new(format!(r#"`{LOCAL}` or part of a store without its credentials, such as {{"aws.s3":{{"bucket":"studio-state"}}}}"#), reason.path().to_string())
+        };
         if text == LOCAL { Ok(Self(None)) } else { zirbana::decoding::read(text.as_bytes()).map(|store| Self(Some(store))).map_err(refused) }
     }
 }
