@@ -15,7 +15,7 @@ use zirbana::names::Name;
 use zirbana::provider::Store;
 use zirbana_backup::Capture;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
-use zirbana_docker::{DockerError, Host, Project};
+use zirbana_docker::{Host, Project};
 use zirbana_machine::Machine;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
@@ -23,7 +23,7 @@ use zirbana_placement::services::Instance;
 use zirbana_postgres::pgbouncer;
 use zirbana_postgres::server::PORT;
 use zirbana_service_manager::supervision::{Scope, Stop};
-use zirbana_service_manager::{Schedule, Service, ServiceId};
+use zirbana_service_manager::{Schedule, Service, ServiceId, Timing};
 
 use super::{Backups, Coverage, Database, capture, repository, saved};
 use crate::DeploymentError;
@@ -93,7 +93,7 @@ pub(crate) fn service(
             program: engine_path(EngineHome::System).display().to_string(),
             arguments: Duty::command(),
             environment: [(VARIABLE.to_owned(), serde_json::to_string(&Duty::Archive(Box::new(scheduled)))?)].into(),
-            schedule: Some(Schedule::Interval(schedule.every.into())),
+            schedule: Some(Schedule { timing: Timing::Interval(schedule.every.0), within: schedule.limit().into() }),
             stop: Stop { signal: None, within: Duration::from_secs(90) },
             ..
         })
@@ -121,21 +121,17 @@ async fn arrange(machine: &Machine, home: &Path, project: &Project, wanted: Opti
 
 pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store, schedule, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {
     (!databases.is_empty()).ok_or_else(|| DeploymentError::Unsupported { target: environment.clone(), reason: "the backup schedule names no database".to_owned() })?;
-    let started = Timestamp::now();
-    let id = Builder::from_unix_timestamp_millis(started.as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
-    let abandoned = started.saturating_sub(*schedule.every.as_ref()).map_err(std::io::Error::other)?;
+    let id = Builder::from_unix_timestamp_millis(Timestamp::now().as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
     let archiving = async || {
-        let socket = Path::new(SYSTEM_SOCKET);
-        let docker = Host::socket(socket).answer().await?.ok_or_else(|| DockerError::Stopped { socket: socket.to_owned() })?;
+        let docker = Host::socket(SYSTEM_SOCKET.as_ref()).answer().await?;
         let accounts = Accounts::new(&credentials.into_iter().map(|(name, value)| (name, value.into())).collect(), true);
         let (storage, project) = (repository(&backend, &environment, &store, &accounts).await?, project(&backend, &environment));
         let save = async |database: &Database| {
             let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
-            storage.discard_unfinished(&database.subject(), |_, received| received < abandoned).await?;
             let (captured, file) = capture(target, &database.name).await?;
             Ok(storage.save(Capture { subject: &database.subject(), id, captured: captured.captured, description: &captured, file: file.path(), retain_until: None }).await?)
         };
         Box::pin(saved(Coverage { databases, ..Coverage::default() }, &storage, Some(schedule), NonZero::<usize>::MIN, save)).await
     };
-    lifetime.within(Some(schedule.every)).bounded(archiving).await
+    lifetime.bounded(archiving).await
 }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Buckets, access, lifecycle, transfers and signed URLs on S3 and compatible stores, with SeaweedFS identities"
+description = "Buckets, access, lifecycle, retention and transfers on S3 and compatible stores, with SeaweedFS users"
 keywords = ["s3", "storage", "buckets", "seaweedfs", "r2"]
 categories = ["filesystem", "asynchronous"]
 
@@ -38,23 +38,22 @@ aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"], optio
 aws-types.workspace = true
 futures = { workspace = true, features = ["alloc", "async-await"] }
 http.workspace = true
-itertools = { workspace = true, features = ["use_std"] }
+itertools = { workspace = true, features = ["use_alloc"] }
 nonempty-collections.workspace = true
-reqwest = { workspace = true, features = ["json", "query", "rustls"] }
+reqwest = { workspace = true, features = ["json", "query"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
-serde_path_to_error.workspace = true
 tokio = { workspace = true, optional = true }
 url = { workspace = true, features = ["serde"] }
-uuid = { workspace = true, features = ["serde", "std"] }
+uuid = { workspace = true, features = ["serde"] }
 validated.workspace = true
 
 zirbana-accounts = { workspace = true, features = ["aws-sdk", "cloudflare"] }
 
 [dev-dependencies]
 aws-smithy-runtime-api.workspace = true
-proptest.workspace = true
+proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 uuid = { workspace = true, features = ["v4"] }

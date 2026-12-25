@@ -1,4 +1,4 @@
-use core::{fmt, iter};
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -7,7 +7,7 @@ use serde::Serialize;
 use zirbana::reference::{Address, Kind};
 
 use crate::PlanError;
-use crate::dependencies::{Dependencies, Link, Relation, reach};
+use crate::dependencies::{Dependencies, Link, Links, Relation, reach};
 use crate::errors::{PlacementConflict, none};
 use crate::scheduling::Evidence;
 
@@ -66,42 +66,49 @@ impl fmt::Display for Selection {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.iter().try_for_each(|(address, Member { role, because })| writeln!(out, "{role} {address}: {}", because.iter().format(", "))) }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Extent {
+    Affected,
+    Needed,
+    Owned,
+    Included,
+}
+
 struct Graph<'link> {
-    outgoing: BTreeMap<&'link Address, Vec<&'link Link>>,
-    incoming: BTreeMap<&'link Address, Vec<&'link Link>>,
+    outgoing: Links<'link>,
+    incoming: Links<'link>,
+    present: BTreeSet<&'link Address>,
+    stays: BTreeSet<&'link Address>,
     removed: bool,
 }
 
 impl<'link> Graph<'link> {
-    fn app(&self, process: &Address) -> Option<&'link Address> { self.incoming.get(process)?.iter().find(|link| link.relation == Relation::Runs).map(|link| &link.from) }
-
-    fn held(&self, chosen: &BTreeSet<&'link Address>, stays: impl Fn(&Address) -> bool) -> BTreeSet<&'link Address> {
-        reach(&self.outgoing, chosen.iter().copied(), |held, link| {
-            let alone = || self.incoming.get(&link.to).into_iter().flatten().filter(|holder| holder.holds()).all(|holder| held.contains(&holder.from));
-            let joins = link.holds() && (link.relation == Relation::Configures && !self.removed || alone());
-            (joins && !stays(&link.to)).then_some(&link.to)
-        })
+    fn joins(&self, reached: &BTreeSet<(&'link Address, Extent)>, link: &'link Link, extent: Extent) -> bool {
+        let is_held = |holder: &'link Link| reached.contains(&(&holder.from, extent));
+        let is_whole = || self.incoming.of(&link.to).filter(|holder| holder.holds()).all(is_held);
+        let is_configured = link.relation == Relation::Configures && !self.removed && is_held(link);
+        link.holds() && !(extent == Extent::Included && self.stays.contains(&link.to)) && (is_configured || is_whole())
     }
 
-    fn needed(&self, held: &BTreeSet<&'link Address>) -> BTreeSet<&'link Address> {
-        let running = held.iter().filter(|_| !self.removed).filter_map(|address| self.app(address));
-        reach(&self.outgoing, held.iter().copied().chain(running), |_, link| (link.requires() && !(self.removed && link.relation == Relation::Uses)).then_some(&link.to))
+    fn needs(&self, address: &'link Address) -> (&'link Address, Extent) {
+        let unit = self.incoming.of(address).find(|link| link.relation == Relation::Runs).map_or(address, |link| &link.from);
+        let is_absent = !self.removed && ![address, unit].iter().any(|held| self.present.contains(held));
+        if is_absent { (unit, Extent::Included) } else { (address, Extent::Needed) }
     }
 
-    fn completed(&self, named: BTreeSet<&'link Address>, present: &BTreeSet<&Address>) -> BTreeSet<&'link Address> {
-        let grown = iter::successors(Some(named), |chosen| {
-            let held = self.held(chosen, |_| false);
-            let absent = self.needed(&held).into_iter().filter(|address| !self.removed && !held.contains(address) && !present.contains(address));
-            let joining = absent.map(|address| self.app(address).unwrap_or(address)).filter(|address| !present.contains(address)).collect::<BTreeSet<_>>();
-            (!joining.is_empty()).then(|| chosen | &joining)
-        });
-        grown.last().unwrap_or_default()
-    }
-
-    fn touched(&self, included: &BTreeSet<&'link Address>, owned: &BTreeSet<&'link Address>, present: &BTreeSet<&Address>) -> BTreeSet<&'link Address> {
-        let shares = included.iter().filter(|address| address.kind() != Kind::App).filter_map(|address| self.outgoing.get(address)).flatten();
-        let servers = shares.filter(|link| link.relation == Relation::Needs).map(|link| &link.to);
-        reach(&self.incoming, owned.iter().copied().chain(servers), |_, link| (link.consumes() && present.contains(&link.from)).then_some(&link.from))
+    fn follow(&self, reached: &BTreeSet<(&'link Address, Extent)>, (address, extent): (&'link Address, Extent)) -> Vec<(&'link Address, Extent)> {
+        let (links, users) = (self.outgoing.of(address), self.incoming.of(address));
+        match extent {
+            Extent::Included | Extent::Owned => {
+                let apps = users.filter(|link| link.relation == Relation::Runs && !self.removed).map(|link| self.needs(&link.from));
+                let joined = links.filter(|link| self.joins(reached, link, extent)).map(|link| (&link.to, extent));
+                let shares = self.outgoing.of(address).filter(|link| extent == Extent::Included && link.relation == Relation::Needs && address.kind() != Kind::App);
+                let lesser = [Extent::Owned, Extent::Needed, Extent::Affected].map(|lesser| (address, lesser));
+                apps.chain(joined).chain(shares.map(|link| (&link.to, Extent::Affected))).chain(lesser).collect()
+            }
+            Extent::Needed => links.filter(|link| link.requires() && !(self.removed && link.relation == Relation::Uses)).map(|link| self.needs(&link.to)).collect(),
+            Extent::Affected => users.filter(|link| link.consumes() && self.present.contains(&link.from)).map(|link| (&link.from, Extent::Affected)).collect(),
+        }
     }
 }
 
@@ -109,48 +116,39 @@ impl<'link> Graph<'link> {
 
 impl Dependencies {
     pub fn select(&self, change: &Change, evidence: &Evidence) -> Result<Selection, PlanError> {
-        let graph = Graph { outgoing: self.indexed(|link| &link.from), incoming: self.indexed(|link| &link.to), removed: change.removed };
-        let (declared, present, units) = (self.declared().collect::<BTreeSet<_>>(), self.present(evidence), self.units(change));
-        let (named, unknown): (BTreeSet<_>, Vec<_>) = units.iter().map(|address| declared.get(address).copied().ok_or_else(|| PlacementConflict::Unknown(address.clone()))).partition_result();
-        none(unknown).map_err(PlanError::Conflicts)?;
+        let (declared, named) = (self.declared().collect::<BTreeSet<_>>(), self.units(change));
+        none(named.iter().filter(|address| !declared.contains(address)).cloned().map(PlacementConflict::Unknown)).map_err(PlanError::Conflicts)?;
 
-        let chosen = graph.completed(named.clone(), &present);
-        let released =
-            |address: &Address| graph.outgoing.get(address).into_iter().flatten().any(|link| link.relation == Relation::Needs && link.to.kind() != Kind::Instance && chosen.contains(&link.to));
-        let included = graph.held(&chosen, |address| change.removed && (self.roots.contains(address) || self.retained.contains(address) && !released(address)));
-        let everything = self.roots.iter().filter(|_| change.chosen.is_none()).collect::<BTreeSet<_>>();
-        let owned = graph.held(&(&chosen | &everything), |_| false);
+        let (outgoing, incoming) = (self.indexed(|link| &link.from), self.indexed(|link| &link.to));
+        let is_released = |address: &Address| outgoing.of(address).any(|link| link.relation == Relation::Needs && link.to.kind() != Kind::Instance && named.contains(&link.to));
+        let stays = self.roots.iter().chain(self.retained.iter().filter(|address| !is_released(address))).filter(|_| change.removed).collect();
+        let graph = Graph { outgoing, incoming, present: self.present(evidence), stays, removed: change.removed };
+        let everything = self.roots.iter().filter(|_| change.chosen.is_none()).map(|root| (root, Extent::Owned));
+        let reached = reach(everything.chain(named.iter().map(|address| (address, Extent::Included))), |reached, fact| graph.follow(reached, fact));
+
         let stranded = self.links.iter().filter(|link| {
             let gone = match link.relation {
-                Relation::Uses => &owned,
-                Relation::Runs | Relation::Needs | Relation::Configures | Relation::RunsOn => &included,
+                Relation::Uses => Extent::Owned,
+                Relation::Runs | Relation::Needs | Relation::Configures | Relation::RunsOn => Extent::Included,
             };
-            change.removed && link.requires() && gone.contains(&link.to) && !gone.contains(&link.from)
+            change.removed && link.requires() && reached.contains(&(&link.to, gone)) && !reached.contains(&(&link.from, gone))
         });
         none(stranded.cloned().map(PlacementConflict::Stranded)).map_err(PlanError::Conflicts)?;
 
-        let (needed, touched) = (graph.needed(&owned), graph.touched(&included, &owned, &present));
-        let members = (&(&included | &needed) | &touched).into_iter().filter_map(|address| {
-            let role = match (included.contains(address), needed.contains(address) && address.kind() != Kind::App, touched.contains(address)) {
-                (true, ..) => Role::Included,
-                (_, true, _) => Role::Required,
-                (.., true) => Role::Affected,
-                _ => return None,
+        let furthest = reached.iter().copied().filter(|&(address, extent)| extent != Extent::Needed || address.kind() != Kind::App).collect::<BTreeMap<_, _>>();
+        let members = furthest.into_iter().map(|(address, extent)| {
+            let runs = graph.outgoing.of(address).filter(|link| link.relation == Relation::Runs).map(|link| &link.to);
+            let needed = runs.chain([address]).flat_map(|held| graph.incoming.of(held)).filter(|link| link.from != *address && reached.contains(&(&link.from, Extent::Needed)));
+            let used = graph.outgoing.of(address).filter(|link| link.consumes() && reached.contains(&(&link.to, Extent::Affected)));
+            let is_joined = || graph.incoming.of(address).any(|link| graph.joins(&reached, link, extent));
+            let (role, own, links) = match extent {
+                Extent::Affected => (Role::Affected, None, used.collect_vec()),
+                Extent::Needed => (Role::Required, None, needed.collect()),
+                Extent::Owned => (Role::Required, Some(Reason::Retained), needed.collect()),
+                Extent::Included if named.contains(address) => (Role::Included, Some(Reason::Chosen), needed.collect()),
+                Extent::Included => (Role::Included, (!is_joined()).then_some(Reason::Absent), needed.collect()),
             };
-            let links = match role {
-                Role::Affected => graph.outgoing.get(address).into_iter().flatten().filter(|link| link.consumes() && touched.contains(&link.to)).collect_vec(),
-                Role::Included | Role::Required => {
-                    let runs = graph.outgoing.get(address).into_iter().flatten().filter(|link| link.relation == Relation::Runs).map(|link| &link.to);
-                    runs.chain([address]).filter_map(|address| graph.incoming.get(address)).flatten().filter(|link| needed.contains(&link.from) && link.from != *address).collect()
-                }
-            };
-            let own = [
-                (named.contains(address), Reason::Chosen),
-                (chosen.contains(address) && !named.contains(address), Reason::Absent),
-                (role == Role::Required && owned.contains(address), Reason::Retained),
-            ];
-            let own = own.into_iter().filter_map(|(applies, reason)| applies.then_some(reason));
-            Some((address.clone(), Member { role, because: links.into_iter().map(|link| Reason::Link((*link).clone())).chain(own).collect() }))
+            (address.clone(), Member { role, because: links.into_iter().cloned().map(Reason::Link).chain(own).collect() })
         });
         Ok(Selection(members.collect()))
     }

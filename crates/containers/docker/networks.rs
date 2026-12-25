@@ -1,19 +1,19 @@
 use core::net::Ipv6Addr;
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{
-    ContainerInspectResponse, ContainerSummary, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect,
+    ContainerInspectResponse, ContainerSummary, EndpointIpamConfig, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest,
+    NetworkInspect,
 };
+use bollard::query_parameters::ListNetworksOptions;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use serde::Serialize;
 
 use crate::client::Docker;
 use crate::containers::comparison::agrees;
-use crate::containers::{ContainerSpec, is_running, summary_id};
+use crate::containers::{ContainerSpec, id_of, is_running};
 use crate::errors::{Conflict, ConflictOwner, DockerError, found, unclaimed};
-use crate::projects::{Namespace, Project, each, ensured, filters, warn};
+use crate::projects::{Namespace, Project, filters, warn};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -41,35 +41,36 @@ pub(crate) fn requested<'spec>(project: &Project, specs: impl IntoIterator<Item 
         .collect()
 }
 
-pub(crate) fn conflict(
-    namespace: &Namespace,
-    request: &NetworkCreateRequest,
-    (id, labels): (Option<&String>, Option<&HashMap<String, String>>),
-    observed: &impl Serialize,
-) -> Result<Option<ConflictOwner>, DockerError> {
-    if !namespace.accepts(request.labels.as_ref(), labels) {
-        return Ok(Some(ConflictOwner::Network(id.cloned())));
+pub(crate) fn conflict(namespace: &Namespace, request: &NetworkCreateRequest, held: &Network) -> Result<Option<ConflictOwner>, DockerError> {
+    if !namespace.accepts(request.labels.as_ref(), held.labels.as_ref()) {
+        return Ok(Some(ConflictOwner::Network(held.id.clone())));
     }
-    let (wanted, held) = (serde_json::to_value(NetworkCreateRequest { labels: None, ..request.clone() })?, serde_json::to_value(observed)?);
+    let wanted = serde_json::to_value(NetworkCreateRequest { labels: None, ..request.clone() })?;
+    let held = serde_json::to_value(held)?;
     let fields = wanted.as_object().into_iter().flatten();
     let differing = fields.filter(|(field, value)| held.get(field).is_some_and(|held| !agrees(value, held))).map(|(field, _)| field.clone()).collect();
     Ok(NEVec::try_from_vec(differing).map(ConflictOwner::NetworkSettings))
 }
 
 pub(crate) fn connected<'id>(spec: &ContainerSpec, held: &ContainerInspectResponse, network_id: impl Fn(&str) -> Option<&'id str>) -> bool {
-    let aliases = |endpoint: &EndpointSettings| endpoint.aliases.iter().flatten().cloned().collect::<BTreeSet<_>>();
-    let wanted = spec.networks().collect::<Vec<_>>();
-    let joins = |(name, endpoint): (&String, &EndpointSettings), current: &EndpointSettings| {
-        let [stated, joined] = [endpoint, current].map(|endpoint| endpoint.network_id.as_deref().filter(|id| !id.is_empty()));
-        let expected = network_id(name).or(stated);
-        expected.is_some() && [expected, stated, joined].into_iter().flatten().all_equal() && (joined.is_some() || !is_running(held)) && aliases(endpoint) == aliases(current)
+    let joins = |name: &str, stated: &EndpointSettings, current: &EndpointSettings| {
+        let [stated_id, joined_id] = [stated, current].map(|endpoint| endpoint.network_id.as_deref().filter(|id| !id.is_empty()));
+        let expected = network_id(name).or(stated_id);
+        expected.is_some()
+            && [expected, stated_id, joined_id].into_iter().flatten().all_equal()
+            && (joined_id.is_some() || !is_running(held))
+            && [stated, current].map(|endpoint| endpoint.aliases.iter().flatten().collect::<BTreeSet<_>>()).iter().all_equal()
     };
-    let attached = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
-    spec.body.networking_config.is_none()
-        || attached.map_or_else(
-            || wanted.is_empty() || !is_running(held),
-            |attached| wanted.len() == attached.len() && wanted.iter().all(|&(name, endpoint)| attached.get(name).is_some_and(|current| joins((name, endpoint), current))),
-        )
+    let attached = endpoints(held).collect::<HashMap<_, _>>();
+    spec.body.networking_config.is_none() || (spec.networks().count() == attached.len() && spec.networks().all(|(name, stated)| attached.get(name).is_some_and(|current| joins(name, stated, current))))
+}
+
+pub(crate) fn members(listed: &[ContainerSummary], id: &str, name: &str) -> impl Iterator<Item = String> {
+    let joins = move |held: &&ContainerSummary| {
+        let mut joined = held.network_settings.iter().flat_map(|settings| settings.networks.iter().flatten());
+        joined.any(|(stated, endpoint)| [id, name].contains(&endpoint.network_id.as_deref().filter(|known| !known.is_empty()).unwrap_or(stated)))
+    };
+    listed.iter().filter(joins).filter_map(|held| held.id.clone())
 }
 
 // --- [LIFECYCLE]
@@ -79,59 +80,87 @@ impl Docker {
 
     pub async fn ensure_network(&self, namespace: &Namespace, request: NetworkCreateRequest) -> Result<String, DockerError> {
         let name = &request.name;
-        let observed = ensured(
-            async || self.network(name).await,
-            async || {
-                let NetworkCreateResponse { id, warning } = self.api().create_network(request.clone()).await?;
+        match self.api().create_network(request.clone()).await {
+            Ok(NetworkCreateResponse { id, warning }) => {
                 warn(name, [warning]);
-                self.network(&id).await?.ok_or_else(|| DockerError::missing(name))
-            },
-        );
-        let observed = observed.await?;
-        let id = observed.id.clone().ok_or_else(|| DockerError::missing(name))?;
-        let owner = match &observed.name {
-            Some(actual) if actual != name => Some(ConflictOwner::Network(Some(id.clone()))),
-            _ => conflict(namespace, &request, (Some(&id), observed.labels.as_ref()), &observed)?,
-        };
-        owner.map_or(Ok(id), |owner| Err(Conflict { name: name.clone(), owner }.into()))
+                Ok(id)
+            }
+            Err(refused) => {
+                let named = self.api().list_networks(Some(ListNetworksOptions { filters: Some(filters("name", vec![name.clone()])) })).await.unwrap_or_default();
+                let held = named.into_iter().find(|held| held.name.as_ref() == Some(name)).ok_or_else(|| DockerError::from(refused))?;
+                let owner = conflict(namespace, &request, &held)?;
+                owner.map_or(Ok(()), |owner| Err(Conflict { name: name.clone(), owner }))?;
+                held.id.ok_or_else(|| DockerError::missing(name))
+            }
+        }
     }
 
     pub(crate) async fn remove_network(&self, name: &str, id: &str) -> Result<(), DockerError> {
-        let Some(members) = self.endpoints(name, id).await? else { return Ok(()) };
-        let attached = members.into_iter().map(|container| Conflict { name: name.to_owned(), owner: ConflictOwner::ForeignEndpoint(container) }).collect();
-        unclaimed(attached)?;
+        let listed = self.containers(filters("network", [name, id].map(str::to_owned).into())).await?;
+        let attached = members(&listed, id, name).map(|member| Conflict { name: name.to_owned(), owner: ConflictOwner::ForeignEndpoint(member) });
+        unclaimed(attached.collect())?;
         found(self.api().remove_network(id).await).map(drop)
     }
+}
 
-    pub(crate) async fn attach_aliases(&self, container: &str, networks: &BTreeMap<String, EndpointSettings>) -> Result<(), DockerError> {
-        for (network, endpoint) in networks {
-            let network = endpoint.network_id.as_ref().unwrap_or(network);
-            self.api().disconnect_network(network, NetworkDisconnectRequest { container: container.to_owned(), force: None }).await?;
-            self.api().connect_network(network, NetworkConnectRequest { container: container.to_owned(), endpoint_config: Some(endpoint.clone()) }).await?;
+// --- [ALIASES]
+
+fn endpoints(held: &ContainerInspectResponse) -> impl Iterator<Item = (&String, &EndpointSettings)> { held.network_settings.iter().flat_map(|settings| settings.networks.iter().flatten()) }
+
+pub(crate) fn aliased(held: &ContainerInspectResponse) -> BTreeMap<String, EndpointSettings> {
+    let named = endpoints(held).filter(|(_, endpoint)| endpoint.aliases.as_ref().is_some_and(|aliases| !aliases.is_empty()));
+    let stated = named.map(|(network, endpoint)| {
+        let EndpointSettings { ipam_config, links, mac_address, aliases, driver_opts, gw_priority, network_id, .. } = endpoint.clone();
+        (network.clone(), EndpointSettings { ipam_config, links, mac_address, aliases, driver_opts, gw_priority, network_id, ..EndpointSettings::default() })
+    });
+    stated.collect()
+}
+
+fn addresses(held: &ContainerInspectResponse) -> BTreeSet<[Option<String>; 3]> {
+    endpoints(held).map(|(_, endpoint)| [&endpoint.network_id, &endpoint.ip_address, &endpoint.global_ipv6_address].map(Clone::clone)).collect()
+}
+
+impl Docker {
+    pub(crate) async fn attach_aliases(&self, held: &ContainerInspectResponse, networks: &BTreeMap<String, EndpointSettings>) -> Result<(), DockerError> {
+        let container = id_of(held)?;
+        let current = endpoints(held).collect::<BTreeMap<_, _>>();
+        let names = |endpoint: &EndpointSettings| endpoint.aliases.iter().flatten().cloned().collect::<BTreeSet<_>>();
+        let missing = networks.iter().filter(|(network, stated)| current.get(network).is_none_or(|joined| names(joined) != names(stated))).collect::<Vec<_>>();
+        for (network, stated) in &missing {
+            let joined = current.get(network);
+            let in_use = joined.filter(|_| is_running(held)).and_then(|joined| joined.ipam_config.clone());
+            let endpoint = EndpointSettings { ipam_config: in_use.or_else(|| stated.ipam_config.clone()), ..(*stated).clone() };
+            Box::pin(self.rejoin(container, network, joined.is_some(), endpoint)).await?;
+        }
+        let moved = !missing.is_empty() && is_running(held) && self.container(container).await?.filter(is_running).is_some_and(|now| addresses(&now) != addresses(held));
+        if moved {
+            self.stop(container).await?;
+            self.launch(container).await?;
         }
         Ok(())
     }
 
-    pub(crate) async fn network_members(&self, networks: &[Network], project: &Project, bound: NonZero<usize>) -> Result<BTreeMap<String, BTreeSet<String>>, NEVec<DockerError>> {
-        let members = async |network: &Network| {
-            let name = network.name.as_deref().unwrap_or_default();
-            let id = network.id.as_deref().ok_or_else(|| DockerError::missing(name))?;
-            Ok(self.endpoints(name, id).await?.map(|members| (id.to_owned(), members)))
-        };
-        each(networks.iter().filter(|held| project.owns(held.labels.as_ref())).map(members).collect(), bound).await.map(|members| members.into_iter().flatten().collect())
+    pub(crate) async fn withdraw_aliases(&self, held: &ContainerInspectResponse) -> Result<(), DockerError> {
+        let current = endpoints(held).collect::<BTreeMap<_, _>>();
+        for (network, stated) in aliased(held) {
+            let addresses = current.get(&network).map(|joined| EndpointIpamConfig {
+                ipv4_address: joined.ip_address.clone(),
+                ipv6_address: joined.global_ipv6_address.clone(),
+                ..stated.ipam_config.clone().unwrap_or_default()
+            });
+            Box::pin(self.rejoin(id_of(held)?, &network, true, EndpointSettings { aliases: None, ipam_config: addresses, ..stated })).await?;
+        }
+        Ok(())
     }
 
-    async fn endpoints(&self, name: &str, id: &str) -> Result<Option<BTreeSet<String>>, DockerError> {
-        let joining = filters("network", vec![name.to_owned(), id.to_owned()]);
-        let before = self.containers(joining.clone()).await?;
-        let Some(held) = self.network(id).await? else { return Ok(None) };
-        let after = self.containers(joining).await?;
-        let is_listed = |endpoint: Option<&str>| before.iter().chain(&after).flat_map(|container| container.names.iter().flatten()).any(|listed| Some(listed.trim_start_matches('/')) == endpoint);
-        let attached = held.containers.into_iter().flatten().filter(|(key, endpoint)| !(key.starts_with("ep-") && is_listed(endpoint.name.as_deref())));
-        let has_joined = |container: &&ContainerSummary| {
-            let networks = container.network_settings.iter().flat_map(|settings| settings.networks.iter().flat_map(HashMap::values));
-            networks.into_iter().any(|endpoint| endpoint.network_id.as_deref() == Some(id))
-        };
-        after.iter().filter(has_joined).map(|container| summary_id(container).map(str::to_owned)).chain(attached.map(|(key, _)| Ok(key))).collect::<Result<_, _>>().map(Some)
+    async fn rejoin(&self, container: &str, network: &str, leaves: bool, endpoint: EndpointSettings) -> Result<(), DockerError> {
+        let id = endpoint.network_id.clone().filter(|id| !id.is_empty());
+        let network = id.as_deref().unwrap_or(network);
+        if leaves {
+            let leaving = NetworkDisconnectRequest { container: container.to_owned(), force: None };
+            self.api().disconnect_network(network, leaving).await.map_err(DockerError::operation("disconnect", container))?;
+        }
+        let joining = NetworkConnectRequest { container: container.to_owned(), endpoint_config: Some(endpoint) };
+        self.api().connect_network(network, joining).await.map_err(DockerError::operation("connect", container))
     }
 }

@@ -122,7 +122,7 @@ async fn evaluate(workspace: &Workspace<'_>, folder: &Path, project: &Path, fram
             "-getItem:Compile,MSBuildItemGlob,PackageReference,ProjectReference",
         ])
         .args(framework.map(|framework| format!("-p:TargetFramework={framework}")));
-    workspace.evaluated(command, project, "MSBuild", &[]).await
+    workspace.evaluated(command, project, "MSBuild").await
 }
 
 async fn compiles(Evaluation { items, .. }: &Evaluation, folder: &Path, path: &Path, actual: Option<&Path>) -> bool {

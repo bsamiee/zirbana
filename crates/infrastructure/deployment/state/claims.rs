@@ -2,9 +2,10 @@ use core::error::Error;
 use core::fmt::Display;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
+use std::sync::Arc;
 
-use futures::future::{BoxFuture, OptionFuture};
+use futures::future::BoxFuture;
 use object_store::path::Path;
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::errors::grouped;
@@ -22,6 +23,7 @@ use super::Snapshot;
 use crate::DeploymentError;
 use crate::accounts::credentials::{ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Accounts, Secrets};
+use crate::application::task::Attempt;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};
 
@@ -91,14 +93,8 @@ impl ClaimStore {
         self.settle_renames(environment, holder).await?;
         let named = self.environment(environment);
         let held = named.claim(scope.clone(), holder).await?;
-        let beside = OptionFuture::from((scope != Scope::everything()).then(|| named.inspect::<Address, Snapshot>())).await.transpose();
-        match beside {
-            Ok(beside) => {
-                let outside = beside.map_or_default(|beside| joined(Snapshot::default(), &beside.state, |address| !scope.covers(address)));
-                Ok(Claim { environment: environment.clone(), scope, outside, held, joined: Mutex::default() })
-            }
-            Err(unread) => held.release().await.and(Err(unread)),
-        }
+        let outside = joined(Snapshot::default(), held.found(), |address| !scope.covers(address));
+        Ok(Claim { environment: environment.clone(), scope, outside, held, joined: Mutex::default() })
     }
 
     pub(crate) async fn claimed<T>(&self, environment: &Name, scope: Scope, holder: &Holder, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -149,8 +145,9 @@ impl Ledger<Address> for Claim {
             } else {
                 let writing = self.held.update(|state| {
                     let mut part = state.get(address).cloned().unwrap_or_default();
+                    part.last_runs.extend(Attempt::release_run(&record).map(|run| (address.clone(), run)));
                     part.records.insert(address.clone(), record);
-                    state.set(address.clone(), Some(part))
+                    replace(state, address.clone(), Some(part))
                 });
                 writing.await
             };
@@ -164,7 +161,7 @@ impl Claim {
     pub fn state(&self) -> Arc<Snapshot> { self.joined(&self.held.state()) }
 
     fn joined(&self, held: &zirbana_state::Snapshot<Address, Snapshot>) -> Arc<Snapshot> {
-        let mut current = self.joined.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut current = self.joined.lock();
         let known = current.as_ref().filter(|(version, _)| *version == held.version()).map(|(_, state)| Arc::clone(state));
         known.unwrap_or_else(|| Arc::clone(&current.insert((held.version(), Arc::new(joined(self.outside.clone(), held, |_| true)))).1))
     }
@@ -185,10 +182,10 @@ impl Claim {
 
     fn keep(&self, draft: Snapshot, state: &mut Draft<'_, Address, Snapshot>) -> Result<(), StateFailure> {
         let (parts, held, mut others) = (draft.split(), zirbana_state::Snapshot::clone(state), self.outside.clone().split());
-        held.iter().filter(|(address, _)| !parts.contains_key(address)).try_for_each(|(address, _)| state.set(address.clone(), None))?;
+        held.iter().filter(|(address, _)| !parts.contains_key(address)).try_for_each(|(address, _)| replace(state, address.clone(), None))?;
         parts.into_iter().try_for_each(|(address, part)| {
             if self.scope.covers(&address) {
-                return state.set(address, Some(part));
+                return replace(state, address, Some(part));
             }
             let known = serde_json::to_vec(&others.remove(&address).unwrap_or_default())?;
             (serde_json::to_vec(&part)? == known).ok_or_else(|| StateFailure::conflict(&address, "is outside the claimed addresses"))
@@ -215,19 +212,14 @@ impl Claim {
 
     fn changed(&self, address: &Address) -> StateFailure { StateFailure::Changed { environment: self.environment.to_string(), address: address.to_string() } }
 
-    pub(crate) async fn retain(&self) -> Result<(), StateFailure> {
-        self.held
-            .update(|state| {
-                let standing = state.iter().filter_map(|(address, part)| {
-                    let request = part.records.get(address)?.standing.as_ref().filter(|_| matches!(address.segments(), [Segment::App(_), Segment::Release]) && self.writes(address))?;
-                    Some((Revision { at: request.at, id: request.id }, BTreeSet::from([address.clone()])))
-                });
-                standing.collect::<Vec<_>>().into_iter().try_for_each(|(revision, release)| state.release(revision, release))
-            })
-            .await
-    }
-
     pub async fn release(self) -> Result<(), StateFailure> { self.held.release().await }
+}
+
+fn replace(state: &mut Draft<'_, Address, Snapshot>, address: Address, next: Option<Snapshot>) -> Result<(), StateFailure> {
+    let standing = |part: &Snapshot| part.records.get(&address).filter(|_| matches!(address.segments(), [Segment::App(_), Segment::Release]))?.standing.as_ref().map(|held| Revision { at: held.at, id: held.id });
+    let replaced = state.get(&address).and_then(standing).filter(|held| next.as_ref().and_then(standing) != Some(*held));
+    replaced.map_or(Ok(()), |revision| state.release(revision, BTreeSet::from([address.clone()])))?;
+    state.set(address, next)
 }
 
 fn joined(beside: Snapshot, state: &zirbana_state::Snapshot<Address, Snapshot>, is_included: impl Fn(&Address) -> bool) -> Snapshot {

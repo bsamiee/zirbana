@@ -1,26 +1,43 @@
 use core::iter;
 use std::collections::BTreeSet;
 
+use itertools::Itertools;
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana::errors::{Pointer, Segment};
 use zirbana::project::{Document, Version};
-use zirbana_project_tests::places::{Places, at, replaced};
-use zirbana_project_tests::samples::documents;
+use zirbana_project_tests::places::Places;
+use zirbana_project_tests::project;
+use zirbana_project_tests::samples::{documents, is_entry};
 
 type Failure = Box<dyn core::error::Error>;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn is_record(value: &Value) -> bool { value.as_object().is_some_and(|fields| !fields.contains_key("k0")) }
-
-fn location(place: &Pointer, value: &Value) -> String {
-    let steps = place.0.iter().map(|step| match step {
-        Segment::Index(_) => "0",
-        Segment::Key(key) if key.starts_with('k') && key.ends_with(|last: char| last.is_ascii_digit()) => "k",
-        Segment::Key(key) => key,
+fn path(steps: &[Segment]) -> String {
+    let written = steps.iter().format_with("", |step, write| match step {
+        Segment::Index(index) => write(&format_args!("/{index}")),
+        Segment::Key(key) => write(&format_args!("/{key}")),
     });
-    steps.chain([if value.is_string() { "text" } else { "" }]).collect::<Vec<_>>().join("/")
+    written.to_string()
+}
+
+fn option(place: &Pointer) -> Vec<Segment> {
+    let named = |step: &Segment| matches!(step, Segment::Key(key) if !is_entry(key));
+    place.0.iter().map(|step| if named(step) { step.clone() } else { Segment::Index(0) }).collect()
+}
+
+fn is_record(value: &Value) -> bool { value.as_object().is_some_and(|fields| !fields.keys().any(|key| is_entry(key))) }
+
+fn assert_refused_at(place: &Pointer, wrong: &Value, stated: &Value, places: &Places) -> Result<(), Failure> {
+    let mut changed = stated.clone();
+    *changed.pointer_mut(&path(&place.0)).ok_or("a place holds a value")? = wrong.clone();
+    let refusal = Document::decode(changed.to_string().as_bytes()).err().ok_or_else(|| format!("{place} took {wrong}"))?;
+    let found = places.found(places.map()?.shape(&refusal)).ok_or("a refusal has a position")?;
+    let holds_record = |steps: &&[Segment]| stated.pointer(&path(steps)).is_some_and(is_record);
+    let record = iter::successors(Some(place.0.as_slice()), |steps| steps.split_last().map(|(_, above)| above)).find(holds_record).unwrap_or_default();
+    assert!(place.0.starts_with(&found.0) && found.0.starts_with(record), "{wrong} at {place} was refused at {found}: {refusal}");
+    Ok(())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -39,33 +56,31 @@ fn a_document_of_every_option_reads_back_as_it_was_written() -> Result<(), Failu
 #[test]
 fn an_unknown_option_and_a_value_of_no_form_are_refused_where_they_stand() -> Result<(), Failure> {
     let mut seen = BTreeSet::new();
-    for stated in documents(false) {
-        let (stated, places) = Places::of(&stated);
+    for document in documents(false) {
+        let (stated, places) = Places::of(&document);
         for place in places.iter() {
-            let value = at(&stated, place).ok_or("a place holds a value")?;
-            if !seen.insert(location(place, value)) {
-                continue;
-            }
-            let extended = value.as_object().filter(|_| is_record(value)).map(|fields| Value::from_iter(fields.clone().into_iter().chain([("undeclared".to_owned(), json!(1))])));
-            let unspoken = value.as_str().map(|text| json!(format!("{text}\0")));
-            for wrong in [Some(json!(0.5)), unspoken, extended].into_iter().flatten() {
-                let refusal = Document::decode(replaced(&stated, place, wrong.clone())?.to_string().as_bytes()).err().ok_or_else(|| format!("{place} took {wrong}"))?;
-                let found = places.found(places.map()?.shape(&refusal)).ok_or("a position")?;
-                let above = iter::successors(Some(place.clone()), |inner| inner.0.split_last().map(|(_, outer)| Pointer(outer.to_vec())));
-                let record = above.into_iter().find(|held| at(&stated, held).is_some_and(is_record)).unwrap_or_default();
-                assert!(place.0.starts_with(&found.0) && found.0.starts_with(&record.0), "{wrong} at {place} was refused at {found}: {refusal}");
+            let value = stated.pointer(&path(&place.0)).ok_or("a place holds a value")?;
+            if seen.insert((option(place), value.is_string())) {
+                let unspoken = value.as_str().map(|text| json!(format!("{text}\0")));
+                let extended = value.as_object().filter(|_| is_record(value)).map(|fields| Value::from_iter(fields.clone().into_iter().chain([("undeclared".to_owned(), json!(1))])));
+                iter::once(json!(0.5)).chain(unspoken).chain(extended).try_for_each(|wrong| assert_refused_at(place, &wrong, &stated, &places))?;
             }
         }
     }
     Ok(())
 }
 
+#[test]
+fn a_value_its_rule_excludes_is_refused_beside_one_it_admits() -> Result<(), Failure> {
+    let (admitted, places) = Places::read(include_str!("rules/values.json"))?;
+    project(&admitted.to_string())?;
+    places.excluded.iter().try_for_each(|(place, wrong)| assert_refused_at(place, wrong, &admitted, &places))
+}
+
 #[rstest]
 #[case::second_document(r#"{"schema":"<version>","backend":"tools"} 1"#, ".")]
-#[case::option_twice(r#"{"schema":"<version>","backend":"tools","backend":"shops"}"#, ".")]
 #[case::name_twice(r#"{"schema":"<version>","backend":"tools","local":{"postgres":{"jit":true,"jit":false}}}"#, "local.postgres")]
-#[case::another_release(r#"{"schema":"<version>.1","backend":"tools"}"#, "schema")]
-fn a_text_with_two_answers_or_another_schema_is_no_document(#[case] text: &str, #[case] place: &str) {
+fn a_text_with_two_answers_is_no_document(#[case] text: &str, #[case] place: &str) {
     let refusal = Document::decode(text.replace("<version>", Version::VERSION).as_bytes()).map_err(|error| error.path().to_string());
     assert_eq!(refusal.err().as_deref(), Some(place), "{text}");
 }

@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use itertools::Itertools;
 use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
-use url::Url;
+use url::{Position, Url};
 
 use crate::errors::{InvalidValue, Refusal, Site};
 use crate::names::VariableName;
@@ -57,7 +57,7 @@ pub enum Store {
     Azure(azure::Blob),
     #[serde(rename = "s3Compatible")]
     #[schemars(description = "Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`.", transform = builder(&["bucket"]))]
-    #[display("bucket `{}` of {}", _0.bucket, _0.endpoint)]
+    #[display("bucket `{}` of {}", _0.bucket, &_0.endpoint.as_ref()[Position::BeforeHost..Position::AfterPort])]
     Compatible(CompatibleBucket),
     #[serde(rename = "postgresStore")]
     #[schemars(description = "Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`.", transform = builder(&["url"]))]
@@ -142,14 +142,11 @@ impl core::str::FromStr for DatabaseUrl {
     type Err = InvalidValue;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let refused = |found: String| InvalidValue::new("a PostgreSQL URI of a host and a database, with its password in the credential variables", found);
-        let url = Url::parse(text).map_err(|reason| InvalidValue::new(format!("a PostgreSQL URI ({reason})"), text))?;
+        let shown = format!("{}://…", text.split_once("://").map_or("", |(scheme, _)| scheme));
+        let url = Url::parse(text).map_err(|reason| InvalidValue::new(format!("a PostgreSQL URI ({reason})"), &*shown))?;
         let hidden = url.password().is_some() || url.query_pairs().any(|(name, _)| name == "password");
-        match hidden {
-            true => Err(refused(format!("{}://…", url.scheme()))),
-            false if matches!(url.scheme(), "postgres" | "postgresql") && url.has_host() && url.path().len() > 1 => Ok(Self(url)),
-            false => Err(refused(text.to_owned())),
-        }
+        let is_usable = !hidden && matches!(url.scheme(), "postgres" | "postgresql") && url.has_host() && url.path().len() > 1;
+        is_usable.then_some(Self(url)).ok_or_else(|| InvalidValue::new("a PostgreSQL URI of a host and a database, with its password in the credential variables", shown))
     }
 }
 

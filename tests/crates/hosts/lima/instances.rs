@@ -1,125 +1,139 @@
 use core::assert_matches;
-use core::time::Duration;
-use std::ffi::OsStr;
-use std::fs::Permissions;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use core::error::Error;
+use core::num::NonZero;
+use std::env;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::time::SystemTime;
 
+use proptest::test_runner::{Config, TestCaseError};
+use proptest::{prop_assert_eq, property_test};
 use rstest::rstest;
-use serde_json::{Map, json};
+use serde_json::Map;
 use tempfile::TempDir;
-use tokio::time;
+use tokio::runtime::Builder;
+use zirbana_filesystem::replace;
 use zirbana_lima::configuration::Provision;
+use zirbana_lima::instances::Status;
 use zirbana_lima::{Change, Configuration, Lima, LimaError};
-use zirbana_machine::MachineError;
-use zirbana_terminal::process::{CommandError, ExitStatus};
+
+use crate::configuration::configuration;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const INSTANCE: &str = "zirbana";
-const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+const LIMACTL: &str = r#"
+case "$refused" in *" $1 "*) echo "$1 refused" >&2; exit 19 ;; esac
+machine="$LIMA_HOME/linux"
+case "$*" in
+    "start "*" -") mkdir -p "$machine" && cat >"$machine/lima.yaml" && : >"$machine/disk" && : >"$machine/ha.pid" ;;
+    "start "* | "restart "*) : >"$machine/ha.pid" ;;
+    "stop "*) rm "$machine/ha.pid" ;;
+    "edit "*) test ! -e "$machine/ha.pid" || { echo "edit needs a stopped machine" >&2; exit 1; } ;;
+    "list "*) test -e "$machine/ha.pid" && echo '["Running",7]' || echo '["Stopped",0]' ;;
+esac
+echo '{"status":{"running":true}}' >"$machine/ha.stdout.log"
+"#;
 
-fn lima(home: &Path, path: &OsStr) -> Result<Lima, LimaError> { Lima::new(home.join("bin/limactl"), home.join("lima"), path) }
-
-fn lima_runner(home: &Path, script: &str) -> Result<Lima, Box<dyn core::error::Error>> {
-    let runner = home.join("bin/limactl");
-    fs_err::create_dir_all(home.join("lima").join(INSTANCE))?;
-    fs_err::create_dir_all(home.join("bin"))?;
-    fs_err::write(&runner, format!("#!/bin/sh\nprintf '%s\\000' \"$@\" '' >> \"$LIMA_HOME/calls\"\n{script}\n"))?;
-    fs_err::set_permissions(&runner, Permissions::from_mode(0o755))?;
-    Ok(lima(home, &std::env::var_os("PATH").ok_or("the shell needs a search path")?)?)
+fn lima(home: &Path, refused: &str) -> Result<Lima, Box<dyn Error>> {
+    let program = home.join("limactl");
+    replace(&program, 0o755, format!("#!/bin/sh\nrefused=' {refused} '\n{LIMACTL}").as_bytes())?;
+    Ok(Lima::new(program, home.join("machines"), &env::var_os("PATH").ok_or("a shell needs a search path")?)?)
 }
 
-async fn calls(home: &Path) -> io::Result<Vec<String>> { Ok(fs_err::tokio::read_to_string(home.join("lima/calls")).await?.split_terminator("\0\0").map(str::to_owned).collect()) }
+fn listing(home: &Path, listed: &str) -> Result<Lima, Box<dyn Error>> {
+    fs_err::create_dir_all(home.join("machines/linux"))?;
+    let lima = lima(home, "")?;
+    replace(&home.join("limactl"), 0o755, format!("#!/bin/sh\nprintf '%s\\n' '{listed}'\n").as_bytes())?;
+    Ok(lima)
+}
+
+fn answer(refusal: LimaError) -> String { if let LimaError::Command(source) = refusal { source.diagnostic } else { refusal.to_string() } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn observing_a_home_without_an_instance_leaves_it_untouched() -> Result<(), Box<dyn core::error::Error>> {
-    let home = TempDir::new_in("/tmp")?;
-    assert_eq!(lima(home.path(), PATH.as_ref())?.instance(INSTANCE).await?, None);
-    assert_matches!(fs_err::read_dir(home.path())?.next(), None);
-    Ok(())
-}
-
-#[tokio::test]
-async fn observing_an_existing_instance_without_its_runner_reports_both_paths() -> Result<(), Box<dyn core::error::Error>> {
-    let home = TempDir::new_in("/tmp")?;
-    let machine = home.path().join("lima").join(INSTANCE);
-    fs_err::tokio::create_dir_all(&machine).await?;
-    let evidence = machine.join("lima.yaml");
-    fs_err::tokio::write(&evidence, "cpus: 3\n").await?;
-    let alternative = home.path().join("elsewhere");
-    fs_err::create_dir(&alternative)?;
-    let alternative_runner = alternative.join("limactl");
-    fs_err::write(&alternative_runner, "#!/bin/sh\nprintf '%s\\n' 'unexpected runner'\n")?;
-    fs_err::set_permissions(&alternative_runner, Permissions::from_mode(0o755))?;
-    let observation = lima(home.path(), alternative.as_os_str())?.instance(INSTANCE).await;
-    assert_matches!(observation, Err(LimaError::NotInstalled { instance, program }) if instance == INSTANCE && program == home.path().join("bin/limactl"));
-    assert_eq!(fs_err::tokio::read_to_string(&evidence).await?, "cpus: 3\n");
-    assert!(!fs_err::tokio::try_exists(home.path().join("bin")).await?);
-    Ok(())
+#[property_test(config = Config::with_cases(24))]
+fn a_machine_made_from_a_configuration_needs_no_change_until_its_disk_or_lima_is_gone(#[strategy = configuration()] wanted: Configuration) {
+    let made = async {
+        let home = TempDir::with_prefix("a=b")?;
+        let lima = lima(home.path(), "")?;
+        lima.apply("linux", &wanted, &wanted.change("linux", lima.instance("linux").await?.as_ref())?).await?;
+        let change = wanted.change("linux", lima.instance("linux").await?.as_ref())?;
+        lima.stop("linux").await?;
+        fs_err::remove_file(home.path().join("machines/linux/disk"))?;
+        let status = lima.instance("linux").await?.map(|held| held.status);
+        fs_err::remove_file(home.path().join("limactl"))?;
+        assert_matches!(lima.instance("linux").await, Err(LimaError::NotInstalled { program }) if program == home.path().join("limactl"));
+        Ok::<_, Box<dyn Error>>((change, status))
+    };
+    let made = Builder::new_current_thread().enable_all().build()?.block_on(made).map_err(|failure| TestCaseError::fail(failure.to_string()))?;
+    prop_assert_eq!(made, (Change::Unchanged, Some(Status::Uninitialized)));
 }
 
 #[rstest]
-#[case::stop_before_edit(Change::Edit { running: true, settings: Map::from_iter([("cpus".to_owned(), json!(3))]) }, "", &["stop", "zirbana"])]
-#[case::create_before_consuming_configuration(Change::Create, "x", &["start", "--name", "zirbana", "--tty=false", "-"])]
+#[case::nothing(Some(true), "", None, Some(Status::Running))]
+#[case::a_creation_before_it_read_the_configuration(None, "start", Some("start refused"), None)]
+#[case::an_edit(Some(true), "restart", Some("restart refused"), Some(Status::Running))]
+#[case::an_edit_of_a_stopped_machine(Some(false), "edit", Some("edit refused"), Some(Status::Stopped))]
+#[case::the_start_after_an_edit(Some(false), "start", Some("start refused"), Some(Status::Stopped))]
 #[tokio::test]
-async fn lima_step_failure_keeps_its_exit_and_stops_the_sequence(#[case] change: Change, #[case] script: &str, #[case] words: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
-    let home = TempDir::new_in("/tmp")?;
-    let lima = lima_runner(home.path(), "printf '%s\\n' 'guest disk unavailable' >&2\nexit 37")?;
-    let configuration = Configuration { provision: vec![Provision::System { script: script.repeat(1 << 20) }], ..Configuration::default() };
-    let outcome = time::timeout(Duration::from_secs(3), lima.apply(INSTANCE, &configuration, &change)).await?;
-    assert_matches!(outcome, Err(LimaError::Machine(MachineError::Command { source: CommandError { command, status: ExitStatus::Exited(37), stderr }, .. }))
-        if stderr == "guest disk unavailable" && command.contains("bin/limactl "));
-    assert_eq!(calls(home.path()).await?, [words.join("\0")], "{change:?}");
-    Ok(())
-}
-
-#[rstest]
-#[case::edited(0)]
-#[case::edit_refused(19)]
-#[tokio::test]
-async fn a_stopped_lima_guest_starts_only_after_its_edit_succeeds(#[case] edit_status: u32) -> Result<(), Box<dyn core::error::Error>> {
-    let home = TempDir::new_in("/tmp")?;
-    let lima = lima_runner(
-        home.path(),
-        &format!(
-            r#"case "$1" in
-        edit) printf '%s\n' 'edit outcome' >&2; exit {edit_status} ;;
-        start) exit 0 ;;
-        *) exit 97 ;;
-    esac"#
-        ),
-    )?;
-    let change = Change::Edit { running: false, settings: Map::from_iter([("cpus".to_owned(), json!(3)), ("memory".to_owned(), json!("3GiB"))]) };
-    let outcome = time::timeout(Duration::from_secs(3), lima.apply(INSTANCE, &Configuration::default(), &change)).await?;
-    let edit = ["edit", "--tty=false", "--set", r#". += ("eyJjcHVzIjozLCJtZW1vcnkiOiIzR2lCIn0=" | @base64d | from_json)"#, "zirbana"].join("\0");
-    let recorded = calls(home.path()).await?;
-    match edit_status {
-        0 => {
-            outcome?;
-            assert_eq!(recorded, [edit, "start\0--tty=false\0zirbana".to_owned()]);
-        }
-        _ => {
-            assert_matches!(outcome, Err(LimaError::Machine(MachineError::Command { source: CommandError { command, status: ExitStatus::Exited(status), stderr }, .. }))
-                if status == edit_status && stderr == "edit outcome" && command.contains("bin/limactl "));
-            assert_eq!(recorded, [edit]);
+async fn a_machine_that_ran_runs_and_limas_words_are_told_when_lima_refuses(
+    #[case] was_running: Option<bool>,
+    #[case] refused: &str,
+    #[case] want: Option<&str>,
+    #[case] ended: Option<Status>,
+) -> Result<(), Box<dyn Error>> {
+    let home = TempDir::new()?;
+    let willing = lima(home.path(), "")?;
+    if let Some(is_running) = was_running {
+        willing.apply("linux", &Configuration::default(), &Change::Create).await?;
+        if !is_running {
+            willing.stop("linux").await?;
         }
     }
+    let script = "x".repeat(if was_running.is_some() { 1 } else { 1 << 20 });
+    let wanted = Configuration { cpus: NonZero::new(3), provision: vec![Provision::System { script }], ..Configuration::default() };
+    let change = wanted.change("linux", willing.instance("linux").await?.as_ref())?;
+    let outcome = lima(home.path(), refused)?.apply("linux", &wanted, &change).await;
+    lima(home.path(), "")?;
+    let held = willing.instance("linux").await?.map(|held| held.status);
+    assert_eq!((outcome.err().map(answer).as_deref(), held), (want, ended));
+    Ok(())
+}
+
+#[rstest]
+#[case::started(r#"["Running",7]"#, &["ha.pid", "disk"], r#"{"status":{"running":true}}"#, Status::Running)]
+#[case::scripts_still_run(r#"["Running",7]"#, &["ha.pid", "disk"], r#"{"status":{"sshLocalPort":22}}"#, Status::Busy)]
+#[case::agent_boots_without_its_machine(r#"["Broken",7]"#, &["ha.pid", "disk", "listening"], "", Status::Busy)]
+#[case::agent_has_no_socket_yet(r#"["Broken",7]"#, &["ha.pid", "disk"], "", Status::Busy)]
+#[case::process_id_of_a_dead_agent_was_reused(r#"["Broken",7]"#, &["ha.pid", "disk", "refusing"], "", Status::Stopped)]
+#[case::agent_was_killed(r#"["Broken",0]"#, &["disk"], "", Status::Stopped)]
+#[case::image_was_copied(r#"["Stopped",0]"#, &["image"], "", Status::Stopped)]
+#[case::download_failed(r#"["Stopped",0]"#, &[], "", Status::Uninitialized)]
+#[tokio::test]
+async fn a_status_follows_the_agent_and_the_files_lima_keeps(#[case] listed: &str, #[case] files: &[&str], #[case] event: &str, #[case] want: Status) -> Result<(), Box<dyn Error>> {
+    let home = TempDir::new_in("/tmp")?;
+    let lima = listing(home.path(), listed)?;
+    let machine = home.path().join("machines/linux");
+    fs_err::write(machine.join("lima.yaml"), "cpus: 3\n")?;
+    fs_err::write(machine.join("ha.stdout.log"), format!("{{}}\n{event}\n"))?;
+    files.iter().filter(|file| !matches!(**file, "listening" | "refusing")).try_for_each(|file| fs_err::write(machine.join(file), "7\n"))?;
+    let listener = files.iter().any(|file| matches!(*file, "listening" | "refusing")).then(|| UnixListener::bind(machine.join("ha.sock"))).transpose()?;
+    let _listening = listener.filter(|_| files.contains(&"listening"));
+    assert_eq!(lima.instance("linux").await?.map(|held| held.status), Some(want), "{listed} {files:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn creating_the_guest_delivers_the_complete_configuration_on_stdin() -> Result<(), Box<dyn core::error::Error>> {
+async fn a_template_written_after_the_agent_started_restarts_the_machine() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new_in("/tmp")?;
-    let lima = lima_runner(home.path(), "cat > \"$LIMA_HOME/received.json\"")?;
-    let script = " keep".repeat(1 << 17);
-    let configuration = Configuration { provision: vec![Provision::System { script: script.clone() }], ..Configuration::default() };
-    time::timeout(Duration::from_secs(3), lima.apply(INSTANCE, &configuration, &Change::Create)).await??;
-    assert_eq!(calls(home.path()).await?, ["start\0--name\0zirbana\0--tty=false\0-"]);
-    let received = fs_err::tokio::read_to_string(home.path().join("lima/received.json")).await?.parse::<serde_json::Value>()?;
-    assert_eq!(received.get("provision"), Some(&json!([{ "mode": "system", "script": script }])));
+    let lima = listing(home.path(), r#"["Running",7]"#)?;
+    let machine = home.path().join("machines/linux");
+    fs_err::write(machine.join("ha.pid"), "7")?;
+    fs_err::File::open(machine.join("ha.pid"))?.file().set_modified(SystemTime::UNIX_EPOCH)?;
+    fs_err::write(machine.join("ha.stdout.log"), r#"{"status":{"running":true}}"#)?;
+    fs_err::write(machine.join("lima.yaml"), serde_json::Value::Object(Configuration::default().template()).to_string())?;
+    let held = lima.instance("linux").await?;
+    assert_eq!(held.as_ref().map(|held| held.status), Some(Status::Outdated));
+    assert_eq!(Configuration::default().change("linux", held.as_ref())?, Change::Restart(Map::new()));
     Ok(())
 }

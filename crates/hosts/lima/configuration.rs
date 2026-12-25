@@ -87,21 +87,15 @@ impl Configuration {
     }
 
     pub fn change(&self, name: &str, held: Option<&Instance>) -> Result<Change, LimaError> {
-        let Some(Instance { status, errors, template }) = held else { return Ok(Change::Create) };
-        let reports = |reasons: &[&str]| errors.iter().any(|error| reasons.iter().any(|&reason| error.contains(reason)));
-        let running = match status {
-            Status::Running => true,
-            Status::Stopped | Status::Uninitialized => false,
-            Status::Broken if reports(&["host agent is unreachable", "driver is running but host agent is not"]) => false,
-            Status::Broken if !reports(&["host agent is running but driver is not"]) => return Err(LimaError::Broken { instance: name.to_owned(), errors: errors.clone() }),
-            Status::Broken | Status::Installing => return Err(LimaError::Installing { instance: name.to_owned() }),
-        };
+        let Some(Instance { status, template }) = held else { return Ok(Change::Create) };
         let applies = |key: &str| key != "images" || *status == Status::Uninitialized;
         let settings = self.template().into_iter().filter(|(key, value)| applies(key) && template.get(key).unwrap_or(&Value::Null) != value).collect::<Map<_, _>>();
-        Ok(match (settings.is_empty(), running) {
-            (false, running) => Change::Edit { running, settings },
-            (true, false) => Change::Start,
-            (true, true) => Change::Unchanged,
-        })
+        match status {
+            Status::Busy => Err(LimaError::Busy { instance: name.to_owned() }),
+            Status::Running if settings.is_empty() => Ok(Change::Unchanged),
+            Status::Running | Status::Outdated => Ok(Change::Restart(settings)),
+            Status::Uninitialized | Status::Stopped if settings.is_empty() => Ok(Change::Start),
+            Status::Uninitialized | Status::Stopped => Ok(Change::Edit(settings)),
+        }
     }
 }

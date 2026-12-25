@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use hmac_sha256::Hash;
 use jiff::Timestamp;
 use object_store::path::Path;
 use object_store::{Error, Result, UpdateVersion};
+use sha2::{Digest, Sha256};
 use tokio::task;
 use walkdir::WalkDir;
 use zirbana_filesystem::locks::{Access, Lock};
@@ -98,4 +98,4 @@ fn read(file: &std::path::Path) -> io::Result<Option<Stored>> {
     }
 }
 
-fn version(bytes: &Bytes) -> UpdateVersion { UpdateVersion { e_tag: Some(hex::encode(Hash::hash(bytes))), version: None } }
+fn version(bytes: &Bytes) -> UpdateVersion { UpdateVersion { e_tag: Some(hex::encode(Sha256::digest(bytes))), version: None } }

@@ -1,0 +1,56 @@
+use core::error::Error;
+use std::sync::Arc;
+
+use hyper::Method;
+use serde_json::{Value, json};
+use zirbana_deployment::machines::daemons::service_prefix;
+use zirbana_faults::Line;
+use zirbana_placement::catalog::ServiceEngine;
+
+use crate::support::machine::{Machine, app, routed, with};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const MIGRATION: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "create table greeting as select 'migrated' as word""#;
+const READER: &str = r#"exec /nix/store/*-perl-5*[0-9]/bin/perl -MIO::Socket::INET -e '
+    my $listener = IO::Socket::INET->new(LocalPort => 8080, Listen => 16, ReuseAddr => 1) or die $!;
+    while (my $client = $listener->accept) {
+        while (<$client>) { last if /^\r?\n$/ }
+        my $rows = `psql "\$ZIRBANA_DB_POOL_URL" -XAtc "select word from greeting"`;
+        print $client "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ", length($rows), "\r\n\r\n", $rows;
+        close $client;
+    }'"#;
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn one_apply_brings_up_a_whole_backend_over_ssh_and_a_second_changes_nothing() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("journey").await?;
+    let processes = json!({
+        "serve": { "entry": ["sh", "-c", READER], "port": 8080, "keep": { "ready": { "http": "/" } } },
+        "migrate": { "entry": ["sh", "-c", MIGRATION], "run": "release" }
+    });
+    let web = json!({ "id": "app:web", "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } }, "resources": { "db": { "postgres": {} } }, "processes": processes });
+    let environment = with(routed("app:web/process:serve"), &json!({ "daemons": [{ "id": "daemon:agent", "command": ["sleep", "infinity"] }] }));
+    machine.define(
+        &Value::from(vec![web, app("notes", &json!({}), &json!({ "serve": { "entry": ["httpd", "-f", "-p", "8080"], "keep": { "ready": { "tcp": 8080 }, "stop": { "signal": "KILL" } } } }))]),
+        &environment,
+    )?;
+    let unit = format!("{}agent.service", service_prefix(&machine.project));
+    let daemon = || machine.exec(&["systemctl", "show", "--property=ActiveState,MainPID,NRestarts", &unit]);
+
+    let ((), made) = machine.changes(machine.converge()).await?;
+    let (running, supervised) = (machine.running().await?, daemon()?);
+    assert_eq!(machine.served("example.org").await?.trim_end(), "migrated", "the route answers with what the app reads from its database");
+    assert!(supervised.contains("ActiveState=active"), "{supervised}");
+    assert!(running.values().any(|id| made.iter().any(|event| event.starts_with(&format!("start {id}")))), "no start among the events Docker still holds: {made:?}");
+
+    let line = Arc::new(Line::intact());
+    machine.through(&line, |method, uri| {
+        *method != Method::GET && *method != Method::HEAD && !uri.path().contains("/exec/") && (!uri.path().contains("/containers/") || uri.path().ends_with("/containers/create"))
+    })?;
+    let ((), changed) = machine.changes(machine.converge()).await?;
+    assert_eq!((machine.running().await?, daemon()?), (running, supervised), "a second apply leaves every container and the daemon alone");
+    assert_eq!((changed, line.met()), (Vec::new(), 0), "it touches no container of the project, starts no helper and writes no image, network or volume");
+    Ok(())
+}

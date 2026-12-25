@@ -1,44 +1,41 @@
-use core::iter;
-use core::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
+use std::io;
 use std::process::Command;
-use std::{io, thread};
 
+use futures::future::{MaybeDone, join_all, maybe_done};
+use proptest::prelude::{ProptestConfig, prop};
+use proptest::property_test;
 use tempfile::TempDir;
+use tokio::runtime::Builder;
+use tokio::time::{Duration, timeout};
 use zirbana_filesystem::locks::{Access, Lock};
+
+use crate::replacement::watched;
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[test]
-fn shared_holders_exclude_a_writer_until_the_last_one_leaves() -> io::Result<()> {
+#[property_test(config = ProptestConfig::with_cases(48))]
+fn a_lock_has_one_writer_or_readers_and_is_free_once_they_left_while_programs_start(
+    #[strategy = prop::collection::vec((0..4_usize, prop::sample::select(vec![None, Some(Access::Shared), Some(Access::Exclusive)])), 1..24)] steps: Vec<(usize, Option<Access>)>,
+) {
     let folder = TempDir::new()?;
-    let file = folder.path().join("state/plan.lock");
-    let readers = [Lock::acquire(&file, Access::Shared)?, Lock::acquire(&file, Access::Shared)?];
-    assert!(Lock::try_acquire(&file, Access::Exclusive)?.is_none());
-    drop(readers);
-    let writer = Lock::try_acquire(&file, Access::Exclusive)?;
-    assert!(writer.is_some() && Lock::is_held(&file)?);
-    drop(writer);
-    assert!(!Lock::is_held(&file)?);
-    Ok(())
-}
-
-#[test]
-fn a_lock_given_back_is_free_while_other_threads_start_programs() -> io::Result<()> {
-    let folder = TempDir::new()?;
-    let file = folder.path().join("lock");
-    let done = AtomicBool::new(false);
-    let start = || {
-        while !done.load(Ordering::Relaxed) {
-            Command::new("true").status()?;
+    let path = folder.path().join("state/plan.lock");
+    let following = async || {
+        let mut callers = BTreeMap::<usize, (Access, MaybeDone<_>)>::new();
+        for (caller, wanted) in &steps {
+            callers.remove(caller);
+            callers.extend(wanted.map(|access| (*caller, (access, maybe_done(Box::pin(Lock::acquire_async(path.clone(), access)))))));
+            join_all(callers.values_mut().map(|(_, lock)| timeout(Duration::from_secs(1), lock))).await;
+            let (done, waiting) = callers.values().partition::<Vec<_>, _>(|(_, lock)| matches!(lock, MaybeDone::Done(_)));
+            let held = done.iter().map(|(access, _)| *access).collect::<Vec<_>>();
+            for (access, is_open) in [(Access::Shared, !held.contains(&Access::Exclusive)), (Access::Exclusive, held.is_empty())] {
+                let is_left_out = is_open && waiting.iter().any(|(waited, _)| *waited == access);
+                assert_eq!((Lock::try_acquire(&path, access)?.is_some(), is_left_out), (is_open, false), "{access:?} beside {held:?}");
+            }
+            assert_eq!((Lock::is_held(&path)?, held.len() < 2 || !held.contains(&Access::Exclusive)), (!held.is_empty(), true), "{held:?}");
         }
         Ok::<_, io::Error>(())
     };
-    thread::scope(|scope| {
-        let starting = [(); 4].map(|()| scope.spawn(start));
-        let refused = iter::repeat_with(|| Lock::try_acquire(&file, Access::Exclusive).map(|held| held.is_none())).take(2_000).collect::<io::Result<Vec<_>>>();
-        done.store(true, Ordering::Relaxed);
-        starting.into_iter().try_for_each(|started| started.join().map_err(|_| io::Error::other("a thread panicked"))?)?;
-        assert!(!refused?.contains(&true), "a program inherits the file until it runs, and the lock with it");
-        Ok(())
-    })
+    let runtime = Builder::new_current_thread().enable_all().start_paused(true).build()?;
+    watched(|| runtime.block_on(following()), || Command::new("true").status().map(drop))??;
 }

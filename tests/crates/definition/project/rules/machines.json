@@ -6,8 +6,12 @@
             "id": "environment:production",
             "machines": [
                 { "id": "machine:quote", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } } },
-                { "id": "machine:buy", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "image": "ubuntu-26-04-x64" } } },
-                { "id": "machine:nowhere", "capacity": { "refused": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "image": "ubuntu-26-04-x64" } } } },
+                { "id": "machine:buy", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "image": "ubuntu-26-04-x64" } }, "connection": { "user": "deploy" } },
+                {
+                    "id": "machine:nowhere",
+                    "capacity": { "refused": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "image": "ubuntu-26-04-x64" } } },
+                    "connection": { "refused": {} }
+                },
                 { "id": "machine:kept", "existing": "481516234", "capacity": { "refused": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "image": "ubuntu-26-04-x64" } } } },
                 { "id": "machine:own", "capacity": { "ssh": { "host": "own.internal" } } },
                 { "id": "machine:issued", "adopt": "1", "capacity": { "refused": { "ssh": { "host": "issued.internal" } } } },
@@ -25,14 +29,26 @@
                 { "id": "machine:loose", "capacity": { "refused": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "ami": "ami-1" } } }, "connection": { "user": "ubuntu" } },
                 {
                     "id": "machine:azure",
-                    "capacity": { "azure.virtualMachine": { "subscription": "s", "region": "westus2", "size": "B1s", "resourceGroup": "g", "image": { "id": "i" } } },
+                    "capacity": { "refused": { "azure.virtualMachine": { "subscription": "s", "region": "westus2", "size": "B1s", "image": { "id": "i" } } } },
                     "connection": { "user": { "refused": "root" } }
                 },
                 {
                     "id": "machine:google",
-                    "capacity": { "google.compute": { "project": "p", "zone": "us-east1-b", "machineType": "e2-small", "image": "i", "subnetwork": "n" } },
+                    "capacity": { "refused": { "google.compute": { "project": "p", "zone": "us-east1-b", "machineType": "e2-small", "image": "i" } } },
+                    "connection": { "refused": {} }
+                },
+                { "id": "machine:hostinger", "capacity": { "refused": { "hostinger.vps": { "plan": "kvm-1", "order": { "price": "kvm-1-usd-1y", "template": 1 } } } } },
+                {
+                    "id": "machine:prepaid",
+                    "capacity": { "hostinger.vps": { "plan": "kvm-1", "dataCenter": 1, "order": { "price": "kvm-1-usd-1y", "template": 1 } } },
+                    "connection": { "user": { "refused": "deploy" } }
+                },
+                {
+                    "id": "machine:scripted",
+                    "capacity": { "hostinger.vps": { "plan": "kvm-1", "dataCenter": 1, "order": { "price": "kvm-1-usd-1y", "template": 1, "postInstallScript": 1 } } },
                     "connection": { "user": "deploy" }
                 },
+                { "id": "machine:incus", "capacity": { "incus.machine": { "endpoint": { "unix": "/run/incus.socket" }, "project": "studio" } } },
                 { "id": "machine:member", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "ami": "ami-1", "publicIp": false } }, "connection": { "user": "ubuntu" } },
                 {
                     "id": "machine:guest",
@@ -48,12 +64,13 @@
             "disks": [
                 { "id": "disk:data", "on": "machine:east", "size": "10 GB", "slot": { "device": "/dev/sdf" } },
                 { "refused": { "id": "disk:sizeless", "on": "machine:buy" } },
-                { "id": "disk:found", "on": "machine:buy", "existing": "vol-1" },
+                { "id": "disk:found", "on": "machine:incus", "existing": "vol-1", "placement": { "storagePool": "fast" } },
                 { "id": "disk:lost", "on": { "refused": "machine:ghost" }, "size": "10 GB" },
                 { "id": "disk:ssh", "on": { "refused": "machine:own" }, "size": "10 GB" },
                 { "id": "disk:slot", "on": "machine:buy", "size": "10 GB", "slot": { "refused": { "lun": 1 } }, "placement": { "refused": { "resourceGroup": "studio" } } },
                 { "id": "disk:copy", "on": "machine:east", "size": "10 GB", "snapshot": "snapshot:before" },
                 { "id": "disk:afar", "on": "machine:west", "size": "10 GB", "snapshot": { "refused": "snapshot:before" } },
+                { "id": "disk:foreign", "on": "machine:east", "size": "10 GB", "credential": "OTHER", "snapshot": { "refused": "snapshot:before" } },
                 { "id": "disk:absent", "on": "machine:east", "size": "10 GB", "snapshot": { "refused": "snapshot:ghost" } },
                 { "id": "disk:held", "on": "machine:east", "existing": "vol-2", "snapshot": { "refused": "snapshot:before" } },
                 { "id": "disk:egg", "on": "machine:east", "size": "10 GB", "snapshot": { "refused": "snapshot:hen" } }
@@ -66,7 +83,8 @@
             ],
             "addresses": [
                 { "id": "address:edge", "on": "machine:buy" },
-                { "id": "address:nic", "on": "machine:east", "interface": "eni-1" },
+                { "id": "address:nic", "on": "machine:east", "interface": "eni-1", "family": "ipv6", "existing": "eipalloc-1" },
+                { "id": "address:incus", "on": { "refused": "machine:incus" } },
                 { "id": "address:group", "on": "machine:buy", "resourceGroup": { "refused": "studio" }, "interface": { "refused": "eni-1" } },
                 { "id": "address:six", "on": "machine:buy", "family": "ipv6" },
                 { "id": "address:nosix", "on": "machine:east", "family": { "refused": "ipv6" } }

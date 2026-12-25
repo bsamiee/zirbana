@@ -1,15 +1,6 @@
 import { once } from 'node:events';
 import type { Readable } from 'node:stream';
-import type { Child, Engine } from '#/engine';
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-export interface Exchange<Message> {
-    readonly child: Child<['pipe', 'pipe', 'inherit']>;
-    readonly closed: Promise<string | undefined>;
-    readonly messages: AsyncIterable<Message>;
-    readonly send: (message: unknown) => void;
-}
+import type { Engine } from '#engine';
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -26,15 +17,15 @@ async function* received(output: Readable): AsyncGenerator<unknown, void> {
     }
 }
 
-export const exchange = <Message>(engine: Engine, command: 'hold' | 'work'): Exchange<Message> => {
+export const exchange = (engine: Engine, command: 'hold' | 'work') => {
     const child = engine.start(['internal', command], { stdio: ['pipe', 'pipe', 'inherit'] });
-    const closed = once(child, 'close').then(() => child.signalCode ?? (child.exitCode === 0 ? undefined : `status ${child.exitCode}`));
+    const closed = once(child, 'close').then(() => child.signalCode ?? `status ${child.exitCode}`);
     closed.catch(() => {});
     child.stdin.on('error', () => {});
     return {
         child,
         closed,
-        messages: received(child.stdout) as AsyncIterable<Message>,
-        send: (message) => { if (child.stdin.writable) child.stdin.write(`${JSON.stringify(message)}\n`); },
+        messages: received(child.stdout),
+        send: (message: unknown): void => { child.stdin.write(`${JSON.stringify(message)}\n`); },
     };
 };

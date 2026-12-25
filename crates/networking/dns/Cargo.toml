@@ -15,6 +15,11 @@ doctest = false
 bench = false
 
 [[test]]
+name = "route53"
+path = "../../../tests/crates/networking/dns/route53.rs"
+required-features = ["aws"]
+
+[[test]]
 name = "host"
 path = "../../../tests/crates/networking/dns/host/main.rs"
 test = false
@@ -44,8 +49,8 @@ google-cloud-gax = { workspace = true, optional = true }
 
 async-trait.workspace = true
 base64 = { workspace = true, features = ["std"] }
-derive_more = { workspace = true, features = ["display", "from"] }
-futures = { workspace = true, features = ["async-await", "std"] }
+derive_more = { workspace = true, features = ["display"] }
+futures = { workspace = true, features = ["alloc"] }
 hickory-resolver = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde"] }
@@ -61,8 +66,11 @@ zirbana-accounts.workspace = true
 
 [dev-dependencies]
 zirbana-accounts-tests.workspace = true
+fs-err.workspace = true
+proptest.workspace = true
 rstest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt"] }
 uuid = { workspace = true, features = ["v4"] }
 zirbana-docker-tests.workspace = true
 

@@ -59,7 +59,7 @@ impl Machine {
             (Some(Offering { launches: true, .. }), Origin::Existing(_) | Origin::Adopt(_)) => [Some(capacity.refuse("states launch options for a server that already exists")), None, None],
             (Some(offering @ Offering { launches: true, .. }), Origin::Create) => [
                 offering.lacks.map(|lacks| capacity.clone().refuse(format!("needs {lacks}"))),
-                (!offering.login.accepts(user.as_ref())).then(|| connection.key("user").refuse("needs the login its image or launch supplies")),
+                offering.login.refuses(user.as_ref()).map(|reason| connection.key("user").refuse(reason)),
                 (offering.unattached && !attached()).then(|| capacity.refuse("needs a native subnet or a network this environment attaches it to")),
             ],
             (Some(_), _) => [const { None }; 3],
@@ -98,7 +98,7 @@ pub struct ServerConnection {
 #[record(Default)]
 #[schemars(rename = "MachineConnection", description = "SSH authentication, host verification, and connection settings.")]
 pub struct Connection {
-    #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS, Azure and Google need the login their image or launch supplies.")]
+    #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script.")]
     pub user: Option<UserName> = None,
     #[schemars(description = "SSH port on a provider's server. Defaults to 22.")]
     pub port: Option<NonZero<u16>> = None,
@@ -116,7 +116,7 @@ pub struct Connection {
     pub keepalive: Duration = Duration::from_secs(const { NonZero::new(15).unwrap() }),
     #[schemars(description = "Consecutive unanswered keepalives before disconnecting. Defaults to 3.")]
     pub unanswered: NonZero<u16> = const { NonZero::new(3).unwrap() },
-    #[schemars(description = "Maximum concurrent commands and streams on the connection. Defaults to workload demand, subject to the server's session limit.")]
+    #[schemars(description = "Maximum concurrent commands on the connection. Defaults to 10, the limit of an OpenSSH server that states none.")]
     pub sessions: Option<NonZero<u16>> = None,
     #[schemars(description = "SSH algorithm preferences, ordered from most preferred to least preferred.")]
     pub algorithms: Algorithms = Algorithms { .. },
@@ -234,16 +234,19 @@ pub(crate) struct Offering<'machine> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Login {
     Any,
+    Root,
     Stated,
     Unprivileged,
 }
 
 impl Login {
-    fn accepts(self, user: Option<&UserName>) -> bool {
+    fn refuses(self, user: Option<&UserName>) -> Option<&'static str> {
+        let is_root = user.is_none_or(|user| *user == UserName::default());
         match self {
-            Self::Any => true,
-            Self::Stated => user.is_some(),
-            Self::Unprivileged => user.is_some_and(|user| *user != UserName::default()),
+            Self::Any => None,
+            Self::Root => (!is_root).then_some("needs a post-install script in the order that creates it"),
+            Self::Stated => user.is_none().then_some("needs the login its image or launch supplies"),
+            Self::Unprivileged => is_root.then_some("needs a login other than `root`, which a new server of this provider does not accept"),
         }
     }
 }

@@ -1,22 +1,70 @@
 # [ZIRBANA_BINDINGS]
 
-Typed builder functions in TypeScript and Python from a JSON Schema. Schemas carry one extra keyword, `x-builder`, listing the fields its function takes by position. The function takes its name from the variant's tag or the definition, and `aws.ec2` belongs to module `aws`.
+`zirbana-bindings` turns a JSON Schema into typed builder functions for TypeScript and Python. A program calls them to write a record of that schema, and its type checker refuses a wrong one. One extra keyword, `x-builder`, says which records get a function and what their fields refer to. `Annotation` of [`zirbana`](../project/README.md) writes it from a `schemars` attribute. The crate needs a nightly Rust toolchain.
 
 ```rust
-use zirbana::project::Document;
+use std::error::Error;
+
+use schemars::{JsonSchema, schema_for};
+use zirbana::schema::Annotation;
 use zirbana_bindings::{Bindings, Language};
 
-fn main() -> Result<(), Box<dyn core::error::Error>> {
-    let schema = Document::schema();
-    let bindings = Bindings::compile(&schema).map_err(|errors| errors.first().to_string())?;
-    bindings.render(Language::TYPESCRIPT, "zirbana", "1.0.0").iter().for_each(|file| println!("{}", file.path.display()));
+#[derive(JsonSchema)]
+#[schemars(transform = Annotation::Builder(vec!["name"]))]
+struct Server {
+    name: String,
+    #[schemars(default)]
+    ports: Vec<u16>,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let schema = schema_for!(Server);
+    let bindings = Bindings::compile(&schema).map_err(|faults| faults.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
+    for file in bindings.render(Language::PYTHON, "hosting", "1.0.0") {
+        println!("{}\n{}", file.path.display(), file.source);
+    }
     Ok(())
 }
 ```
 
-- `Bindings::compile` reads the schema and returns each name it does not define and each builder its shape cannot make
-- `Bindings::render` takes the package's name and version and returns files with paths relative to it
-- Fields holding what one other function returns are passed beside the arguments, as `environment` takes `machine(...)`
-- Generated functions hold their signature and the call that makes the record
-- In Python each function returns a class of its own, and unions list the classes they accept
-- `build` in `values.ts` or `_values.py` makes the record, marks it with the line that wrote it and resolves references
+Python then calls `server("web", ports=[80])`, and TypeScript `server('web', { ports: [80] })`.
+
+## [01]-[GENERATED_FILES]
+
+`render` takes the name and version of your package and returns texts with paths. It writes nothing. The same schema gives the same text.
+
+| [INDEX] | [CONTENT]                       | [TYPESCRIPT]            | [PYTHON]                                         |
+| :-----: | :------------------------------ | :---------------------- | :----------------------------------------------- |
+|  [01]   | Builders and types              | `definition.ts`         | `python/<package>/__init__.py` and `_records.py` |
+|  [02]   | Those of a module such as `aws` | `providers/<module>.ts` | `python/<package>/<module>.py`                   |
+
+Generated code calls a small runtime that `render` does not return. Copy it from the SDKs, for TypeScript [`values.ts`](../../../sdks/typescript/zirbana/values.ts), and for Python [`_values.py`](../../../sdks/python/zirbana/python/zirbana/_values.py) and [`_lists.py`](../../../sdks/python/zirbana/python/zirbana/_lists.py). TypeScript imports it as `#values`, so your `package.json` needs `"imports": { "#*": "./*.ts" }`. Python has to be 3.15 or later.
+
+- When a module leaves the schema, `render` no longer returns its file. Delete the old one, which starts with `Language::header`
+- Builders are named after the tag of their variant, or else after their definition. A dot makes a module, so `aws.ec2` is `ec2` in `aws`
+- Fields that hold what one other builder returns take it beside the arguments, as `environment` takes `machine(...)`
+
+## [02]-[ANNOTATIONS]
+
+| [INDEX] | [ANNOTATION] | [STANDS_ON]           | [EFFECT]                                                                                    |
+| :-----: | :----------- | :-------------------- | :------------------------------------------------------------------------------------------ |
+|  [01]   | `Builder`    | Record or variant     | Makes a function that takes the listed fields by position                                   |
+|  [02]   | `Kind`       | Definition of a name  | Writes the field `id` as `<word>:<name>` and calls the argument `part`                      |
+|  [03]   | `Reference`  | Text or list of text  | Takes declarations of the listed kinds in place of their addresses                          |
+|  [04]   | `Children`   | Map of one definition | Gives each entry an address below its owner. `implied` names the entry of a map without any |
+|  [05]   | `Named`      | Text                  | Lets a tagged variant be referred to by this field                                          |
+|  [06]   | `Key`        | Text                  | Takes text or what the builder of the variant with this tag returns                         |
+|  [07]   | `Copied`     | Definition            | Takes what that builder returns and copies its fields                                       |
+|  [08]   | `Version`    | Text                  | Is written as the version given to `render`, and callers do not pass it                     |
+
+## [03]-[SCHEMAS]
+
+`Bindings::compile` reads draft 2020-12 with a `title` at its root and definitions under `$defs`. It stops at the first keyword it cannot read. All other faults come together, each with its place in the schema.
+
+- Types come from `type`, `$ref`, `const` and `enum` of text, `anyOf`, `oneOf`, `items`, `properties`, `patternProperties` and `additionalProperties`
+- Limits such as `pattern`, `minimum` and `uniqueItems` do not reach the types. Whoever reads the record has to enforce them
+- `null` is refused, and `schemars` writes it for every `Option`. Mark an `Option<String>` with `#[schemars(default, with = "String")]`
+- Refused as well are `allOf`, maps of any value, and fields beside variants or a map, as `#[serde(flatten)]` can make them
+- So are positions that name no field, references to a name nothing declares, and builders that share a name
+
+Fields keep their names, such as `max-size` or `from`. Python functions take them as `max_size` and `from_`. Start every name with a letter, and spell definitions as identifiers. Builders and fields taken by position cannot have a reserved word of JavaScript, such as `delete`, as their name. Nothing refuses such names, and the generated file does not parse.

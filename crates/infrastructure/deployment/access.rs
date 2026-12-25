@@ -16,14 +16,13 @@ use zirbana::names::{Key, Name};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::resource::Request;
+use zirbana_docker::containers::names;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement};
-use zirbana_ssh::SshError;
-use zirbana_terminal::Operation;
 use zirbana_terminal::console::Console;
-use zirbana_terminal::process::{ExitStatus, Output};
+use zirbana_terminal::process::ExitStatus;
 
 use crate::accounts::requirements::Scope;
 use crate::application::container::process_name;
@@ -34,7 +33,7 @@ use crate::ownership::{WorkloadLabel, labelled};
 use crate::plan::{Target, local_resources, placement};
 use crate::record::Record;
 use crate::requests::access::{Connect, Logs};
-use crate::requests::{Command, Effect, Moment, Streams, defined};
+use crate::requests::{Command, Moment, Streams, defined};
 use crate::state::Snapshot;
 use crate::{Cancel, DeploymentError};
 
@@ -151,7 +150,7 @@ async fn resolve(run: &Run, address: &Address, document: &Document, target: &Tar
                     containers
                         .into_iter()
                         .filter(|container| intent == Intent::Logs || container.state == Some(ContainerSummaryStateEnum::RUNNING))
-                        .filter_map(|container| candidate(address, subject, project, container, service_matches, task.as_deref()))
+                        .filter_map(|container| candidate(address, subject, project, &container, service_matches, task.as_deref()))
                         .map(|(found, id, service)| Destination::Container(Box::new(Container { machine: machine.clone(), target: found, docker: docker.clone(), id, service })))
                         .collect::<Vec<_>>(),
                 )
@@ -219,14 +218,14 @@ fn candidate(
     address: &Address,
     subject: &[Segment],
     project: &Project,
-    container: ContainerSummary,
+    container: &ContainerSummary,
     services: &BTreeMap<Name, Service>,
     task: Option<&str>,
 ) -> Option<(Address, String, Option<Service>)> {
     let labels = container.labels.as_ref();
-    let actual = container.names.as_deref()?.first()?.trim_start_matches('/');
+    let actual = names(container).next()?;
     let stored = labelled(labels, Label::Name)?;
-    let id = container.id?;
+    let id = container.id.clone()?;
     match labelled(labels, WorkloadLabel::Application) {
         Some(label) => {
             let ProcessReference { app, process } = ProcessReference::from_hostname(label).ok()?;
@@ -293,52 +292,37 @@ impl Connect {
 
 #[async_trait(?Send)]
 impl Command for Connect {
-    const NAME: &'static str = "connect";
-    const ABOUT: &'static str = "Open a machine shell, a service client, or a command inside a deployed container";
-
     async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let (destination, record) = self.destination(run, definition.document(), host).await?;
-            lifetime.bounded(async || destination.attach(&record, &self.name, &self.command, Console::stdio()?).await).await
+            lifetime.unlimited().bounded(async || destination.attach(&record, &self.name, &self.command, Console::stdio()?).await).await
         })
         .await
     }
 
-    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Output<Cancel>, DeploymentError> {
+    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
         let input = self.stdin.as_deref().unwrap_or_default().as_bytes();
         let result = defined(lifetime, host, async |run, definition| {
             let (destination, record) = self.destination(run, definition.document(), host).await?;
             run.bounded(async || destination.attach(&record, &self.name, &self.command, Console::new(input, stdout, stderr, None)).await).await
         });
-        let failure = match result.await {
-            Ok(status) => return Ok(Output::new(Some(status), None)),
-            Err(DeploymentError::Ended { cancel, .. }) => return Ok(Output::new(None, Some(cancel))),
-            Err(DeploymentError::Terminal(source) | DeploymentError::Ssh(SshError::ShellIo { source, .. })) => source,
-            Err(error) => return Err(error),
-        };
-        let ended = Output::new(None, None);
-        match failure.operation {
-            Operation::ReadInput | Operation::SendInput => Ok(Output { input_error: Some(failure.source), ..ended }),
-            Operation::WriteOutput => Ok(Output { stdout_error: Some(failure.source), ..ended }),
-            Operation::WriteError => Ok(Output { stderr_error: Some(failure.source), ..ended }),
-            Operation::Control(_) => Err(failure.into()),
+        match result.await {
+            Ok(status) => Ok(Ok(status)),
+            Err(DeploymentError::Ended { cancel, .. }) => Ok(Err(cancel)),
+            Err(error) => Err(error),
         }
     }
 }
 
 #[async_trait(?Send)]
 impl Command for Logs {
-    const NAME: &'static str = "logs";
-    const ABOUT: &'static str = "Read the standard output and errors of every container of an app, process or service";
-    const EFFECT: Effect = Effect::Read;
-
     async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         self.read(lifetime, host, Streams { stdout: &mut tokio::io::stdout(), stderr: &mut tokio::io::stderr() }).await.map(|()| ExitStatus::Exited(0))
     }
 
-    async fn capture(self, lifetime: &Run, host: &Host, streams: Streams<'_>) -> Result<Output<Cancel>, DeploymentError> {
+    async fn capture(self, lifetime: &Run, host: &Host, streams: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
         const LINES: usize = 100;
-        Self { tail: self.tail.or(Some(LINES)), ..self }.read(lifetime, host, streams).await.map(|()| Output::new(Some(ExitStatus::Exited(0)), None))
+        Self { tail: self.tail.or(Some(LINES)), ..self }.read(lifetime, host, streams).await.map(|()| Ok(ExitStatus::Exited(0)))
     }
 }
 

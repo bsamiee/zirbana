@@ -1,6 +1,8 @@
 use core::future::ready;
 use core::iter;
-use std::collections::{BTreeMap, BTreeSet};
+use core::num::NonZero;
+use core::str::FromStr;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,10 +12,10 @@ use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
-use zirbana_accounts::azure::{Client, Subscription, resource_url};
+use zirbana_accounts::azure::Subscription;
 use zirbana_accounts::{ProviderError, Refusal, Scope};
-use zirbana_costs::prices::Product;
 use zirbana_costs::prices::azure::hourly;
+use zirbana_costs::prices::{Listing, Product};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
 use crate::hardware::{Hardware, architecture};
@@ -25,57 +27,73 @@ use crate::machines::azure::PROVIDER;
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct ResourceSku {
-    name: Option<String>,
-    resource_type: Option<String>,
+    name: String,
+    resource_type: String,
     pub family: Option<String>,
-    locations: Vec<String>,
-    location_info: Vec<SkuLocation>,
+    location_info: Vec<Zones>,
     restrictions: Vec<Restriction>,
     capabilities: Vec<Capability>,
 }
 
 impl ResourceSku {
-    fn regions(&self) -> impl Iterator<Item = &str> { self.locations.iter().chain(self.location_info.iter().map(|info| &info.location)).map(String::as_str).filter(|name| !name.is_empty()) }
+    pub(crate) fn cores(&self) -> Option<u32> { self.capability("vCPUs").map(NonZero::get) }
 
-    fn is_listed(&self, region: &str) -> bool { self.regions().any(|name| name.eq_ignore_ascii_case(region)) }
+    pub(crate) fn hardware(&self) -> Hardware {
+        let memory = self.capability::<Decimal>("MemoryGB").and_then(|gibibytes| gibibytes.checked_mul(GIB.into())?.to_u64());
+        Hardware {
+            vcpus: self.capability("vCPUsAvailable").map(NonZero::get).or_else(|| self.cores()),
+            memory_bytes: memory.filter(|&bytes| bytes > 0),
+            gpus: self.optional("GPUs"),
+            architectures: self.value("CpuArchitectureType").map(architecture).into_iter().collect(),
+            ..Hardware::default()
+        }
+    }
+
+    fn storage(&self) -> Option<Storage> {
+        let (scsi, nvme) = (self.capability::<u64>("MaxResourceVolumeMB")?, self.optional("NvmeDiskSizeInMiB")?);
+        scsi.checked_add(nvme)?.checked_mul(MIB).map(Storage::Local)
+    }
+
+    fn locations(&self, region: &str, selected: Option<&String>) -> BTreeSet<Location> {
+        let refused = self.restrictions.iter().filter_map(|rule| if let Restriction::Zone { scope } = rule { Some(&scope.zones) } else { None }).flatten().collect::<BTreeSet<_>>();
+        let is_open = !self.restrictions.iter().any(|rule| matches!(rule, Restriction::Location));
+        let zones = self.location_info.iter().flat_map(|info| &info.zones).collect::<BTreeSet<_>>();
+        let place = |kind, id: &str, is_sold: bool| Location { kind, id: id.to_owned(), availability: if is_open && is_sold { Availability::Offered } else { Availability::Unavailable } };
+        let zone = |id: &String| place(LocationKind::Zone { region: Some(region.to_owned()) }, id, zones.contains(id) && !refused.contains(id));
+        match selected {
+            Some(id) => [zone(id)].into(),
+            None => iter::once(place(LocationKind::Region, region, true)).chain(zones.iter().copied().map(zone)).collect(),
+        }
+    }
+
+    fn value(&self, name: &str) -> Option<&str> { self.capabilities.iter().find(|held| held.name == name)?.value.as_deref() }
+
+    fn capability<T: FromStr>(&self, name: &str) -> Option<T> { self.value(name)?.parse().ok() }
+
+    fn optional<T: FromStr + Default>(&self, name: &str) -> Option<T> { self.value(name).map_or_else(|| Some(T::default()), |value| value.parse().ok()) }
 }
 
 #[derive(Clone, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct SkuLocation {
-    location: String,
+#[serde(default)]
+struct Zones {
     zones: Vec<String>,
-    zone_details: Vec<Zone>,
-}
-
-#[derive(Clone, Default, Deserialize)]
-#[serde(default)]
-struct Zone {
-    name: Vec<String>,
-    capabilities: Vec<Capability>,
-}
-
-#[derive(Clone, Default, Deserialize)]
-#[serde(default)]
-struct Restriction {
-    #[serde(rename = "type")]
-    kind: String,
-    values: Vec<String>,
-    #[serde(rename = "restrictionInfo")]
-    scope: RestrictionScope,
-}
-
-#[derive(Clone, Default, Deserialize)]
-#[serde(default)]
-struct RestrictionScope {
-    zones: Vec<String>,
-    locations: Vec<String>,
 }
 
 #[derive(Clone, Deserialize)]
-pub(crate) struct Capability {
-    name: Option<String>,
-    pub value: Option<String>,
+#[serde(tag = "type")]
+enum Restriction {
+    Zone {
+        #[serde(rename = "restrictionInfo")]
+        scope: Zones,
+    },
+    #[serde(other)]
+    Location,
+}
+
+#[derive(Clone, Deserialize)]
+struct Capability {
+    name: String,
+    value: Option<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -83,94 +101,39 @@ pub(crate) struct Capability {
 #[async_trait]
 impl Catalog for Subscription {
     async fn offers(&self, size: Option<&Size>, at: Timestamp) -> Result<Vec<Offer>, ProviderError> {
-        let (size, region) = (size.map(|size| size.name(PROVIDER)).transpose()?, self.region()?);
-        let machines = async {
-            match size {
-                Some(size) => Ok(vec![sku(&self.client, &self.id, region, size).await?]),
-                None => skus(&self.client, &self.id, region).await.map(|skus| skus.to_vec()),
-            }
-        };
-        let (machines, listing) = future::join(machines, hourly("Virtual Machines", region, size, at)).await;
-        let offers = machines?.into_iter().filter_map(|sku| {
-            let (hardware, _, storage) = hardware(&sku, region, self.location().zone.as_deref());
-            let locations = locations(&sku, self);
-            let name = sku.name?;
-            let (prices, price_warnings) = listing.quote(&name, |product| product.has("armSkuName", &name) && is_plain_linux(product));
-            Some(Offer { provider: PROVIDER, name, hardware, storage, locations, prices, price_warnings, .. })
+        let (size, region) = (size.map(|size| size.name(PROVIDER)).transpose()?, location_name(self.region()?));
+        let (sold, listing) = future::join(skus(self, &region), hourly("Virtual Machines", &region, size, at)).await;
+        let listing = Listing { products: listing.products.into_iter().filter(is_linux_on_demand).collect(), ..listing };
+        let sold = sold?;
+        let asked = sold.iter().filter(|sku| size.is_none_or(|size| sku.name.eq_ignore_ascii_case(size)));
+        let offers = asked.map(|sku| {
+            let (prices, price_warnings) = listing.quote(&sku.name, |product| product.has("armSkuName", &sku.name));
+            let locations = sku.locations(&region, self.location().zone.as_ref());
+            Offer { provider: PROVIDER, name: sku.name.clone(), hardware: sku.hardware(), storage: sku.storage(), locations, prices, price_warnings, .. }
         });
         Ok(offers.collect())
     }
 }
 
-fn is_plain_linux(product: &Product) -> bool {
-    let text = |attribute: &str| product.attributes.get(attribute).map_or("", String::as_str);
-    let (name, sku, meter) = (text("productName"), text("skuName"), text("meterName"));
-    name.starts_with("Virtual Machines ")
-        && ![" Windows", " SQL", " RHEL", " Red Hat", " SLES", " SUSE", " Ubuntu Pro"].into_iter().any(|license| name.contains(license))
-        && ![" Spot", " Low Priority"].into_iter().any(|suffix| meter.ends_with(suffix) || sku.ends_with(suffix))
+fn is_linux_on_demand(product: &Product) -> bool {
+    let names = |attribute: &str, words: [&str; 2]| product.attributes.get(attribute).is_some_and(|name| words.into_iter().any(|word| name.contains(word)));
+    !names("productName", [" Win", "Cloud"]) && !names("skuName", [" Spot", " Low Priority"])
 }
 
-async fn skus(client: &Client, subscription: &str, region: &str) -> Result<Arc<[ResourceSku]>, ProviderError> {
-    let (subscription, region) = (subscription.to_ascii_lowercase(), region.to_ascii_lowercase());
+pub(crate) fn location_name(region: &str) -> String { region.replace(' ', "").to_ascii_lowercase() }
+
+async fn skus(subscription: &Subscription, region: &str) -> Result<Arc<[ResourceSku]>, ProviderError> {
+    let region = location_name(region);
     let read = async || {
-        let mut url = resource_url(&subscription, &["providers", "Microsoft.Compute", "skus"], "2021-07-01")?;
-        url.query_pairs_mut().append_pair("$filter", &format!("location eq '{}'", region.replace('\'', "''")));
-        let listed = client.list::<ResourceSku>(url).try_filter(|sku| ready(sku.resource_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("virtualMachines"))));
+        let mut url = subscription.resource_url(["providers", "Microsoft.Compute", "skus"], "2021-07-01")?;
+        url.query_pairs_mut().append_pair("$filter", &format!("location eq '{region}'"));
+        let listed = subscription.client.list::<ResourceSku>(url).try_filter(|sku| ready(sku.resource_type.eq_ignore_ascii_case("virtualMachines")));
         listed.try_collect::<Vec<_>>().await.map(Arc::<[_]>::from)
     };
-    client.cached(&format!("{subscription}/{region}"), read).await
+    subscription.client.cached(&format!("{}/{region}", subscription.id.to_ascii_lowercase()), read).await
 }
 
-pub(crate) async fn sku(client: &Client, subscription: &str, region: &str, size: &str) -> Result<ResourceSku, ProviderError> {
-    let catalog = skus(client, subscription, region).await?;
-    let matching = catalog.iter().filter(|sku| sku.name.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(size)));
-    let current = matching.clone().find(|sku| sku.is_listed(region));
-    current.or_else(|| matching.clone().find(|sku| sku.regions().next().is_none())).cloned().ok_or_else(|| PROVIDER.refuse(size, Refusal::Unsupported("the region lists no such VM size")))
-}
-
-fn locations(sku: &ResourceSku, subscription: &Subscription) -> BTreeSet<Location> {
-    let place = subscription.location();
-    let selected = place.region.as_deref().unwrap_or_default();
-    let is_region = |name: &String| name.eq_ignore_ascii_case(selected);
-    let details = sku.location_info.iter().filter(|info| is_region(&info.location));
-    let zones = details.flat_map(|info| info.zones.iter().chain(info.zone_details.iter().flat_map(|zone| &zone.name))).collect::<BTreeSet<_>>();
-    let restrictions = |kind: &'static str| sku.restrictions.iter().filter(move |rule| rule.kind == kind && rule.values.iter().chain(&rule.scope.locations).any(is_region));
-    let excluded = restrictions("Zone").flat_map(|rule| &rule.scope.zones).collect::<BTreeSet<_>>();
-    let region = match sku.is_listed(selected) {
-        _ if restrictions("Location").next().is_some() => Availability::Unavailable,
-        true => Availability::Offered,
-        false if sku.regions().next().is_none() => Availability::Unknown,
-        false => Availability::Unavailable,
-    };
-    let zone = |id: &String| Location {
-        kind: LocationKind::Zone { region: place.region.clone() },
-        id: id.clone(),
-        availability: match region {
-            _ if excluded.contains(id) || (!zones.is_empty() && !zones.contains(id)) => Availability::Unavailable,
-            Availability::Offered if zones.is_empty() => Availability::Unknown,
-            region => region,
-        },
-    };
-    match &place.zone {
-        Some(id) => [zone(id)].into(),
-        None => iter::once(Location { kind: LocationKind::Region, id: selected.to_owned(), availability: region }).chain(zones.iter().copied().map(zone)).collect(),
-    }
-}
-pub(crate) fn hardware(sku: &ResourceSku, region: &str, zone: Option<&str>) -> (Hardware, Option<u32>, Option<Storage>) {
-    let zonal = sku
-        .location_info
-        .iter()
-        .filter(|info| info.location.eq_ignore_ascii_case(region))
-        .flat_map(|info| &info.zone_details)
-        .filter(|detail| zone.is_some_and(|zone| detail.name.iter().any(|name| name == zone)))
-        .flat_map(|detail| &detail.capabilities);
-    let limits = sku.capabilities.iter().chain(zonal).filter_map(|capability| capability.name.as_deref().zip(capability.value.as_deref())).collect::<BTreeMap<_, _>>();
-    let count = |name: &str| limits.get(name).and_then(|value| value.parse::<u32>().ok()).filter(|&count| count > 0);
-    let cores = count("vCPUs");
-    let vcpus = if limits.contains_key("vCPUsAvailable") { count("vCPUsAvailable") } else { cores };
-    let memory_bytes = limits.get("MemoryGB").and_then(|value| value.parse::<Decimal>().ok()?.checked_mul(GIB.into())?.to_u64()).filter(|&bytes| bytes > 0);
-    let storage = limits.get("MaxResourceVolumeMB").and_then(|value| value.parse::<u64>().ok()?.checked_mul(MIB)).map(Storage::Local);
-    let gpus = limits.get("GPUs").and_then(|value| value.parse().ok());
-    let architectures = limits.get("CpuArchitectureType").into_iter().copied().map(architecture).collect();
-    (Hardware { vcpus, memory_bytes, gpus, architectures, ..Hardware::default() }, cores, storage)
+pub(crate) async fn sku(subscription: &Subscription, region: &str, size: &str) -> Result<ResourceSku, ProviderError> {
+    let sold = skus(subscription, region).await?;
+    sold.iter().find(|sku| sku.name.eq_ignore_ascii_case(size)).cloned().ok_or_else(|| PROVIDER.refuse(size, Refusal::Unsupported("the region lists no such VM size")))
 }

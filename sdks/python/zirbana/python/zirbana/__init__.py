@@ -5,11 +5,13 @@ where the schema declares it, and the form of this file in the generator's `pyth
 """
 
 from collections.abc import Mapping
-from typing import Literal, NotRequired, TypedDict
-from zirbana._values import Children, Declaration, ListOf, build, copied, linked, sole
+from zirbana._values import Children, Declaration, build, copied, linked, sole
 import zirbana._values
 
 lazy from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale
+lazy from zirbana._records import BackupSchedule, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, ExtensionNameVersion, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Origin, PostgresLimits, Process, ProcessRunSeed, ReadyExec, ReadyHttp, ReadyTcp, RequestProcess, SshAlgorithms, Stop, Structure, Supervision
+lazy from typing import Literal
+lazy from zirbana._lists import ListOf
 
 __all__ = [
     "Acme",
@@ -60,6 +62,7 @@ __all__ = [
     "ImageRepository",
     "Ingress",
     "Instance",
+    "Interval",
     "IpNet",
     "Ipv4Net",
     "Ipv6Net",
@@ -203,6 +206,7 @@ __all__ = [
 ]
 
 
+
 type Address = str
 """Logical address of a declaration or of what an environment records for it, such as `app:shop/database:db` or `network:main/subnet:10.0.1.0/24`."""
 
@@ -212,15 +216,6 @@ type AddressFamily = Literal["ipv4", "ipv6"]
 
 type Attempts = Literal["unlimited"] | int
 """Maximum start attempts. Accepts a positive count or `unlimited`."""
-
-
-class BackupSchedule(TypedDict):
-    """An explicit schedule and retention policy for database recovery copies in the selected bucket."""
-
-    every: Duration
-    """Time between scheduled backup attempts for one database."""
-    keep: int
-    """Number of completed recovery copies kept for each database."""
 
 
 type Base = Node | Python | Dotnet | Rust
@@ -250,35 +245,8 @@ type DiskPlacement = DiskPlacementResourceGroup | DiskPlacementStoragePool
 """Azure resource group or Incus storage pool that holds the disk."""
 
 
-class DiskPlacementResourceGroup(TypedDict):
-    resourceGroup: str
-
-
-class DiskPlacementStoragePool(TypedDict):
-    storagePool: str
-
-
 type DiskSlot = DiskSlotDevice | DiskSlotLun
 """Position at which the provider attaches the disk."""
-
-
-class DiskSlotDevice(TypedDict):
-    device: str
-
-
-class DiskSlotLun(TypedDict):
-    lun: int
-
-
-class Docker(TypedDict):
-    """Configuration for Docker on the development computer."""
-
-    cpus: NotRequired[int]
-    """Virtual CPUs for the Linux guest on macOS. Omit to use Lima's default."""
-    memory: NotRequired[Size]
-    """Memory for the Linux guest on macOS. Omit to use Lima's default."""
-    start: NotRequired[DockerStart]
-    """Automatic Docker startup policy. Omit to start Docker on first use."""
 
 
 type DockerStart = Literal["login"]
@@ -296,25 +264,8 @@ type Extension = str | ExtensionNameVersion
 """An extension name from the server catalog, optionally pinned to a PostgreSQL extension version."""
 
 
-class ExtensionNameVersion(TypedDict):
-    name: str
-    version: str
-
-
 type HostIdentity = HostIdentityHostKey | HostIdentityHostAuthority
 """OpenSSH host verification by pinned key or certificate authority."""
-
-
-class HostIdentityHostAuthority(TypedDict):
-    """OpenSSH public key of the authority trusted to sign host certificates."""
-
-    hostAuthority: str
-
-
-class HostIdentityHostKey(TypedDict):
-    """Expected OpenSSH host public key."""
-
-    hostKey: str
 
 
 type HostedService = aws.Rds | azure.FlexibleServer | google.CloudSql | digitalocean.Postgres | aws.ObjectStorage | digitalocean.Spaces | cloudflare.ObjectStorage | doppler.Project
@@ -329,6 +280,10 @@ type ImageRepository = str
 """Repository of an image registry without a tag or digest, such as `ghcr.io/acme/shop`."""
 
 
+type Interval = str
+"""Time between two runs that every day or every week repeats, so that no restart moves it. Accepts whole minutes that divide a day, such as `15m` and `6h`, and whole hours that divide a week, such as `7d`."""
+
+
 type IpNet = Ipv4Net | Ipv6Net
 """An IPv4 or IPv6 address with prefix length"""
 
@@ -341,64 +296,8 @@ type Ipv6Net = str
 """An IPv6 address with prefix length"""
 
 
-class Lifecycle(TypedDict):
-    """Readiness and shutdown settings for an application process."""
-
-    ready: NotRequired[Ready]
-    """Readiness probe. A running process is ready by default unless its source supplies a probe."""
-    stop: NotRequired[Stop]
-    """Shutdown signal and grace period."""
-
-
 type Lifetime = Literal["ephemeral", "stable"] | Expiring
 """When the engine removes a container."""
-
-
-class Limits(TypedDict):
-    """Resource limits for a native service."""
-
-    cpus: NotRequired[int]
-    """Maximum CPU allocation."""
-    files: NotRequired[int]
-    """Maximum open file descriptors."""
-    memory: NotRequired[Size]
-    """Maximum memory usage."""
-
-
-class Logs(TypedDict):
-    """Log file limits for a Docker container or a launchd job."""
-
-    maxFiles: NotRequired[int]
-    """Maximum number of files including the active log. By default only the active log remains."""
-    maxSize: NotRequired[Size]
-    """Log size before rotation. Defaults to 50 MB."""
-
-
-class MachineConnection(TypedDict):
-    """SSH authentication, host verification, and connection settings."""
-
-    algorithms: NotRequired[SshAlgorithms]
-    """SSH algorithm preferences, ordered from most preferred to least preferred."""
-    host: NotRequired[HostIdentity]
-    """Expected SSH host key or certificate authority. Omit to record the host key on the first apply and require it on later connections."""
-    identity: NotRequired[SshIdentity]
-    """SSH login identity. Defaults to the private key stored under the machine name."""
-    jump: NotRequired[Machine]
-    """Machine in this environment to use as an SSH jump host."""
-    keepalive: NotRequired[Duration]
-    """Interval of inactivity before sending an SSH keepalive. Defaults to 15 seconds."""
-    port: NotRequired[int]
-    """SSH port on a provider's server. Defaults to 22."""
-    private: NotRequired[bool]
-    """Use a private address reachable from the engine. Defaults to the kind of address the server has."""
-    sessions: NotRequired[int]
-    """Maximum concurrent commands and streams on the connection. Defaults to workload demand, subject to the server's session limit."""
-    timeout: NotRequired[Duration]
-    """Timeout for connecting and authenticating. Defaults to 30 seconds."""
-    unanswered: NotRequired[int]
-    """Consecutive unanswered keepalives before disconnecting. Defaults to 3."""
-    user: NotRequired[str]
-    """Login on a provider's server. Defaults to `root`. AWS, Azure and Google need the login their image or launch supplies."""
 
 
 type Mesh = tailscale.Tailnet | netbird.Network
@@ -409,75 +308,15 @@ type NetworkProvider = aws.Vpc | azure.VirtualNetwork | digitalocean.Vpc | googl
 """Cloud provider, account, and location of the private network."""
 
 
-class Origin(TypedDict):
-    adopt: NotRequired[str]
-    """Native ID of an existing object to take over. The engine then manages it as one it created."""
-    existing: NotRequired[str]
-    """Native ID of an object to read. The engine uses it and never changes or removes it."""
-
-
 type OtlpProtocol = Literal["grpc", "http/protobuf", "http/json"]
-
-
-class PostgresLimits(TypedDict):
-    """Connection and temporary disk space limits for one PostgreSQL database."""
-
-    reservedConnections: NotRequired[int]
-    """Extra direct connections reserved beyond one per app replica. Defaults to one."""
-    tempFilePercent: NotRequired[int]
-    """Percentage of free disk space available for temporary query files, divided among sessions. By default, all databases share half of the free space."""
-
-
-class Process(TypedDict):
-    """Application process or one-time task. Continuous processes restart after exit."""
-
-    cpus: NotRequired[int]
-    """CPUs requested and limited per replica. Omit for no limit."""
-    entry: NotRequired[ListOf[str]]
-    """Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command."""
-    gpus: NotRequired[int]
-    """Number of GPUs required per replica. Omit to request none."""
-    keep: NotRequired[Lifecycle]
-    """Readiness criteria and shutdown behavior."""
-    memory: NotRequired[Size]
-    """Memory requested and limited per replica. Omit for no limit."""
-    port: NotRequired[int]
-    """Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port."""
-    run: NotRequired[Literal["continuous", "release"] | ProcessRunSeed]
-    """What runs the command: `continuous`, `release` for once before each release starts, or `seed` for once on a new database of this app."""
 
 
 type ProcessReference = App | ProcessHandle
 """Address of an app's process, such as `app:shop/process:web`."""
 
 
-class ProcessRunSeed(TypedDict):
-    seed: str | Postgres
-
-
 type Ready = Literal["notify"] | ReadyHttp | ReadyTcp | ReadyExec
 """When a started workload counts as ready: on the word of systemd's notify protocol, or once a probe answers."""
-
-
-class ReadyExec(TypedDict):
-    """Ready once a command exits with success."""
-
-    exec: ListOf[str]
-    within: NotRequired[Duration]
-
-
-class ReadyHttp(TypedDict):
-    """Ready once an HTTP request answers."""
-
-    http: HttpProbe
-    within: NotRequired[Duration]
-
-
-class ReadyTcp(TypedDict):
-    """Ready once a port accepts a connection."""
-
-    tcp: int
-    within: NotRequired[Duration]
 
 
 type Renew = Literal["activity"]
@@ -492,12 +331,6 @@ type Request = Postgres | Bucket | Cache | Kv | Stream | Queue | Receive | Ident
 """Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend."""
 
 
-class RequestProcess(TypedDict):
-    """Another app's process, reached through its address."""
-
-    process: ProcessReference
-
-
 type ResourceKind = Literal["postgres", "bucket", "cache", "kv", "stream", "identity"]
 """Resource category used to declare or place service instances. PostgreSQL hosts queues, so queues have no separate category."""
 
@@ -510,7 +343,7 @@ type Scheduling = Literal["machine", "cluster"]
 """Scheduling mode for environment workloads."""
 
 
-type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence"]
+type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence", "expose-rows"]
 
 
 type Scope = Literal["user", "system"]
@@ -545,16 +378,6 @@ type Source = Files | Image | Base
 """Application source to build, static files to serve, or an existing container image."""
 
 
-class SshAlgorithms(TypedDict):
-    """SSH algorithm preferences by category. Empty lists use the engine defaults."""
-
-    cipher: NotRequired[ListOf[str]]
-    compression: NotRequired[ListOf[str]]
-    hostKey: NotRequired[ListOf[str]]
-    keyExchange: NotRequired[ListOf[str]]
-    mac: NotRequired[ListOf[str]]
-
-
 type SshIdentity = SshAgent | SshCertificate
 """Alternative SSH credentials for signing in to the machine."""
 
@@ -563,46 +386,11 @@ type Start = Literal["boot", "login", "manual"]
 """When a daemon or container starts."""
 
 
-class Stop(TypedDict):
-    """Shutdown signal and time before forced termination."""
-
-    signal: NotRequired[Signal]
-    """Initial shutdown signal. Defaults to `TERM` or the container image's stop signal."""
-    within: NotRequired[Duration]
-    """Grace period before forced termination. Defaults to 10 seconds."""
-
-
 type StorageDisposition = Literal["retain", "delete"]
 
 
 type Store = aws.S3 | cloudflare.R2 | backblaze.B2 | google.Storage | azure.Blob | S3Compatible | PostgresStore
 """Existing store for remote state or backups."""
-
-
-class Structure(TypedDict):
-    """SQL schema directory and reconciliation options."""
-
-    allow: NotRequired[ListOf[SchemaRisk]]
-    """Kinds of potentially destructive changes permitted when reconciling this database."""
-    folder: str
-    """SQL directory relative to the application source."""
-    lockTimeout: NotRequired[Duration]
-    """Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds."""
-
-
-class Supervision(TypedDict):
-    """Startup, restart, readiness, and shutdown settings for a daemon or container."""
-
-    attempts: NotRequired[Attempts]
-    """Maximum number of start attempts. Unlimited by default."""
-    ready: NotRequired[Ready]
-    """Readiness probe. A daemon or container is ready at startup by default."""
-    restart: NotRequired[Restart]
-    """Restart policy after exit. Daemons restart after failure, persistent containers restart after any exit, and ephemeral containers run once by default."""
-    start: NotRequired[Start]
-    """Start automatically at login for user daemons and at boot for system daemons and persistent containers. Ephemeral containers start on request."""
-    stop: NotRequired[Stop]
-    """Shutdown signal and grace period."""
 
 
 type Visibility = Literal["public", "private"]

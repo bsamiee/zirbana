@@ -1,3 +1,4 @@
+use core::iter;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -59,8 +60,11 @@ impl Client {
         self.api.get::<Envelope<T>>(path.iter().copied(), query).await.map(|answer| answer.metadata)
     }
 
-    pub fn rows<'client>(&'client self, path: Vec<&'client str>) -> BoxStream<'client, Result<Row, ProviderError>> {
-        let listed = async move { self.read::<Vec<Value>>(&path, &[("recursion", "2")]).await };
+    pub fn rows<'client>(&'client self, path: Vec<&'client str>, filter: Option<String>) -> BoxStream<'client, Result<Row, ProviderError>> {
+        let listed = async move {
+            let query = iter::chain([("recursion", "2")], filter.as_deref().map(|filter| ("filter", filter))).collect::<Vec<_>>();
+            self.read::<Vec<Value>>(&path, &query).await
+        };
         listed.into_stream().map_ok(|rows| stream::iter(rows.into_iter().map(named))).try_flatten().boxed()
     }
 
@@ -72,8 +76,7 @@ impl Client {
     pub async fn versioned<T>(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Option<(T, Option<HeaderValue>)>, ProviderError>
     where T: DeserializeOwned {
         let response = self.api.send(self.api.request(Method::GET, path.iter().copied())?.query(query)).await?;
-        let is_absent = || matches!(http::parse::<Failure>(&response.body), Ok(Failure { kind, error_code: 404, error }) if kind == "error" && !error.is_empty());
-        if response.status == StatusCode::NOT_FOUND && is_absent() {
+        if response.status == StatusCode::NOT_FOUND && http::parse::<Failure>(&response.body).is_ok_and(|failure| failure.error_code == 404) {
             return Ok(None);
         }
         let etag = response.headers.get(ETAG).cloned();
@@ -81,23 +84,16 @@ impl Client {
     }
 
     pub async fn submit(&self, method: Method, path: &[&str], etag: Option<HeaderValue>, body: Option<Value>) -> Result<Option<Operation>, ProviderError> {
-        let request = self.api.request(method, path.iter().copied())?.headers(etag.map(|etag| (IF_MATCH, etag)).into_iter().collect());
-        let started = self.api.send(http::stating(request, body.as_ref())).await.and_then(|response| match response.status {
-            StatusCode::OK => Ok(None),
-            _ => response.decode::<Envelope<Background>>().map(|answer| Some(Operation::new(PROVIDER, answer.metadata.id.to_string().into()))),
-        });
-        started.map_err(ProviderError::mutation)
+        self.submit_to(None, method, path, etag, body).await
     }
 
-    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let id = operation.receipt::<Uuid>(PROVIDER)?;
-        match self.find::<Background>(&["operations", &id.to_string()], &[]).await? {
-            None => Ok(Progress::Expired),
-            Some(found) if found.id != id => Err(ProviderError::sdk(PROVIDER, "identify the operation")(format!("requested {id}, received {}", found.id))),
-            Some(Background { status_code: 100..=111 | 113..=199, .. }) => Ok(Progress::Pending { after: None }),
-            Some(Background { status_code: 200, .. }) => Ok(Progress::Finished),
-            Some(Background { status_code, err, .. }) => Ok(Progress::Failed { reason: format!("{id} returned {status_code}: {err}") }),
-        }
+    async fn submit_to(&self, member: Option<&str>, method: Method, path: &[&str], etag: Option<HeaderValue>, body: Option<Value>) -> Result<Option<Operation>, ProviderError> {
+        let request = self.api.request(method, path.iter().copied())?.query(&[("target", member)]).headers(etag.map(|etag| (IF_MATCH, etag)).into_iter().collect());
+        let started = self.api.send(http::stating(request, body.as_ref())).await.and_then(|response| match response.status {
+            StatusCode::ACCEPTED => response.decode::<Envelope<Background>>().map(|answer| Some(Operation::new(PROVIDER, answer.metadata.id.into()))),
+            _ => response.accepted().map(|_| None),
+        });
+        started.map_err(ProviderError::mutation)
     }
 }
 
@@ -108,15 +104,12 @@ struct Envelope<T> {
 
 #[derive(Deserialize)]
 struct Failure {
-    #[serde(rename = "type")]
-    kind: String,
     error_code: u16,
-    error: String,
 }
 
 #[derive(Deserialize)]
 struct Background {
-    id: Uuid,
+    id: String,
     status_code: u16,
     err: String,
 }
@@ -152,7 +145,7 @@ impl Project {
     pub async fn post<T: Kind<Self, Native = Row>>(&self, id: String, body: Value) -> Result<Submission, ProviderError> {
         let path = T::ENDPOINT.at(&id)?;
         let collection = path.split_last().map_or(&[][..], |(_, collection)| collection);
-        let operation = self.client.submit(Method::POST, collection, None, Some(body)).await?;
+        let operation = self.client.submit_to(self.location.region.as_deref(), Method::POST, collection, None, Some(body)).await?;
         Ok(Submission::new(id, operation))
     }
 }
@@ -165,7 +158,16 @@ impl Scope for Project {
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.client.project().to_owned())) }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        let id = operation.receipt::<String>(PROVIDER)?;
+        match self.client.find::<Background>(&["operations", &id], &[]).await? {
+            None => Ok(Progress::Expired),
+            Some(found) if found.id != id => Err(ProviderError::sdk(PROVIDER, "identify the operation")(format!("requested {id}, received {}", found.id))),
+            Some(Background { status_code: 100..=111 | 113..=199, .. }) => Ok(Progress::Pending { after: None }),
+            Some(Background { status_code: 200, .. }) => Ok(Progress::Finished),
+            Some(Background { status_code, err, .. }) => Ok(Progress::Failed { reason: format!("{id} returned {status_code}: {err}") }),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -192,7 +194,7 @@ impl Endpoint {
 impl Natives<Row> for Project {
     type Endpoint = Endpoint;
 
-    fn rows(&self, endpoint: Endpoint, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Row, ProviderError>> { self.client.rows(endpoint.names.to_vec()) }
+    fn rows(&self, endpoint: Endpoint, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Row, ProviderError>> { self.client.rows(endpoint.names.to_vec(), None) }
 
     async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Row>, ProviderError> {
         Ok(self.client.find(&endpoint.at(id)?, endpoint.query).await?.map(|native| Row { id: id.to_owned(), native }))

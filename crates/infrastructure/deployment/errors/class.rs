@@ -5,13 +5,14 @@ use serde::Serialize;
 use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
-use zirbana_docker::DockerError;
-use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_docker::devices::DeviceError;
+use zirbana_docker::{ConnectionError, DockerError};
+use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::errors::Cause;
+use zirbana_postgres::statements::DescribeError;
 use zirbana_registry::RegistryError;
 use zirbana_service_manager::ServiceError;
 use zirbana_ssh::SshError;
@@ -76,7 +77,7 @@ impl From<&JobsError> for FailureClass {
     fn from(failure: &JobsError) -> Self {
         match failure {
             JobsError::Schema { source, .. } => postgres(source),
-            JobsError::Store { code: ErrorCode::Unavailable | ErrorCode::Refused, source } => Cause::from(source.as_ref()).into(),
+            JobsError::Store { code: ErrorCode::Unavailable | ErrorCode::Refused, cause } => Cause::from(cause.as_ref()).into(),
             JobsError::WorkerStopped { .. } | JobsError::UnexpectedReply => Self::Defect,
             JobsError::CommitUnknown { .. } | JobsError::IncompleteShutdown { .. } => Self::Unavailable,
             _ if failure.code() == Some(ErrorCode::LeaseExpired) => Self::Retry,
@@ -118,8 +119,7 @@ pub(super) fn service(error: &ServiceError) -> FailureClass {
 pub(super) fn lima(error: &LimaError) -> FailureClass {
     match error {
         LimaError::Io(source) => source.into(),
-        LimaError::Machine(source) => machine(source),
-        LimaError::Restart { failure, .. } => lima(failure),
+        LimaError::Busy { .. } => FailureClass::Retry,
         LimaError::UnsupportedPlatform => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
@@ -143,12 +143,10 @@ pub(super) fn export(error: &DeliveryError) -> FailureClass {
     }
 }
 
-pub(super) fn removal(error: &RemovalError) -> FailureClass {
+pub(super) const fn removal(error: &RemovalError) -> FailureClass {
     match error {
-        RemovalError::ProviderPending | RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
-        RemovalError::Account(source) => account(source),
-        RemovalError::Docker(source) => docker(source),
-        _ => FailureClass::Refused,
+        RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
+        RemovalError::Deploying(_) | RemovalError::Refused(_) => FailureClass::Refused,
     }
 }
 
@@ -191,10 +189,11 @@ pub(super) fn provider(error: &ProviderError) -> FailureClass {
     }
 }
 
-pub(super) const fn ssh(error: &SshError) -> FailureClass {
+pub(super) fn ssh(error: &SshError) -> FailureClass {
     match error {
         SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => FailureClass::Forbidden,
-        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::Argument { .. } => FailureClass::Refused,
+        SshError::Disconnected { source, .. } => ssh(source),
+        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::KnownHostsLine { .. } | SshError::Argument { .. } => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }
@@ -213,13 +212,13 @@ pub(super) fn registry(error: &RegistryError) -> FailureClass {
 pub(super) fn docker(error: &DockerError) -> FailureClass {
     match error {
         DockerError::Cleanup { failure, .. } => docker(failure),
-        DockerError::Io(source) | DockerError::Unreachable { source, .. } => source.into(),
+        DockerError::Io(source) => source.into(),
+        DockerError::Unreachable(ConnectionError::Socket { source, .. }) if !error.is_stopped() => source.as_ref().into(),
+        DockerError::Unreachable(ConnectionError::Ssh(source)) => ssh(source),
         DockerError::Registry(source) => registry(source),
-        DockerError::Ssh(source) => ssh(source),
         DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
         DockerError::Conflict(_)
         | DockerError::Occupied { .. }
-        | DockerError::SharedUpload { .. }
         | DockerError::Unretainable { .. }
         | DockerError::Exited { .. }
         | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
@@ -234,12 +233,13 @@ pub(super) fn postgres(error: &PostgresError) -> FailureClass {
         PostgresError::Cleanup { failure: source, .. } | PostgresError::SchemaApply { source, .. } => postgres(source),
         PostgresError::Docker(source) => docker(source),
         PostgresError::Io(source) => source.into(),
-        PostgresError::Session { error, .. } | PostgresError::Query(error) => Cause::from(error.as_ref()).into(),
+        PostgresError::Session { error, .. } | PostgresError::Query(error) | PostgresError::Statement(DescribeError::Unavailable { error, .. } | DescribeError::Catalog { error }) =>
+            Cause::from(error.as_ref()).into(),
         PostgresError::Database(_)
         | PostgresError::Hazards { .. }
         | PostgresError::Refused { .. }
         | PostgresError::Restore(_)
-        | PostgresError::Statement(zirbana_postgres::statements::DescribeError::Rejected { .. }) => FailureClass::Refused,
+        | PostgresError::Statement(DescribeError::Rejected { .. }) => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }

@@ -12,6 +12,7 @@ use zirbana::reference::Address;
 use zirbana::quantities::Size;
 use zirbana::resource::postgres::Setting;
 use zirbana_docker::projects::Observation;
+use zirbana_docker::containers::{is_running, name_of};
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_placement::placement::Placement;
@@ -93,10 +94,7 @@ struct Machine<'host> {
 
 impl Machine<'_> {
     fn running(&self, unit: &str) -> Option<&bollard::models::ContainerInspectResponse> {
-        self.observed.containers.iter().find(|held| {
-            held.name.as_ref().is_some_and(|name| name.trim_start_matches('/') == unit)
-                && held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true))
-        })
+        self.observed.containers.iter().find(|held| name_of(held) == Some(unit) && is_running(held))
     }
 
     async fn service(&self, instance: &Instance<InstancePlacement>, engine: ServiceEngine) -> Result<(Service, BTreeMap<Address, Live>, Vec<DeploymentError>), DeploymentError> {
@@ -154,7 +152,7 @@ impl Machine<'_> {
         let server = service.map(ServiceTarget::postgres).transpose()?;
         let (parameters, reviewed) = tokio::join!(
             OptionFuture::from(server.zip(desired.as_ref()).map(async |(live, installed)| live.setting_changes(&installed.configuration()).await)),
-            Review::of(instance, self.schemas, is_compatible, is_included, reached),
+            Review::of(instance, (self.schemas, self.state), is_compatible, is_included, reached),
         );
         let pull = answer(cached, &mut failures).map(|cached| !cached);
         let parameters = answer(parameters.transpose(), &mut failures).flatten();

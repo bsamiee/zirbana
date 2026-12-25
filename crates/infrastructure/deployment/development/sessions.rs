@@ -103,12 +103,13 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     };
     let transfer = Ready::within().into();
     let policy = Policy { grace: due, idle: Some(idle), cleanup_concurrency: bound, connection_timeout: Some(transfer), write_timeout: Some(transfer), .. };
+    let mut running = None;
     let reaping = async {
         let started = OptionFuture::from(reaper.then(|| docker.reaper(removable(&identity, engine, None)))).await?;
-        let running = started
+        let started = started
             .inspect_err(|refused| tracing::warn!(error = %Report::new(refused), "Docker runs no session reaper, so the objects of a killed session process stay until the next session or `prune`"))
             .ok()?;
-        Some(running.lost().await)
+        Some(running.insert(started).lost().await)
     };
     let stopped = async {
         tokio::select! {
@@ -131,5 +132,5 @@ async fn settled(home: &Path, docker: &Docker, checkout: &str) -> Result<(), Dep
 }
 
 fn removable<'scope>(home: &'scope str, engine: &'scope Engine, session: Option<&'scope str>) -> Scope<'scope> {
-    Scope { namespace: const { &NAMESPACE }, home, engine: &engine.version, session, project: None }
+    Scope { namespace: const { &NAMESPACE }, home, engine: &engine.version, session }
 }

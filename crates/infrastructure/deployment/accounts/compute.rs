@@ -1,4 +1,5 @@
 use core::fmt;
+use std::error::Report;
 
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -64,7 +65,7 @@ impl Accounts {
         let account = self.compute(capacity, None).await?;
         let catalog = account.stock();
         let (offer, quotas, reservations) = tokio::join!(catalog.offer(&size, at), catalog.quotas(&size, at), catalog.reservations(&size, at));
-        let unread = |subject: &str, error: &ProviderError| format!("{subject} could not be read: {error}");
+        let unread = |subject: &str, error: &ProviderError| format!("{subject} could not be read: {}", Report::new(error));
         let (quotas, uncounted): (Vec<_>, Vec<_>) = quotas.unwrap_or_else(|error| vec![Err(error)]).into_iter().partition_result();
         let (reservations, unreserved) = reservations.map_or_else(|error| (Vec::new(), Some(unread("reservations", &error))), |held| (held, None));
         let offer = offer?;
@@ -97,7 +98,7 @@ pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<La
             subnet: spec.subnet.clone(),
             security_groups: spec.security_groups.clone(),
             ssh_key: spec.ssh_key.clone(),
-            public_ip: spec.public_ip,
+            public_ip: spec.public_ip.or((!login.private).then_some(true)),
             user,
         }
         .into(),
@@ -109,10 +110,11 @@ pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<La
             },
             network_interface: spec.network_interface.clone(),
             private: login.private,
+            security: None,
             user,
         }
         .into(),
-        Capacity::Digitalocean(spec) => machines::digitalocean::Launch { image: spec.image.clone()?, vpc: spec.vpc.clone(), subnet: spec.subnet.clone(), ipv6: spec.ipv6 }.into(),
+        Capacity::Digitalocean(spec) => machines::digitalocean::Launch { image: spec.image.clone()?, vpc: spec.vpc.clone(), subnet: spec.subnet.clone(), ipv6: spec.ipv6, user }.into(),
         Capacity::Google(spec) =>
             machines::google::Launch { image: spec.image.clone()?, network: spec.network.clone(), subnetwork: spec.subnetwork.clone(), external_ip: spec.external_ip, user }.into(),
         Capacity::Hostinger(spec) => {

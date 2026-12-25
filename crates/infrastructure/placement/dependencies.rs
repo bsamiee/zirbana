@@ -57,15 +57,16 @@ pub struct Dependencies {
 impl Dependencies {
     pub(crate) fn new<'app, M, P>(apps: impl IntoIterator<Item = &'app App> + Clone, resources: &Resources<M, P>) -> Self {
         let Resources { containers, daemons, instances } = resources;
-        let runs = apps.clone().into_iter().flat_map(|app| app.processes().map(|(name, _)| Link::new(&app.id, Relation::Runs, &ProcessReference { app: app.id.clone(), process: name.clone() })));
-        let requests = apps.clone().into_iter().flat_map(|app| {
-            app.resources.iter().map(|(key, request)| {
+        let stated = apps.clone().into_iter().flat_map(|app| {
+            let runs = app.processes().map(|(name, _)| Link::new(&app.id, Relation::Runs, &ProcessReference { app: app.id.clone(), process: name.clone() }));
+            let requests = app.resources.iter().map(|(key, request)| {
                 let relation = match (request, request.queue_role()) {
                     (Request::Process(_), _) | (_, Some(Role::Sender)) => Relation::Uses,
                     _ => Relation::Needs,
                 };
                 Link::new(&app.id, relation, request.address(&app.id, key))
-            })
+            });
+            runs.chain(requests)
         });
         let ordered = daemons.iter().flat_map(|daemon| daemon.after.iter().map(|prior| Link::new(&daemon.id, Relation::Uses, prior)));
         let served = instances.iter().flat_map(|instance| {
@@ -89,7 +90,7 @@ impl Dependencies {
         let servers = instances.iter().filter_map(|instance| instance.declared.as_ref()).map(Address::from);
         Self {
             roots: apps.into_iter().map(|app| Address::from(&app.id)).chain(programs).chain(servers).collect(),
-            links: runs.chain(requests).chain(ordered).chain(served).chain(routed).collect(),
+            links: stated.chain(ordered).chain(served).chain(routed).collect(),
             retained: stored.collect(),
         }
     }
@@ -97,7 +98,7 @@ impl Dependencies {
     #[must_use]
     pub const fn links(&self) -> &BTreeSet<Link> { &self.links }
 
-    pub(crate) fn indexed(&self, end: fn(&Link) -> &Address) -> BTreeMap<&Address, Vec<&Link>> { grouped(self.links.iter().map(|link| (end(link), [link]))) }
+    pub(crate) fn indexed(&self, end: fn(&Link) -> &Address) -> Links<'_> { Links(grouped(self.links.iter().map(|link| (end(link), [link])))) }
 
     fn addresses(&self) -> impl Iterator<Item = &Address> { self.links.iter().flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
 
@@ -112,11 +113,10 @@ impl Dependencies {
     }
 
     pub(crate) fn present(&self, evidence: &Evidence) -> BTreeSet<&Address> {
-        let running = self.links.iter().filter(|link| link.relation == Relation::Runs && evidence.lists(&link.to)).map(|link| &link.from);
-        let listed = self.addresses().filter(|address| evidence.lists(address)).chain(running).collect::<BTreeSet<_>>();
-        let apps = listed.iter().copied().filter(|address| address.kind() == Kind::App);
-        let supplied = reach(&self.indexed(|link| &link.from), apps, |_, link| (link.relation == Relation::Needs && link.to.kind() != Kind::Instance).then_some(&link.to));
-        &listed | &supplied
+        let links = self.indexed(|link| &link.from);
+        let runs = |address| links.of(address).any(|link| link.relation == Relation::Runs && evidence.lists(&link.to));
+        let listed = self.addresses().filter(|&address| evidence.lists(address) || runs(address));
+        reach(listed, |_, address| links.of(address).filter(|link| link.relation == Relation::Needs && link.to.kind() != Kind::Instance).map(|link| &link.to).collect())
     }
 
     #[must_use]
@@ -130,31 +130,36 @@ impl Dependencies {
     pub fn waves(&self) -> Vec<Vec<Id<{ Kind::App }>>> {
         let links = self.indexed(|link| &link.from);
         let apps = self.roots.iter().filter(|root| root.kind() == Kind::App);
-        let called = apps.map(|app| (app, reach(&links, [app], |_, link| self.roots.get(&link.to.parent().filter(|_| link.relation == Relation::Uses)?)))).collect::<BTreeMap<_, _>>();
-        let waves = called.iter().sorted_by_key(|(_, reached)| reached.len()).fold(BTreeMap::<&Address, usize>::new(), |mut waves, (app, reached)| {
-            let earlier = reached.iter().filter(|producer| called.get(**producer) != Some(reached)).filter_map(|producer| waves.get(*producer));
-            let wave = earlier.max().map_or(0, |last| last + 1);
-            waves.insert(app, wave);
-            waves
+        let calls = |app| links.of(app).filter(|link| link.relation == Relation::Uses).filter_map(|link| self.roots.get(&link.to.parent()?));
+        let called = apps.map(|app| (app, reach([app], |_, app| calls(app).collect()))).collect::<BTreeMap<_, _>>();
+        let ranked = reach(called.keys().map(|&app| (app, 0_usize)), |_, (producer, wave)| {
+            let callers = called.iter().filter(|(_, reached)| reached.contains(producer) && called.get(producer) != Some(*reached));
+            callers.map(|(&caller, _)| (caller, wave + 1)).collect()
         });
-        grouped::<_, _, Vec<_>>(waves.into_iter().filter_map(|(app, wave)| Some((wave, [app.try_into().ok()?])))).into_values().collect()
+        let last = ranked.iter().filter(|&&(app, wave)| !ranked.contains(&(app, wave + 1)));
+        grouped::<_, _, Vec<_>>(last.filter_map(|&(app, wave)| Some((wave, [app.try_into().ok()?])))).into_values().collect()
     }
 
     #[must_use]
-    pub fn needed(&self, app: &Id<{ Kind::App }>) -> BTreeSet<&Address> { reach(&self.indexed(|link| &link.from), self.roots.get(&app.into()), |_, link| Some(&link.to)) }
+    pub fn needed(&self, app: &Id<{ Kind::App }>) -> BTreeSet<&Address> {
+        let links = self.indexed(|link| &link.from);
+        reach(self.roots.get(&app.into()), |_, address| links.of(address).map(|link| &link.to).collect())
+    }
+}
+
+pub(crate) struct Links<'link>(BTreeMap<&'link Address, Vec<&'link Link>>);
+
+impl<'link> Links<'link> {
+    pub(crate) fn of(&self, address: &Address) -> impl Iterator<Item = &'link Link> { self.0.get(address).into_iter().flatten().copied() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn reach<'link>(
-    links: &BTreeMap<&'link Address, Vec<&'link Link>>,
-    from: impl IntoIterator<Item = &'link Address>,
-    next: impl Fn(&BTreeSet<&'link Address>, &'link Link) -> Option<&'link Address>,
-) -> BTreeSet<&'link Address> {
+pub(crate) fn reach<Fact: Copy + Ord>(from: impl IntoIterator<Item = Fact>, next: impl Fn(&BTreeSet<Fact>, Fact) -> Vec<Fact>) -> BTreeSet<Fact> {
     let mut reached = from.into_iter().collect::<BTreeSet<_>>();
     let mut pending = reached.iter().copied().collect_vec();
-    while let Some(address) = pending.pop() {
-        pending.extend(links.get(address).into_iter().flatten().filter_map(|link| next(&reached, link).filter(|found| reached.insert(found))));
+    while let Some(fact) = pending.pop() {
+        pending.extend(next(&reached, fact).into_iter().filter(|&found| reached.insert(found)));
     }
     reached
 }

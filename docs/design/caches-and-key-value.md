@@ -1,54 +1,48 @@
 # [CACHES_AND_KEY_VALUE]
 
-`cache()` requests disposable storage with an eviction policy. `kv()` requests durable storage. Both use the Redis protocol.
+`cache()` gives an app keys that the server can drop at any time. `kv()` gives it keys that stay until they are deleted or expire. Both use the Redis protocol and run on your machines, on Valkey or, with `selfHosted: ['redis']`, on Redis. No hosted supplier serves them.
 
-[Valkey package](../../crates/databases/valkey/README.md) operations run a server, reconcile its users and their passwords, copy a live dataset and read statistics. Deployment runs self-hosted Valkey or Redis with distinct cache and key-value settings. Hosted suppliers, replication and live moves follow the target contract below.
+## [01]-[CONNECTION]
 
-## [01]-[REQUESTS]
+Open your Redis client with `ZIRBANA_<KEY>_URL` and put `ZIRBANA_<KEY>_PREFIX` before each key and channel. The app's login reaches nothing outside that prefix. Commands that read or write without naming a key, such as `SCAN`, `KEYS` and `FLUSHALL`, fail with `NOPERM`.
 
-Omitting a service gives each request its own server. An explicit service can share one server among requests of the same kind. A cache and a durable request use separate servers because eviction and persistence apply server-wide. Plans show shared memory limits, latency and failure domains within each namespace arrangement.
+Each request gets a server of its own. Declare an `instance` to share one among apps, as in `instance('cache', 'shared', { serves: [shop, blog] })`. Its memory is shared too, so one app can push out the cached keys of another, or fill the store both write to. A cache and a key-value store never share a server, as eviction and persistence apply to all of it.
 
-Apps read `ZIRBANA_<KEY>_URL` and `ZIRBANA_<KEY>_PREFIX`. Open a native client with the URL and prepend the entire supplied prefix to each key and channel. A shared server assigns each app a user scoped to its keys and channels, without the commands that read or write data and name no key. A supplier with one unrestricted credential per server needs separate instances for independent requests. Expiring tokens require client refresh or a gateway. [Valkey ACLs](https://valkey.io/topics/acl/)
+## [02]-[LIMITS]
 
-## [02]-[SUPPLIERS_AND_LIMITS]
+| [INDEX] | [BEHAVIOR]      | [CACHE]                                         | [KEY_VALUE]                                        |
+| :-----: | :-------------- | :---------------------------------------------- | :------------------------------------------------- |
+|  [01]   | Memory limit    | 512 MiB                                         | 1 GiB                                              |
+|  [02]   | Server is full  | Drops least recently used keys, expiring or not | Refuses writes with `OOM`, still reads and deletes |
+|  [03]   | Kept on disk    | Logins                                          | Logins and every write, flushed once a second      |
+|  [04]   | After a restart | Empty                                           | Loads its file, then answers                       |
+|  [05]   | Backup          | None                                            | None                                               |
 
-| [INDEX] | [SUPPLIER]                  | [DISTINGUISHING_CHOICE]                                     |
-| :-----: | :-------------------------- | :---------------------------------------------------------- |
-|  [01]   | Valkey or Redis             | Explicit eviction, append-only files and replicas           |
-|  [02]   | Amazon ElastiCache          | Engine, topology and supported durability mode              |
-|  [03]   | Amazon MemoryDB             | Native durable log for compatible key-value use             |
-|  [04]   | Google Memorystore          | Engine, persistence, topology and authentication            |
-|  [05]   | Azure Managed Redis         | Clustering policy, persistence and authentication           |
-|  [06]   | DigitalOcean Managed Valkey | Plan-specific command and persistence support               |
-|  [07]   | Upstash Redis               | Selected client protocol, capacity and regional replication |
+Memory limits apply to a server and not to each app. They come with the engine release, and no definition can state others. Give keys of a `kv()` an expiry or delete old ones, and compare its memory with `maxmemory` in `zirbana metrics production`.
 
-Each supplier reports command and client features, namespaces, ACLs, capacity, persistence, snapshot and failure behavior for its selected configuration. A requested feature needs that supplier's actual implementation. Cluster mode uses a cluster-capable client and hash slots. Multi-key commands and scripts require supported placement, including a common hash tag for related keys where applicable. Resharding reports transient redirects, incompatible operations and the resumable slot movement.
+## [03]-[LOSS_AND_INTERRUPTION]
 
-Self-hosted caches default to `allkeys-lru` without persistence. Durable servers use `noeviction` and an append-only file. A full durable server refuses growing writes. Size data below the runtime limit to allow for fragmentation, client buffers, replication and copy-on-write during snapshots or rewrites. Distinguish inaccessible servers from empty stores. [Valkey persistence](https://valkey.io/topics/persistence/)
+Caches are empty after a crash and after a restart of Docker or the machine. Your app has to work with an empty one, and its database has to bear the load that then arrives.
 
-## [03]-[DURABILITY]
+From a `kv()`, a crash can take the last second of writes although the app got its replies, and more on a slow disk. Locks and markers for finished work can vanish that way. Where that matters, send `WAITAOF 1 0 <milliseconds>` after the write, which answers `1` first once the write is on disk. Or keep the marker in PostgreSQL, in the transaction it belongs to.
 
-Self-hosted `kv()` flushes its append-only file every second. Other durability policies belong to the target contract.
+- New engine releases can bring another server version. `apply` then replaces the server, which ends connections and empties a cache
+- Passwords are drawn by the first `apply` and stay. No command changes one
+- When somebody changed a password on the server, the next `apply` sets the recorded one again and ends the sessions of that login
+- Recorded servers cannot change between Valkey and Redis, or [move](backup-and-movement.md#06-moves) to another machine. `plan` refuses both
 
-| [INDEX] | [POLICY]     | [MEANING]                                                                    |
-| :-----: | :----------- | :--------------------------------------------------------------------------- |
-|  [01]   | Every second | Local AOF flush on an interval. Recent writes can be lost in a crash         |
-|  [02]   | Every write  | Local flush per write. Recovery still depends on the survival of the storage |
-|  [03]   | Replicated   | Replicas in specified failure domains and an explicit acknowledgement policy |
+Both refusals cover caches too, because their logins lie on a volume. Give the cache another key in the definition, without `aliases`. It then gets a server of its own on the engine and machine you want, and starts empty. `zirbana destroy production --apply --delete app:shop/cache:sessions` removes what is left of the former one.
 
-Admission based on the presence of replicas does not establish that they hold a particular write. Read and record replication generation, positions and actual persistence before a controlled failover. Fence the old writer before a successor accepts writes, and promote only a candidate eligible under the declared policy. An unreachable primary or missing acknowledgement evidence can require waiting or a recovery with a stated possible loss. A replica shortage leaves the selected durability requirement in force. [Valkey replication](https://valkey.io/topics/replication/)
+## [04]-[REMOVAL]
 
-## [04]-[CHANGES_AND_RECOVERY]
+Once a declaration is gone, the next `apply` stops a server that nobody else uses and keeps its volume. Declare a `kv()` again, and it has its keys. On a shared server, the login goes and the keys stay, in a cache until they are evicted. `destroy --delete` with the address of the request deletes them.
 
-- Reconcile and persist ACLs on every serving node before exposing the service
-- Rotate credentials by accepting the former and next password, moving consumers to the next one, then ending sessions before revoking the former
-- Apply dynamic settings where supported and report the interruption for restarts
-- Refuse durable capacity reductions that would strand existing data
-- Restore a compatible snapshot or AOF and observe key types, expirations and module data before enabling writes
-- Start a new durable server from an RDB copy of the former one
-- Prefer native replication or snapshot and replay for a compatible pair. Report source format, module and provider restrictions before moving
-- For protocol copies, preserve absolute expiry and supported values. Reconcile deletes and observe final state under a write fence
-- Start moved caches empty unless retention is explicit and report warm-up load
-- Removing a cache releases disposable storage. Removing a durable store revokes access and lists retained data and recovery copies
+Copy a store before you delete it. The [Valkey package](../../crates/databases/valkey/README.md#03-copies) reads all keys of a live server into one file and starts a new server from it. A deployment does neither.
 
-Durable stores use the [backup policy](backup-and-movement.md). Scheduled archives of deployed key-value stores belong to the target contract.
+## [05]-[NOT_BUILT]
+
+- Rotation lets a login accept its former and its next password, restarts the apps, then drops the former one. No login fails
+- Suppliers with one unrestricted login per server get a server for each request, as nothing there separates apps
+- Failover stops the old writer first. It promotes a replica that holds the acknowledged writes, which its presence alone does not prove
+- Caches start empty after a move, unless the team asks for their content. The plan names the load that follows
+- Key-value stores move while their writers are stopped, and each key keeps the moment it expires

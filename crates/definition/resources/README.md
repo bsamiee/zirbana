@@ -1,33 +1,33 @@
 # [RESOURCES]
 
-Connections a program reads from its environment, as types a library can accept. It has no dependencies and builds on stable Rust.
+`zirbana-resources` reads the connections of a program from environment variables into types that a library can accept, such as a PostgreSQL database or a bucket. One error names every variable that is missing or malformed. It has no dependencies and builds on stable Rust.
 
 ```rust
 use zirbana_resources::{RelationalDatabase, Resource, Unset};
 
 const DB: Resource<RelationalDatabase> = Resource::new("shop", "ZIRBANA_DB");
 
-fn pool_url(database: &RelationalDatabase) -> &str { &database.pool_url }
+fn address(database: &RelationalDatabase) -> String { format!("{}:{}", database.host, database.port) }
 
 fn main() -> Result<(), Unset> {
     let database = DB.read()?;
-    println!("{} reads {} bytes of URL", database.user, pool_url(&database).len());
+    println!("{} at {}", database.database, address(&database));
     Ok(())
 }
 ```
 
-`zirbana generate` writes these constants for each resource an app declares. Add this crate to share the types between an app and its libraries.
+`DB` reads `ZIRBANA_DB_HOST`, `ZIRBANA_DB_PORT` and the other fields of its type. The first argument is the name of the program in the error. In a Zirbana project, `zirbana generate` writes these constants for each app. When the app depends on this crate, they use its types, so the app can pass them to its libraries. [SHAPE](../../../docs/SHAPE.md#03-app_access) says when to use `url`, `pool_url` or `read_url`.
 
-- `Resource::read` takes the process environment and `read_from` any other source
-- `Unset` holds one `Fault` per variable that is missing or malformed, with the name of the variable and the `Reason`
-- `Unset` advises `zirbana exec` in its message after `read` alone
-- `Secret` derefs to `str`, prints as `<hidden>` and is built from text with `Secret::from`
-- `Option<T>` is `None` when none of the variables of `T` is set. A connection that is set in part is a fault, and an empty variable is set
-- `SOURCE` is the text of the reading types, for a generator writing them into an app without this dependency
+- `read` looks at the environment each time you call it and keeps nothing
+- Ports, whole numbers and flags have one spelling. `080`, `+80` and `True` are malformed, and an empty text is a value
+- `Unset` holds a `Fault` for each variable, with its name and the `Reason`
+- `Secret` derefs to `str` for a driver, prints `<hidden>` with `{:?}` and has no `Display`. Its memory is not erased
+
+After `read`, the message of `Unset` advises to start the program with `zirbana exec`. Outside of a Zirbana project, call `read_from(|name| std::env::var_os(name))`, which leaves this out.
 
 ## [01]-[TESTS]
 
-Functions that accept a connection take one from a literal or from a map of variables, without a change to the process environment.
+Functions that accept a connection take one from a map as well, without a change to the environment of the process.
 
 ```rust
 use std::collections::HashMap;
@@ -52,35 +52,36 @@ fn main() -> Result<(), Unset> {
 
 ## [02]-[RECORDS_OF_YOUR_OWN]
 
-Implement `Value` to read a type from the variables that start with a name. Read every field before the first `?`, so the error names all faults together.
+State each field once with its type and the end of its variable's name.
 
 ```rust
-use core::time::Duration;
+use zirbana_resources::{RelationalDatabase, Resource, Secret, Unset, Value, Variables, record};
 
-use zirbana_resources::{RelationalDatabase, Secret, Value, Variables};
-
-struct Search {
-    database: RelationalDatabase,
-    token: Option<Secret>,
-    timeout: Duration,
+record! {
+    /// What the search service needs.
+    pub struct Search {
+        database: RelationalDatabase = "DATABASE",
+        token: Secret = "TOKEN",
+        /// Seconds to wait for an answer.
+        timeout: Seconds = "TIMEOUT",
+    }
 }
 
-impl Value for Search {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seconds(pub u64);
+
+impl Value for Seconds {
     fn read(variables: &mut Variables<'_>) -> Option<Self> {
-        let database = variables.property("DATABASE");
-        let token = variables.property("TOKEN");
-        let timeout = variables.at("TIMEOUT").parsed("a number of seconds", |text| text.parse().ok());
-        Some(Self { database: database?, token: token?, timeout: Duration::from_secs(timeout?) })
+        variables.parsed("a number of seconds", |text| text.parse().ok()).map(Self)
     }
+}
+
+const SEARCH: Resource<Search> = Resource::new("shop", "SEARCH");
+
+fn main() -> Result<(), Unset> {
+    println!("{} seconds", SEARCH.read()?.timeout.0);
+    Ok(())
 }
 ```
 
-`Resource::<Search>::new("shop", "SEARCH")` reads `SEARCH_DATABASE_HOST`, `SEARCH_TOKEN` and `SEARCH_TIMEOUT`. `property` reads any `Value`, and `at` with `parsed` any other type. The message of a malformed value shows the value, so read a credential as `Secret`.
-
-## [03]-[POSTGRESQL_URLS]
-
-| [INDEX] | [FIELD]    | [USE]                                                            |
-| :-----: | :--------- | :--------------------------------------------------------------- |
-|  [01]   | `url`      | Direct connection for session state, `LISTEN` and advisory locks |
-|  [02]   | `pool_url` | Transaction pool for request handlers and workers                |
-|  [03]   | `read_url` | Read-only role on configured reader endpoint or primary          |
+`SEARCH` reads `SEARCH_DATABASE_HOST`, `SEARCH_TOKEN` and `SEARCH_TIMEOUT`. Import `Value` and `Variables` beside `record`, as the macro names them. A field takes any type with `Value`, `Debug`, `Clone` and `Eq`, and every field is required. The message of a malformed value shows that value, so read a credential as `Secret`.

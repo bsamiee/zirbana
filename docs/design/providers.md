@@ -1,65 +1,122 @@
 # [PROVIDERS]
 
-Provider resources use native identities, fields and lifecycle receipts. Account selection happens independently for each resource, including compute, state, backups and access.
-
-[Accounts](../../crates/cloud/accounts/README.md) states one contract to discover, adopt, change and remove a resource. [Compute](../../crates/cloud/compute/README.md) and [managed databases](../../crates/databases/managed-databases/README.md) follow it. Raw resources and import use the target contract below.
+Zirbana works in your own accounts, with your credentials. This page says how it selects an account, what each supplier offers a deployment, and what happens when a supplier does not answer.
 
 ## [01]-[ACCOUNTS]
 
-Environments can name accounts by supplier. Resources can override the account without changing the supplier. If omitted, resolve an unambiguous identity from the provider's SDK or environment. Account location scopes requests and sets the default location. Inventory and state retain native account, project, subscription or organization ID and cloud partition.
+Credentials are environment variables of the process that runs `zirbana`. The engine takes the first complete row of a supplier, from top to bottom.
 
-| [INDEX] | [SUPPLIER]   | [CREDENTIAL_SOURCES]                           |
-| :-----: | :----------- | :--------------------------------------------- |
-|  [01]   | AWS          | SDK chain, federated role or instance profile  |
-|  [02]   | Google Cloud | Application Default Credentials and federation |
-|  [03]   | Azure        | Workload identity, managed identity or secret  |
-|  [04]   | DigitalOcean | Scoped API token                               |
-|  [05]   | Cloudflare   | Scoped API token and selected account          |
-|  [06]   | Incus        | Unix socket or client certificate              |
+| [INDEX] | [SUPPLIER]    | [VARIABLES]                                                        | [OPTIONAL]             |
+| :-----: | :------------ | :----------------------------------------------------------------- | :--------------------- |
+|  [01]   | AWS           | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`                       | `AWS_SESSION_TOKEN`    |
+|  [02]   | AWS           | `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`                      |                        |
+|  [03]   | Azure         | `AZURE_ACCESS_TOKEN`                                               | `AZURE_AUTHORITY_HOST` |
+|  [04]   | Azure         | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`        | `AZURE_AUTHORITY_HOST` |
+|  [05]   | Azure         | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_FEDERATED_TOKEN_FILE` | `AZURE_AUTHORITY_HOST` |
+|  [06]   | Google Cloud  | `GOOGLE_SERVICE_ACCOUNT_JSON`                                      |                        |
+|  [07]   | Google Cloud  | `GOOGLE_EXTERNAL_ACCOUNT_JSON`                                     |                        |
+|  [08]   | DigitalOcean  | `DIGITALOCEAN_TOKEN`                                               |                        |
+|  [09]   | DigitalOcean  | `DIGITALOCEAN_ACCESS_TOKEN`                                        |                        |
+|  [10]   | Hostinger     | `HOSTINGER_API_TOKEN`                                              |                        |
+|  [11]   | Incus         | `INCUS_CLIENT_IDENTITY`                                            | `INCUS_SERVER_CA`      |
+|  [12]   | Cloudflare    | `CLOUDFLARE_API_TOKEN`                                             |                        |
+|  [13]   | Cloudflare R2 | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT`          | `R2_SESSION_TOKEN`     |
+|  [14]   | Backblaze B2  | `B2_APPLICATION_KEY_ID`, `B2_APPLICATION_KEY`                      |                        |
+|  [15]   | S3-compatible | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`                         | `S3_SESSION_TOKEN`     |
+|  [16]   | Tailscale     | `TAILSCALE_API_KEY`                                                |                        |
+|  [17]   | Tailscale     | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET`       |                        |
+|  [18]   | NetBird       | `NETBIRD_TOKEN`                                                    |                        |
 
-Resolve credentials to the selected account before observing or changing resources. Retain removed accounts in state while they own resources. Keep access references and native IDs for recovery and removal.
+- `GOOGLE_*_JSON` and both Incus variables hold the text itself. `INCUS_CLIENT_IDENTITY` is a certificate with its key, in PEM
+- `R2_ENDPOINT` is `https://<account>.r2.cloudflarestorage.com`
+- `AZURE_AUTHORITY_HOST` selects the Azure cloud of the US government or of China
+- Incus servers on a Unix socket need no credential
 
-## [02]-[OBSERVATION_AND_OWNERSHIP]
+When none of its variables is set, these suppliers use the login of the computer. One variable of a pair alone turns that off, and the command names what is missing. Empty variables count as unset.
 
-- Read native identity, effective fields, revision, owner and readiness. Distinguish missing, inaccessible and unsupported results
-- Compare declared fields and required invariants. Preserve foreign fields and leave native defaults unclaimed
-- Ownership joins the recorded immutable ID with a provider mark where supported. A name alone cannot establish ownership
-- Read outputs of an existing resource without claiming ownership
-- Adopt an observed resource and plan configuration changes separately
-- Apply native revisions or comparable preconditions to mutations. Report unresolved concurrency limits when unavailable
+- AWS uses the default chain of its SDK, such as a profile or an instance role
+- Azure uses the managed identity of the host, or else the login of its command line tools
+- Google Cloud uses Application Default Credentials
 
-## [03]-[REQUEST_RECOVERY]
+[Compute](../../crates/cloud/compute/README.md#02-providers) lists the rights each credential needs.
 
-Record the request identity before submission, the native receipt before polling and the observed result before releasing dependents. After a lost reply, recover by operation receipt, by a still-valid request token or by a uniquely attributable owner mark. A timeout leaves the result unknown. Absence in an eventually consistent listing leaves it unknown too.
+With `doppler.project()` as the secret store, credentials come from the Doppler config alone, and no login is used. Only the credential of the [state store](definition.md#05-stores) can still come from the environment or a login.
 
-| [INDEX] | [NATIVE_MECHANISM]     | [EXAMPLE]                       | [REPEATED_REQUEST]                 |
-| :-----: | :--------------------- | :------------------------------ | :--------------------------------- |
-|  [01]   | Expiring request token | Cloud Control API `ClientToken` | Repeat inside its validity window  |
-|  [02]   | Chosen resource ID     | ARM resource `PUT`              | Read first and apply conditionally |
-|  [03]   | Unique scoped name     | Incus instance in its project   | Read and compare owner and fields  |
-|  [04]   | Owner mark only        | DigitalOcean Droplet tag        | Find the owned object if visible   |
+To use a second account, state a prefix as `credential` on a machine, disk, snapshot, address, network, zone, store or service:
 
-Once a request cannot safely be repeated, its recorded state blocks a second mutation until receipt, authoritative read or operator resolution establishes the first outcome. A single-use output lost with a reply needs a distinct credential replacement operation. The engine does not create another billable object to recover a missing response. Per-account work follows quota scope and native polling guidance, including `Retry-After`.
+```ts
+import { machine } from 'zirbana';
+import { digitalocean } from 'zirbana/digitalocean';
 
-Use [Cloud Control API](https://docs.aws.amazon.com/cloudcontrolapi/latest/APIReference/API_CreateResource.html) for token and receipt semantics.
+export const web = machine('web', digitalocean.droplet({ region: 'fra1', size: 's-1vcpu-1gb', credential: 'CLIENT_A' }));
+```
 
-## [04]-[RAW_RESOURCES]
+This machine reads `CLIENT_A_DIGITALOCEAN_TOKEN`, then `CLIENT_A_DIGITALOCEAN_ACCESS_TOKEN`, and nothing else. Names without the prefix and logins are never used for it. Disks and addresses take the prefix of their machine, and can attach only to a machine with the same one. Renaming the prefix of an ordered machine counts as [another account](machines.md#04-changes) and is refused.
 
-Native properties merge into the provider request under its schema and ownership rules. Refuse conflicts with required identity, account, locality or data guarantees. Raw resources expose the same lifecycle for supported native types.
+Orders wait until the engine has read your quotas. On AWS, the credential needs read access to Service Quotas for that, and to all instances and capacity reservations of the region. On Google Cloud, newer machine families need Cloud Monitoring.
 
-| [INDEX] | [SUPPLIER]   | [TYPE_EXAMPLE]                    | [SCHEMA_AND_OPERATIONS]                   |
-| :-----: | :----------- | :-------------------------------- | :---------------------------------------- |
-|  [01]   | AWS          | `AWS::SQS::Queue`                 | CloudFormation registry and Cloud Control |
-|  [02]   | Google Cloud | `pubsub.v1.projects.topics`       | API Discovery and method bindings         |
-|  [03]   | Azure        | `Microsoft.ServiceBus/namespaces` | ARM resource schema and operations        |
-|  [04]   | Kubernetes   | `apps/v1/Deployment`              | Cluster OpenAPI and field management      |
+## [02]-[SUPPORT]
 
-Provider modules implement creation, reads, updates, deletion and recovery for supported schema entries and report absent operations. Read-only outputs become typed references. Plan replacements for create-only fields and require a supported move for data. Compare write-only fields through native versions or sealed records. Plans name fields and sensitivity while withholding values.
+Deployments use this much of each supplier:
 
-Clients use maintained SDKs and pinned provider specifications. Generated API calls preserve response headers, status, pagination and operation URLs. An open protocol can supply the contract directly.
+| [INDEX] | [SUPPLIER]   | [MACHINES] | [DISKS] | [ADDRESSES] | [NETWORKS] | [DNS] | [STATE_AND_BACKUPS] | [HOSTED]   |
+| :-----: | :----------- | :--------: | :-----: | :---------: | :--------: | :---: | :------------------ | :--------- |
+|  [01]   | AWS          |    Yes     |   Yes   |     Yes     |    Yes     |  Yes  | S3                  | No         |
+|  [02]   | Azure        |    Yes     |   Yes   |     Yes     |    Yes     |  Yes  | Blob Storage        | No         |
+|  [03]   | Google Cloud |    Yes     |   Yes   |     Yes     |    Yes     |  Yes  | Cloud Storage       | No         |
+|  [04]   | DigitalOcean |    Yes     |   Yes   |     Yes     |    Yes     |  Yes  | `s3Compatible`      | PostgreSQL |
+|  [05]   | Hostinger    |    Yes     |   No    |     No      |     No     |  No   | No                  | No         |
+|  [06]   | Incus        |    Yes     |   Yes   |     No      |     No     |  No   | No                  | No         |
+|  [07]   | Cloudflare   |     No     |   No    |     No      |  Tunnels   |  Yes  | R2                  | No         |
 
-## [05]-[IMPORT_AND_COST]
+Definitions also accept RDS, Azure Flexible Server, Cloud SQL and hosted buckets. `plan` prints the price of such a database, and `apply` [withholds what depends on it](../SHAPE.md#02-unsupported_choices). The [managed databases](../../crates/databases/managed-databases/README.md) and [object storage](../../crates/storage/object-storage/README.md) packages can create them from Rust code.
 
-Inventory lists owned, foreign, unmanaged and retained resources, with scope and unreadable results. Import emits adoptable declarations and references for observed dependencies. It retains native distinctions that affect convergence and names fields an operator must supply from elsewhere. An import plan separates ownership changes from any proposed infrastructure update. Removal follows recorded dependency order and keeps data and prepaid commitments visible until their separate retirement.
+## [03]-[OWNERSHIP]
 
-Prices specify meter, region, currency, term and observation date. Separate recurring cost, one-time purchases or transfers, usage rates and forecasts. The account owns shared allowances and commitments. Unknown quantity or rate stays unknown. Observed charges use FOCUS dimensions where available and retain unattributed amounts. A stopped machine, reserved address or retained disk remains in the estimate when the supplier bills it.
+Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. Hostinger has no tags, and the server gets the host name `vm-<id>.internal`. Renaming it there takes the mark away.
+
+Before a change or removal, the engine reads the object. It refuses when the native ID now belongs to another object, or when the mark is missing or names another order. Leave the mark in place, or the engine can no longer change its own object.
+
+Some objects take no mark, such as reserved addresses of DigitalOcean and networks of Google Cloud. Their recorded ID alone identifies them. When you adopt such an address, `destroy` never deletes it.
+
+`state inspect` lists what an environment owns. Before the first `existing` or `adopt` in an account, `plan` lists [what that account holds](definition.md#03-existing_objects).
+
+## [04]-[LOST_REPLIES]
+
+Suppliers can accept an order and lose the reply. The engine saves the ID of an order before it sends it, and the next `apply` looks for the object by that ID. When the object is there, `apply` continues with it. When it is not, the supplier decides:
+
+| [INDEX] | [SUPPLIER]          | [OBJECT]                               | [FOUND_BY]   | [NOT_FOUND]                                 |
+| :-----: | :------------------ | :------------------------------------- | :----------- | :------------------------------------------ |
+|  [01]   | AWS                 | Server, disk                           | Tag          | Sent again for 12 hours, then waits for you |
+|  [02]   | AWS                 | Image                                  | Tag          | Sent again                                  |
+|  [03]   | AWS                 | Snapshot, address                      | Tag          | Waits for you                               |
+|  [04]   | Azure, Google Cloud | Server, disk, snapshot, image, address | Name         | Sent again                                  |
+|  [05]   | Incus               | Server, disk, snapshot                 | Name         | Sent again                                  |
+|  [06]   | Incus               | Image                                  | Mark         | Waits for you                               |
+|  [07]   | DigitalOcean        | Disk, PostgreSQL server                | Tag          | Sent again                                  |
+|  [08]   | DigitalOcean        | Server, snapshot, image                | Tag          | Waits for you                               |
+|  [09]   | DigitalOcean        | Reserved address                       | Nothing      | Waits for you                               |
+|  [10]   | Hostinger           | Server                                 | Host name    | Waits for you                               |
+|  [11]   | Cloudflare          | Tunnel                                 | Name         | Sent again                                  |
+|  [12]   | All                 | Network, subnet, peering, NAT gateway  | Mark or name | Waits for you                               |
+
+Orders are sent again only where that cannot make a second object. AWS answers the same token with the first server or disk. Every other supplier refuses a second object of the same name.
+
+Where `apply` waits, it prints the ID of the order. Look for that ID in the supplier's console, where names spell it without dashes. For a reserved address, compare creation times. Then record the result with [`state settle`](../../cli/README.md#043-order_without_answer).
+
+At Hostinger, a server whose order lost its reply can wait for setup in hPanel. Set it up there with the host name `vm-<id>.internal`, and the next `apply` continues with it.
+
+`--absent` is the one way to pay twice. It lets `apply` order again. If the first order did succeed, you own both objects, and the engine knows only the second.
+
+- Orders that the supplier refused made nothing, and the next `apply` sends a new one
+- Other changes, such as a new size or an attachment, need no decision. The next `apply` reads the object and sends what is missing
+
+## [05]-[COSTS]
+
+`zirbana cost production` prints the price of each declared size. With `--billed-from` and `--billed-until`, it also reads what the accounts were charged. That statement covers the whole account, subscription or project, other systems included.
+
+- Google Cloud says whether billing is enabled and lists no charges
+- Hostinger lists subscriptions with their renewal price and date, and no charges
+- SSH and Incus machines have no statement
+
+AWS bills $0.01 for each page of the report. The [costs package](../../crates/cloud/costs/README.md) says how far each supplier breaks its charges down.
