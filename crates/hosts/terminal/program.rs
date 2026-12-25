@@ -4,6 +4,7 @@ use std::io::{self, ErrorKind, Write};
 use std::process::{self, Termination};
 
 use clap::Parser;
+use clap::error::{ContextKind, ContextValue};
 use sysexits::ExitCode;
 use tokio::runtime::Builder;
 use tracing_subscriber::EnvFilter;
@@ -47,7 +48,10 @@ impl Runtime {
 pub fn run<Arguments: Parser, Success: Termination, Error: Failure>(operation: impl FnOnce(Arguments) -> Result<Success, Error>) -> process::ExitCode {
     match Arguments::try_parse() {
         Ok(arguments) => operation(arguments).map_or_else(|error| report(&error), Termination::report),
-        Err(usage) if usage.use_stderr() => {
+        Err(mut usage) if usage.use_stderr() => {
+            if usage.kind() == clap::error::ErrorKind::ValueValidation {
+                usage.insert(ContextKind::InvalidValue, ContextValue::String("…".to_owned()));
+            }
             drop(usage.print());
             ExitCode::Usage.report()
         }

@@ -51,7 +51,7 @@ impl Manager {
             (self, scope, field),
             (_, Scope::User, Field::User)
                 | (Self::Systemd, _, Field::Logs)
-                | (Self::Launchd, _, Field::Memory | Field::Cpus | Field::After | Field::Attempts | Field::StopSignal | Field::TimeZone)
+                | (Self::Launchd, _, Field::Memory | Field::Cpus | Field::After | Field::Attempts | Field::Notify | Field::StopSignal | Field::TimeZone)
                 | (Self::Launchd, Scope::System, Field::OpenFiles)
         )
     }
@@ -70,6 +70,8 @@ pub enum Field {
     After,
     Attempts,
     Readiness,
+    #[display("readiness")]
+    Notify,
     StopSignal,
     Restart,
     Schedule,

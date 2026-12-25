@@ -23,6 +23,7 @@ use zirbana_state::records::Fingerprint;
 use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
 use crate::application::image::Builds;
+use crate::application::task::Attempt;
 use crate::ingress::Publication;
 use crate::report::Schema;
 use crate::state::Snapshot;
@@ -63,6 +64,7 @@ pub(crate) struct Running {
     pub images: BTreeMap<Name, Digest>,
     pub containers: BTreeMap<String, Replica>,
     pub routes: Option<Publication>,
+    pub tasks: BTreeMap<Name, String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -123,6 +125,16 @@ impl Running {
     pub(crate) fn on<'running>(&'running self, machine: &Name) -> impl Iterator<Item = &'running str> {
         self.containers.values().filter(move |replica| replica.machine == *machine).map(|replica| replica.id.as_str())
     }
+}
+
+pub(crate) fn tasks(state: &Snapshot, app: &Name) -> Result<BTreeMap<Name, String>, DeploymentError> {
+    let standing = state.record(&Address::from(Segment::App(app.clone())).child(Segment::Release)).and_then(|record| record.standing.as_ref());
+    let released = standing.map(Running::read).transpose()?.flatten().map_or_default(|running| running.tasks);
+    let recorded = state.records.iter().filter_map(|(address, record)| match address.segments() {
+        [Segment::App(held), Segment::Process(task)] if held == app => Some((task.clone(), Attempt::last_run(record)?)),
+        _ => None,
+    });
+    Ok(released.into_iter().chain(recorded).collect())
 }
 
 pub(crate) fn evidence<T: DeserializeOwned>(request: &Request<Address>, name: &str) -> Result<Option<T>, DeploymentError> {
