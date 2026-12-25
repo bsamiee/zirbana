@@ -312,7 +312,11 @@ impl Removing<'_> {
                 let is_service = matches!(effect, Effect::Container { stage: Stage::Service | Stage::ServiceFrontend, .. });
                 (!(self.is_blocked && is_service)).ok_or_else(in_use)?;
                 self.suppliers.claim.require_current().await?;
-                runtime.docker.remove_owned(self.suppliers.connections.project, id).await.map_err(RemovalError::from)?;
+                let removing = match target {
+                    Target::Network { .. } => runtime.docker.remove_owned_network(self.suppliers.connections.project, id).await,
+                    _ => runtime.docker.remove_owned(self.suppliers.connections.project, id).await,
+                };
+                removing.map_err(RemovalError::from)?;
                 Ok::<_, DeploymentError>(Settlement::Removed)
             };
             let settlement = DeploymentError::contained(removed.await)?.unwrap_or_else(|error| {
