@@ -1,4 +1,5 @@
 use core::fmt::Display;
+use std::error::Report;
 
 use tokio::sync::OnceCell;
 use zirbana::environment::Environment;
@@ -68,6 +69,16 @@ impl<'project> Operator<'project> {
     }
 
     pub(crate) async fn state(&self) -> Result<Snapshot, DeploymentError> { Ok(self.store().await?.read(&self.name()).await?) }
+
+    pub(crate) async fn known_state(&self) -> Result<Snapshot, DeploymentError> {
+        match (self.environment, self.state().await) {
+            (None, Err(error)) => {
+                tracing::warn!(error = %Report::new(error), "could not read the records of local services, so they answer without their credentials");
+                Ok(Snapshot::default())
+            }
+            (_, state) => state,
+        }
+    }
 
     pub(crate) async fn claimed<T>(&self, run: &Run, scope: zirbana_state::Scope, command: impl Display, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         run.bounded(async || self.store().await).await?.claimed(&self.name(), scope, &self.host.claimant(command), work).await

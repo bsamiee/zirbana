@@ -55,7 +55,7 @@ impl Lock {
 
     pub fn is_held(path: &Path) -> io::Result<bool> {
         let held = existing(fs_err::File::open(path))?;
-        held.map_or(Ok(false), |file| Self { file }.is_granted(Access::Exclusive).map(|granted| !granted))
+        held.map_or(Ok(false), |file| Self { file }.is_granted(Access::Shared).map(|granted| !granted))
     }
 
     fn open(path: &Path) -> io::Result<Self> {
