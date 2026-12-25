@@ -13,12 +13,10 @@ use zirbana_docker::{ContainerSpec, Project};
 
 use super::Configuration;
 use crate::configuration::SettingsFile;
+use crate::pgbouncer;
+use crate::server::PORT;
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-pub const SERVER_PORT: NonZero<u16> = NonZero::new(5432).unwrap();
-
-pub const POOLER_PORT: NonZero<u16> = NonZero::new(6432).unwrap();
 
 pub(super) const CONFIG: &str = "/etc/postgresql.conf";
 
@@ -42,14 +40,14 @@ const VOLUME: &str = "/var/lib/postgresql";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn pooler(project: &Project, name: &str) -> String { project.container_name(format_args!("{name}-pgbouncer")) }
+pub(super) fn pooler(project: &Project, name: &str) -> String { project.container_name(format_args!("{name}-{}", pgbouncer::NAME)) }
 
 pub(super) fn upload(path: &str, contents: impl Into<Vec<u8>>) -> Upload { Upload { path: path.to_owned(), uid: USER, gid: USER, bytes: contents.into().into(), .. } }
 
 #[must_use]
 pub fn readiness(port: NonZero<u16>) -> NEVec<String> {
     let host = match port {
-        POOLER_PORT => "--host=127.0.0.1",
+        pgbouncer::PORT => "--host=127.0.0.1",
         _ => "--host=/var/run/postgresql",
     };
     let words = ["--no-align", "--tuples-only", "--username=postgres", "--set=ON_ERROR_STOP=1"];
@@ -110,10 +108,10 @@ pub(super) fn specs((project, name, password): (&Project, &str, &SecretString), 
     };
     let (mut body, uploads) = server(password, &configuration.parameters(), configuration.planned().unwrap_or(1 << 30), disposable.then_some(&[]));
     body.host_config.iter_mut().flat_map(|host| host.mounts.iter_mut().flatten()).filter(|_| !disposable).for_each(|mount| mount.source = Some(project.container_name(name)));
-    let primary = spec(name.to_owned(), (SERVER_PORT, published.map(|(server, _)| server)), uploads, body);
+    let primary = spec(name.to_owned(), (PORT, published.map(|(server, _)| server)), uploads, body);
     let ini = format!(
         "[databases]
-* = host={name} port={SERVER_PORT}
+* = host={name} port={PORT}
 
 [pgbouncer]
 listen_addr = *
@@ -129,8 +127,8 @@ server_login_retry = 1
 "
     );
     let pooler = spec(
-        format!("{name}-pgbouncer"),
-        (POOLER_PORT, published.and_then(|(_, pooler)| pooler)),
+        format!("{name}-{}", pgbouncer::NAME),
+        (pgbouncer::PORT, published.and_then(|(_, pooler)| pooler)),
         vec![upload(INI, ini), upload(USERS, format!("\"postgres\" \"{}\"\n", secret.replace('"', "\"\""))), upload(LIMITS, "")],
         ContainerCreateBody {
             cmd: Some(vec!["sh".to_owned(), "-c".to_owned(), format!("ulimit -n \"$(ulimit -Hn)\" && exec pgbouncer {INI}")]),

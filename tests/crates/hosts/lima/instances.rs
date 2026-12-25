@@ -72,7 +72,7 @@ async fn lima_step_failure_keeps_its_exit_and_stops_the_sequence(#[case] change:
     let configuration = Configuration { provision: vec![Provision::System { script: script.repeat(1 << 20) }], ..Configuration::default() };
     let outcome = time::timeout(Duration::from_secs(3), lima.apply(INSTANCE, &configuration, &change)).await?;
     assert_matches!(outcome, Err(LimaError::Machine(MachineError::Command { source: CommandError { command, status: ExitStatus::Exited(37), stderr }, .. }))
-        if stderr == "guest disk unavailable\n" && command.contains("bin/limactl "));
+        if stderr == "guest disk unavailable" && command.contains("bin/limactl "));
     assert_eq!(calls(home.path()).await?, [words.join("\0")], "{change:?}");
     Ok(())
 }
@@ -104,7 +104,7 @@ async fn a_stopped_lima_guest_starts_only_after_its_edit_succeeds(#[case] edit_s
         }
         _ => {
             assert_matches!(outcome, Err(LimaError::Machine(MachineError::Command { source: CommandError { command, status: ExitStatus::Exited(status), stderr }, .. }))
-                if status == edit_status && stderr == "edit outcome\n" && command.contains("bin/limactl "));
+                if status == edit_status && stderr == "edit outcome" && command.contains("bin/limactl "));
             assert_eq!(recorded, [edit]);
         }
     }

@@ -103,6 +103,44 @@ async fn http_readiness_follows_the_status_from_the_requested_endpoint(#[case] r
     Ok(probed?)
 }
 
+#[tokio::test]
+async fn http_readiness_asks_again_after_a_request_left_unanswered() -> Result<(), Box<dyn core::error::Error>> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let ready = ready(Check::Http { port: listener.local_addr()?.port().try_into()?, path: PATH.to_owned() }, Duration::from_secs(2));
+    let serving = async {
+        let _unanswered = health_request(&listener).await?;
+        health_request(&listener).await?.get_mut().write_all(NO_CONTENT).await
+    };
+    let (served, probed) = time::timeout(Duration::from_secs(5), async { tokio::join!(serving, wait(&Machine::Local, Scope::User, NAME, &ready)) }).await?;
+    served?;
+    Ok(probed?)
+}
+
+#[tokio::test]
+async fn http_readiness_reaches_a_service_whose_port_another_program_holds_on_ipv6() -> Result<(), Box<dyn core::error::Error>> {
+    let service = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = service.local_addr()?.port();
+    let other = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await?;
+    let ready = ready(Check::Http { port: port.try_into()?, path: PATH.to_owned() }, Duration::from_secs(2));
+    let serving = async {
+        health_request(&other).await?.get_mut().write_all(UNAVAILABLE).await?;
+        health_request(&service).await?.get_mut().write_all(NO_CONTENT).await
+    };
+    let (served, probed) = time::timeout(Duration::from_secs(5), async { tokio::join!(serving, wait(&Machine::Local, Scope::User, NAME, &ready)) }).await?;
+    served?;
+    Ok(probed?)
+}
+
+#[tokio::test]
+async fn http_readiness_refuses_a_path_without_its_slash_before_anything_listens() -> Result<(), Box<dyn core::error::Error>> {
+    let closed = TcpSocket::new_v4()?;
+    closed.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+    let ready = ready(Check::Http { port: closed.local_addr()?.port().try_into()?, path: "health".to_owned() }, Duration::from_mins(1));
+    let refused = time::timeout(Duration::from_secs(5), wait(&Machine::Local, Scope::User, NAME, &ready)).await?;
+    assert_matches!(refused, Err(ServiceError::NotReady { source, .. }) if matches!(source.as_ref(), CheckError::Request(_)));
+    Ok(())
+}
+
 #[rstest]
 #[case::no_response(None)]
 #[case::unavailable_after_bad_request(Some(([BAD_REQUEST, UNAVAILABLE], 503, "index unavailable\n")))]
@@ -196,7 +234,7 @@ async fn an_exec_probe_preserves_the_last_exit_and_reaps_its_stalled_retry() -> 
         outcome?,
         Err(ServiceError::NotReady { service, within: elapsed, source, .. }) if service == NAME && elapsed == within
             && matches!(source.as_ref(), CheckError::Machine(MachineError::Command { source: CommandError { command: failed, status: ExitStatus::Exited(17), stderr }, .. })
-                if failed.contains("/bin/sh") && failed.contains(script_name) && stderr == "index is rebuilding\n")
+                if failed.contains("/bin/sh") && failed.contains(script_name) && stderr == "index is rebuilding")
     );
     Ok(())
 }

@@ -1,36 +1,20 @@
+use core::error::Error;
 use core::time::Duration;
+use core::{fmt, iter};
 use std::io;
 use std::path::PathBuf;
 
 use itertools::Itertools;
-use jiff::SignedDuration;
+use jiff::fmt::friendly::SpanPrinter;
 use nonempty_collections::NEVec;
 use zirbana_machine::MachineError;
 
-use crate::manager::Manager;
 use crate::readiness::CheckError;
 use crate::service::ServiceId;
 use crate::status::ProcessState;
-use crate::supervision::{Check, Scope};
+use crate::supervision::{Check, Field, Manager, Scope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "snake_case")]
-pub enum Field {
-    Text,
-    WorkingDirectory,
-    Memory,
-    Cpus,
-    OpenFiles,
-    After,
-    Attempts,
-    Readiness,
-    StopSignal,
-    Schedule,
-    TimeZone,
-    Logs,
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
@@ -40,9 +24,13 @@ pub enum ServiceError {
     NotReady { service: String, check: Check, within: Duration, source: Box<CheckError> },
     #[error("{manager} has no {scope} instance running")]
     Offline { manager: Manager, scope: Scope },
-    #[error("systemd could not {operation}")]
-    Bus { operation: String, source: Box<zbus::Error> },
-    #[error("systemd could not {operation}: {result}, {cause}{}", if let ProcessState::Ended(status) = process { format!(" ({status})") } else { String::new() })]
+    #[error("systemd could not {operation}: {error}{}", causes(error))]
+    Bus { operation: String, error: Box<zbus::Error> },
+    #[error(
+        "systemd could not {operation}: {}{}",
+        [result, cause].into_iter().filter(|word| !matches!(word.as_str(), "" | "success")).dedup().format(", "),
+        if let ProcessState::Ended(status) = process { format!(" ({status})") } else { String::new() }
+    )]
     Job { operation: String, result: String, cause: String, process: ProcessState },
     #[error("`{service}` is not a name `{prefix}` owns. Follow a prefix ending in `.` with a lowercase letter, then lowercase letters, digits or hyphens")]
     Unowned { service: String, prefix: String },
@@ -68,7 +56,8 @@ impl ServiceError {
     pub(crate) fn is_connection_lost(&self) -> bool {
         match self {
             Self::Machine(source) => source.is_connection_lost(),
-            Self::Bus { source, .. } => matches!(source.as_ref(), zbus::Error::InputOutput(_)),
+            Self::Bus { error, .. } => transport(error).is_some_and(|broken| broken.get_ref().and_then(|cause| cause.downcast_ref()).is_none_or(MachineError::is_connection_lost)),
+            Self::NotReady { source, .. } => matches!(source.as_ref(), CheckError::Machine(source) if source.is_connection_lost()),
             _ => false,
         }
     }
@@ -80,4 +69,10 @@ impl From<io::Error> for ServiceError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn duration(within: Duration) -> String { SignedDuration::try_from(within).map_or_else(|_| format!("{within:?}"), |within| format!("{within:#}")) }
+fn transport(error: &zbus::Error) -> Option<&io::Error> { if let zbus::Error::InputOutput(broken) = error { Some(broken) } else { None } }
+
+fn causes(error: &zbus::Error) -> impl fmt::Display {
+    iter::successors(transport(error).and_then(Error::source), |&cause| cause.source()).format_with("", |cause, write| write(&format_args!(": {cause}")))
+}
+
+pub(crate) fn duration(within: Duration) -> String { SpanPrinter::new().unsigned_duration_to_string(&within) }

@@ -9,16 +9,17 @@ use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_semantic_conventions::attribute::{
-    CPU_MODE, DISK_IO_DIRECTION, NETWORK_INTERFACE_NAME, NETWORK_IO_DIRECTION, SYSTEM_DEVICE, SYSTEM_FILESYSTEM_MOUNTPOINT, SYSTEM_FILESYSTEM_STATE, SYSTEM_FILESYSTEM_TYPE, SYSTEM_MEMORY_STATE,
+    CPU_MODE, DISK_IO_DIRECTION, NETWORK_INTERFACE_NAME, NETWORK_IO_DIRECTION, SYSTEM_DEVICE, SYSTEM_FILESYSTEM_MODE, SYSTEM_FILESYSTEM_MOUNTPOINT, SYSTEM_FILESYSTEM_STATE, SYSTEM_FILESYSTEM_TYPE,
+    SYSTEM_MEMORY_STATE, SYSTEM_PAGING_STATE,
 };
 use opentelemetry_semantic_conventions::metric::{
     SYSTEM_CPU_LOGICAL_COUNT, SYSTEM_CPU_TIME, SYSTEM_DISK_IO, SYSTEM_DISK_OPERATIONS, SYSTEM_FILESYSTEM_LIMIT, SYSTEM_FILESYSTEM_USAGE, SYSTEM_MEMORY_LIMIT, SYSTEM_MEMORY_LINUX_AVAILABLE,
-    SYSTEM_MEMORY_USAGE, SYSTEM_MEMORY_UTILIZATION, SYSTEM_NETWORK_ERRORS, SYSTEM_NETWORK_IO, SYSTEM_UPTIME,
+    SYSTEM_MEMORY_USAGE, SYSTEM_MEMORY_UTILIZATION, SYSTEM_NETWORK_ERRORS, SYSTEM_NETWORK_IO, SYSTEM_PAGING_USAGE, SYSTEM_PAGING_UTILIZATION, SYSTEM_UPTIME,
 };
 use zirbana_telemetry::metrics::Instrument::{Counter, Gauge, UpDownCounter};
 use zirbana_telemetry::metrics::{Series, number};
 
-use crate::facts::{Fact, Host, Memory};
+use crate::facts::{Fact, Host, Memory, PressureResource};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -30,13 +31,20 @@ impl Host {
         let uptime = read(&self.activity.uptime_seconds).map(|&uptime| (SYSTEM_UPTIME, "s", Gauge, Value::AsDouble(uptime), Vec::new()));
         let cpus = read(&self.cpus).map(|count| (SYSTEM_CPU_LOGICAL_COUNT, "{cpu}", UpDownCounter, number(count.get().into()), Vec::new()));
         let modes = read(&self.activity.cpu_seconds).flatten().map(|(mode, &spent)| (SYSTEM_CPU_TIME, "s", Counter, Value::AsDouble(spent), vec![attribute(CPU_MODE, mode)]));
-        let memory = read(&self.memory).flat_map(|&Memory { total, available }| {
-            let states = available.into_iter().flat_map(move |bytes| [("used", total.get().saturating_sub(bytes)), ("available", bytes)]).flat_map(move |(state, bytes)| {
-                let attributes = vec![attribute(SYSTEM_MEMORY_STATE, state)];
-                [(SYSTEM_MEMORY_USAGE, "By", UpDownCounter, number(bytes), attributes.clone()), (SYSTEM_MEMORY_UTILIZATION, "1", Gauge, ratio(bytes, total.get()), attributes)]
-            });
+        let load = read(&self.load)
+            .flat_map(|&load| iter::zip(["system.cpu.load_average.1m", "system.cpu.load_average.5m", "system.cpu.load_average.15m"], load))
+            .map(|(name, load)| (name, "{thread}", Gauge, Value::AsDouble(load.into()), Vec::new()));
+        let parts = |[usage, utilization, key]: [&'static str; 3], total: u64, state: &'static str, left: u64| {
+            [("used", total.saturating_sub(left)), (state, left)].into_iter().flat_map(move |(state, bytes)| {
+                let attributes = vec![attribute(key, state)];
+                [(usage, "By", UpDownCounter, number(bytes), attributes.clone()), (utilization, "1", Gauge, ratio(bytes, total), attributes)]
+            })
+        };
+        let memory = read(&self.memory).flat_map(|&Memory { total, available, swap }| {
+            let memory = available.map(|available| parts([SYSTEM_MEMORY_USAGE, SYSTEM_MEMORY_UTILIZATION, SYSTEM_MEMORY_STATE], total.get(), "available", available));
+            let paging = swap.map(|swap| parts([SYSTEM_PAGING_USAGE, SYSTEM_PAGING_UTILIZATION, SYSTEM_PAGING_STATE], swap.total.get(), "free", swap.free));
             let linux = available.filter(|_| self.operating_system == Os::Linux).map(|bytes| (SYSTEM_MEMORY_LINUX_AVAILABLE, "By", UpDownCounter, number(bytes), Vec::new()));
-            iter::once((SYSTEM_MEMORY_LIMIT, "By", UpDownCounter, number(total.get()), Vec::new())).chain(states).chain(linux)
+            iter::once((SYSTEM_MEMORY_LIMIT, "By", UpDownCounter, number(total.get()), Vec::new())).chain([memory, paging].into_iter().flatten().flatten()).chain(linux)
         });
         let disks = read(&self.activity.disks).flatten().flat_map(|(device, disk)| {
             [("read", disk.read_bytes, disk.reads), ("write", disk.written_bytes, disk.writes)].into_iter().flat_map(move |(direction, bytes, count)| {
@@ -51,25 +59,27 @@ impl Host {
             })
         });
         let filesystems = read(&self.activity.filesystems).flatten().flat_map(|held| {
-            let shared = vec![attribute(SYSTEM_DEVICE, &held.device), attribute(SYSTEM_FILESYSTEM_MOUNTPOINT, held.mount.display()), attribute(SYSTEM_FILESYSTEM_TYPE, &held.kind)];
+            let shared = vec![
+                attribute(SYSTEM_DEVICE, &held.device),
+                attribute(SYSTEM_FILESYSTEM_MOUNTPOINT, held.mount.display()),
+                attribute(SYSTEM_FILESYSTEM_TYPE, &held.kind),
+                attribute(SYSTEM_FILESYSTEM_MODE, if held.read_only { "ro" } else { "rw" }),
+            ];
             let reserved = held.capacity_bytes.saturating_sub(held.used_bytes).saturating_sub(held.available_bytes);
             let usage = [("used", held.used_bytes), ("free", held.available_bytes), ("reserved", reserved)]
                 .map(|(state, bytes)| (SYSTEM_FILESYSTEM_USAGE, "By", UpDownCounter, number(bytes), [shared.clone(), vec![attribute(SYSTEM_FILESYSTEM_STATE, state)]].concat()));
             iter::once((SYSTEM_FILESYSTEM_LIMIT, "By", UpDownCounter, number(held.capacity_bytes), shared)).chain(usage)
         });
-        let pressure = self.pressure.iter().flat_map(|(resource, pressure)| read(pressure).map(move |pressure| (resource, pressure))).flat_map(|(resource, pressure)| {
-            let scopes = iter::once(("some", &pressure.some)).chain(pressure.full.as_ref().map(|record| ("full", record)));
-            scopes.flat_map(move |(scope, record)| {
-                let stalled = vec![attribute("system.linux.pressure.resource", resource), attribute("system.linux.pressure.scope", scope)];
-                let averages = [(10_i64, record.avg10), (60, record.avg60), (300, record.avg300)].map(|(window, percent)| {
-                    let attributes = [stalled.clone(), vec![KeyValue::new("system.linux.pressure.window", window)]].concat();
-                    ("system.linux.pressure.average", "1", Gauge, Value::AsDouble(f64::from(percent) / 100.0), attributes)
-                });
-                let time = Value::AsDouble(Duration::from_micros(record.total).as_secs_f64());
-                iter::once(("system.linux.pressure.time", "s", Counter, time, stalled)).chain(averages)
-            })
+        let pressure = self.pressure.iter().flat_map(|(resource, pressure)| {
+            let (some, full) = match resource {
+                PressureResource::Cpu => ("system.cpu.linux.pressure.some_time", None),
+                PressureResource::Memory => ("system.memory.linux.pressure.some_time", Some("system.memory.linux.pressure.full_time")),
+                PressureResource::Io => ("system.io.linux.pressure.some_time", Some("system.io.linux.pressure.full_time")),
+            };
+            read(pressure).flat_map(move |pressure| iter::once((some, &pressure.some)).chain(full.zip(pressure.full.as_ref())))
         });
-        let points = uptime.chain(cpus).chain(modes).chain(memory).chain(disks).chain(interfaces).chain(filesystems).chain(pressure).collect::<Vec<_>>();
+        let pressure = pressure.map(|(name, record)| (name, "s", Counter, Value::AsDouble(Duration::from_micros(record.total).as_secs_f64()), Vec::new()));
+        let points = uptime.chain(cpus).chain(modes).chain(load).chain(memory).chain(disks).chain(interfaces).chain(filesystems).chain(pressure).collect::<Vec<_>>();
         let metrics = points.iter().map(|&(name, unit, instrument, ..)| (Series { time: observed, start: None, name, unit }, instrument)).unique_by(|(series, _)| series.name);
         let metrics = metrics.filter_map(|(series, instrument)| {
             let named = points.iter().filter(|(name, ..)| *name == series.name);

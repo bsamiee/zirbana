@@ -19,17 +19,18 @@ use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 
-use super::containers::{self, PASSWORD, POOLER_PORT, SERVER_PORT};
+use super::containers::{self, PASSWORD};
 use super::helpers::draw;
 use super::{Configuration, Container, Ports};
 use crate::connection::{Endpoints, execute, identifier, milliseconds};
 use crate::database_settings;
 use crate::databases::{DatabaseSpec, ServerSpec};
 use crate::errors::PostgresError;
+use crate::pgbouncer;
 use crate::roles::privileges::Reach;
 use crate::roles::{RoleNames, login};
 use crate::schema::{Declaration, digest};
-use crate::server::Server;
+use crate::server::{self, Server};
 use crate::statements::{Description, describe};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -98,7 +99,7 @@ impl Fixture {
         let guard = OptionFuture::from(lock.map(|path| Lock::acquire_async(path, Access::Exclusive))).await.transpose()?;
         let mut fixture = Self {
             database: declared.name.to_owned(),
-            ports: Ports { server: SERVER_PORT, pooler: POOLER_PORT },
+            ports: Ports { server: server::PORT, pooler: pgbouncer::PORT },
             password: draw(),
             reader_password: draw(),
             held: lock.is_none().then(|| Allocation { project: project.clone(), clone: None }),
@@ -190,7 +191,7 @@ async fn start(docker: &Docker, project: &Project, configuration: &Configuration
         port.ok_or_else(|| DockerError::Missing { subject: format!("published port {inside} of container {name}") })
     };
     let [server, pooler] = &names;
-    Ok((Ports { server: published(server, SERVER_PORT).await?, pooler: published(pooler, POOLER_PORT).await? }, password))
+    Ok((Ports { server: published(server, server::PORT).await?, pooler: published(pooler, pgbouncer::PORT).await? }, password))
 }
 
 async fn provision(server: &Server<'_>, declared: &FixtureDatabase<'_>, name: &str, [writer, reader]: [&SecretString; 2]) -> Result<(), PostgresError> {
