@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use zirbana::app::App;
 use zirbana_configuration::{GeneratedFile, Library, ProjectError, SourceTree, Target, Toolchain};
 
-use super::{Failure, ROOT, dotnet, passed, write_csproj};
+use super::{Failure, ROOT, passed, write_csproj};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -176,31 +176,17 @@ async fn a_python_app_imports_its_resources_from_where_its_code_is(#[case] pypro
     Ok(())
 }
 
+#[rstest]
+#[case::file_name("my-api.csproj", "", "my_api")]
+#[case::file_name_that_starts_with_a_digit("3d.Api.csproj", "", "_3d.Api")]
+#[case::stated_name_with_a_keyword("Api.csproj", "<PropertyGroup><RootNamespace>Studio.event</RootNamespace></PropertyGroup>", "Studio.@event")]
 #[tokio::test]
-async fn csharp_namespaces_allow_an_app_to_reference_the_binding() -> Result<(), Failure> {
-    let cases = [
-        ("my-api.csproj", "", "my_api", "my_api.Resources"),
-        ("3d.Api.csproj", "", "_3d.Api", "_3d.Api.Resources"),
-        ("Api.csproj", "<PropertyGroup><RootNamespace>Studio.event</RootNamespace></PropertyGroup>", "Studio.@event", "Studio.event.Resources"),
-    ];
-    let bindings = join_all(cases.map(async |(filename, configuration, ..)| {
-        let (_temp, root) = project_tree(&[])?;
-        write_csproj(&root.join(filename), "Exe", configuration)?;
-        let app = app("dotnet", filename)?;
-        let GeneratedFile { path, target } = located(source_tree(&root), &app).await?;
-        assert_eq!(path, Path::new("zirbana/Zirbana.g.cs"), "{filename}");
-        Ok(target.render(&app))
-    }))
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, Failure>>()?;
-    let main = cases.map(|(_, _, qualified, _)| format!("System.Console.WriteLine(typeof({qualified}.Resources).FullName);")).join("\n");
-    let (_temp, root) = project_tree(&[("Program.cs", &main)])?;
-    core::iter::zip(cases, bindings).try_for_each(|((filename, ..), binding)| fs_err::write(root.join(filename).with_extension("cs"), binding))?;
-    let project = root.join("Namespaces.csproj");
-    write_csproj(&project, "Exe", "")?;
-    let names = passed(&mut dotnet(&project)?)?;
-    assert_eq!(names.lines().collect::<Vec<_>>(), cases.map(|(_, _, _, runtime)| runtime), "{cases:?}");
+async fn a_csharp_app_finds_its_resources_in_its_own_namespace(#[case] file: &str, #[case] configuration: &str, #[case] wanted: &str) -> Result<(), Failure> {
+    let (_temp, root) = project_tree(&[])?;
+    write_csproj(&root.join(file), "Exe", configuration)?;
+    let GeneratedFile { path, target } = located(source_tree(&root), &app("dotnet", file)?).await?;
+    assert_matches!(target, Target::CSharp { namespace, .. } if namespace == wanted);
+    assert_eq!(path, Path::new("zirbana/Zirbana.g.cs"));
     Ok(())
 }
 

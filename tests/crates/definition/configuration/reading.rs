@@ -133,7 +133,7 @@ fn built(folder: &Path, target: &Target, apps: &[App], variables: &[Variable<'_>
         }
         Target::CSharp { library, .. } => {
             let (shared, reference) = match library {
-                Library::Embedded => ("Studio.server.Connections", ""),
+                Library::Embedded => ("_3d.@event.server.Connections", ""),
                 Library::Referenced => {
                     fs_err::create_dir(folder.join("library"))?;
                     write_csproj(&folder.join("library/Zirbana.csproj"), "Library", SHARED_CSHARP)?;

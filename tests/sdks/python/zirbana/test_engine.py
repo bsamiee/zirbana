@@ -204,7 +204,8 @@ def test_an_engine_runs_a_command_as_the_program_states_it(call: Callable[..., t
 
 
 @pytest.mark.parametrize(
-    ("language", "operation", "told"), [("python", "cancel", "cancelled stopping\n\n"), ("typescript", "cancel", "cancelled\n"), ("typescript", "expire", "cancelled stopping\n\n"), ("dotnet", "cancel", "cancelled stopping\n\n")]
+    ("language", "operation", "told"),
+    [("python", "cancel", "cancelled stopping\n\n"), ("typescript", "cancel", "cancelled\n"), ("typescript", "expire", "cancelled stopping\n\n"), ("dotnet", "cancel", "cancelled stopping\n\n")],
 )
 def test_a_cancelled_command_lets_its_engine_finish_and_waits_for_no_descendant(call: Callable[..., tuple[int, str, str]], tmp_path: Path, language: str, operation: str, told: str) -> None:
     """Give an engine asked to stop the time to write its record, while a process it started still holds its output."""

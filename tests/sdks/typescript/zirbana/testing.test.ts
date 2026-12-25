@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { once } from 'node:events';
 import { mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -39,7 +38,7 @@ const scripted = async (context: TestContext, ...turns: readonly string[]) => {
         assert.ok(child);
         child.ref();
         child.stdin.destroy();
-        if (child.exitCode === null) await once(child, 'exit');
+        if (child.exitCode === null) await new Promise((exited) => { child.once('exit', exited); });
     };
     context.after(async () => {
         if (start.mock.callCount() > 0) await ended();

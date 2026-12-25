@@ -4,6 +4,7 @@ use core::future::{pending, poll_fn};
 use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Poll;
+use std::io;
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -89,6 +90,15 @@ impl Line {
     }
 
     pub async fn until_killed<T>(&self, work: impl Future<Output = T>) -> Option<T> { self.killed.run_until_cancelled(work).await }
+
+    pub async fn once<T>(&self, work: impl Future<Output = T>) -> Option<T> { if self.killed.is_cancelled() { Some(work.await) } else { self.until_killed(work).await } }
+
+    pub async fn repeated<T, E>(&self, mut work: impl AsyncFnMut() -> Result<T, E>) -> Result<T, E> {
+        match self.once(work()).await {
+            Some(Ok(done)) => Ok(done),
+            Some(Err(_)) | None => work().await,
+        }
+    }
 }
 
 pub async fn sweep<E>(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Line>) -> Result<(), E>) -> Result<usize, Broken<E>> {
@@ -113,6 +123,8 @@ pub fn ran<T>(work: impl Future<Output = Result<T, Box<dyn Error + Send + Sync>>
     let ran = Builder::new_current_thread().enable_all().build().map_err(Into::into).and_then(|runtime| runtime.block_on(work));
     ran.map_err(|failure| TestCaseError::fail(failure.to_string()))
 }
+
+pub fn paused<T>(work: impl Future<Output = T>) -> io::Result<T> { Ok(Builder::new_current_thread().enable_time().start_paused(true).build()?.block_on(work)) }
 
 pub async fn abandoned<T>(polls: usize, work: impl Future<Output = T>) -> Option<T> {
     let (mut work, mut left) = (pin!(work), polls);

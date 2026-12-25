@@ -103,6 +103,23 @@ async fn a_session_whose_process_is_killed_takes_its_objects_along_and_nobody_el
 }
 
 #[tokio::test]
+async fn pruning_ends_the_sessions_of_engines_that_are_gone_and_no_others() -> Result<(), Box<dyn Error>> {
+    let (docker, home, elsewhere, project) = (local_docker().await?, home()?, home()?, unique("prune"));
+    own(&docker, &[Object::Labelled(&NAMESPACE.key(Label::Project), &project)])?;
+    docker.acquire(&PinnedImage::parse(BUSYBOX)?, None).await?;
+    let [here, there] = [&home, &elsewhere].map(|folder| EngineHome::User(folder.path()));
+    let kept = [owner(here, "1.5.0", "serving")?, owner(there, "1.4.2", "foreign")?, owner(here, "../../other", "broken")?];
+    for owner in kept.iter().cloned().chain([owner(here, "1.4.2", "gone")?, owner(here, "1.5.1-rc.1", "gone")?]) {
+        allocated(&docker, &project, owner).await?;
+    }
+    let _serving = Lock::acquire(&here.path(Location::SessionLock { version: "1.5.0" }), Access::Exclusive)?;
+    let pruned = Command::new(ENGINE).arg("prune").env("HOME", home.path()).env("DOCKER_HOST", docker_host()?).output().await?;
+    assert!(pruned.status.success(), "{}", String::from_utf8_lossy(&pruned.stderr));
+    assert_eq!(owners(&docker, &project).await?, vec![BTreeSet::from(kept); 3]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_session_starts_while_the_former_one_of_its_checkout_ends() -> Result<(), Box<dyn Error>> {
     let services = LocalServices::new("host-restart").await?;
     let (host, project) = (&services.host, &services.project);
