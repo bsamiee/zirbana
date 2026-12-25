@@ -139,6 +139,8 @@ pub(crate) async fn converge(
     step: &mut Step<'_, Address, DeploymentError>,
     state: &Snapshot,
 ) -> Result<Outputs, DeploymentError> {
+    let ordered = step.request.work.get("capacity").map(serde_path_to_error::deserialize).transpose()?;
+    let machine = &Machine { capacity: ordered.unwrap_or_else(|| machine.capacity.clone()), ..machine.clone() };
     let (held, address) = (allocated(machine, state)?, step.change.address.clone());
     let account = connections.accounts.compute(&machine.capacity, machine.origin.id()).await?;
     let (machines, size) = (account.machines(), size(&machine.capacity).ok_or_else(|| unsupported(machine, "no provider supplies it"))?);
