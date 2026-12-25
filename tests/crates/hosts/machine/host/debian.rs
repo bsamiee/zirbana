@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use futures::StreamExt;
-use hmac_sha256::Hash;
 use rstest::rstest;
+use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 use zirbana_filesystem::Download;
 use zirbana_machine::commands::{Privilege, shell};
