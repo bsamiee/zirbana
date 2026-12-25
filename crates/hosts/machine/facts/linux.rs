@@ -24,7 +24,9 @@ const PROBES: [&str; 12] = [
     "cat /proc/pressure/memory",
     "cat /proc/pressure/io",
     "cat /proc/uptime",
-    "cat /proc/diskstats",
+    r#"while read -r major minor name counts; do
+        read -r hidden 2>/dev/null </sys/class/block/"$name"/hidden && [ "$hidden" = 1 ] || echo "$major $minor $name $counts"
+    done </proc/diskstats"#,
     "cat /proc/net/dev",
 ];
 
