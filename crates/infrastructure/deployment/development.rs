@@ -14,7 +14,6 @@ use nonempty_collections::NEVec;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
-use zirbana::daemon::Scope;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, LOCAL, Segment};
@@ -30,6 +29,7 @@ use zirbana_placement::catalog::{ServiceEngine, service_memory};
 use zirbana_placement::resources::Resources;
 use zirbana_provisioning::graph::Graph;
 use zirbana_service_manager::ServiceError;
+use zirbana_service_manager::supervision::Scope;
 
 use self::graph::{Reading, here};
 use self::start::Starting;

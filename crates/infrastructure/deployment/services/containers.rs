@@ -20,6 +20,7 @@ use zirbana_docker::{ContainerSpec, Gateway, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Routing, ServiceEngine, interface};
 use zirbana_registry::PinnedImage;
+use zirbana_service_manager::supervision::{Logs, Stop};
 
 use super::traefik::listeners;
 use crate::DeploymentError;
@@ -113,7 +114,7 @@ pub(super) fn specs(
         };
         let label = (NAMESPACE.key(WorkloadLabel::ServiceEngine), engine.to_string());
         let made = |alias: Name, ready, command, body: ContainerCreateBody, networks: &NEVec<String>| {
-            let row = Container { id: Id::try_from(alias)?, image: (), command, keep: Lifecycle { ready, .. }, on: (), .. };
+            let row = Container { id: Id::try_from(alias)?, image: (), command, keep: Lifecycle { ready, stop: Stop::default() }, logs: Logs::default(), on: (), .. };
             let host_config = Some(HostConfig { auto_remove, restart_policy: None, ..body.host_config.unwrap_or_default() });
             spec(&owned, &row, ContainerCreateBody { host_config, ..body }, gateway, &image, networks)
         };

@@ -18,7 +18,7 @@ use zirbana_accounts::{Kind, Location, Observation, Operation, ProviderError, Re
 use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes};
 use crate::machines::aws::{PROVIDER, TOKEN, performance, zone};
 
-// --- [DISKS] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Kind<Account> for Disk {
@@ -98,7 +98,7 @@ impl Kind<Account> for Disk {
     }
 }
 
-// --- [SNAPSHOTS] -----------------------------------------------------------------------
+// --- [SNAPSHOTS]
 
 #[async_trait]
 impl Kind<Account> for Snapshot {

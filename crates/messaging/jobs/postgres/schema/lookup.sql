@@ -84,7 +84,7 @@ create or replace function jobs.holds_records(held jobs.queue) returns boolean l
         union all select from jobs.outbox o where o.queue = held.name
         union all select from jobs.inbox r where r.queue = held.name
         union all select from jobs.stream_buffer b where b.stream = held.name
-        union all select from jobs.stream_record r where r.stream = held.name
+        union all select from jobs.stream_partition p join jobs.stream s on s.name = p.stream where p.stream = held.name and p.first_position < s.next_position
         union all select from jobs.job j where j.queue = held.name and j.outcome < 'failed' and not held.retired
         union all select from jobs.schedule s where s.queue = held.name and not held.retired
         union all select from jobs.stream s where s.name = held.name and s.next_position > 0 and not held.retired

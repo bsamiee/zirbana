@@ -16,10 +16,11 @@ use zirbana_docker::{Docker, DockerError};
 use zirbana_terminal::process::{CommandError, CommandOutput};
 
 use super::containers::{self, READY, Storage};
-use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS, literal};
+use crate::connection::{MAINTENANCE_SETTINGS, literal};
 use crate::errors::PostgresError;
+use crate::installation::{ADMINISTRATOR, PORT};
 use crate::replica::Replica;
-use crate::server::{PORT, Server};
+use crate::server::Server;
 
 // --- [VALUES] --------------------------------------------------------------------------
 

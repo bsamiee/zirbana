@@ -28,7 +28,7 @@ use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{self, GROUP, INSTALLER, Installation, Membership, RELEASE, prepare};
 use zirbana_placement::resources::Os;
 use zirbana_service_manager::plan::Plan;
-use zirbana_service_manager::supervision::{Restart, Scope, Stop};
+use zirbana_service_manager::supervision::{Restart, Scope};
 use zirbana_service_manager::{Manager, Service, ServiceId, ServiceManager};
 
 use crate::DeploymentError;
@@ -279,7 +279,6 @@ async fn login(services: &ServiceManager, start: Option<DockerStart>) -> Result<
         arguments: iter::chain(arguments, Lima::start_arguments(LIMA_INSTANCE).map(str::to_owned)).collect(),
         environment: BTreeMap::from([("LIMA_HOME".to_owned(), text(folders.as_os_str())?), ("PATH".to_owned(), text(lima.search_path())?)]),
         restart: Restart::OnFailure,
-        stop: Stop { signal: None, within: zirbana::app::process::Stop::within().into() },
         ..
     };
     let observed = services.observe(&name, &[]).await?;

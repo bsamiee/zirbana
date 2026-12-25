@@ -43,7 +43,7 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 uuid = { workspace = true, features = ["serde", "std", "v7"] }
-zirbana-postgres = { workspace = true, optional = true }
+zirbana-postgres = { workspace = true, features = ["client"], optional = true }
 zirbana-resources = { workspace = true, optional = true }
 
 [lints]

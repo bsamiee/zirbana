@@ -24,7 +24,7 @@ use zirbana_terminal::process::ExitStatus;
 use crate::support::services::decoded;
 use crate::support::{home, unique};
 
-// --- [FIXTURE] -------------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 struct Job<'home> {
     home: &'home Path,
@@ -125,7 +125,7 @@ fn plist(path: &Path) -> io::Result<Dictionary> { plist::from_file(path).map_err
 
 fn arguments(list: &Dictionary) -> Option<Vec<&str>> { list.get("ProgramArguments")?.as_array()?.iter().map(Value::as_string).collect() }
 
-// --- [CASES] ---------------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_login_daemon_reloads_after_a_plist_edit_and_leaves_no_override() -> io::Result<()> {

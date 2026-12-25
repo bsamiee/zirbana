@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use zirbana_postgres::roles::RoleNames;
+use zirbana_postgres::installation::RoleNames;
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseSpec, ServerSpec};
 

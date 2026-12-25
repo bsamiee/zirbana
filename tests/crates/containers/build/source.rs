@@ -69,7 +69,7 @@ async fn taken(working: &WorkingTree, paths: &[&str]) -> Result<String, SourceEr
     Ok(shell(snapshot.repository(), r#"git ls-tree -r "$1""#, &[&snapshot.tree().to_string()]).await?)
 }
 
-// --- [TREES] ---------------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
 #[case::staged_and_on_disk(&[EDITS], "", &[""])]

@@ -5,6 +5,7 @@ use aws_sdk_ec2::types::{DomainType, Placement, RequestSpotLaunchSpecification, 
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, Credential, connect};
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::{Location, Lookup, ProviderError, Recorded, Refusal, Submission, Supplier};
 use zirbana_accounts_tests::{Internet, Moto, Outcome, bought, census, converges, keeps_the_contract, online, orders_once};
 use zirbana_compute::addresses::{self, Address, AddressFamily};
@@ -28,7 +29,7 @@ const GIBIBYTE: NonZero<u64> = NonZero::new(1 << 30).unwrap();
 const DISK: disks::Request<'static> = disks::Request { bytes: GIBIBYTE, kind: None, snapshot: None };
 
 async fn opened(internet: &Internet) -> Outcome<(Account, Client, String)> {
-    let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some(REGION)).await.into_builder().endpoint_url(&internet.address).build();
+    let config = connect(Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some(REGION)).await.into_builder().endpoint_url(&internet.address).build();
     let (account, client) = (Account::new(&config, Location { region: Some(REGION.to_owned()), zone: Some(ZONE.to_owned()) }), Client::new(&config));
     let images = client.describe_images().send().await?;
     let image = images.images().iter().filter(|image| image.root_device_type().is_some_and(|device| device.as_str() == "ebs")).find_map(|image| image.image_id());

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 
-// --- [WORKFLOW] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Workflow<'settings> {

@@ -24,6 +24,7 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::Address;
 use zirbana_accounts::Provider;
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_backup::{ArchiveFormat, Capture, Objects, Repository, S3, Store as ArchiveStore, Subject};
 use zirbana_backup_tests::{FORMAT, a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, file};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
@@ -31,7 +32,7 @@ use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_docker::containers::health::Check;
 use zirbana_docker_tests::{Store as Server, store};
 use zirbana_faults::Line;
-use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
+use zirbana_object_storage::{AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
@@ -83,7 +84,7 @@ async fn s3(bucket: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     Ok(Arc::new(builder.with_access_key_id(id).with_secret_access_key(secret).with_conditional_put(S3ConditionalPut::ETagMatch).build()?))
 }
 
-// --- [LAWS] ----------------------------------------------------------------------------
+// --- [LAWS]
 
 async fn keeps_state(store: Arc<dyn Store>) -> Result<(), Box<dyn Error>> {
     let key = StateKey::generate().expose_secret().parse::<StateKey>()?;

@@ -12,11 +12,12 @@ use serde::Deserialize;
 
 use super::containers::{SETTINGS_FILE, upload};
 use super::helpers::{Disposable, Helper, Session, WORKING_DIRECTORY, draw, with_disposable};
-use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS, literal};
+use crate::connection::{MAINTENANCE_SETTINGS, literal};
 use crate::database_settings;
 use crate::databases::{DatabaseRefusal, Effect};
 use crate::errors::PostgresError;
 use crate::extensions::ExtensionChange;
+use crate::installation::ADMINISTRATOR;
 use crate::replica::Replica;
 use crate::schema::changes::{Catalog, Changes, HazardKind, Lock};
 use crate::schema::{Comparison, Pending, digest};

@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
 use zirbana::app::process::{Cpus, Trigger};
-use zirbana::container::Logs;
 use zirbana::errors::grouped;
 use zirbana::hosting::{Replicas, ServiceKind};
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana_service_manager::supervision::Logs;
 
 use super::evidence::{Compute, Evidence, Limits, Resource};
 use crate::catalog::{Routing, ServiceEngine, interface, ports, service_memory};
@@ -36,7 +36,7 @@ impl Demand {
     pub(super) fn server(workload: Address, category: ServiceKind, engine: ServiceEngine) -> Self {
         let front = service_memory(ServiceKind::ReverseProxy, ServiceEngine::Traefik).filter(|_| interface(category).routing == Routing::Proxied);
         let memory = service_memory(category, engine).into_iter().chain(front).map(|Size(bytes)| bytes).reduce(|own, front| own.saturating_add(front.get())).map(Size);
-        let compute = Compute { memory, disk_bytes: ports(engine).iter().map(|_| written(Logs { .. })).sum(), .. };
+        let compute = Compute { memory, disk_bytes: ports(engine).iter().map(|_| written(Logs::default())).sum(), .. };
         Self { workload, compute, elastic: !matches!(engine, ServiceEngine::Valkey | ServiceEngine::Redis), .. }
     }
 
@@ -131,7 +131,7 @@ impl Intent {
             let workload = Address::from(&run.process);
             let ports = run.published.into_iter().collect();
             let stated = Compute { cpus: run.cpus, memory: run.memory, gpus: run.gpus, .. };
-            Demand { stated, ports, ..spread(workload, &run.on, Compute { disk_bytes: written(Logs { .. }), ..stated }) }
+            Demand { stated, ports, ..spread(workload, &run.on, Compute { disk_bytes: written(Logs::default()), ..stated }) }
         });
         let containers = self.resources.containers.iter().map(move |container| spread((&container.id).into(), &container.on, Compute { disk_bytes: written(container.logs), .. }));
         let daemons = self.resources.daemons.iter().map(move |daemon| {
@@ -172,4 +172,4 @@ impl Intent {
     }
 }
 
-fn written(Logs { max_size: Size(size), max_files }: Logs) -> u64 { size.get().saturating_mul(max_files.get().into()) }
+fn written(Logs { max_size: Size(size), max_files }: Logs<Size>) -> u64 { size.get().saturating_mul(max_files.get().into()) }

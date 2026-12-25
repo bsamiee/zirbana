@@ -25,7 +25,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::Line;
 
-// --- [HTTP] ----------------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 pub async fn served(router: Router) -> io::Result<(String, JoinSet<io::Result<()>>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -87,7 +87,7 @@ where S: AsyncRead + AsyncWrite + Send + Unpin + 'static {
     Ok(response)
 }
 
-// --- [AWS_SDK] -------------------------------------------------------------------------
+// --- [AWS_SDK]
 
 #[derive(Debug)]
 struct Cut {
@@ -111,7 +111,7 @@ pub fn sdk(client: SharedHttpClient, line: &Arc<Line>) -> SharedHttpClient {
     http_client_fn(move |settings, components| SharedHttpConnector::new(Cut { held: client.http_connector(settings, components), line: Arc::clone(&line) }))
 }
 
-// --- [POSTGRESQL] ----------------------------------------------------------------------
+// --- [POSTGRESQL]
 
 pub async fn postgres(upstream: String, line: &Arc<Line>) -> io::Result<(u16, AbortOnDropHandle<io::Result<()>>)> {
     let (listener, line) = (TcpListener::bind(("127.0.0.1", 0)).await?, Arc::clone(line));
