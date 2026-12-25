@@ -4,6 +4,8 @@ mod disposal;
 mod interruption;
 mod journey;
 mod neighbors;
+#[cfg(target_os = "linux")]
+mod managed;
 mod previews;
 mod release;
 mod renames;

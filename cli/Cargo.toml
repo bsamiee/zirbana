@@ -74,6 +74,7 @@ oci-spec = { workspace = true, features = ["distribution", "image"] }
 plist.workspace = true
 proptest.workspace = true
 rand.workspace = true
+rcgen.workspace = true
 redis.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls"] }
 rmcp.workspace = true
@@ -85,6 +86,7 @@ sqlx = { workspace = true, features = ["derive", "postgres"] }
 tar.workspace = true
 temp-env.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs"] }
 tokio-util = { workspace = true, features = ["codec", "rt"] }
 toml.workspace = true
 url.workspace = true
