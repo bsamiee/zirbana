@@ -369,7 +369,7 @@ async fn an_unchanged_folder_compares_nothing_until_somebody_changes_the_databas
 async fn a_folder_of_two_thousand_tables_is_applied_and_compared() -> Result<(), Box<dyn Error>> {
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
     let declared = Declared::new(&shared, "tests", &password);
-    let tables = (0..2_000).map(|index| format!("CREATE TABLE stock_{index} (id bigint PRIMARY KEY, name text NOT NULL, note text DEFAULT 'none');")).collect::<String>();
+    let tables = (0..2_000).map(|index| format!("CREATE TABLE stock_{index} (id bigint PRIMARY KEY, name text NOT NULL, note text DEFAULT 'none');")).collect::<Vec<_>>().concat();
     let [first, second] = [tables.clone(), format!("{tables} ALTER TABLE stock_7 ADD COLUMN size int;")].map(|sql| Folder::new(&sql, BTreeSet::new()));
     declared.reconcile(first.spec(&declared)).await?;
     let plan = declared.plan(second.spec(&declared)).await?;
