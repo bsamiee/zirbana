@@ -8,6 +8,7 @@ use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::json;
 use uuid::Uuid;
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::{
     Declaration, Holder, Identity, Location, Lookup, Observation, Owner, Provider, ProviderError, Recorded, Records, Refusal, Resource, Standing, Supplier, aws, azure, digitalocean, google,
 };
@@ -151,7 +152,7 @@ fn rds_is_asked_for_a_final_snapshot_wherever_it_can_take_one() -> Outcome {
     const UNABLE: &[&str] = &["creating", "failed", "incompatible-create", "incompatible-network", "incompatible-restore", "insufficient-capacity", "restore-error", "upgrade-failed"];
     let (sent, removals) = channel();
     online(Rds(sent), async |internet| {
-        let credential = aws::Credential::Key { id: "testing", secret: "testing", session_token: None };
+        let credential = aws::Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None });
         let config = aws::connect(credential, Some("us-east-1")).await.into_builder().endpoint_url(&internet.address).build();
         let servers: &dyn Supplier<Server> = &aws::Account::new(&config, Location { region: Some("us-east-1".to_owned()), zone: Some("us-east-1a".to_owned()) });
         let copy = format!("final-{}", REMOVAL.simple());

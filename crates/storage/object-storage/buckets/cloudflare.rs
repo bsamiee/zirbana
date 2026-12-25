@@ -10,6 +10,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::cloudflare::Client;
 use zirbana_accounts::http::pages;
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier, present};
@@ -17,7 +18,7 @@ use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Prov
 use super::access::Access;
 use super::retention::enabled;
 use super::{Bucket, BucketChange, BucketSpec, CONCURRENT_READS, Retained, in_turn};
-use crate::client::{AccessKey, ObjectStorage, settled};
+use crate::client::{ObjectStorage, settled};
 
 // --- [VALUES] --------------------------------------------------------------------------
 

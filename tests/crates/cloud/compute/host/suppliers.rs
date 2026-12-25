@@ -3,6 +3,7 @@ use core::num::NonZero;
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, Credential, connect};
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::Location;
 use zirbana_accounts_tests::{Moto, Outcome, bought, keeps_the_contract, online, orders_once};
 use zirbana_compute::addresses::{self, Address, AddressFamily};
@@ -34,7 +35,7 @@ const fn ordered((launch, size): &(Launch, Size)) -> Request<'_> {
 #[rstest]
 fn aws_keeps_the_contract(#[values(Kind::Machine, Kind::Disk, Kind::Snapshot, Kind::Address)] kind: Kind) -> Outcome {
     online(Moto::ec2(cloud()?), async |internet| {
-        let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some(REGION)).await.into_builder().endpoint_url(&internet.address).build();
+        let config = connect(Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some(REGION)).await.into_builder().endpoint_url(&internet.address).build();
         let (client, account) = (aws_sdk_ec2::Client::new(&config), &Account::new(&config, Location { region: Some(REGION.to_owned()), zone: Some(ZONE.to_owned()) }));
         let images = client.describe_images().send().await?;
         let image = images.images().iter().filter(|image| image.root_device_type().is_some_and(|device| device.as_str() == "ebs")).find_map(|image| image.image_id()).ok_or("the cloud has no image")?;

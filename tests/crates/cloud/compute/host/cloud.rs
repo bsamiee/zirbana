@@ -5,6 +5,7 @@ use core::time::Duration;
 use aws_sdk_ec2::types::Placement;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, Credential, connect};
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::{Location, Lookup, Observation, Recorded, Resource, Supplier};
 use zirbana_compute::disks::Disk;
 use zirbana_compute::machines::Machine;
@@ -30,7 +31,7 @@ pub(crate) struct Cloud {
 
 impl Cloud {
     pub(crate) async fn start() -> Outcome<Self> {
-        let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some(REGION)).await;
+        let config = connect(Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some(REGION)).await;
         let config = config.into_builder().endpoint_url(cloud()?).build();
         let client = aws_sdk_ec2::Client::new(&config);
         let images = client.describe_images().send().await?;

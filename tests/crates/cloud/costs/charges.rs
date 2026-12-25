@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use jiff::civil::{Date, date};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::{Location, aws, azure, digitalocean, google, hostinger};
 use zirbana_accounts_tests::{Answers, Bytes, Loss, Outcome, Request, Shelf, google_key, online, swept};
 use zirbana_costs::charges::ChargeCategory::{Adjustment, Credit, Purchase, Tax, Usage};
@@ -122,7 +123,7 @@ fn aws_without_resources(request: &Request<Bytes>) -> Option<Value> {
 }
 
 async fn aws_account(address: &str) -> aws::Account {
-    let config = aws::connect(aws::Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("us-east-1")).await;
+    let config = aws::connect(aws::Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some("us-east-1")).await;
     aws::Account::new(&config.into_builder().endpoint_url(address).build(), Location::default())
 }
 

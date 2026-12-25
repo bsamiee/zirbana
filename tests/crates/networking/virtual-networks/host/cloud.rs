@@ -2,6 +2,7 @@ use core::error::Error;
 
 use zirbana_accounts::Location;
 use zirbana_accounts::aws::{Account, Credential, connect};
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_docker_tests::cloud;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -9,6 +10,6 @@ use zirbana_docker_tests::cloud;
 pub(crate) async fn started() -> Result<Account, Box<dyn Error>> { Ok(connected(&cloud()?).await) }
 
 pub(crate) async fn connected(address: &str) -> Account {
-    let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("us-west-2")).await;
+    let config = connect(Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some("us-west-2")).await;
     Account::new(&config.into_builder().endpoint_url(address).build(), Location { region: Some("us-west-2".to_owned()), zone: None })
 }
