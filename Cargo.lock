@@ -9836,6 +9836,7 @@ dependencies = [
  "zirbana-reverse-proxy",
  "zirbana-service-manager",
  "zirbana-ssh",
+ "zirbana-ssh-tests",
  "zirbana-state",
  "zirbana-telemetry",
  "zirbana-terminal",

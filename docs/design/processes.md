@@ -69,6 +69,8 @@ Tasks with uncertain exit can repeat only under a defined repeat guarantee. A lo
 
 Supervisors own installed definitions, start policies and process state independently. Report which changed and name the native limits and scheduling rules. Resolve commands using the target supervisor's program search path. User scope follows the target session model. Inventory programs installed by the engine for update or removal.
 
+Plans read each unit and its program on the host. A change states whether the process runs, which settings and variables differ, and the digest of the installed program. A daemon that matches its declaration is no change, whatever its record says. A daemon that nothing declares any more is listed as removed. The outbox relay and the backup timer of a machine are read the same way. When files of others override a unit, the plan names them before anything runs.
+
 Daemon status reports installed units in user and system scopes on reachable machines. Named requests include machines that remain in deployment state. Restart requires one matching unit and returns the supervisor's acknowledgement. Select a machine to restrict either operation. Use status after restart to observe the new process.
 
 ## [06]-[SANDBOXES]
