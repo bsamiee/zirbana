@@ -1,16 +1,23 @@
 use core::error::Error;
+use core::time::Duration;
 use std::collections::BTreeSet;
+use std::env;
 use std::process::{Command, Stdio};
 
 use bollard::models::VolumeCreateRequest;
+use jiff::Timestamp;
 use nonempty_collections::nebts;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
+use tokio::time::Instant;
 use zirbana::literal;
 use zirbana::reference::{Address, Segment};
+use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Request, Unplugged, online};
 use zirbana_deployment::development::guest::Needed;
+use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::inventory::Inventory;
+use zirbana_deployment::plan::{Apps, Target, inspect};
 use zirbana_deployment::report::local::{Effect, guest, stated};
 use zirbana_deployment::report::{self, Plan};
 use zirbana_deployment::{DeploymentError, Recovery};
@@ -139,6 +146,72 @@ fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(
     assert!(plan.partial(), "{plan}");
     assert_eq!(DeploymentError::PartialPlan(Box::new(plan)).recovery(), Some((Recovery::VerifyBackup, Some("production"))));
     Ok(())
+}
+
+// --- [SUPPLIERS]
+
+fn planned(machines: &Value, peer: impl Cloud + 'static, read: impl FnOnce(&Plan, Duration) -> Outcome) -> Outcome {
+    let home = TempDir::new_in("/tmp")?;
+    let host = Host {
+        root: home.path().to_owned(),
+        home: home.path().to_owned(),
+        path: env::var_os("PATH").unwrap_or_default(),
+        engine: Engine::read(env::current_exe()?)?,
+        auth_config: None,
+        doppler_token: None,
+        started: Timestamp::now(),
+    };
+    let production = json!({
+        "id": "environment:production",
+        "machines": machines,
+        "instances": [{ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb" } } }]
+    });
+    let document = decode(&json!({ "schema": "<version>", "backend": "studio", "environments": [production] }).to_string())?;
+    temp_env::with_var("DIGITALOCEAN_TOKEN", Some("trial"), || {
+        online(peer, async |_| {
+            let (run, began) = (Run::new("plan", Timestamp::now()), Instant::now());
+            let plan = inspect(&run, &document, &Target::Named(literal!(Name, "production")), &Apps::new(), &host, false).await?;
+            read(&plan, began.elapsed())
+        })
+    })
+}
+
+fn sold(request: &Request<Bytes>) -> Option<Value> {
+    let size = json!({ "sku": "1-DO-PG", "attributes": [("cpu_type", "Shared"), ("vcpu", "2"), ("memory_gb", "4")].map(|(name, value)| json!({ "name": name, "value": value })),
+        "prices": [{ "currency": "USD", "rate": "0.08", "unit": "ITEM_PER_HOUR" }] });
+    match request.uri().path() {
+        "/v2/account" => Some(json!({ "account": { "status": "active", "team": { "uuid": "1" } } })),
+        "/v2/databases" => Some(json!({ "databases": [] })),
+        "/v2/databases/options" => Some(json!({
+            "options": { "pg": { "regions": ["nyc3"], "versions": ["18"], "layouts": [{ "num_nodes": 2, "sizes": ["db-s-2vcpu-4gb"] }] } },
+            "version_availability": { "pg": [] }
+        })),
+        "/v2/catalog/product-groups/pg/skus" => Some(json!({ "skus": [size], "next_page_token": "" })),
+        _ => None,
+    }
+}
+
+#[test]
+fn an_order_of_a_database_says_who_can_connect_to_it() -> Outcome {
+    planned(&json!([]), Answers(sold), |plan, _| {
+        let changes = plan.changes.iter().flat_map(Graph::changes).map(ToString::to_string).collect::<Vec<_>>();
+        let order = changes.iter().find(|change| change.starts_with("create instance:main/runtime")).ok_or_else(|| plan.to_string())?;
+        assert!(order.contains("accepts: connections from every address, 0.0.0.0/0"), "{order}");
+        Ok(())
+    })
+}
+
+#[test]
+fn what_depends_on_an_unreachable_supplier_says_so_once_after_one_look() -> Outcome {
+    let edge = json!({ "id": "machine:edge", "adopt": "7", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } } });
+    planned(&json!([edge]), Unplugged, |plan, waited| {
+        let shown = plan.to_string();
+        let told = shown.lines().filter(|line| line.contains("DigitalOcean cannot be reached")).collect::<Vec<_>>();
+        let once = ["machine:edge", "instance:main"].map(|subject| told.iter().filter(|line| line.contains(subject)).count());
+        assert_eq!((once, told.len()), ([1, 1], 2), "{shown}");
+        assert!(waited < Duration::from_secs(20), "the plan waited {waited:?} for one supplier");
+        Ok(())
+    })
 }
 
 // --- [LOCAL]

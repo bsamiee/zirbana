@@ -52,6 +52,8 @@ pub trait Cloud: Debug + Send + Sync {
 
     fn is_near(&self) -> bool { true }
 
+    fn is_reached(&self) -> bool { true }
+
     fn refusal(&self, status: StatusCode) -> Reply { reply(status, "{}") }
 
     fn writes(&self, request: &Request<Bytes>) -> bool { request.method() != Method::GET }
@@ -101,6 +103,18 @@ impl Cloud for Answers {
     }
 
     async fn reset(&self) -> Outcome { Ok(()) }
+}
+
+#[derive(Debug)]
+pub struct Unplugged;
+
+#[async_trait]
+impl Cloud for Unplugged {
+    async fn answer(&self, _: Request<Bytes>) -> Reply { reply(StatusCode::NOT_FOUND, "") }
+
+    async fn reset(&self) -> Outcome { Ok(()) }
+
+    fn is_reached(&self) -> bool { false }
 }
 
 #[derive(Debug)]
@@ -250,6 +264,9 @@ impl Internet {
     }
 
     async fn respond(self: Arc<Self>, request: Request<Incoming>) -> io::Result<Response<Full<Bytes>>> {
+        if request.method() == Method::CONNECT && !self.cloud.is_reached() {
+            return Ok(reply(StatusCode::BAD_GATEWAY, "").map(Full::new));
+        }
         if request.method() == Method::CONNECT {
             let host = request.uri().host().unwrap_or_default().to_owned();
             let acceptor = self.acceptor(host).map_err(io::Error::other)?;

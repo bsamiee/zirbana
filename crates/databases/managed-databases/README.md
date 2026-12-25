@@ -69,7 +69,7 @@ Fields you leave out keep what the provider has or chooses. Fields you state are
 - Without an administrator, Cloud SQL leaves `postgres` without a password
 - `Request::network` places the server on a private network, and `sources` is the exact set that can reach it
 - With an empty set of sources, nobody reaches the server. RDS and DigitalOcean cannot do that and refuse it
-- DigitalOcean clusters without rules are open to every address, and read as `0.0.0.0/0`
+- DigitalOcean clusters without rules are open to every address, and read as `0.0.0.0/0`. State that network to order one so
 - Azure takes no sources with the order. Send `Change::Admit` once the server is ready.
 - On a private network, Azure servers have no firewall and refuse any set
 - `Change::Resize` sets size, nodes and storage. Storage never shrinks, and a standby stays while `Capacity::nodes` is `None`

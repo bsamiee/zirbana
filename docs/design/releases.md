@@ -16,6 +16,7 @@ Planning chosen apps places them beside the workloads that already run. Their pr
 
 - Selections name the consumers they affect. A planned removal of chosen apps refuses to strand a retained consumer
 - Report unreadable suppliers or hosts as unknown. Dependent work waits and independent results remain available
+- Look once at a supplier in each observation. Every address that needs an unreachable one names it once
 - Record completed effects before releasing dependents. Failures report both completed and unresolved work
 - Report costs remaining after removal, including retained data, outstanding orders and reserved capacity
 

@@ -162,7 +162,7 @@ pub struct Endpoint {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 pub enum Source {
-    #[display("{_0}")]
+    #[display("{}{_0}", if _0.prefix_len() == 0 { "every address, " } else { "" })]
     Network(IpNet),
     #[display("machine {_0}")]
     Machine(String),

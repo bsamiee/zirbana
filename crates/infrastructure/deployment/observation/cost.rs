@@ -3,7 +3,7 @@ use core::ops::Range;
 use std::collections::BTreeMap;
 use std::io;
 
-use futures::future::OptionFuture;
+use futures::future::{OptionFuture, join};
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -13,6 +13,7 @@ use serde_with::serde_as;
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::Origin;
+use zirbana_accounts::look_once;
 use zirbana_costs::charges::Statement;
 
 use crate::DeploymentError;
@@ -127,6 +128,6 @@ pub async fn read<'document>(run: &Run, document: &'document Document, environme
             .await;
         Billing { dates, accounts, unsupported }
     }));
-    let (quotes, billing) = tokio::join!(quotes, billing);
+    let (quotes, billing): (Vec<_>, _) = look_once(join(quotes, billing)).await;
     Ok(Report { at, backend: &document.backend, environment: environment.id.name(), quotes, existing_machines, billing })
 }

@@ -109,7 +109,7 @@ struct Removing<'run> {
 
 pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, selection: Selection) -> Result<Retirement, DeploymentError> {
     let inputs = Inputs::read(run, document, environment, host, &selection).await?;
-    let Discovery { machines, actions, outcomes } = run.bounded(async || inputs.discover(&inputs.state, &selection, run.parallel).await).await?;
+    let Discovery { machines, actions, outcomes } = run.observing(async || inputs.discover(&inputs.state, &selection, run.parallel).await).await?;
     let engines = machines.into_iter().map(|(machine, runtime)| (machine, runtime.engine)).collect();
     let planned = Retirement { backend: document.backend.clone(), environment: environment.clone(), selection, basis: BTreeMap::new(), engines, actions, outcomes };
     let scope = planned.scope(&inputs.state);

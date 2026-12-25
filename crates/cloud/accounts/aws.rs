@@ -14,18 +14,23 @@ use aws_smithy_async::future::pagination_stream::PaginationStream;
 use aws_smithy_http_client::proxy::ProxyConfig;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_smithy_http_client::{Connector, tls};
-use aws_smithy_runtime_api::client::http::{HttpConnectorSettings, SharedHttpClient};
+use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpClient, SharedHttpConnector, http_client_fn};
+use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
+use aws_smithy_runtime_api::client::result::ConnectorError;
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_types_convert::stream::PaginationStreamExt;
 use aws_types::SdkConfig;
+use backon::{ExponentialBuilder, Retryable};
 use futures::{Stream, TryStreamExt};
+use reqwest::Url;
 
 use crate::aws_sdk;
 use crate::cache::Cache;
-use crate::errors::ProviderError;
+use crate::errors::{ProviderError, causes, is_unconnected};
 use crate::provider::Provider;
 #[cfg(feature = "aws-dns")]
 use crate::provider::{Operation, Progress};
+use crate::reach::{look, reached, unreached};
 use crate::resource::Location;
 use crate::supplier::Scope;
 
@@ -99,19 +104,44 @@ impl Scope for Account {
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { crate::route53::progress(&self.config, &operation.receipt::<String>(Provider::Aws)?).await }
 }
 
+#[derive(Debug, Clone)]
+struct Looking(SharedHttpConnector);
+
+impl Looking {
+    async fn first(self, host: String, request: HttpRequest) -> Result<HttpResponse, ConnectorError> {
+        let is_unsent = |failure: &ConnectorError| causes(failure).any(is_unconnected);
+        let ask = async || self.0.call(request.try_clone().ok_or_else(|| ConnectorError::user("a streamed body cannot be sent again".into()))?).await;
+        match ask.retry(ExponentialBuilder::default().with_jitter()).when(|failure| is_unsent(failure) && look(&host).is_none()).await {
+            Err(failure) if is_unsent(&failure) => Err(given(unreached(Provider::Aws, &host, ProviderError::sdk(Provider::Aws, "connect")(failure)))),
+            answer => answer.inspect(|_| reached(&host)),
+        }
+    }
+}
+
+impl HttpConnector for Looking {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let host = Url::parse(request.uri()).map_or_default(|url| url.authority().to_owned());
+        match look(&host) {
+            Some(Err(earlier)) => HttpConnectorFuture::ready(Err(given(earlier))),
+            None if request.body().bytes().is_some() => HttpConnectorFuture::new(self.clone().first(host, request)),
+            _ => self.0.call(request),
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [ACCOUNTS]
 
 pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkConfig {
     let region = RegionProviderChain::first_try(region.map(|region| Region::new(region.to_owned()))).or_default_provider();
-    let config = aws_config::defaults(BehaviorVersion::latest()).region(region).load().await;
+    let config = aws_config::defaults(BehaviorVersion::latest()).region(region).load().await.into_builder().http_client(pooled()).build();
     let credentials = match credential {
         Credential::Environment => return config,
         Credential::Key { id, secret, session_token } => SharedCredentialsProvider::new(Credentials::new(id, secret, session_token.map(str::to_owned), None, "configured")),
         Credential::WebIdentity { role, token_file } => {
             let identity = StaticConfiguration { web_identity_token_file: token_file.to_path_buf(), role_arn: role.to_owned(), session_name: SESSION.to_owned() };
-            let settings = ProviderConfig::default().with_region(config.region().cloned());
+            let settings = ProviderConfig::default().with_region(config.region().cloned()).with_http_client(pooled());
             SharedCredentialsProvider::new(web_identity_token::Builder::default().configure(&settings).static_configuration(identity).build())
         }
         Credential::AssumeRole { role, external_id } => {
@@ -133,13 +163,18 @@ fn pooled() -> SharedHttpClient {
         builder.set_connector_settings(settings.cloned()).set_sleep_impl(components.and_then(RuntimeComponents::sleep_impl));
         builder.build()
     };
-    CLIENT.get_or_init(|| aws_smithy_http_client::Builder::new().build_with_connector_fn(connector)).clone()
+    CLIENT.get_or_init(|| {
+        let client = aws_smithy_http_client::Builder::new().build_with_connector_fn(connector);
+        http_client_fn(move |settings, components| SharedHttpConnector::new(Looking(client.http_connector(settings, components))))
+    }).clone()
 }
 
 fn within(config: &SdkConfig, location: &Location) -> SdkConfig {
     let region = location.region.clone().map(Region::new).or_else(|| config.region().cloned());
     config.clone().into_builder().region(region).build()
 }
+
+fn given(failure: ProviderError) -> ConnectorError { ConnectorError::other(failure.into(), None) }
 
 #[must_use]
 pub fn home_region(region: &str) -> &'static str {

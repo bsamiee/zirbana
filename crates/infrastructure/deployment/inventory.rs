@@ -359,6 +359,8 @@ fn gone(address: &Address, origin: &Origin, state: &Snapshot) -> Option<Deployme
     recorded.or_else(|| origin.id().map(|id| format!("{id} is gone at its supplier"))).map(|reason| unread(address.clone(), reason))
 }
 
+fn is_about(held: &Subject, subject: &Subject) -> bool { held == subject || matches!((held, subject), (Subject::Declared(held), Subject::Declared(part)) if held.contains(part)) }
+
 fn causes(failure: &DeploymentError) -> Vec<(Option<&Subject>, String)> {
     match failure {
         DeploymentError::At { subject, source } => vec![(Some(subject), Report::new(source.as_ref()).to_string())],
@@ -373,16 +375,28 @@ impl Inventory {
     }
 
     fn fail(&mut self, failures: impl IntoIterator<Item = DeploymentError>) {
-        let mut known = self.failures.iter().map(|failure| Report::new(failure).to_string()).collect::<BTreeSet<_>>();
-        let is_explained = |failure: &DeploymentError| matches!(failure, DeploymentError::At { subject, source: DeploymentError::Account(error) } if self.explains(subject, error));
-        let failures = failures.into_iter().filter(|failure| !is_explained(failure) && known.insert(Report::new(failure).to_string())).collect::<Vec<_>>();
-        self.failures.extend(failures);
+        for failure in failures {
+            let told = causes(&failure);
+            let is_known = |(subject, reason): &(Option<&Subject>, String)| {
+                self.failures.iter().flat_map(causes).any(|(held, known)| known == *reason && (held == *subject || held.zip(*subject).is_some_and(|(held, subject)| is_about(held, subject))))
+            };
+            let is_explained = matches!(&failure, DeploymentError::At { subject, source: DeploymentError::Account(error) } if self.explains(subject, error));
+            if is_explained || told.iter().all(is_known) {
+                continue;
+            }
+            let tells = |address: Address, error: &AccountError| {
+                let (subject, reason) = (Subject::from(address), Report::new(error).to_string());
+                told.iter().any(|(held, known)| *known == reason && held.is_some_and(|held| is_about(&subject, held)))
+            };
+            self.unoffered.retain(|name, error| !self.instances.get(name).is_some_and(|address| tells(address.clone(), error)));
+            self.machines.iter_mut().for_each(|(name, machine)| _ = machine.catalog_error.take_if(|error| tells(Segment::Machine(name.clone()).into(), error)));
+            self.failures.push(failure);
+        }
     }
 
     fn explains(&self, subject: &Subject, error: &AccountError) -> bool {
         let AccountError::MissingCredential { credential, .. } = error else { return false };
-        let is_about = |held: &Subject| held == subject || matches!((held, subject), (Subject::Declared(held), Subject::Declared(part)) if held.contains(part));
-        self.missing.iter().any(|refusal| is_about(&refusal.at.subject) && refusal.reason.contains(&credential.to_string()))
+        self.missing.iter().any(|refusal| is_about(&refusal.at.subject, subject) && refusal.reason.contains(&credential.to_string()))
     }
 
     pub(crate) fn narrow(&mut self, concerns: impl Fn(&Subject) -> bool) {
@@ -443,7 +457,7 @@ impl Inventory {
         let majors = iter::zip(instances, majors).map(|(instance, major)| {
             let latest = || inventory.databases.get(instance.name()).and_then(offers::Offer::latest_major);
             let major = major.and_then(|major| match major.or_else(latest) {
-                None if hosted::managed(instance).is_some() => Err(unsupported_by(instance.name(), "the provider listed no available PostgreSQL major")),
+                None if hosted::managed(instance).is_some() && !inventory.unoffered.contains_key(instance.name()) => Err(unsupported_by(instance.name(), "the provider listed no available PostgreSQL major")),
                 major => Ok(major),
             });
             inventory.settle(instance.address(), major).flatten()
@@ -506,7 +520,9 @@ impl Inventory {
         let observed = each(managed, planner.bound, async |instance| (instance, hosted::Change::observe(planner, instance, state).await)).await;
         for (instance, change) in observed {
             let Some(change) = self.settle(instance.address(), change) else { continue };
-            self.standing.extend((change.action == Action::Keep).then(|| instance.address().child(Segment::Runtime)));
+            let runtime = instance.address().child(Segment::Runtime);
+            self.live.extend(change.order().map(|order| (runtime.clone(), order)));
+            self.standing.extend((change.action == Action::Keep).then_some(runtime));
             self.managed.insert(instance.name().clone(), change);
         }
     }

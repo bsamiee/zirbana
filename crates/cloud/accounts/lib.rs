@@ -33,6 +33,7 @@ pub mod http;
 pub mod incus;
 mod kind;
 mod provider;
+mod reach;
 mod resource;
 #[cfg(feature = "aws-dns")]
 pub mod route53;
@@ -42,6 +43,7 @@ mod survey;
 pub use errors::{Call, ProviderError, Refusal, present};
 pub use kind::{CONCURRENT_READS, Kind, Natives};
 pub use provider::{Looks, Operation, Progress, Provider, Replay, Submission};
+pub use reach::look_once;
 pub use resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded, is_same};
 pub use supplier::{Fixed, Resource, Scope, Standing, Supplier};
 pub use survey::{Declaration, Holder, Records, Survey, Surveyed};

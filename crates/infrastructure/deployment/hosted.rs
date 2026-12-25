@@ -6,10 +6,12 @@ use std::sync::nonpoison::Mutex;
 
 use futures::TryStreamExt;
 use futures::future::OptionFuture;
+use ipnet::IpNet;
 use itertools::Itertools;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgSslMode;
 use url::Host;
@@ -23,7 +25,7 @@ use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{Declaration, Lookup, Observation, Recorded, Records, Scope, Supplier, Survey};
 use zirbana_managed_databases::pools::{self, Pool};
-use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server};
+use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server, Source};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls};
 use zirbana_placement::postgres::{EngineRole, engine_role};
@@ -31,13 +33,13 @@ use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKin
 use zirbana_postgres::Endpoints;
 use zirbana_postgres::installation::IDLE_IN_TRANSACTION;
 use zirbana_provisioning::execution::{Outputs, Step};
-use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::graph::{Action, DataEffect, Interruption};
 use zirbana_provisioning::record::Record;
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::application::task::intend_seeds;
-use crate::changes::acquisition;
+use crate::changes::{Live, Standing, acquisition};
 use crate::operator::Operator;
 use crate::plan::Planner;
 use crate::record::{CredentialKind, draw_credentials};
@@ -131,6 +133,11 @@ impl Change {
         };
         Ok(Self { configuration, held, observed, action })
     }
+
+    pub(crate) fn order(&self) -> Option<Live> {
+        let shown = json!({ "accepts": format!("connections from {}", admitted().iter().format(", ")) });
+        (self.action == Action::Create).then_some(Live { standing: Standing::Absent, effects: (Interruption::None, DataEffect::None), shown })
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -160,7 +167,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
             origin: servers::Origin::Empty { version: Some(&version), administrator: None },
             capacity: &capacity,
             network: None,
-            sources: None,
+            sources: Some(&admitted()),
         };
         Ok(ordering.create(servers, wanted).await?)
     };
@@ -249,6 +256,8 @@ pub(crate) async fn release_pools(change: &Change, address: &Address, unclaimed:
     }
     Ok(())
 }
+
+fn admitted() -> BTreeSet<Source> { [Source::Network(IpNet::default())].into() }
 
 pub(crate) const fn managed<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<&Postgres> {
     if let Hosting::Provider(HostedService::DigitaloceanPostgres(provider)) = &instance.placed.hosting { Some(provider) } else { None }

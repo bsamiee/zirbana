@@ -64,6 +64,8 @@ Runs for chosen apps change what [placement](../placement/README.md#02-selection
 
 `existing` records an object without an owner, and no change or removal reaches it. `adopt` records the request that marked it. `Plan` lists the holdings of an account before the first of either. Adopting a database gives the login with its name a new password, and the plan says so. An override names a database or bucket on the server of the app.
 
+A plan, a cost report and a removal look once at each supplier. One that cannot be reached is named at each address that needs it, and the rest stands. `apply` asks again when a change starts. A managed database is ordered open to every address, which its `create` change states under `accepts`.
+
 Every other operation claims what it changes. Rollback is an apply of the apps it moves, and an app that release did not have is removed with them. Removal claims its objects and the owners of their containers. `state settle` and `state adopt` claim their object. `state repair` claims open requests and unfinished container replacements, and runs both as one graph that orders nothing. Backups claim the databases they capture, a preview its own environment, and `daemon restart` the daemon.
 
 Apps commit one by one, each after its own routes. Apps that did not finish get their previous routes and containers back, and their new copies stop. First versions keep the processes that started.

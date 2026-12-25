@@ -21,10 +21,10 @@ use reqwest::redirect::Policy;
 use reqwest::{Method, StatusCode, Url};
 use rstest::rstest;
 use serde_json::{Value, json};
-use tokio::time::advance;
+use tokio::time::{Instant, advance};
 use zirbana_accounts::aws_sdk::write_error;
 use zirbana_accounts::http::{Client, Grant, Issuer};
-use zirbana_accounts::{Location, Operation, Progress, Provider, ProviderError, Scope as _, azure, digitalocean, google};
+use zirbana_accounts::{Location, Operation, Progress, Provider, ProviderError, Scope as _, azure, digitalocean, google, look_once};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -98,6 +98,32 @@ async fn a_read_is_repeated_until_the_provider_answers() -> Result<(), Box<dyn E
     let (client, served) = serve(vec![String::new(), answer("503 Service Unavailable", ""), answer("429 Too Many Requests", ""), answer("200 OK", r#"{"id":7}"#)])?;
     assert_eq!(client.get::<Value>(["droplets", "7"], &[]).await?, json!({ "id": 7 }));
     assert_eq!(served.join().map_err(|_| "the server stopped")??, 4);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_work_asks_a_provider_that_never_answered_once() -> Result<(), Box<dyn Error>> {
+    let (client, served) = serve(vec![String::new(); 4])?;
+    let look = async || client.get::<Value>(["droplets"], &[]).await.err().ok_or("the provider answered");
+    let (first, at) = look_once(async {
+        let (first, at) = (look().await?, Instant::now());
+        let again = [look().await?, client.delete(["droplets", "1"]).await.err().ok_or("the change was sent")?];
+        assert_eq!(again.map(|error| (error.to_string(), error.rejected())), [(); 2].map(|()| (first.to_string(), true)));
+        Ok::<_, Box<dyn Error>>((first, at))
+    })
+    .await?;
+    assert_eq!((at.elapsed(), served.join().map_err(|_| "the server stopped")??), (Duration::ZERO, 4));
+    assert!(look().await?.to_string() != first.to_string() && at.elapsed() > Duration::ZERO, "another work looks again");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_that_answered_once_is_asked_again_after_a_failure() -> Result<(), Box<dyn Error>> {
+    let found = || answer("200 OK", r#"{"id":7}"#);
+    let (client, served) = serve([vec![found()], vec![String::new(); 4], vec![found()]].concat())?;
+    let read = async || client.get::<Value>(["droplets", "7"], &[]).await.ok();
+    assert_eq!(look_once(async { [read().await, read().await, read().await] }).await, [Some(json!({ "id": 7 })), None, Some(json!({ "id": 7 }))]);
+    assert_eq!(served.join().map_err(|_| "the server stopped")??, 6);
     Ok(())
 }
 

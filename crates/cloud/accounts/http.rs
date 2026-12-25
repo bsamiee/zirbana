@@ -21,8 +21,9 @@ use serde_path_to_error::Track;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use crate::errors::{Answer, Call, ProviderError, present};
+use crate::errors::{Answer, Call, ProviderError, causes, is_unconnected, present};
 use crate::provider::Provider;
+use crate::reach::{look, reached, unreached};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -67,13 +68,14 @@ pub struct Client {
     provider: Provider,
     http: reqwest::Client,
     pub(crate) endpoint: Url,
+    pub(crate) host: String,
     login: Arc<Login>,
 }
 
 impl Client {
     pub fn new(provider: Provider, http: reqwest::Client, endpoint: Url) -> Result<Self, ProviderError> {
         (!endpoint.cannot_be_a_base() && endpoint.has_host()).ok_or_else(|| provider.refuse(&endpoint, "the API needs a hierarchical URL"))?;
-        Ok(Self { provider, http, endpoint, login: Arc::default() })
+        Ok(Self { provider, http, host: endpoint.authority().to_owned(), endpoint, login: Arc::default() })
     }
 
     pub fn hosted(provider: Provider, endpoint: &str) -> Result<Self, ProviderError> { Self::new(provider, client()?, Url::parse(endpoint).map_err(ProviderError::sdk(provider, "address the API"))?) }
@@ -115,20 +117,33 @@ impl Client {
         let answered = async move {
             let (client, request) = unsent.build_split();
             let request = request.map_err(ProviderError::sdk(self.provider, "build the request"))?;
-            let held = self.login.authorization(None).await?;
-            let answer = self.exchanged(&client, &request, held.as_ref(), is_query).await?;
-            if answer.status != StatusCode::UNAUTHORIZED {
-                return Ok(answer);
+            look(&self.host).transpose()?;
+            let is_safe = matches!(*request.method(), Method::GET | Method::HEAD) && request.body().is_none();
+            let asking = async {
+                let held = self.login.authorization(None).await?;
+                let answer = self.exchanged(&client, &request, held.as_ref(), (is_safe, is_query || is_safe)).await?;
+                if answer.status != StatusCode::UNAUTHORIZED {
+                    return Ok(answer);
+                }
+                let issued = self.login.authorization(held.as_ref()).await?;
+                if issued == held { Ok(answer) } else { self.exchanged(&client, &request, issued.as_ref(), (is_safe, is_query || is_safe)).await }
+            };
+            let is_unanswered = |error: &ProviderError| (is_query || is_safe) && matches!(error, ProviderError::Exchange { source, .. } if !source.is_builder());
+            match asking.await {
+                Err(error) if is_unanswered(&error) || causes(&error).any(is_unconnected) => Err(unreached(self.provider, &self.host, error)),
+                answer => answer.inspect(|_| reached(&self.host)),
             }
-            let issued = self.login.authorization(held.as_ref()).await?;
-            if issued == held { Ok(answer) } else { self.exchanged(&client, &request, issued.as_ref(), is_query).await }
         };
         answered.boxed()
     }
 
-    async fn exchanged(&self, client: &reqwest::Client, request: &Request, authorization: Option<&HeaderValue>, is_query: bool) -> Result<Response, ProviderError> {
-        let is_safe = matches!(*request.method(), Method::GET | Method::HEAD) && request.body().is_none();
-        let is_read = is_query || is_safe;
+    async fn exchanged(
+        &self,
+        client: &reqwest::Client,
+        request: &Request,
+        authorization: Option<&HeaderValue>,
+        (is_safe, is_read): (bool, bool),
+    ) -> Result<Response, ProviderError> {
         let hop = async |address: &Url| {
             let mut copy = request.try_clone().ok_or_else(|| self.provider.refuse(address, "a streamed body cannot be sent again"))?;
             copy.url_mut().clone_from(address);
@@ -145,7 +160,7 @@ impl Client {
         };
         let is_due = |left: &Result<Response, ProviderError>| match left {
             Ok(_) => true,
-            Err(ProviderError::Exchange { source, .. }) => !source.is_builder() && (is_read || Answer::of(source).is_unsent),
+            Err(ProviderError::Exchange { source, .. }) => !source.is_builder() && (is_read || Answer::of(source).is_unsent) && !matches!(look(&self.host), Some(Err(_))),
             Err(_) => false,
         };
         let wait = |left: &Result<Response, ProviderError>, planned: Option<Duration>| match left.as_ref().ok().and_then(Response::retry_after) {

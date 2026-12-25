@@ -13,6 +13,8 @@ use google_cloud_gax::paginator::internal::PageableResponse;
 use google_cloud_gax::retry_policy::{Aip194Strict, RetryPolicy, RetryPolicyExt};
 use google_cloud_gax::retry_result::RetryResult;
 use google_cloud_gax::retry_state::RetryState;
+use google_cloud_gax::retry_throttler::{AdaptiveThrottler, RetryThrottler};
+use google_cloud_gax::throttle_result::ThrottleResult;
 use reqwest::StatusCode;
 use reqwest::header::AUTHORIZATION;
 use serde::{Deserialize, Serialize};
@@ -24,13 +26,16 @@ use crate::cloud_dns;
 use crate::cloud_sql;
 #[cfg(feature = "google-compute")]
 use crate::compute_engine;
-use crate::errors::{Answer, ProviderError, present};
+use crate::errors::{Answer, ProviderError, causes, is_unconnected, present};
 use crate::http::{parse, retry_after};
 use crate::provider::{Operation, Progress, Provider};
+use crate::reach::{look, reached, unreached};
 use crate::resource::Location;
 use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
+
+const HOST: &str = "googleapis.com";
 
 const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 
@@ -73,8 +78,9 @@ impl Client {
         F: ClientFactory<Client = T, Credentials = Credentials>,
         T: Clone + Send + Sync + 'static,
     {
-        let retries = Unthrottled.with_time_limit(Duration::from_mins(2));
-        let open = async || builder.with_credentials(self.credentials.clone()).with_retry_policy(retries).build().await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"));
+        look(HOST).transpose()?;
+        let (retries, throttler) = (Looking(Unthrottled.with_time_limit(Duration::from_mins(2))), Looking(AdaptiveThrottler::default()));
+        let open = async || builder.with_credentials(self.credentials.clone()).with_retry_policy(retries).with_retry_throttler(throttler).build().await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"));
         self.cached("", open).await
     }
 
@@ -93,6 +99,39 @@ impl RetryPolicy for Unthrottled {
             Some(StatusCode::TOO_MANY_REQUESTS) => RetryResult::Continue(error),
             _ => Aip194Strict.on_error(state, error),
         }
+    }
+}
+
+#[derive(Debug)]
+struct Looking<Held>(Held);
+
+impl<Held: RetryPolicy> RetryPolicy for Looking<Held> {
+    fn on_error(&self, state: &RetryState, error: Error) -> RetryResult {
+        const REPEATS: u32 = 3;
+        let is_unanswered = causes(&error).any(is_unconnected) || state.idempotent && error.is_timeout();
+        (!is_unanswered).then(|| reached(HOST));
+        match (look(HOST), self.0.on_error(state, error)) {
+            (Some(Err(earlier)), _) => RetryResult::Permanent(Error::connect(earlier)),
+            (Some(Ok(())), flow) => flow,
+            (None, RetryResult::Continue(error)) if state.attempt_count <= REPEATS => RetryResult::Continue(error),
+            (None, RetryResult::Continue(error) | RetryResult::Exhausted(error) | RetryResult::Permanent(error)) =>
+                RetryResult::Permanent(Error::connect(unreached(Provider::Google, HOST, ProviderError::sdk(Provider::Google, "connect")(error)))),
+        }
+    }
+
+    fn on_throttle(&self, state: &RetryState, error: Error) -> ThrottleResult { self.0.on_throttle(state, error) }
+
+    fn remaining_time(&self, state: &RetryState) -> Option<Duration> { self.0.remaining_time(state) }
+}
+
+impl<Held: RetryThrottler> RetryThrottler for Looking<Held> {
+    fn throttle_retry_attempt(&self) -> bool { self.0.throttle_retry_attempt() }
+
+    fn on_retry_failure(&mut self, flow: &RetryResult) { self.0.on_retry_failure(flow); }
+
+    fn on_success(&mut self) {
+        reached(HOST);
+        self.0.on_success();
     }
 }
 
