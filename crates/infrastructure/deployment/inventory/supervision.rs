@@ -13,7 +13,7 @@ use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
 use zirbana_provisioning::graph::{DataEffect, Interruption};
-use zirbana_service_manager::plan::{Action, Change, Comparison};
+use zirbana_service_manager::plan::{Action, Change, Comparison, Difference};
 use zirbana_service_manager::{Manager, Observation, ProcessState, Service, ServiceError, ServiceManager, ServiceStatus};
 
 use super::{Inventory, Reached, each};
@@ -47,8 +47,9 @@ struct Host<'plan> {
 
 impl Live {
     fn supervised(services: &ServiceManager, wanted: &Service, observed: &Observation, change: &Change) -> Result<Self, ServiceError> {
-        let effects = (if matches!(change.action, Action::Restart(_)) { Interruption::Service } else { Interruption::None }, DataEffect::None);
         let Comparison { status, program, is_installed, differences } = services.compare(wanted, observed)?;
+        let is_interrupted = differences.contains(&Difference::Interrupted);
+        let effects = (if is_interrupted || matches!(change.action, Action::Restart(_)) { Interruption::Service } else { Interruption::None }, DataEffect::None);
         let process = match status {
             _ if observed.offline.contains(&wanted.id.scope) => "unknown, as its manager does not run".to_owned(),
             Some(ServiceStatus { process: ProcessState::Running { .. }, .. }) => "running".to_owned(),
@@ -59,7 +60,7 @@ impl Live {
         let differs = differences.iter().map(ToString::to_string).collect::<BTreeSet<_>>();
         let program = program.map(hex::encode);
         Ok(match change.action {
-            Action::Unchanged => Self { standing: Standing::Same, effects, shown: Value::Null },
+            Action::Unchanged if !is_interrupted => Self { standing: Standing::Same, effects, shown: Value::Null },
             _ if !is_installed => Self { standing: Standing::Absent, effects, shown: json!({ "installed": program }) },
             _ => Self { standing: Standing::Differs(differs.clone()), effects, shown: json!({ "process": process, "differs": differs, "installed": program }) },
         })
