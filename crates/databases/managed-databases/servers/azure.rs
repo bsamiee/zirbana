@@ -14,8 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{Resource, ResourceType, Subscription};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Location, Observation, Operation, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Kind, Location, Observation, Operation, Provider, ProviderError, Refusal, Submission};
 
 use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Origin, Request, Role, Server, Source, State, check_engine, has_standby, reachable};
 use crate::offers::azure::{SERVERS, Sku, compute, regional_capabilities};
@@ -100,9 +99,11 @@ impl TryFrom<&Source> for FirewallRule {
 
 #[async_trait]
 impl Kind<Subscription> for Server {
+    type Native = Resource<Value>;
+
     const ENDPOINT: ResourceType = SERVERS;
 
-    fn id(_: &Subscription, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
+    fn id(_: &Subscription, _: &Request<'_>, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
 
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let (id, server) = (native.path()?, native.decode::<FlexibleServer>()?);

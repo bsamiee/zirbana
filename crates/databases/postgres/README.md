@@ -130,4 +130,6 @@ async fn describe_search(connection: &mut PgConnection) -> Result<Description, D
 }
 ```
 
-With `pg_trgm` and a `text` message column, PostgreSQL reports `pg_catalog.text` for `$1` and `pg_catalog.float4` for `score`. Parameters and columns retain their positions, including duplicate column labels. Types give catalog schema and name, resolving domains to their base types. `Column::is_nullable` is false for a column its table declares `NOT NULL`, unless the statement can add nulls through an outer join, grouping sets, `MERGE`, `OLD` or `NEW`.
+With `pg_trgm` and a `text` message column, PostgreSQL reports `pg_catalog.text` for `$1` and `pg_catalog.float4` for `score`. Parameters and columns retain their positions, including duplicate column labels. Types give catalog schema and name, resolving domains to their base types. `Column::is_nullable` is false for a column its table declares and enforces as `NOT NULL`, unless the statement can add nulls through an outer join, grouping sets, `MERGE`, `OLD` or `NEW`. PostgreSQL does not enforce it for foreign tables, tables with rules, or a parent whose constraint is `NO INHERIT`.
+
+`describe_all` describes many statements with one catalog query and returns every refused one. Call it outside a transaction, as a refusal aborts an open one.
