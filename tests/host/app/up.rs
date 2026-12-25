@@ -23,7 +23,6 @@ use zirbana_deployment::ownership::{NAMESPACE, checkout};
 use zirbana_docker::Label;
 use zirbana_docker_tests::Object;
 
-use crate::image::bases::ran;
 use crate::support::endpoint::{docker_host, local_docker};
 use crate::support::{home, own, removed, session, unique};
 
@@ -84,14 +83,10 @@ createServer(async ({ url }, response) => {
 ",
     )
     .await?;
-    let git = |arguments: &[&str]| {
-        let mut command = Command::new("git");
-        command.current_dir(root.path()).args(arguments);
-        command
-    };
-    ran(&mut git(&["init", "--quiet"])).await?;
-    ran(&mut git(&["add", "."])).await?;
-    ran(&mut git(&["-c", "user.name=Host Fixture", "-c", "user.email=fixture@zirbana.invalid", "commit", "--quiet", "-m", "portfolio fixture"])).await?;
+    let git = async |arguments: &[&str]| Command::new("git").current_dir(root.path()).args(arguments).status().await?.exit_ok().map_err(io::Error::other);
+    git(&["init", "--quiet"]).await?;
+    git(&["add", "."]).await?;
+    git(&["-c", "user.name=Host Fixture", "-c", "user.email=fixture@zirbana.invalid", "commit", "--quiet", "-m", "portfolio fixture"]).await?;
 
     let docker = local_docker().await?;
     let endpoint = docker_host()?;

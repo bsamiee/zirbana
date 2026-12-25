@@ -1,0 +1,7 @@
+{
+    "zones": {"id": "023e105f4ecef8ad9ca31a8372d0c353", "name": "example.com", "account": {"id": "023e105f4ecef8ad9ca31a8372d0c353", "name": "Example Account Name"}, "name_servers": ["bob.ns.cloudflare.com", "lola.ns.cloudflare.com"], "plan": {"legacy_id": "free"}, "status": "active", "type": "full"},
+    "cfd_tunnel": {"id": "f70ff985-a4ef-4643-bbbc-4a0ed4fc8415", "account_tag": "699d98642c564d2e855e9661899b7252", "config_src": "cloudflare", "created_at": "2021-01-25T18:22:34.317854Z", "deleted_at": null, "metadata": {}, "name": "blog", "remote_config": true, "status": "healthy", "tun_type": "cfd_tunnel"},
+    "configurations": {"account_id": "023e105f4ecef8ad9ca31a8372d0c353", "config": null, "source": "cloudflare", "tunnel_id": "f70ff985-a4ef-4643-bbbc-4a0ed4fc8415", "version": 1},
+    "rulesets": {"id": "2f2feab2026849078ba485f918791bdc", "name": "Cache rules", "kind": "zone", "phase": "http_request_cache_settings", "version": "1", "rules": []},
+    "dns_records": {"id": "023e105f4ecef8ad9ca31a8372d0c353", "name": "example.com", "type": "A", "content": "198.51.100.4", "proxied": false, "proxiable": true, "ttl": 3600, "comment": null, "modified_on": "2014-01-01T05:20:00.12345Z"}
+}

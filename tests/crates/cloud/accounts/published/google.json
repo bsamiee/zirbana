@@ -1,0 +1,13 @@
+{
+    "instances": {"status": "TERMINATED"},
+    "disks": {"status": "READY"},
+    "snapshots": {"status": "READY"},
+    "images": {"status": "READY", "diskSizeGb": "10"},
+    "addresses": {"status": "RESERVED", "address": "203.0.113.9"},
+    "networks": {},
+    "subnetworks": {"state": "READY"},
+    "firewalls": {"direction": "INGRESS"},
+    "routes": {"routeStatus": "ACTIVE"},
+    "managedZones": {"nameServers": ["ns-cloud-a1.googledomains.com."]},
+    "machineTypes": {"name": "e2-small", "guestCpus": 2, "memoryMb": 2048}
+}

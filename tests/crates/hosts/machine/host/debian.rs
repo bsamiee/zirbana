@@ -1,11 +1,15 @@
 use core::assert_matches;
 use core::error::Error;
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use futures::StreamExt;
 use oci_spec::image::Os;
+use rstest::rstest;
+use tokio::time::timeout;
 use zirbana_machine::cloud_init::{self, CloudInit};
-use zirbana_machine::commands::Privilege;
+use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::docker::{Installation, Membership};
 use zirbana_machine::facts::Host;
 use zirbana_machine::facts::network::{Interface, Route};
@@ -60,6 +64,24 @@ async fn an_upload_replaces_a_file_whole_and_its_hard_link_keeps_the_earlier_byt
     Ok(())
 }
 
+#[rstest]
+#[case::of_the_login(Privilege::User)]
+#[case::of_root(Privilege::Root)]
+#[tokio::test]
+async fn a_dropped_command_ends_there_with_every_process_it_started(#[case] privilege: Privilege) -> Result<(), Box<dyn Error>> {
+    let (_container, client) = Container::start().await?;
+    let machine = Machine::from(client);
+    machine.exec(["mkfifo", "held"], &[], Privilege::User).await?;
+    let mut held = machine.lines(["cat", "held"], Privilege::User).await?;
+    let command = shell("exec 9>held; sleep 60 & echo started >&9; wait", [""; 0]);
+    tokio::select! {
+        ended = machine.run(&command, &[], privilege) => return Err(format!("the command ended by itself: {ended:?}").into()),
+        started = held.next() => assert_eq!(started.transpose()?.as_deref(), Some(b"started".as_slice())),
+    }
+    assert_matches!(timeout(Duration::from_secs(10), held.next()).await?, None, "a process still holds what it opened");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_bare_host_reports_its_facts_and_takes_a_package_and_a_kernel_setting() -> Result<(), Box<dyn Error>> {
     let (_container, client) = Container::start().await?;
@@ -68,7 +90,7 @@ async fn a_bare_host_reports_its_facts_and_takes_a_package_and_a_kernel_setting(
     assert_eq!((host.operating_system, host.distribution.0?.id.as_deref()), (Os::Linux, Some("debian")));
     assert!(host.memory.0?.available.is_some());
     assert_eq!(Filesystem::observe(&machine, Path::new("/tmp")).await?.mount.0?.target, Path::new("/tmp"));
-    assert_eq!(cloud_init::wait(&mut machine, core::time::Duration::from_secs(10)).await?, CloudInit::Absent);
+    assert_eq!(cloud_init::wait(&mut machine, Duration::from_secs(10)).await?, CloudInit::Absent);
     assert_matches!(Installation::observe(&machine, "docker").await?, Installation { release: None, reachable: false, cli: false, service_active: false, membership: Membership::Absent });
 
     machine.ensure_program("tree", "tree").await?;

@@ -58,17 +58,25 @@ impl Image {
 impl Docker {
     pub async fn image(&self, name: &str, platform: Option<&Platform>) -> Result<Option<Image>, DockerError> {
         let digest = |held: &ImageInspect| held.id.as_deref().unwrap_or_default().parse::<Digest>().map_err(|source| DockerError::malformed(format!("digest of image {name}"), source));
-        let Some(held) = found(self.api().inspect_image(name, None::<InspectImageOptions>).await)? else { return Ok(None) };
+        let Some(held) = self.inspected(name, None).await? else { return Ok(None) };
         let id = digest(&held)?;
         let names = held.repo_tags.clone().unwrap_or_default();
         let (manifest, config) = match platform.map(serde_json::to_string).transpose()? {
             None => (None, held.config),
-            wanted => match found(self.api().inspect_image(id.as_ref(), Some(InspectImageOptions { manifests: false, platform: wanted })).await)? {
+            wanted => match self.inspected(id.as_ref(), Some(InspectImageOptions { manifests: false, platform: wanted })).await? {
                 Some(selected) => (Some(digest(&selected)?), selected.config),
                 None => return Ok(None),
             },
         };
         Ok(Some(Image { id, manifest, config, names }))
+    }
+
+    async fn inspected(&self, name: &str, options: Option<InspectImageOptions>) -> Result<Option<ImageInspect>, DockerError> {
+        const WITHOUT_CONTENT: &str = "missing field `Type`";
+        match self.api().inspect_image(name, options).await {
+            Err(Error::JsonDataError { message, .. }) if message.starts_with(WITHOUT_CONTENT) => Ok(None),
+            answer => found(answer),
+        }
     }
 }
 
