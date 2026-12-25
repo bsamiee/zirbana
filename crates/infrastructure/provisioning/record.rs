@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,9 @@ impl<Address> Record<Address> {
     pub fn is_protected(&self) -> bool { self.standing.as_ref().is_some_and(|request| request.protected) }
 
     #[must_use]
+    pub fn redacted(self) -> Self { Self { standing: self.standing.map(Request::redacted), latest: self.latest.map(Request::redacted) } }
+
+    #[must_use]
     pub fn outputs(&self) -> Option<&Outputs> { self.standing.as_ref()?.outcome.as_ref()?.as_ref().ok() }
 
     pub fn intend(&mut self, action: Action, work: Value, receipt: Value) -> Uuid
@@ -108,6 +111,11 @@ impl<Address> Request<Address> {
     pub(crate) fn opened(action: Action, work: Value, basis: Option<Uuid>) -> Self {
         let (inputs, dependencies) = (Outputs::default(), BTreeSet::new());
         Self { id: Uuid::new_v4(), at: Timestamp::now(), action, work, inputs, dependencies, scope: None, protected: false, basis, receipt: None, outcome: None, ended: None }
+    }
+
+    fn redacted(self) -> Self {
+        let public = |held: Outputs| Outputs { secrets: BTreeMap::new(), ..held };
+        Self { inputs: public(self.inputs), outcome: self.outcome.map(|outcome| outcome.map(public)), ..self }
     }
 
     pub(crate) fn settle(&mut self, outcome: Result<Outputs, String>) { (self.outcome, self.ended) = (Some(outcome), Some(Timestamp::now())); }

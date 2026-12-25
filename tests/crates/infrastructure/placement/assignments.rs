@@ -330,6 +330,7 @@ fn a_refusal_names_who_does_not_fit_together_and_what_is_short(
     let together = conflicts.iter().filter_map(|conflict| if let PlacementConflict::Joint(workloads) = conflict { Some(workloads.iter().map(ToString::to_string)) } else { None });
     assert_eq!(together.flatten().collect::<Vec<_>>(), joint, "{conflicts:?}");
     assert!(conflicts.iter().any(is_shortage), "{conflicts:?}");
+<<<<<<< HEAD
     Ok(())
 }
 
@@ -363,5 +364,41 @@ fn an_unread_amount_refuses_what_a_definition_states_and_nothing_the_engine_esti
     let beside = answer(&["near", "measured"])??;
     let on = beside.allocations().map(|allocation| allocation.machine.name().as_ref()).collect::<BTreeSet<_>>();
     assert!(short.is_none() || on == BTreeSet::from(["measured"]), "beside a measured machine: {on:?}");
+||||||| 98cccb77f
+=======
+    Ok(())
+}
+
+#[rstest]
+#[case::logs_on_an_unread_disk("", |limits: Limits| Limits { disk_bytes: None, ..limits }, None)]
+#[case::logs_on_a_disk_with_less_than_one_file("", |limits: Limits| Limits { disk_bytes: Some(1_000_000), ..limits }, Some((Resource::Disk, Some(1_000_000))))]
+#[case::a_cache_on_unread_memory(r#","resources":{"sessions":{"cache":{}}}"#, |limits: Limits| Limits { memory_bytes: None, ..limits }, None)]
+#[case::a_cache_on_less_memory_than_it_gets(r#","resources":{"sessions":{"cache":{}}}"#, |limits: Limits| Limits { memory_bytes: Some(1 << 20), ..limits }, Some((Resource::Memory, Some(1 << 20))))]
+#[case::stated_memory_on_unread_memory(r#","processes":{"web":{"memory":"1GiB"}}"#, |limits: Limits| Limits { memory_bytes: None, ..limits }, Some((Resource::Memory, None)))]
+#[case::stated_processors_on_unread_processors(r#","processes":{"web":{"cpus":1}}"#, |limits: Limits| Limits { cpus: None, ..limits }, Some((Resource::Cpu, None)))]
+#[case::a_stated_accelerator_on_unread_accelerators(r#","processes":{"web":{"gpus":1}}"#, |limits: Limits| Limits { gpus: None, ..limits }, Some((Resource::Gpu, None)))]
+fn an_unread_amount_refuses_what_a_definition_states_and_nothing_the_engine_estimates(
+    #[case] stated: &str,
+    #[case] read: fn(Limits) -> Limits,
+    #[case] short: Option<(Resource, Option<u64>)>,
+) -> Result<(), Failure> {
+    let app = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}}{stated}}}"#);
+    let answer = |machines: &[&str]| {
+        let document = decode(&backend("", machines, core::slice::from_ref(&app), ""))?;
+        let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
+        let mut evidence = observed(environment);
+        evidence.machines.entry("near".parse()?).and_modify(|limits| *limits = read(limits.clone()));
+        Ok::<_, Failure>(solved(&document, environment, evidence))
+    };
+    let found = match answer(&["near"])? {
+        Ok(_) => Vec::new(),
+        Err(PlanError::Conflicts(conflicts)) => conflicts.iter().filter_map(|conflict| if let PlacementConflict::Capacity { resource, observed, .. } = conflict { Some((*resource, *observed)) } else { None }).collect(),
+        Err(error) => return Err(error.into()),
+    };
+    assert_eq!(found, Vec::from_iter(short), "{stated}");
+    let beside = answer(&["near", "measured"])??;
+    let on = beside.allocations().map(|allocation| allocation.machine.name().as_ref()).collect::<BTreeSet<_>>();
+    assert!(short.is_none() || on == BTreeSet::from(["measured"]), "beside a measured machine: {on:?}");
+>>>>>>> t3/deep-placement-landing
     Ok(())
 }

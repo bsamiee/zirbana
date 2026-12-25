@@ -58,9 +58,7 @@ impl Engine {
         Ok(Self { path, version, digest: OnceCell::new() })
     }
 
-    pub(crate) async fn digest(&self) -> io::Result<&[u8; 32]> {
-        self.digest.get_or_try_init(async || digest(self.path.clone()).await).await
-    }
+    pub(crate) async fn digest(&self) -> io::Result<&[u8; 32]> { self.digest.get_or_try_init(async || digest(self.path.clone()).await).await }
 }
 
 #[derive(Debug, Clone)]
@@ -183,9 +181,7 @@ impl Run {
 #[must_use]
 pub fn processors() -> NonZero<usize> { thread::available_parallelism().unwrap_or(NonZero::<usize>::MIN) }
 
-pub(crate) async fn digest(file: PathBuf) -> io::Result<[u8; 32]> {
-    task::spawn_blocking(move || zirbana_filesystem::downloads::digest(&file)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, file.display().to_string()))).await?
-}
+pub(crate) async fn digest(file: PathBuf) -> io::Result<[u8; 32]> { task::spawn_blocking(move || zirbana_filesystem::digest(fs_err::File::open(file)?)).await? }
 
 pub(crate) fn claimant(command: impl Display, started: Timestamp) -> Holder {
     Holder {

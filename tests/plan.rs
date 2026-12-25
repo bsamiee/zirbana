@@ -238,7 +238,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
         (engine_here.clone(), install.iter().flat_map(installed).collect()),
         (runtime.clone(), prepared),
         (containers_here.clone(), containers.steps.iter().filter_map(|step| Effect::of(&step.change)).collect()),
-        (daemons_here.clone(), supervised("daemon", &daemons).map(|(_, effect)| effect).collect()),
+        (daemons_here.clone(), supervised("daemon", &daemons).collect()),
     ]);
     let updated = |address: &Address, needs: Option<&Address>| {
         let check = zirbana_provisioning::graph::Change {

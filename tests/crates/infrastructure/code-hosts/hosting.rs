@@ -1,10 +1,10 @@
 use core::iter;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::nonpoison::{Mutex, MutexGuard};
+use std::sync::Arc;
 use std::{env, io};
 
 use async_trait::async_trait;
@@ -80,7 +80,7 @@ impl Cloud for Host {
 }
 
 impl Host {
-    fn logins(&self) -> MutexGuard<'_, Logins> { self.logins.lock().unwrap_or_else(PoisonError::into_inner) }
+    fn logins(&self) -> MutexGuard<'_, Logins> { self.logins.lock() }
 
     fn described(&self, path: &str) -> Reply {
         let path = path.split('/').skip(1).map(|part| percent_decode_str(part).decode_utf8_lossy()).collect::<Vec<_>>();
@@ -141,12 +141,12 @@ impl Host {
 impl Hosted<'_> {
     pub(crate) fn repository(&self, name: &str) -> PathBuf { self.root.join(name) }
 
-    pub(crate) fn logins(&self) -> Logins { self.logins.lock().unwrap_or_else(PoisonError::into_inner).clone() }
+    pub(crate) fn logins(&self) -> Logins { self.logins.lock().clone() }
 
     pub(crate) fn commit(&self, repository: &str, revision: &str) -> Outcome<Commit> { Ok(self.github.commit(&git(&self.repository(repository), &["rev-parse", revision])?)?) }
 
     pub(crate) async fn checkout(&self, source: Commit, token: Option<&str>) -> Result<TempDir, GitHubError> {
-        self.github.checkout(source, token.map(SecretString::from).as_ref(), self.scratch, Duration::from_secs(5)).await
+        self.github.checkout(source, token.map(SecretString::from).as_ref(), self.scratch).await
     }
 }
 

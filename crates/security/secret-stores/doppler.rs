@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
-use reqwest::{Method, StatusCode};
-use secrecy::zeroize::Zeroize;
+use reqwest::Method;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_accounts::{Provider, ProviderError, http};
+use zirbana_accounts::http::{self, Response};
+use zirbana_accounts::{Provider, ProviderError, present};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -19,17 +19,8 @@ impl Client {
 
     pub async fn download(&self, project: &str, config: &str) -> Result<Option<BTreeMap<String, SecretString>>, ProviderError> {
         let request = self.0.request(Method::GET, ["configs", "config", "secrets", "download"])?.query(&[("project", project), ("config", config), ("format", "json")]);
-        let response = self.0.send(request).await?;
-        if response.status == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let body = response.body.clone();
-        let decoded = response.decode::<BTreeMap<String, SecretString>>();
-        if let Ok(mut raw) = body.try_into_mut() {
-            raw.as_mut().zeroize();
-        }
-        let secrets = decoded?;
-        let is_scope = [("DOPPLER_PROJECT", project), ("DOPPLER_CONFIG", config)].into_iter().all(|(name, requested)| secrets.get(name).is_none_or(|held| held.expose_secret() == requested));
-        is_scope.then_some(Some(secrets)).ok_or_else(|| PROVIDER.refuse(format_args!("config `{config}` of project `{project}`"), "the token belongs to another config"))
+        let found: Option<BTreeMap<_, SecretString>> = present(self.0.send(request).await.and_then(Response::decode))?;
+        let is_foreign = found.iter().flat_map(|held| [(held.get("DOPPLER_PROJECT"), project), (held.get("DOPPLER_CONFIG"), config)]).any(|(held, wanted)| held.is_some_and(|held| held.expose_secret() != wanted));
+        (!is_foreign).then_some(found).ok_or_else(|| PROVIDER.refuse(format_args!("config `{config}` of project `{project}`"), "the token belongs to another config"))
     }
 }

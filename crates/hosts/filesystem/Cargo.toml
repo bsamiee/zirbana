@@ -21,8 +21,9 @@ required-features = ["cache", "downloads"]
 
 [features]
 async-locks = ["dep:backon", "dep:tokio", "tokio/time"]
-cache = ["async-locks", "dep:hex", "dep:hmac-sha256", "dep:itertools"]
-downloads = ["async-locks", "dep:flate2", "dep:hex", "dep:hmac-sha256", "dep:reqwest", "dep:tar", "dep:thiserror", "fs-err/tokio", "tokio/io-util"]
+cache = ["async-locks", "digests", "dep:hex", "dep:itertools"]
+digests = ["dep:sha2"]
+downloads = ["async-locks", "digests", "dep:flate2", "dep:hex", "dep:reqwest", "dep:tar", "dep:thiserror", "tokio/io-util"]
 
 [dependencies]
 atomic-write-file.workspace = true
@@ -30,10 +31,10 @@ backon = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 fs-err.workspace = true
 hex = { workspace = true, optional = true }
-hmac-sha256 = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_alloc"], optional = true }
-reqwest = { workspace = true, features = ["rustls"], optional = true }
-rustix.workspace = true
+reqwest = { workspace = true, optional = true }
+rustix = { workspace = true, features = ["fs"] }
+sha2 = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
 tempfile.workspace = true
 thiserror = { workspace = true, optional = true }
