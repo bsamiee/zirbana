@@ -49,7 +49,7 @@ Rules cover the network and not single machines. While ports 80 and 443 are open
 
 New rules open before the engine prepares a machine. Old ones close at the end of an `apply` for the whole environment that read and finished everything. After a failed `apply`, or one for chosen apps, they stay open. `plan` prints `SSH answers <ranges>` with each rule it will `open`, `close` or `keep`.
 
-Rules somebody else made are never closed. `plan` lists each one, and says when one opens SSH to more than `operators`. Rules it cannot read are printed with `It may reach SSH`. Delete such rules at the supplier.
+Rules somebody else made are never closed. `plan` lists each one, and says when one opens SSH to more than `operators`. Rules that deny, or that it cannot read, are printed with `It can change who reaches SSH`. When a denial shuts out a stated rule as a whole, `plan` reports the network as refused and names that denial. Delete such rules at the supplier.
 
 Nothing compares `operators` with your own address. If you leave yourself out, the next `apply` cannot log in. State the right range and run `apply` again. When a machine does not answer and its network does not admit `operators`, `apply` first opens SSH through the supplier's API and then connects. `plan` opens nothing.
 
