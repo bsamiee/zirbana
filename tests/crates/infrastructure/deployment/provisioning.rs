@@ -1,7 +1,7 @@
 use core::error::Error;
 use core::pin::pin;
 use core::{assert_matches, mem};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::nonpoison::{Mutex, MutexGuard};
 use std::sync::Arc;
@@ -26,13 +26,13 @@ use zirbana::errors::Subject;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{DocumentError, Project, Version};
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, Kind, Segment};
 use zirbana_accounts::{Provider, ProviderError};
 use zirbana_deployment::accounts::AccountError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::inspection::{Decision, decide, repair};
-use zirbana_deployment::plan::Proposal;
+use zirbana_deployment::plan::{Proposal, Target, inspect};
 use zirbana_deployment::rollout::Applied;
 use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_deployment::{Cancel, DeploymentError};
@@ -144,20 +144,25 @@ struct Studio {
 impl Studio {
     fn project(home: &Path, size: &str) -> Result<Project, DocumentError> { Self::declaring(home, Some(&json!({"size": size}))) }
 
-    fn declaring(home: &Path, disk: Option<&Value>) -> Result<Project, DocumentError> {
-        let web = json!({
-            "id": "machine:web",
+    fn machine(home: &Path, id: &str) -> Value {
+        json!({
+            "id": id,
             "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio", "image": "debian/13", "pool": "fast"}},
             "connection": {"identity": {"sshAgent": {}}},
-        });
+        })
+    }
+
+    fn declaring(home: &Path, disk: Option<&Value>) -> Result<Project, DocumentError> {
         let stated = disk.iter().flat_map(|stated| stated.as_object().into_iter().flatten()).map(|(field, value)| (field.clone(), value.clone()));
         let placed = json!({"id": "disk:data", "on": "machine:web", "detached": true});
         let data = placed.as_object().into_iter().flatten().map(|(field, value)| (field.clone(), value.clone())).chain(stated).collect::<Value>();
         let (disks, first) = (disk.iter().map(|_| data.clone()).collect::<Vec<_>>(), json!({"id": "snapshot:first", "source": "disk:data"}));
         let snapshots = disk.iter().filter(|disk| disk.get("size").is_some()).map(|_| first.clone()).collect::<Vec<_>>();
-        let production = json!({"id": "environment:production", "machines": [web], "disks": disks, "snapshots": snapshots});
-        Project::from_json(json!({"schema": Version::VERSION, "backend": "tools", "environments": [production]}).to_string().as_bytes())
+        let production = json!({"id": "environment:production", "machines": [Self::machine(home, "machine:web")], "disks": disks, "snapshots": snapshots});
+        Self::reading(&production)
     }
+
+    fn reading(production: &Value) -> Result<Project, DocumentError> { Project::from_json(json!({"schema": Version::VERSION, "backend": "tools", "environments": [production]}).to_string().as_bytes()) }
 
     fn new() -> Result<Self, Box<dyn Error>> {
         let home = TempDir::new_in("/tmp")?;
@@ -442,5 +447,23 @@ async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed() 
     let absent = studio.apply(&declaring(None)?).await?;
     assert!(absent.plan.to_string().contains("undeclared: disk:data stays at its provider"), "{}", absent.plan);
     assert_eq!(studio.peer().writes.len(), 1, "nothing removes a disk the environment only read");
+    Ok(())
+}
+
+#[tokio::test]
+async fn disks_attach_to_one_machine_in_turn_and_to_two_at_once() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    let machines = ["machine:web", "machine:worker"].map(|id| Studio::machine(&studio.host.home, id));
+    let disks = [("disk:audit", "machine:web"), ("disk:data", "machine:web"), ("disk:logs", "machine:web"), ("disk:queue", "machine:worker")].map(|(id, on)| json!({"id": id, "on": on, "size": "1GiB"}));
+    let project = Studio::reading(&json!({"id": "environment:production", "machines": machines, "disks": disks}))?;
+    let plan = Box::pin(inspect(&Run::new("plan", Timestamp::now()), project.document(), &Target::Named(studio.environment.clone()), &BTreeSet::new(), &studio.host, false)).await?;
+    let changes = plan.changes.ok_or("the plan names no changes")?;
+    let attached = changes.iter().filter(|change| change.address.kind() == Kind::Attachment).map(|change| {
+        let earlier = change.after.iter().filter(|earlier| earlier.kind() == Kind::Attachment).map(ToString::to_string).collect::<Vec<_>>();
+        (change.address.to_string(), earlier)
+    });
+    let [audit, data, logs, queue] = ["audit", "data", "logs", "queue"].map(|disk| format!("disk:{disk}/attachment"));
+    let want = [(audit.clone(), vec![]), (data.clone(), vec![audit.clone()]), (logs, vec![audit, data]), (queue, vec![])];
+    assert_eq!(attached.collect::<BTreeMap<_, _>>(), BTreeMap::from(want), "each attachment and what it waits for");
     Ok(())
 }

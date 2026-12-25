@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use futures::future::OptionFuture;
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,7 @@ use serde_json::{Value, json};
 use zirbana::environment::Environment;
 use zirbana::machine::Machine;
 use zirbana::machine::assets::{AddressFamily, Asset, DiskPlacement, DiskSlot, DiskSnapshot, SnapshotSource};
+use zirbana::names::Name;
 use zirbana::reference::{self, Id, Kind, Origin, Segment};
 use zirbana_accounts::{Lookup, Observation, Recorded, Supplier, is_same};
 use zirbana_compute::addresses::{self, Address};
@@ -96,7 +98,7 @@ impl<'definition> AssetWork<'definition> {
         };
         let holder = holder.map(|machine| state.held(&machine.into())).transpose()?.flatten();
         let held = state.acquired(address, asset.origin())?;
-        let previous = state.output(&address.child(Segment::Attachment), ATTACHMENT)?;
+        let previous = attached(address, state)?;
         Ok(Self { asset, scope, accounts, provider, source, holder, held, previous, environment })
     }
 
@@ -298,6 +300,13 @@ impl<'definition> AssetWork<'definition> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 const ATTACHMENT: &str = "attachment";
+
+fn attached(address: &reference::Address, state: &state::Snapshot) -> Result<Option<Attached>, DeploymentError> { state.output(&address.child(Segment::Attachment), ATTACHMENT) }
+
+pub(crate) fn touched(asset: Asset<'_>, state: &state::Snapshot) -> Result<BTreeSet<Name>, DeploymentError> {
+    let left = attached(&asset.address(), state)?.map(|held| held.machine);
+    Ok(asset.attachment().into_iter().chain(&left).map(|machine| machine.name().clone()).collect())
+}
 
 pub(crate) fn work(asset: Asset<'_>, environment: &Environment) -> Result<Value, serde_json::Error> {
     let location = asset.machine().and_then(|id| environment.machines.iter().find(|machine| machine.id == *id)).and_then(|machine| machine.capacity.provider_scope());

@@ -341,6 +341,7 @@ struct Relations<'plan> {
     running: BTreeMap<Name, BTreeSet<Name>>,
     callers: BTreeMap<&'plan Name, BTreeSet<&'plan Name>>,
     moving: BTreeSet<Address>,
+    touched: BTreeMap<Address, BTreeSet<Name>>,
     restoring: BTreeSet<Name>,
     leaving: BTreeSet<Name>,
 }
@@ -362,6 +363,7 @@ impl<'plan> Relations<'plan> {
                     .chain(planning.hosts().cartesian_product(&planning.placement.ingress).map(|(host, entry)| (host, [entry.name()]))),
             ),
             moving: planning.moving(),
+            touched: planning.named.assets().map(|asset| Ok((asset.address(), storage::touched(asset, planning.state)?))).collect::<Result<_, DeploymentError>>()?,
             restoring: planning.unfinished()?.into_iter().map(|(_, publication)| publication.gateway.name().clone()).collect(),
             leaving: planning.leaving()?,
         })
@@ -432,6 +434,15 @@ impl<'plan> Relations<'plan> {
 
     fn moves_to(&self, asset: &Segment, host: &Name) -> bool { self.moving.contains(&asset.clone().into()) && self.is_attached(asset, host) }
 
+    fn follows(&self, asset: &Segment, earlier: &Segment) -> bool {
+        let [(place, held), (before, holding)] = [asset, earlier].map(|asset| {
+            let address = Address::from(asset.clone());
+            let held = self.touched.get(&address);
+            ((self.moving.contains(&address), address), held)
+        });
+        before < place && held.zip(holding).is_some_and(|(held, holding)| !held.is_disjoint(holding))
+    }
+
     fn runs_on(&self, app: &Name, process: Option<&Name>, host: &Name) -> bool {
         let runs = self.planning.placement.processes.iter().filter(|run| run.process.app.name() == app && process.is_none_or(|process| run.process.process == *process && !run.trigger.is_task()));
         runs.flat_map(|run| run.on.keys()).any(|on| on.name() == host)
@@ -477,6 +488,7 @@ impl<'plan> Relations<'plan> {
                 after(!is_same && !self.planning.is_known(caller) && callers.get(host).is_some_and(|callers| callers.contains(caller))),
             ([Segment::App(app), Segment::Artifacts], [Segment::Machine(host), Segment::Runtime]) => needs(self.runs_on(app, None, host)),
 
+            ([asset, Segment::Attachment], [earlier, Segment::Attachment]) => after(self.follows(asset, earlier)),
             ([asset, Segment::Attachment], [Segment::App(app), Segment::Process(process)]) =>
                 needs(self.planning.hosts().any(|host| self.moves_to(asset, host) && self.runs_on(app, Some(process), host))),
             ([asset, Segment::Attachment], [Segment::Machine(host), Segment::Services]) => needs(self.moves_to(asset, host)),
