@@ -97,7 +97,7 @@ impl SchemaInputs {
             .collect::<Vec<_>>();
         let folders = requested.iter().map(|&(_, _, sql)| &*sql.folder).collect::<BTreeSet<_>>();
         let (files, failed): (BTreeMap<_, _>, Vec<_>) = stream::iter(folders)
-            .map(async |folder| read(&root.join(folder)).await.map(|files| (folder, Arc::new(files))).map_err(|error| (folder, DeploymentError::from(error))))
+            .map(async |folder| read(&root.join(folder)).await.map(|files| (folder, Arc::new(files))).map_err(|error| (folder, Arc::new(error))))
             .buffered(bound.get())
             .collect::<Vec<_>>()
             .await
@@ -108,13 +108,11 @@ impl SchemaInputs {
             let files = Arc::clone(files.get(&*sql.folder)?);
             Some((instance.clone(), [(owner.clone(), SchemaInput::Captured(Arc::new(CapturedSchema::new(files, sql))))]))
         });
-        let failed = failed.into_iter().filter_map(|(folder, error)| {
-            let mut owners = users.iter().filter(|(_, _, sql)| &*sql.folder == folder).map(|(_, owner, _)| (*owner).clone());
-            let first = owners.next()?;
-            let others = owners.map(|owner| (owner, DeploymentError::Reported(std::error::Report::new(&error).to_string()))).collect::<Vec<_>>();
-            Some(core::iter::once((first, error)).chain(others))
+        let failed = failed.into_iter().flat_map(|(folder, error)| {
+            let owners = users.iter().filter(move |(_, _, sql)| &*sql.folder == folder);
+            owners.map(move |(_, owner, _)| ((*owner).clone(), Arc::clone(&error).into()))
         });
-        (Self(zirbana::errors::grouped(inputs)), failed.flatten().collect())
+        (Self(zirbana::errors::grouped(inputs)), failed.collect())
     }
 
     pub(crate) fn applied<'placement, P: 'placement>(instances: impl IntoIterator<Item = &'placement Instance<P>>, state: &Snapshot) -> Self {
