@@ -204,7 +204,7 @@ impl Accounts {
         };
         let Some(((engine, size, tier), place)) = sold.zip(Place::of_service(offering)) else { return Ok(None) };
         let catalog: Arc<dyn Catalog> = self.scope(offering.credential_scope()).cloud(place, offering).await?;
-        Ok(Some(catalog.offer(&Terms { engine, size, tier, major, at }).await?))
+        Ok(Some(catalog.offer(&Terms { engine, size, tier, major, nodes: None, at }).await?))
     }
 
     // --- [NETWORKS]

@@ -116,12 +116,13 @@ impl<'environment> Connections<'environment> {
                 (HostKeyPolicy::known_hosts(files, host.as_ref().into(), *port, HostKeyPolicy::AcceptNew).await?, "`known_hosts` holds, which `connection.host` replaces")
             }
         };
+        let opened = ClientConfig::new(host.as_ref().into(), *port, user.as_ref().into(), self.login(machine).await?, trusted);
         let options = ClientConfig {
             timeout: Some((*timeout).into()),
             keepalive: Some(((*keepalive).into(), (*unanswered).into())),
-            max_sessions: sessions.map(Into::into),
+            max_sessions: sessions.map(Into::into).or(opened.max_sessions),
             preferred: preferred(machine, algorithms)?,
-            ..ClientConfig::new(host.as_ref().into(), *port, user.as_ref().into(), self.login(machine).await?, trusted)
+            ..opened
         };
         let jump = OptionFuture::from(jump.as_ref().map(|jump| Box::pin(self.through(jump, state)))).await.transpose().map_err(|cause| match &*cause {
             DeploymentError::Ssh(_) => SshError::Unreached { host: host.to_string(), port: *port, source: io::Error::other(cause) }.into(),

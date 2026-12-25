@@ -132,7 +132,7 @@ pub struct Connection {
     pub keepalive: Duration = Duration::from_secs(const { NonZero::new(15).unwrap() }),
     #[schemars(description = "Consecutive unanswered keepalives before disconnecting. Defaults to 3.")]
     pub unanswered: NonZero<u16> = const { NonZero::new(3).unwrap() },
-    #[schemars(description = "Maximum concurrent commands and streams on the connection. Defaults to workload demand, subject to the server's session limit.")]
+    #[schemars(description = "Maximum concurrent commands on the connection. Defaults to 10, the limit of an OpenSSH server that states none.")]
     pub sessions: Option<NonZero<u16>> = None,
     #[schemars(description = "SSH algorithm preferences, ordered from most preferred to least preferred.")]
     pub algorithms: Algorithms = Algorithms { .. },

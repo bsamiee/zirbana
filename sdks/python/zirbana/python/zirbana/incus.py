@@ -4,11 +4,13 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from typing import NotRequired, TypedDict
-from zirbana._values import Declaration, ListOf, build
-import zirbana
+from typing import TypedDict
+from zirbana._values import Declaration, build
 
-__all__ = ["Endpoint", "EndpointHttps", "EndpointUnix", "Launch", "Machine", "machine"]
+lazy from zirbana._lists import ListOf
+
+__all__ = ["Endpoint", "EndpointHttps", "EndpointUnix", "Machine", "machine"]
+
 
 
 type Endpoint = EndpointUnix | EndpointHttps
@@ -22,21 +24,8 @@ class EndpointUnix(TypedDict):
     unix: str
 
 
-class Launch(TypedDict):
-    """Image and network of an Incus VM to create."""
-
-    image: str
-    """The image fingerprint or alias."""
-    network: NotRequired[str]
-    """An existing Incus network. Omit to use the network of the profiles."""
-    profiles: NotRequired[ListOf[str]]
-    """Incus profiles. Omit to use those of the image, or `default`."""
-    remote: NotRequired[str]
-    """Simple streams server that holds the image. Omit to use an image of the Incus server."""
-
-
 class Machine(Declaration):
-    """Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing."""
+    """Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing."""
 
     __slots__ = ()
 
@@ -47,16 +36,18 @@ def machine(
     project: str,
     cpus: int | None = None,
     credential: str | None = None,
-    launch: Launch | None = None,
-    memory: zirbana.Size | None = None,
+    image: str | None = None,
+    memory_bytes: int | None = None,
+    network: str | None = None,
     pool: str | None = None,
+    profiles: ListOf[str] | None = None,
+    remote: str | None = None,
 ) -> Machine:
-    """Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing.
+    """Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing.
 
     Args:
-        launch: Image and network of the VM to create.
-        memory: Memory limit of the VM.
-        pool: Storage pool of the machine's independent disks.
+        image: The image fingerprint or alias.
+        memory_bytes: VM memory limit in bytes.
     """
     return build(
         Machine,
@@ -65,9 +56,12 @@ def machine(
             "project": project,
             "cpus": cpus,
             "credential": credential,
-            "launch": launch,
-            "memory": memory,
+            "image": image,
+            "memoryBytes": memory_bytes,
+            "network": network,
             "pool": pool,
+            "profiles": profiles,
+            "remote": remote,
         },
         tag="incus.machine",
     )

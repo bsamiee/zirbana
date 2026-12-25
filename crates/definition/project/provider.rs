@@ -2,7 +2,7 @@ use core::ops::Deref;
 
 use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
-use url::Url;
+use url::{Position, Url};
 
 use crate::errors::InvalidValue;
 use crate::names::{Endpoint, VariableName, text};

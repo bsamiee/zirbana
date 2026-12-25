@@ -584,7 +584,7 @@ export type MachineConnection = {
     readonly port?: number;
     /** Use a private address reachable from the engine. Defaults to the kind a new server launches with. On a server that exists, a public address comes before a private one. */
     readonly private?: boolean;
-    /** Maximum concurrent commands and streams on the connection. Defaults to workload demand, subject to the server's session limit. */
+    /** Maximum concurrent commands on the connection. Defaults to 10, the limit of an OpenSSH server that states none. */
     readonly sessions?: number;
     /** Timeout for connecting and authenticating. Defaults to 30 seconds. */
     readonly timeout?: Duration;

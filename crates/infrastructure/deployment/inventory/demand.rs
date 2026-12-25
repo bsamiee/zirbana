@@ -58,14 +58,7 @@ pub(crate) fn evidence<'observed>(
         let peer = peers.get(name.as_ref())?.iter().exactly_one().ok().filter(|peer| peer.connected != Some(false))?;
         Some((name.clone(), addresses & &peer.addresses)).filter(|(_, common)| !common.is_empty())
     });
-    let evidence = Evidence {
-        machines: machines.collect(),
-        running: grouped(running),
-        pending_disk: hosts.iter().filter(|(_, host)| host.bootstrap).map(|(&name, _)| name.clone()).collect(),
-        overlay_addresses: overlay_addresses.collect(),
-        addresses,
-        ..Evidence::default()
-    };
+    let evidence = Evidence { machines: machines.collect(), running: grouped(running), overlay_addresses: overlay_addresses.collect(), addresses, ..Evidence::default() };
     (evidence, shared)
 }
 
@@ -192,7 +185,6 @@ impl Inventory {
             machines: machines.collect(),
             running: grouped(observed.running.into_iter().chain(recorded.running)),
             compute: compute(reached),
-            pending_disk: self.machines.iter().filter(|(_, machine)| machine.host.is_none()).map(|(name, _)| name.clone()).chain(observed.pending_disk).collect(),
             addresses: private.filter(|(_, held)| !held.is_empty()).chain(observed.addresses).collect(),
             pending_network: starting.clone(),
             overlay_addresses: observed.overlay_addresses,

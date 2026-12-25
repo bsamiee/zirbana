@@ -1,7 +1,8 @@
 use core::error::Error;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::nonpoison::{Mutex, MutexGuard};
+use std::sync::Arc;
 use std::{env, io};
 
 use axum::http::{Method, StatusCode, Uri};
@@ -148,11 +149,11 @@ impl Fleet {
         let document = Document { environments: vec![named], ..Document::new(backend) };
         let incus = Arc::new(Mutex::new(Incus { owner, instance: Instance::Stopped(ORIGINAL), receipt, polled: None, changes: Vec::new() }));
         let peer = Arc::clone(&incus);
-        let server = serve(&socket, move |method, uri, _| peer.lock().unwrap_or_else(PoisonError::into_inner).answer(method, uri))?;
+        let server = serve(&socket, move |method, uri, _| peer.lock().answer(method, uri))?;
         Ok(Self { home, environment, document, store, incus, _server: server })
     }
 
-    fn peer(&self) -> MutexGuard<'_, Incus> { self.incus.lock().unwrap_or_else(PoisonError::into_inner) }
+    fn peer(&self) -> MutexGuard<'_, Incus> { self.incus.lock() }
 
     fn checkout(&self, folder: &str) -> io::Result<Host> {
         let root = self.home.path().join(folder);

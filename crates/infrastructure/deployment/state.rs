@@ -168,7 +168,8 @@ impl Snapshot {
 
     pub(crate) fn redacted(self) -> Self {
         let instances = self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), ..held })).collect();
-        Self { services: record::Record { instances }, release_key: None, ..self }
+        let records = self.records.into_iter().map(|(address, record)| (address, record.redacted())).collect();
+        Self { records, services: record::Record { instances }, release_key: None, ..self }
     }
 
     // --- [PROTECTION]

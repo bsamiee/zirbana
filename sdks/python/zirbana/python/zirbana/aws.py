@@ -4,13 +4,13 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from typing import NotRequired, TypedDict
-from zirbana._values import Declaration, ListOf, build
+from zirbana._values import Declaration, build
 import zirbana
+
+lazy from zirbana._lists import ListOf
 
 __all__ = [
     "Ec2",
-    "Launch",
     "ObjectStorage",
     "Rds",
     "Route53",
@@ -25,23 +25,9 @@ __all__ = [
 ]
 
 
-class Launch(TypedDict):
-    """Image and network of an EC2 instance to create."""
-
-    ami: str
-    """The Amazon Machine Image to launch."""
-    publicIp: NotRequired[bool]
-    """Assign a public IPv4 address. Omit to inherit the subnet setting."""
-    securityGroups: NotRequired[ListOf[str]]
-    """IDs of existing security groups. Omit to use the default group of the network."""
-    sshKey: NotRequired[str]
-    """Name of an existing EC2 key pair to admit beside the engine's own key."""
-    subnet: NotRequired[str]
-    """An existing subnet ID. Omit when a declared subnet assigns this machine."""
-
 
 class Ec2(Declaration):
-    """An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing."""
+    """An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing."""
 
     __slots__ = ()
 
@@ -50,22 +36,38 @@ def ec2(
     *,
     instance_type: str,
     region: str,
+    ami: str | None = None,
     credential: str | None = None,
-    launch: Launch | None = None,
+    public_ip: bool | None = None,
+    security_groups: ListOf[str] | None = None,
+    ssh_key: str | None = None,
+    subnet: str | None = None,
     zone: str | None = None,
 ) -> Ec2:
-    """An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing.
+    """An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing.
 
     Args:
         instance_type: The EC2 instance type, such as `c8g.large`.
         region: The AWS region.
+        ami: The Amazon Machine Image to launch.
         credential: Credential variable prefix for the AWS account.
-        launch: Image and network of the instance to create.
+        public_ip: Assign a public IPv4 address. Omit to inherit the subnet setting.
+        subnet: An existing subnet ID. Omit when a declared subnet assigns this machine.
         zone: An Availability Zone in that region. Omit it to discover all zone offerings.
     """
     return build(
         Ec2,
-        {"instanceType": instance_type, "region": region, "credential": credential, "launch": launch, "zone": zone},
+        {
+            "instanceType": instance_type,
+            "region": region,
+            "ami": ami,
+            "credential": credential,
+            "publicIp": public_ip,
+            "securityGroups": security_groups,
+            "sshKey": ssh_key,
+            "subnet": subnet,
+            "zone": zone,
+        },
         tag="aws.ec2",
     )
 
@@ -130,7 +132,7 @@ def s3(bucket: str, /, *, credential: str | None = None, region: str | None = No
 
 
 class Route53(Declaration):
-    """Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain."""
+    """Amazon Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain."""
 
     __slots__ = ()
 
@@ -146,7 +148,7 @@ def route53(
     protect: bool | None = None,
     region: str | None = None,
 ) -> Route53:
-    """Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain.
+    """Amazon Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain.
 
     Args:
         domain: Domain of the zone. The document writes it as `zone:<domain>`.

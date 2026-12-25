@@ -80,7 +80,7 @@ async fn a_copy_keeps_the_digest_the_content_and_what_refers_to_the_image() -> O
     let image = client.publish(&packed(images(&["linux/arm64"]), "relay").await?, &named(&from, "apps/relay", "built")).await?;
     let kind = "application/x.capture+json";
     let artifact = packed([Kind::Artifact(MediaType::from(kind), b"{}".to_vec())], "source").await?;
-    let attached = client.attach(&image, &artifact).await?;
+    let attached = client.attach(&image, &client.publish(&artifact, &named(&from, "apps/relay", "capture")).await?).await?;
     for target in [named(&from, "apps/released", "stable"), named(&to, "relay", "stable")] {
         let copied = client.copy(&image, &target).await?;
         assert_eq!((client.find(&target).await?.map(|held| held.digest), program(&client, &copied).await?.as_str()), (Some(image.digest.clone()), "relay"), "{target}");

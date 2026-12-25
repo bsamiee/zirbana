@@ -127,7 +127,7 @@ impl Schedule {
         if refused.is_empty() || refused.len() == tried { Ok((assigned, refused)) } else { self.separately(refused.keys().cloned().collect(), assigned, refused, options) }
     }
 
-    const fn model<'model>(&'model self, workloads: &'model Workloads) -> Model<'model> { Model { workloads, evidence: &self.evidence, paths: &self.paths, provisional: true } }
+    const fn model<'model>(&'model self, workloads: &'model Workloads) -> Model<'model> { Model { workloads, evidence: &self.evidence, paths: &self.paths } }
 
     fn workloads(&self, change: &Change) -> Result<(Workloads, Vec<Instance<InstancePlacement<Candidates>>>), PlanError> {
         let (candidates, evidence) = (&self.candidates, &self.evidence);
@@ -257,7 +257,7 @@ impl Placement {
         let paths = Routes::new(document, environment, evidence, false);
         let requested = self.workloads.requested.iter().map(|(workload, demand)| (workload.clone(), demand.clone().observed(evidence)));
         let workloads = Workloads { requested: requested.collect(), held: self.workloads.held.clone(), prerequisites: self.workloads.prerequisites.clone() };
-        let admission = Model { workloads: &workloads, evidence, paths: &paths, provisional: false }.admit();
+        let admission = Model { workloads: &workloads, evidence, paths: &paths }.admit();
         (paths, admission)
     }
 }

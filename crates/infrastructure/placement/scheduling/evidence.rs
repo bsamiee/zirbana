@@ -25,7 +25,6 @@ pub struct Evidence {
     pub retained: BTreeMap<Address, Name>,
     pub installed: BTreeMap<Name, Installation>,
     pub compute: BTreeMap<Address, Compute>,
-    pub pending_disk: BTreeSet<Name>,
     pub addresses: BTreeMap<Name, BTreeSet<IpAddr>>,
     pub pending_network: BTreeSet<Name>,
     pub overlay_addresses: BTreeMap<Name, BTreeSet<IpAddr>>,

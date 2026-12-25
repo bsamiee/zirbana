@@ -51,7 +51,10 @@ struct Row {
     usage_quantity: Option<Amount>,
     charge_type: Option<String>,
     resource_id: Option<String>,
-    meter_id: Option<String>,
+    resource_location: Option<String>,
+    service_name: Option<String>,
+    part_number: Option<String>,
+    meter: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -81,7 +84,7 @@ impl Billing for Subscription {
             "dataset": {
                 "aggregation": { "total": { "name": "PreTaxCost", "function": "Sum" }, "quantity": { "name": "UsageQuantity", "function": "Sum" } },
                 "granularity": "Daily",
-                "grouping": (["ResourceId", "MeterId", "ChargeType"].map(|name| json!({ "type": "Dimension", "name": name }))),
+                "grouping": (["ResourceId", "ResourceLocation", "ServiceName", "PartNumber", "Meter", "ChargeType"].map(|name| json!({ "type": "Dimension", "name": name }))),
             },
         });
         let read = async |current: Url| {
@@ -104,8 +107,8 @@ async fn read_page(client: &Client, payload: &Value, current: Url) -> Result<Pag
 fn charge(columns: &[Column], cells: &[Box<RawValue>]) -> Result<Charge, ProviderError> {
     let fields = iter::zip(columns, cells).map(|(column, cell)| (column.name.as_str(), &**cell));
     let row = serde_path_to_error::deserialize::<_, Row>(MapDeserializer::new(fields)).map_err(ProviderError::sdk(PROVIDER, "read a Cost Management row"))?;
-    let named = |text: Option<String>| text.filter(|text| !text.is_empty());
-    let resource_id = named(row.resource_id);
+    let [resource_id, region_id, service_name, sku_id, description] =
+        [row.resource_id, row.resource_location, row.service_name, row.part_number, row.meter].map(|text| text.filter(|text| !matches!(text.as_str(), "" | "Unassigned" | "Unknown")));
     let mut segments = resource_id.iter().flat_map(|id| id.split('/').skip(3));
     let resource_group = segments.next().filter(|segment| segment.eq_ignore_ascii_case("resourceGroups")).and_then(|_| segments.next()).map(str::to_owned);
     Ok(Charge {
@@ -119,9 +122,12 @@ fn charge(columns: &[Column], cells: &[Box<RawValue>]) -> Result<Charge, Provide
         billed_cost: row.pre_tax_cost.0,
         billing_currency: row.currency,
         quantity: row.usage_quantity.map(|Amount(quantity)| quantity),
-        sku_id: named(row.meter_id),
+        service_name,
+        region_id,
+        sku_id,
         resource_id,
         resource_group,
+        description,
         ..
     })
 }

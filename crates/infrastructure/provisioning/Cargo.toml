@@ -20,8 +20,8 @@ suppliers = ["dep:zirbana-accounts"]
 
 [dependencies]
 derive_more = { workspace = true, features = ["debug", "deref", "display", "into_iterator"] }
-futures = { workspace = true, features = ["std"] }
-itertools = { workspace = true, features = ["use_std"] }
+futures = { workspace = true, features = ["alloc"] }
+itertools = { workspace = true, features = ["use_alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 petgraph = { workspace = true, features = ["stable_graph", "std"] }
 rust_decimal.workspace = true
