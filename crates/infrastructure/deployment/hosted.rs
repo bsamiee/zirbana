@@ -22,7 +22,6 @@ use zirbana::provider::digitalocean::Postgres;
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{Declaration, Lookup, Observation, Recorded, Records, Scope, Supplier, Survey};
-use zirbana_managed_databases::offers::Offer;
 use zirbana_managed_databases::pools::{self, Pool};
 use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server};
 use zirbana_placement::catalog::Generated;
@@ -209,8 +208,8 @@ pub(crate) async fn share(
     let requests = requests.update(|desired| _ = desired.settings.entry(IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| IDLE_IN_TRANSACTION.1.to_owned())).collect::<Vec<_>>();
     let open = pools::held(&team, &cluster.identity.id).await?;
     let (named, databases) = (Mutex::new(BTreeMap::new()), Mutex::new(Vec::new()));
-    let pooled = async |database: &str, connections: Option<u64>| {
-        let user = &requests.iter().find(|request| request.native_name == database).ok_or_else(|| unsupported_by(name, format!("declares no database {database}")))?.roles.writer;
+    let pooled = async |request: &DatabaseRequest<'_>, connections: Option<u64>| {
+        let (database, user) = (request.native_name, &request.roles.writer);
         let size = connections.and_then(|connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| unsupported_by(name, "invalid pool size"))?;
         let holder = Uuid::new_v5(&owner, user.as_bytes());
         let changed = match open.iter().find(|pool| pool.is_owned_by(holder)) {
@@ -222,7 +221,7 @@ pub(crate) async fn share(
         let public = pool.endpoints.iter().find(|endpoint| endpoint.private != Some(true)).ok_or_else(|| unsupported_by(name, "the pool has no public endpoint"))?;
         let (at, listening) = endpoint(name, public)?;
         Endpoints { host: &public.host, server: listening, ..endpoints }.verify_login(user, stored.credential(user, Generated::Password)?, &pool.connection_name).await?;
-        named.lock().insert(database.to_owned(), BTreeMap::from([(user.clone(), NamedPool { host: at, port: listening, database: pool.connection_name })]));
+        named.lock().entry(database.to_owned()).or_insert_with(BTreeMap::new).insert(user.clone(), NamedPool { host: at, port: listening, database: pool.connection_name });
         Ok(())
     };
     let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
@@ -234,7 +233,7 @@ pub(crate) async fn share(
 
 pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {
     let recorded = state.services.instances.get(instance.name()).map_or_default(|record| postgres::recorded_roles(&[], record));
-    recorded.into_keys().filter(|database| !instance.shares.iter().any(|share| share.native_name == *database)).collect()
+    recorded.into_iter().map(|(database, _)| database).filter(|database| !instance.shares.iter().any(|share| share.native_name == *database)).collect()
 }
 
 pub(crate) async fn release_pools(change: &Change, address: &Address, unclaimed: &BTreeSet<String>, accounts: &Accounts, state: &Snapshot) -> Result<(), DeploymentError> {
@@ -275,7 +274,6 @@ pub(crate) async fn major<Machine>(
     instance: &Instance<InstancePlacement<Machine>>,
     named: &Environment,
     accounts: &Accounts,
-    offers: &BTreeMap<Name, Offer>,
     state: &Snapshot,
 ) -> Result<Option<NonZero<u16>>, DeploymentError> {
     let (name, address) = (instance.name(), instance.address());
@@ -295,8 +293,7 @@ pub(crate) async fn major<Machine>(
     let moved = prior.as_ref().filter(|prior| is_moved(prior)).map(|_| "moving a managed database requires a data transfer".to_owned());
     let upgraded = prior.as_ref().filter(|prior| stated.is_some_and(|major| major != prior.major)).map(|_| "changing a managed PostgreSQL major requires an upgrade".to_owned());
     retained.or(moved).or(upgraded).map_or(Ok(()), |reason| Err(unsupported_by(name, reason)))?;
-    let major = stated.or_else(|| prior.map(|prior| prior.major)).or_else(|| offers.get(name)?.latest_major());
-    major.map(Some).ok_or_else(|| unsupported_by(name, "the provider listed no available PostgreSQL major"))
+    Ok(stated.or_else(|| prior.map(|prior| prior.major)))
 }
 
 pub(crate) fn is_managed(state: &Snapshot, address: &Address) -> bool {

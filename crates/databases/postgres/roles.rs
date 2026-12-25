@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use itertools::{EitherOrBoth, Itertools};
+use itertools::Itertools;
+use postgres_protocol::password::scram_sha_256;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::PgConnection;
 use tokio::task::spawn_blocking;
@@ -54,11 +55,12 @@ pub enum RoleState {
     Disabled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Role {
     pub state: RoleState,
     pub connection_limit: Option<i32>,
-    pub is_widened: bool = false,
+    pub restrictions: Vec<String> = Vec::new(),
+    pub left: Vec<String> = Vec::new(),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -66,7 +68,13 @@ pub struct Role {
 // --- [OBSERVATION]
 
 impl Server<'_> {
-    pub(crate) async fn role(&self, name: &str, held: &HeldRole, password: Option<&SecretString>, (required, adopted): (&BTreeSet<&str>, &BTreeSet<&str>)) -> Result<Role, PostgresError> {
+    pub(crate) async fn role(
+        &self,
+        name: &str,
+        held: &HeldRole,
+        password: Option<&SecretString>,
+        (required, adopted, databases): (&BTreeSet<&str>, &BTreeSet<&str>, &BTreeSet<&str>),
+    ) -> Result<Role, PostgresError> {
         let state = match held.claim(self.owner) {
             Claim::Another => RoleState::Foreign,
             Claim::Nobody if adopted.contains(name) => RoleState::PasswordMismatch,
@@ -75,60 +83,63 @@ impl Server<'_> {
             Claim::Own if !held.is_enabled => RoleState::Disabled,
             Claim::Own if !required.contains(name) => RoleState::Active,
             Claim::Own => match password {
-                Some(password) if !held.is_expiring => self.opens(name, password, held.verifier.as_ref()).await?,
+                Some(password) if !held.needs_password && self.accepts(name, password, held.verifier.as_ref()).await? => RoleState::Active,
                 _ => RoleState::PasswordMismatch,
             },
         };
-        let is_widened = held.is_widened && !matches!(state, RoleState::Unmanaged | RoleState::Foreign);
-        Ok(Role { state, connection_limit: held.connection_limit, is_widened })
+        Ok(match state {
+            RoleState::Unmanaged | RoleState::Foreign => Role { state, connection_limit: held.connection_limit, .. },
+            _ => {
+                let left = held.entered.iter().filter(|database| !databases.contains(database.as_str())).cloned().collect();
+                Role { state, connection_limit: held.connection_limit, restrictions: held.restrictions.clone(), left }
+            }
+        })
     }
 
-    async fn opens(&self, role: &str, password: &SecretString, verifier: Option<&Verifier>) -> Result<RoleState, PostgresError> {
-        let is_accepted = match verifier {
-            Some(verifier) if password.expose_secret().is_ascii() => {
+    async fn accepts(&self, role: &str, password: &SecretString, verifier: Option<&Verifier>) -> Result<bool, PostgresError> {
+        match verifier {
+            Some(verifier) => {
                 let (verifier, password) = (verifier.clone(), password.clone());
-                spawn_blocking(move || verifier.accepts(&password)).await.map_err(io::Error::from)?
+                Ok(spawn_blocking(move || verifier.accepts(&password)).await.map_err(io::Error::from)?)
             }
-            _ => match self.endpoints.verify_login(role, password, self.endpoints.database).await {
-                Ok(()) => true,
+            None => match self.endpoints.verify_login(role, password, self.endpoints.database).await {
+                Ok(()) => Ok(true),
                 Err(failure) => match failure.answer().map(|answer| (answer.code(), answer.routine())) {
-                    Some(("28P01", _)) => false,
-                    Some(("42501", Some("CheckMyDatabase")) | ("53300", Some("InitializeSessionUserId" | "CheckMyDatabase"))) => true,
-                    _ => return Err(failure),
+                    Some(("28P01", _)) => Ok(false),
+                    Some(("42501", Some("CheckMyDatabase")) | ("53300", Some("InitPostgres" | "InitializeSessionUserId" | "CheckMyDatabase"))) => Ok(true),
+                    _ => Err(failure),
                 },
             },
-        };
-        Ok(if is_accepted { RoleState::Active } else { RoleState::PasswordMismatch })
+        }
     }
 }
 
 // --- [PLANNING]
 
 pub(crate) fn changes(required: &BTreeMap<&str, i32>, observed: &BTreeMap<String, Role>) -> Vec<DatabaseChange> {
-    let limit = |role: &str, connections, previous| (previous != Some(connections)).then(|| DatabaseChange::LimitConnections { role: role.to_owned(), connections });
-    required
-        .iter()
-        .merge_join_by(observed, |(role, _), (held, _)| (**role).cmp(held.as_str()))
-        .flat_map(|joined| match joined {
-            EitherOrBoth::Left((role, &connections)) => [Some(DatabaseChange::CreateRole { role: (*role).to_owned() }), limit(role, connections, None)],
-            EitherOrBoth::Both((role, &connections), (_, held)) => match held.state {
-                RoleState::PasswordMismatch => [Some(DatabaseChange::ResetPassword { role: (*role).to_owned() }), limit(role, connections, held.connection_limit)],
-                RoleState::Terminating | RoleState::Disabled => [Some(DatabaseChange::EnableLogin { role: (*role).to_owned() }), limit(role, connections, held.connection_limit)],
-                RoleState::Active => [None, limit(role, connections, held.connection_limit)],
-                RoleState::Unmanaged | RoleState::Foreign => [None, None],
-            },
-            EitherOrBoth::Right((role, held)) =>
-                [matches!(held.state, RoleState::Active | RoleState::PasswordMismatch | RoleState::Terminating).then(|| DatabaseChange::DisableRole { role: role.clone() }), None],
-        })
-        .flatten()
-        .chain(observed.iter().filter(|(_, held)| held.is_widened).map(|(role, _)| DatabaseChange::RestrictRole { role: role.clone() }))
-        .collect()
+    let names = required.keys().copied().merge(observed.keys().map(String::as_str)).dedup();
+    let changing = names.flat_map(|name| {
+        let (role, wanted, held) = (name.to_owned(), required.get(name), observed.get(name));
+        let drifted = wanted.filter(|&&connections| held.and_then(|held| held.connection_limit) != Some(connections));
+        let limit = drifted.map(|&connections| DatabaseChange::LimitConnections { role: name.to_owned(), connections });
+        match (held.map(|held| held.state), wanted) {
+            (None, Some(_)) => [Some(DatabaseChange::CreateRole { role }), limit],
+            (Some(RoleState::PasswordMismatch), Some(_)) => [Some(DatabaseChange::ResetPassword { role }), limit],
+            (Some(RoleState::Terminating | RoleState::Disabled), Some(_)) => [Some(DatabaseChange::EnableLogin { role }), limit],
+            (Some(RoleState::Active), Some(_)) => [None, limit],
+            (Some(RoleState::Active | RoleState::PasswordMismatch | RoleState::Terminating), None) => [Some(DatabaseChange::DisableRole { role }), None],
+            (Some(RoleState::Unmanaged | RoleState::Foreign | RoleState::Disabled) | None, _) => [None, None],
+        }
+    });
+    let restricting = observed.iter().filter(|(_, held)| !(held.restrictions.is_empty() && held.left.is_empty()));
+    let restricting = restricting.map(|(role, held)| DatabaseChange::RestrictRole { role: role.clone(), statements: held.restrictions.clone(), databases: held.left.clone() });
+    changing.flatten().chain(restricting).collect()
 }
 
 // --- [EXECUTION]
 
 pub(crate) fn login(verb: &str, role: &str, password: &SecretString, owner: &str) -> String {
-    let (role, password, mark) = (identifier(role), literal(password.expose_secret()), literal(&role_mark(owner)));
+    let (role, password, mark) = (identifier(role), literal(&scram_sha_256(password.expose_secret().as_bytes())), literal(&role_mark(owner)));
     format!("{verb} ROLE {role} LOGIN PASSWORD {password} VALID UNTIL 'infinity'; COMMENT ON ROLE {role} IS {mark}")
 }
 
@@ -140,11 +151,6 @@ pub(crate) async fn assume(connection: &mut PgConnection, roles: &[&str]) -> Res
     execute_formatted(connection, statement.bind(roles)).await
 }
 
-pub(crate) async fn restrict(connection: &mut PgConnection, role: &str) -> Result<(), sqlx::Error> {
-    const RESTRICTING: &str = concat!("WITH ", include_str!("roles/restrictions.sql"), " SELECT string_agg(action, '; ' ORDER BY action) FROM restrictions WHERE role = $1 HAVING count(*) > 0");
-    execute_formatted(connection, sqlx::query_scalar(RESTRICTING).bind(role)).await
-}
-
 impl Server<'_> {
     pub(crate) async fn disable(&self, connection: &mut PgConnection, role: &str) -> Result<(), PostgresError> {
         assume(connection, &[role]).await?;
@@ -154,5 +160,14 @@ impl Server<'_> {
         let (direct, pooled) = tokio::join!(direct, self.endpoints.disconnect_clients(role));
         direct?;
         pooled
+    }
+
+    pub(crate) async fn restrict(&self, connection: &mut PgConnection, role: &str, (statements, databases): (&[String], &[String])) -> Result<(), PostgresError> {
+        const REVOKING: &str = concat!("WITH ", include_str!("roles/revocations.sql"), "SELECT string_agg(statement, '; ') FROM revocations WHERE role = to_regrole(quote_ident($1)) HAVING count(*) > 0");
+        execute(connection, statements.join("; ")).await?;
+        for database in databases {
+            self.endpoints.with_session(database, async |session| Ok(execute_formatted(session, sqlx::query_scalar(REVOKING).bind(role)).await?)).await?;
+        }
+        Ok(())
     }
 }

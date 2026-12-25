@@ -43,48 +43,43 @@ pub async fn grant_schema(connection: &mut PgConnection, schema: &str, owner: &s
 impl Server<'_> {
     pub(crate) async fn pending_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, reach: Reach) -> Result<Vec<String>, sqlx::Error> {
         let managed = core::iter::once(&roles.owner).chain(&roles.additional).collect::<Vec<_>>();
-        sqlx::query_scalar(concat!(include_str!("privileges.sql"), include_str!("privilege_changes.sql")))
-            .bind(&roles.writer)
-            .bind(&roles.reader)
-            .bind(managed)
-            .bind(self.reserved_schemas)
-            .bind(reach.to_string())
-            .fetch_all(connection)
-            .await
+        let query = sqlx::query_scalar(concat!("WITH RECURSIVE ", include_str!("revocations.sql"), include_str!("privileges.sql"), include_str!("privilege_changes.sql")));
+        let query = query.bind(&roles.writer).bind(&roles.reader).bind(managed);
+        query.bind(self.reserved_schemas).bind(reach.to_string()).fetch_all(connection).await
     }
 
     pub(crate) async fn reconcile_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, reach: Reach) -> Result<(), PostgresError> {
         let mut applied = Vec::new();
         loop {
             let pending = self.pending_privileges(&mut *connection, roles, reach).await?;
-            match pending.iter().find(|statements| applied.contains(*statements)) {
+            let statements = match pending.iter().find(|statements| applied.contains(*statements)) {
                 Some(repeated) => break Err(PostgresError::refused(format_args!("role `{}`", self.endpoints.administrator), format_args!("ran `{repeated}` without effect"))),
                 None if pending.is_empty() => break Ok(()),
-                None => execute(connection, format!("SET synchronous_commit = off; BEGIN; {}; COMMIT; RESET synchronous_commit", pending.iter().format("; COMMIT; BEGIN; "))).await?,
+                None => format!("SET synchronous_commit = off; BEGIN; {}; COMMIT; RESET synchronous_commit", pending.iter().format("; COMMIT; BEGIN; ")),
+            };
+            match execute(connection, statements).await.map_err(PostgresError::from) {
+                Err(failure) if failure.code() == Some("40P01") => execute(connection, "ROLLBACK; RESET synchronous_commit".to_owned()).await?,
+                outcome => applied = outcome.map(|()| pending)?,
             }
-            applied = pending;
         }
     }
 
     pub(crate) async fn grant_privileges(&self, connection: &mut PgConnection, database: &str, roles: &RoleNames, (declared_schema, adopts): (bool, bool)) -> Result<(), PostgresError> {
-        let claimed = async |session: &mut PgConnection| {
-            let pending = declared_schema.then_some(SchemaState::Pending);
-            Mark::update(session, (database, self.owner), |mark| Mark { schema: mark.schema.or(pending), ..mark }).await
-        };
+        let pending = || declared_schema.then_some(SchemaState::Pending);
+        let claimed = async |session: &mut PgConnection| Mark::update(session, (database, self.owner), |mark| Mark { schema: mark.schema.or_else(pending), ..mark }).await;
+        super::assume(connection, &roles.iter().collect::<Vec<_>>()).await?;
         let mut rehearsal = connection.begin().await?;
         claimed(&mut *rehearsal).await?;
         rehearsal.rollback().await?;
-        super::assume(connection, &roles.iter().collect::<Vec<_>>()).await?;
         self.reconcile_privileges(connection, roles, if adopts { Reach::Adopted } else { Reach::Managed }).await?;
         claimed(connection).await
     }
 
     pub(crate) async fn record_schema(&self, database: &str, roles: &RoleNames, (digest, basis): (&str, String)) -> Result<(), PostgresError> {
-        self.endpoints
-            .with_session(database, async |connection| {
-                Mark::update(connection, (database, self.owner), |mark| Mark { schema: Some(SchemaState::Applied(digest.to_owned())), schema_basis: Some(basis), ..mark }).await?;
-                self.reconcile_privileges(connection, roles, Reach::Managed).await
-            })
-            .await
+        let recording = self.endpoints.with_session(database, async |connection| {
+            Mark::update(connection, (database, self.owner), |mark| Mark { schema: Some(SchemaState::Applied(digest.to_owned())), schema_basis: Some(basis), ..mark }).await?;
+            self.reconcile_privileges(connection, roles, Reach::Managed).await
+        });
+        recording.await
     }
 }

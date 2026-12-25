@@ -1,6 +1,7 @@
 use core::assert_matches;
 use core::error::Error;
 use core::iter::once;
+use std::path::Path;
 use std::process::Output;
 
 use serde_json::{Value, json};
@@ -292,6 +293,8 @@ async fn a_recorded_database_that_was_dropped_by_hand_is_named_by_the_next_comma
     let definition = case.document(&left, &shared(ResourceKind::Postgres, &[]));
     fs_err::write(case.host.root.join("backend.ts"), format!("export default {definition};\n"))?;
     fs_err::create_dir(case.host.root.join("media"))?;
+    fs_err::create_dir(case.host.root.join("node_modules"))?;
+    fs_err::os::unix::fs::symlink(Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("sdks/typescript/zirbana"), case.host.root.join("node_modules/zirbana"))?;
     let relayed = async || -> Result<String, Box<dyn Error>> {
         let mut command = Command::new(ENGINE);
         command.args(["exec", "app:media", "--", "true"]).current_dir(&case.host.root).env("HOME", &case.host.home).env("DOCKER_HOST", docker_host()?).env("ZIRBANA_LOG", "warn");

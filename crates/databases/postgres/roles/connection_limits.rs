@@ -17,7 +17,6 @@ const PROBES: u64 = 1;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
 pub(crate) struct ConnectionLimits<'spec> {
     pub(crate) roles: BTreeMap<&'spec str, i32>,
     pub(crate) pooler: PoolerLimits,
@@ -26,92 +25,92 @@ pub(crate) struct ConnectionLimits<'spec> {
     pub(crate) available: i32,
 }
 
-#[derive(Debug)]
-struct Sessions<'spec> {
+struct Share<'spec> {
     role: &'spec str,
     direct: u64,
-    pooled: u64,
-    pool_size: u64,
-    queue_demand: u64,
+    pooled: UserLimits,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl<'spec> DatabaseSpec<'spec> {
+    fn copies(&self) -> u64 { u32::try_from(self.replicas).unwrap_or(u32::MAX).into() }
+
+    fn granted(&self, sessions: u64) -> (Share<'spec>, (&'spec str, u64)) {
+        let (surge, spare) = (self.surge as u64, sessions.saturating_sub(self.copies() + 1));
+        let writer_surge = surge.min(spare);
+        let reader_surge = surge.min(spare - writer_surge);
+        let direct = self.copies().min(sessions) + writer_surge;
+        let pool_size = sessions - direct - reader_surge;
+        let pooled = UserLimits { pool_size, connections: pool_size, clients: pool_size + self.copies() + 1 };
+        (Share { role: &self.roles.writer, direct: direct + u64::from(self.reserved_connections), pooled }, (&self.roles.reader, reader_surge))
+    }
+}
+
 impl<'spec> ConnectionLimits<'spec> {
     pub(crate) fn divide(spec: &ServerSpec<'spec>, observed: &LiveState, concurrency: NonZero<usize>) -> Self {
-        let databases = spec.databases;
         let administrator = observed.administrator.as_deref().unwrap_or(ADMINISTRATOR);
         let maximum = u64::from(observed.max_connections);
-        let single_pool = u64::from(observed.open_files.is_some());
+        let poolers = u64::from(observed.open_files.is_some());
         let sockets = observed.open_files.unwrap_or(u64::MAX).min(u64::from(i32::MAX.cast_unsigned())).saturating_sub(POOLER_DESCRIPTORS + PROBES);
-        let replicas = |database: &DatabaseSpec<'_>| (database.replicas as u64).min(maximum);
-        let reserve = |database: &DatabaseSpec<'_>| u64::from(database.reserved_connections).min(maximum);
-        let weight = |database: &DatabaseSpec<'_>| replicas(database) + 1;
 
-        let single = |role: &'spec str, direct: u64| Sessions { role, direct, pooled: single_pool, pool_size: single_pool, queue_demand: 0 };
-        let own = databases.iter().flat_map(|database| {
-            let reader = single(&database.roles.reader, replicas(database) + reserve(database));
-            iter::once(reader).chain(database.schema.map(|_| single(&database.roles.owner, 1)))
+        let own = spec.databases.iter().flat_map(|database| {
+            let login = |role, direct| Share { role, direct, pooled: UserLimits { pool_size: 1, connections: poolers, clients: poolers } };
+            iter::once(login(&database.roles.reader, database.copies() + u64::from(database.reserved_connections))).chain(database.schema.map(|_| login(&database.roles.owner, 1)))
         });
         let logins = spec.logins.iter().map(|login| {
-            let clients = login.pooled_clients.values().copied().filter(|&wanted| wanted > 0);
-            let pooled = (clients.clone().count() as u64).max(single_pool);
-            let queue_demand = clients.map(|wanted| wanted.min(sockets).saturating_sub(1)).sum();
-            Sessions { role: login.role, direct: login.direct_connections.min(maximum), pooled, pool_size: pooled.min(1), queue_demand }
+            let clients = login.pooled_clients.values().filter(|&&clients| clients > 0).map(|&clients| clients.min(sockets));
+            let connections = (clients.clone().count() as u64).max(poolers);
+            Share { role: login.role, direct: login.direct_connections.min(maximum), pooled: UserLimits { pool_size: 1, connections, clients: clients.sum() } }
         });
-        let stated = own.chain(logins).filter(|sessions| sessions.role != administrator).map(|sessions| (sessions.role, sessions)).collect::<BTreeMap<_, _>>();
-        let stated_pooled = single_pool + stated.values().map(|sessions| sessions.pooled).sum::<u64>();
-        let stated_demand = stated.values().map(|sessions| sessions.queue_demand).sum::<u64>();
+        let fixed = own.chain(logins).filter(|share| share.role != administrator).sorted_by_key(|share| share.role).collect::<Vec<_>>();
+        let fixed_pooled = poolers + fixed.iter().map(|share| share.pooled.connections).sum::<u64>();
+        let waiting = |share: &Share<'_>| share.pooled.clients.saturating_sub(share.pooled.connections);
+        let fixed_waiting = fixed.iter().map(waiting).sum::<u64>();
 
-        let administrators = concurrency.get().min(databases.iter().map(|database| database.name).unique().count().max(observed.databases.len()).max(1)) as u64;
-        let unpooled = administrators + stated.values().map(|sessions| sessions.direct).chain(databases.iter().map(reserve)).sum::<u64>();
-        let unallocated = maximum.saturating_sub(u64::from(observed.reserved_connections) + unpooled + stated_pooled);
-        let demanded = sockets.saturating_sub(2 * (stated_pooled + databases.len() as u64)).min(stated_demand);
-        let poolable = ((sockets - demanded) / 2).saturating_sub(stated_pooled);
-        let available = unallocated.min(databases.iter().map(replicas).sum::<u64>() + poolable);
-        let shared = |(database, share): (&'spec DatabaseSpec<'spec>, u64)| {
-            let direct = replicas(database).min(share);
-            Sessions { role: &database.roles.writer, direct: direct + reserve(database), pooled: share - direct, pool_size: share - direct, queue_demand: weight(database) }
-        };
-        let writers = databases.iter().zip(portions(available, databases.iter().map(weight))).map(shared).collect::<Vec<_>>();
+        let administrators = concurrency.get().min(spec.databases.iter().map(|database| database.name).unique().count().max(observed.databases.len()).max(1)) as u64;
+        let reserved = spec.databases.iter().map(|database| u64::from(database.reserved_connections)).sum::<u64>() + u64::from(observed.reserved_connections);
+        let unallocated = maximum.saturating_sub(administrators + reserved + fixed_pooled + fixed.iter().map(|share| share.direct).sum::<u64>());
+        let free_sockets = sockets.saturating_sub(2 * fixed_pooled);
+        let poolable = (free_sockets - free_sockets.saturating_sub(2 * spec.databases.len() as u64).min(fixed_waiting)) / 2;
+        let available = unallocated.min(spec.databases.iter().map(DatabaseSpec::copies).sum::<u64>() + poolable);
+        let portioned = iter::zip(spec.databases, portions(available, spec.databases.iter().map(|database| database.copies() + 1)));
+        let (writers, reader_surges): (Vec<_>, Vec<_>) = portioned.clone().map(|(database, sessions)| database.granted(sessions)).unzip();
 
-        let pooled = stated_pooled + writers.iter().map(|sessions| sessions.pooled).sum::<u64>();
-        let clients = sockets.saturating_sub(pooled);
-        let waiting = clients.saturating_sub(pooled);
-        let demand = |sessions: &Sessions<'_>| sessions.queue_demand;
-        let queues = portions(waiting.min(stated_demand), stated.values().map(demand)).chain(portions(waiting.saturating_sub(stated_demand), writers.iter().map(demand)));
-        let users = stated.values().chain(&writers).zip(queues);
-        let users = users.map(|(sessions, queue)| (sessions.role, UserLimits { pool_size: sessions.pool_size, connections: sessions.pooled, clients: sessions.pooled + queue }));
-        let administration = UserLimits { pool_size: single_pool, connections: single_pool, clients: single_pool * (1 + PROBES) };
+        let pooled = fixed_pooled + writers.iter().map(|share| share.pooled.connections).sum::<u64>();
+        let queue = sockets.saturating_sub(2 * pooled);
+        let queues = portions(queue.min(fixed_waiting), fixed.iter().map(waiting)).chain(portions(queue.saturating_sub(fixed_waiting), writers.iter().map(waiting)));
+        let users = iter::zip(fixed.iter().chain(&writers), queues).map(|(share, queued)| (share.role, UserLimits { clients: share.pooled.connections + queued, ..share.pooled }));
+        let users = users.chain([(administrator, UserLimits { pool_size: 1, connections: 1, clients: 1 + PROBES })]);
 
-        let sharing = databases.iter().zip(&writers).map(|(database, writer)| writer.direct + writer.pooled + weight(database) + reserve(database)).collect::<Vec<_>>();
-        let every_session = sharing.iter().sum::<u64>();
-        let temp_file_limit = |free: u64, database: &DatabaseSpec<'_>, sessions: u64| {
-            let (percent, sessions) = database.temp_file_percent.map_or((50, every_session), |percent| (percent.get().min(100).into(), sessions));
+        let sharing = portioned.map(|(database, sessions)| (database, sessions + database.copies() + 1 + 2 * u64::from(database.reserved_connections)));
+        let every_session = sharing.clone().map(|(_, sessions)| sessions).sum::<u64>();
+        let temp_file_limit = |free: u64, (database, own_sessions): (&'spec DatabaseSpec<'spec>, u64)| {
+            let (percent, sessions) = database.temp_file_percent.map_or((50, every_session), |percent| (percent.get().min(100).into(), own_sessions));
             let kibibytes = free.saturating_mul(percent).saturating_sub(1) / (100 * 1024) / sessions;
-            kibibytes.checked_ilog2().map_or(0, |power| 1 << power.min(i32::MAX.ilog2()))
+            (database.roles.writer.as_str(), i32::try_from(kibibytes).unwrap_or(i32::MAX).isolate_highest_one())
         };
-        let temp_files = |free| databases.iter().zip(&sharing).map(move |(database, &sessions)| (database.roles.writer.as_str(), temp_file_limit(free, database, sessions)));
 
-        let backends = |connections: u64| i32::try_from(connections.min(maximum)).unwrap_or(i32::MAX);
-        let roles = stated.values().chain(&writers).filter(|sessions| sessions.role != administrator);
+        let backends = |sessions: u64| i32::try_from(sessions.min(maximum)).unwrap_or(i32::MAX);
+        let roles = fixed.iter().chain(&writers).map(|share| (share.role, share.direct + share.pooled.connections)).chain(reader_surges);
+        let roles = roles.filter(|(role, _)| *role != administrator).into_grouping_map().sum();
         Self {
-            roles: roles.map(|sessions| (sessions.role, backends(sessions.direct + sessions.pooled))).collect(),
-            pooler: PoolerLimits { clients: clients + single_pool * PROBES, users: users.chain([(administrator, administration)]).map(|(role, limits)| (role.to_owned(), limits)).collect() },
-            temp_files: observed.free_bytes.into_iter().flat_map(temp_files).collect(),
-            pooled: writers.iter().map(|sessions| (sessions.role, sessions.pooled)).collect(),
+            roles: roles.into_iter().map(|(role, sessions)| (role, backends(sessions))).collect(),
+            pooler: PoolerLimits { clients: sockets.saturating_sub(pooled) + PROBES, users: users.map(|(role, limits)| (role.to_owned(), limits)).collect() },
+            temp_files: observed.free_bytes.map_or_default(|free| sharing.map(|share| temp_file_limit(free, share)).collect()),
+            pooled: writers.iter().map(|share| (share.role, share.pooled.connections)).collect(),
             available: backends(available),
         }
     }
 }
 
-fn portions(amount: u64, weights: impl Iterator<Item = u64> + Clone) -> impl Iterator<Item = u64> {
+fn portions(amount: u64, weights: impl Iterator<Item = u64> + Clone) -> impl Iterator<Item = u64> + Clone {
     let total = u128::from(weights.clone().sum::<u64>().max(1));
-    let portion = move |weight: u64| u64::try_from(u128::from(amount) * u128::from(weight) / total).unwrap_or(amount);
-    weights.scan(0, move |preceding, weight| {
-        let start = portion(*preceding);
-        *preceding += weight;
-        Some(portion(*preceding) - start)
+    weights.scan((0, 0), move |(preceding, given), weight| {
+        *preceding += u128::from(weight);
+        let portion = u64::try_from(u128::from(amount) * *preceding / total).unwrap_or(amount) - *given;
+        *given += portion;
+        Some(portion)
     })
 }
 

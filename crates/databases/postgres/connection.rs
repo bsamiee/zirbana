@@ -76,9 +76,8 @@ impl Endpoints<'_> {
     pub async fn verify_login(self, role: &str, password: &SecretString, database: &str) -> Result<(), PostgresError> { self.opened(self.login(role, password, database)?, async |_| Ok(())).await }
 
     pub(crate) fn maintaining(self, role: &str, password: &SecretString, (database, lock_timeout): (&str, Duration)) -> Result<PgConnectOptions, PostgresError> {
-        let options = self.login(role, password, database)?.options(MAINTENANCE_SETTINGS.iter().copied());
-        let lock_timeout = format!("{}ms", milliseconds(lock_timeout));
-        Ok(options.options([("default_transaction_isolation", "read committed"), ("lock_timeout", lock_timeout.as_str())]))
+        let bounds = [("default_transaction_isolation", "read committed".to_owned()), ("lock_timeout", format!("{}ms", milliseconds(lock_timeout)))];
+        Ok(self.login(role, password, database)?.options(MAINTENANCE_SETTINGS.iter().copied()).options(bounds))
     }
 
     pub(crate) fn login(self, role: &str, password: &SecretString, database: &str) -> Result<PgConnectOptions, PostgresError> {
@@ -88,15 +87,15 @@ impl Endpoints<'_> {
             Tls::Mode(mode) => options.ssl_mode(mode),
             Tls::Verified { authority } => options.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert_from_pem(authority.into()),
         };
-        let (options, is_resolved) = match self.host.parse::<IpAddr>() {
+        let (options, is_diverted) = match self.host.parse::<IpAddr>() {
             Ok(address) => (options.hostaddr(address), false),
-            Err(_) => (options, !self.host.starts_with('/')),
+            Err(_) => (options, !self.host.starts_with('/') && env::var("PGHOSTADDR").is_ok_and(|held| held.parse::<IpAddr>().is_ok())),
         };
-        let inherited = [
-            (options.get_options().is_some_and(|held| !held.is_empty()), "has `PGOPTIONS` set, whose settings would reach every administration session"),
-            (is_resolved && env::var("PGHOSTADDR").is_ok_and(|held| held.parse::<IpAddr>().is_ok()), "has `PGHOSTADDR` set, which would lead every administration session to that address"),
-        ];
-        inherited.into_iter().find(|(is_set, _)| *is_set).map_or(Ok(options), |(_, reason)| Err(PostgresError::refused("client", reason)))
+        match options.get_options() {
+            Some(held) if !held.is_empty() => Err(PostgresError::refused("client", "has `PGOPTIONS` set, whose settings would reach every administration session")),
+            _ if is_diverted => Err(PostgresError::refused("client", "has `PGHOSTADDR` set, which would lead every administration session to that address")),
+            _ => Ok(options),
+        }
     }
 
     pub(crate) async fn opened<T>(self, options: PgConnectOptions, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {

@@ -34,9 +34,9 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
     let server = Server { endpoints, owner: "platform", concurrency: NonZero::new(4).unwrap(), .. };
     server.run(&Configuration { image, memory: NonZero::new(8 << 30), .. }).await?;
 
-    let (roles, extensions, settings, recorded) = (RoleNames::derived("orders"), BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let (roles, extensions, settings) = (RoleNames::derived("orders"), BTreeMap::new(), BTreeMap::new());
     let orders = DatabaseSpec { name: "orders", roles: &roles, extensions: &extensions, settings: &settings, schema: None, replicas: 2, .. };
-    server.reconcile(&ServerSpec { databases: &[orders], logins: &[], recorded: &recorded }, logins).await?;
+    server.reconcile(&ServerSpec { databases: &[orders], logins: &[], recorded: &[] }, logins).await?;
 
     let snapshot = server.dump("orders", &mut tokio::fs::File::create(archive).await?).await?;
     rehearse(&docker, &project.namespace, &snapshot.image, &snapshot, tokio::fs::File::open(archive).await?).await?;
@@ -51,7 +51,8 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 - `Configuration::memory` sizes shared buffers, the cache estimate and maintenance memory where `settings` states none
 - `Installation` derives preloaded libraries, background worker databases and replication settings from the extensions each database requests
 - `Server::containers` returns container definitions for a caller with its own Docker plan
-- `Server::needs_restart` names the container a change restarts. `Server::reload` checks the file first, applies the rest in place, and restores the former file on failure. Pooled sessions older than the load are retired
+- `Server::needs_restart` names the container a change restarts, or a stopped one whose settings changed
+- `Server::reload` checks the new file, applies it in place, retires older pooled sessions and restores the former file on failure
 - `Server::reconcile` runs `observe`, `plan` and `apply`. They return unreadable, refused and failed databases by name and finish the others
 - Sessions use a forwarded port when Docker is reached over SSH
 
@@ -71,11 +72,11 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 - `switch` refuses while the serving database has a replication slot or a subscription, as either would follow the retired database
 - After a `switch`, the former database stays under the third name. It holds each write the archive lacks
 - Databases holding `pg_cron` recover through `contrib_regression`, the one other name `pg_cron` accepts
-- A failed `recover` removes the copy and the roles it created. Repeating an interrupted one finishes both
+- Failed runs of `recover` remove the copy and the roles they created. Repeating an interrupted one finishes both
 
 ## [03]-[DISPOSABLE_DATABASES]
 
-`Fixture::lease` starts a server in memory and returns a database with the declared extensions, settings and schema. `Isolation::Shared` keeps the server for later leases of the same package version, and copies each database from a template without connection limits. `Isolation::Exclusive` removes the server on release. Release a shared server by removing its project.
+`Fixture::lease` starts a server in memory and returns a database with the declared extensions, settings and schema. `Isolation::Shared` keeps the server for later leases of the same package version, and copies each database from a template without connection limits. Copies of one declared schema share its owner role. `Isolation::Exclusive` removes the server on release. Release a shared server by removing its project.
 
 `Fixture::describe` returns the parameters and columns of named SQL statements as the application role.
 
@@ -85,21 +86,25 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 
 - `DatabaseSpec::acquisition` creates, adopts or reads a database. Adopting and reading refuse a missing one
 - `Adopt` gives every object to the owner role, large objects, policies and user mappings to the writer, and takes the logins in `roles`. It refuses a database another owner marked
+- `Adopt` refuses a database another owner marked
 - Roles made by hand are taken by a first adoption alone. Every other operation refuses them
-- `Read` grants `roles` access to the present objects and changes nothing else
+- `Read` grants `roles` access to the present objects and changes nothing else. Each request that reads one database has its own `roles`
 - `Server::drop_database` drops a database with its roles, and takes back what they were granted in other databases. It refuses both without the owner's mark, and roles that own objects elsewhere. Repeating it finishes an interrupted drop
+- Each `reconcile` takes back the memberships and attributes somebody gave a login of its owner by hand, and its access to every database that `databases`, `logins` and `recorded` do not name for it
+- `DatabaseSpec::surge` states the copies a release runs beside `replicas`. Their direct sessions come out of the database's pooled share
 - `DatabaseSpec::extensions` map a name to a version, or to none for the server's default. Plans list their dependencies
-- `DatabaseChange::RefreshCollation` rebuilds text indexes after an operating system change alters their sort order, and drops what an interrupted rebuild left
+- `DatabaseChange::RefreshCollation` rebuilds text indexes after an operating system change alters their sort order
 - `ServerSpec::pooled_connections` returns how many connections the writer of each database can take from a provider's pool
 - `Endpoints::reconnect_pooler` retires server connections and returns whether they drained in time
 - `schema::installation` installs and repairs the schema of a library from its statements
-- `Server::repack` rewrites a table while it serves traffic, with free space for a second copy. `lock_timeout` bounds the wait for its last, exclusive lock
+- `Server::repack` rewrites a table online in free space for a second copy, and `lock_timeout` bounds its one exclusive lock
 - `Server::extension_indexes` lists the indexes that use an extension, and which were built before its last update
 - `Server::rebuild_indexes` rebuilds the ones you name without blocking writes, except behind an exclusion constraint
 - `Server::vacuum_priorities` lists the tables autovacuum will visit first
-- `Endpoints::with_session` waits up to 30 seconds for a connection and 3 seconds for a lock. PostgreSQL cancels a statement within seconds of losing its client
+- `Endpoints::with_session` waits up to 30 seconds for a connection and 3 seconds for a lock, and its statements end with their client
 - `roles::privileges::grant_schema` gives roles their stated privileges in one schema and revokes the rest
-- `statistics::ServerSample` reads one sample, and its `problems` name what an operator has to act on. `DatabaseSizes` reads the files of every database, so take it less often
+- `statistics::ServerSample` reads one sample, and its `problems` name what an operator has to act on
+- `statistics::DatabaseSizes` reads the files of every database, so take it less often
 - `pgbouncer::PoolerSample` samples the pools. The `opentelemetry` feature maps every sample to metrics
 
 Writers read, change and maintain tables, so they can refresh a materialized view. Readers select and call functions that neither write nor run with their owner's rights.
@@ -110,15 +115,16 @@ Writers read, change and maintain tables, so they can refresh a materialized vie
 
 `Declaration` holds that folder. Planning runs the folder on a temporary server that matches the live database, reads both catalogs and compares every object. It then gives that server the live schema, replays the statements and reads the locks PostgreSQL took.
 
+- Statements of the folder commit one by one on the temporary server, in the order of the file names
 - Changes that need no scan run in one transaction. Indexes build concurrently, and constraints on existing tables validate after it
 - After an interruption, the next plan reads the catalog and finishes the rest, including an invalid index
-- Dependent views, policies, triggers and functions are replaced with the object they need. Changes that would take data along are refused by name
-- `allowed_hazards` permits dropped tables, columns, sequences, types and schemas, changed column types, restarted sequences and rows that open to more readers
+- Dependent views, policies, triggers and functions are replaced with the object they need, and changes that lose data are refused
+- `allowed_hazards` permits dropped objects, changed column types, restarted sequences and rows that open to more readers
 - Rows open when row security is disabled or no longer forced, or when a restrictive policy goes while its table stays
 - Apply reads the catalog again and fails while any object still differs
 - Collations, operators, text search, casts, languages, foreign tables, publications, subscriptions and event triggers are refused by name
-- `Declaration::lock_timeout` bounds each wait for a lock that blocks the app, 3 seconds by default. Concurrent builds and validations block nobody and wait without a limit
-- An unchanged database is compared with the record of its last apply, without a temporary server
+- `Declaration::lock_timeout` bounds each wait for a lock that blocks the app. Concurrent builds and validations wait without a limit
+- Unchanged databases are compared with the record of their last apply, without a temporary server
 - Pooled connections are replaced after a change, so prepared statements see new columns
 
 `Server::plan` returns the difference as `DatabaseChange::ApplySchema`. Its `compared` holds a `schema::Comparison`, the reason the comparison must wait for another change of the plan, or `None` for a new database.

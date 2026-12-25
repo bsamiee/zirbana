@@ -3,6 +3,7 @@ use core::fmt;
 use std::collections::BTreeMap;
 
 use bytesize::ByteSize;
+use futures::TryFutureExt;
 use itertools::{Itertools, chain};
 use jiff::{SignedDuration, Timestamp, Unit};
 use serde::de::DeserializeOwned;
@@ -18,13 +19,8 @@ pub trait Sample: DeserializeOwned + Send + Unpin + 'static {
     const QUERY: &'static str;
 
     fn observe(connection: &mut PgConnection) -> impl Future<Output = Result<Self, PostgresError>> + Send {
-        async move {
-            let Json(sample) = sqlx::query_scalar::<_, Json<Self>>(Self::QUERY).fetch_one(connection).await?;
-            Ok(sample)
-        }
+        sqlx::query_scalar(Self::QUERY).fetch_one(connection).map_ok(|Json(sample)| sample).err_into()
     }
-
-    fn from_json(answer: &[u8]) -> Result<Self, PostgresError> { PostgresError::decode("psql", answer) }
 }
 
 // --- [SERVER]
@@ -46,7 +42,7 @@ pub struct ServerSample {
     pub senders: Vec<WalSender>,
     pub standby: Option<Standby>,
     pub slots: Vec<Slot>,
-    pub maintenance: BTreeMap<String, u64>,
+    pub maintenance: Vec<String>,
     pub pending_restart: Vec<String>,
     pub databases: BTreeMap<String, DatabaseActivity>,
     pub checksums: Option<Checksums>,
@@ -92,7 +88,14 @@ pub struct Backends {
     pub count: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display)]
+#[display(
+    "{kind} {pid}{}{}{}, {state}{}",
+    role.as_ref().map_or_default(|name| format!(" of {name}")),
+    database.as_ref().map_or_default(|name| format!(" on {name}")),
+    application.as_ref().filter(|name| !name.is_empty()).map_or_default(|name| format!(" ({name})")),
+    transaction.map_or_default(|seconds| format!(" with a transaction open for {}", elapsed(seconds)))
+)]
 pub struct Session {
     pub pid: u32,
     pub kind: String,
@@ -116,12 +119,13 @@ pub struct LockActivity {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct LockWait {
     pub waited: f64,
-    pub blocking_backends: u64,
-    pub prepared_blocker: bool,
+    pub blockers: u64,
+    pub has_prepared_blocker: bool,
     pub blocker: Option<Session>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display)]
+#[display("`{name}` on {database} for {}", elapsed(*transaction))]
 pub struct PreparedTransaction {
     pub name: String,
     pub database: String,
@@ -130,7 +134,14 @@ pub struct PreparedTransaction {
 
 // --- [REPLICATION]
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display)]
+#[display(
+    "{} at {client}{}{}{}",
+    application.as_deref().unwrap_or("unknown"),
+    [state, sync_state].into_iter().flatten().format_with("", |held, out| out(&format_args!(", {held}"))),
+    replay_lag_bytes.map_or_default(|bytes| format!(", {} behind", ByteSize(bytes))),
+    replay_lag.map_or_default(|seconds| format!(", {} replay lag", elapsed(seconds)))
+)]
 pub struct WalSender {
     pub client: String,
     pub application: Option<String>,
@@ -143,14 +154,28 @@ pub struct WalSender {
     pub replay_lag_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display)]
+#[display(
+    "{}{}{}",
+    receiver.as_deref().unwrap_or("without a receiver"),
+    replay_backlog_bytes.map_or_default(|bytes| format!(", {} waiting", ByteSize(bytes))),
+    replay_delay.map_or_default(|seconds| format!(", {} behind", elapsed(seconds)))
+)]
 pub struct Standby {
     pub receiver: Option<String>,
+    pub is_disconnected: bool,
     pub replay_backlog_bytes: Option<u64>,
     pub replay_delay: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display)]
+#[display(
+    "slot {name} is {state}{}{}{}{}",
+    inactive.map_or_default(|seconds| format!(" for {}", elapsed(seconds))),
+    retained_wal_bytes.map_or_default(|bytes| format!(" and keeps {} of WAL", ByteSize(bytes))),
+    safe_wal_bytes.map_or_default(|bytes| format!(", {} before it is lost", ByteSize(bytes))),
+    invalidation_reason.as_ref().map_or_default(|reason| format!(" ({reason}). Its consumer needs a new copy"))
+)]
 pub struct Slot {
     pub name: String,
     pub state: SlotState,
@@ -214,7 +239,7 @@ pub enum Problem<'sample> {
     #[display(
         "A lock has been awaited for {}, held by {}",
         elapsed(_0.waited),
-        _0.blocker.as_ref().map_or_else(|| if _0.prepared_blocker { "a prepared transaction" } else { "a session that ended" }.to_owned(), Session::to_string)
+        _0.blocker.as_ref().map_or_else(|| if _0.has_prepared_blocker { "a prepared transaction" } else { "a session that ended" }.to_owned(), Session::to_string)
     )]
     Blocked(&'sample LockWait),
     #[display("WAL archiving failed at {last_failure}. {}", last_archive.map_or_else(|| "No success is recorded".to_owned(), |at| format!("It last succeeded at {at}")))]
@@ -232,7 +257,7 @@ impl Sample for ServerSample {
 }
 
 impl Sample for DatabaseSizes {
-    const QUERY: &'static str = "select json_build_object('time', statement_timestamp(), 'databases', coalesce(json_object_agg(datname, pg_database_size(oid)), '{}'))
+    const QUERY: &'static str = "select json_build_object('time', statement_timestamp(), 'databases', coalesce(json_objectagg(datname: pg_database_size(oid) absent on null), '{}'))
         from pg_catalog.pg_database where not datistemplate
         and (has_database_privilege(oid, 'CONNECT') or pg_has_role('pg_read_all_stats', 'USAGE') and has_database_privilege(oid, 'CONNECT') is not null)";
 }
@@ -241,28 +266,29 @@ impl ServerSample {
     pub fn clients(&self) -> impl Iterator<Item = &Backends> { self.backends.iter().filter(|backends| backends.kind == "client backend") }
 
     #[must_use]
+    pub fn connections(&self, is_counted: impl Fn(&Backends) -> bool) -> u64 { self.clients().filter(|backends| is_counted(backends)).map(|backends| backends.count).sum() }
+
+    #[must_use]
     pub const fn available_connections(&self) -> u64 { self.max_connections.saturating_sub(self.reserved_connections) }
 
     pub fn problems(&self) -> impl Iterator<Item = Problem<'_>> {
-        let connected = self.clients().map(|backends| backends.count).sum::<u64>();
         chain!(
             self.checksums.iter().filter(|checksums| checksums.failures > 0).map(Problem::DamagedPages),
             self.databases.iter().filter(|(_, activity)| activity.nears_wraparound).map(|(database, activity)| Problem::Wraparound { database, activity }),
-            (connected >= self.available_connections()).then(|| Problem::NoConnections(self.clients().max_by_key(|backends| backends.count))),
+            (self.connections(|_| true) >= self.available_connections()).then(|| Problem::NoConnections(self.clients().max_by_key(|backends| backends.count))),
             self.exhausted_roles.iter().map(|(role, &limit)| Problem::NoRoleConnections { role, limit }),
             self.oldest_lock_wait.iter().map(Problem::Blocked),
             self.archives.iter().filter_map(|&ArchiverActivity { last_archive, last_failure, .. }| {
                 last_failure.filter(|failure| last_archive.is_none_or(|success| success < *failure)).map(|last_failure| Problem::Archiving { last_failure, last_archive })
             }),
-            self.standby.iter().filter(|standby| standby.receiver.is_none()).map(Problem::Disconnected),
-            self.slots.iter().filter(|slot| slot.is_at_risk()).sorted_by_key(|slot| Reverse(slot.retained_wal_bytes)).map(Problem::Slot),
+            self.standby.iter().filter(|standby| standby.is_disconnected).map(Problem::Disconnected),
+            self.slots
+                .iter()
+                .filter(|slot| matches!(slot.state, SlotState::Inactive | SlotState::Invalid) || slot.safe_wal_bytes == Some(0))
+                .sorted_by_key(|slot| Reverse(slot.retained_wal_bytes))
+                .map(Problem::Slot),
         )
     }
-}
-
-impl Slot {
-    #[must_use]
-    pub fn is_at_risk(&self) -> bool { matches!(self.state, SlotState::Inactive | SlotState::Invalid) || self.safe_wal_bytes == Some(0) }
 }
 
 // --- [TEXT]
@@ -276,69 +302,33 @@ fn elapsed(seconds: f64) -> impl fmt::Display {
     fmt::from_fn(move |out| write!(out, "{length:#}"))
 }
 
-impl fmt::Display for Session {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.kind, self.pid)?;
-        self.role.iter().try_for_each(|role| write!(f, " of {role}"))?;
-        self.database.iter().try_for_each(|database| write!(f, " on {database}"))?;
-        self.application.iter().filter(|application| !application.is_empty()).try_for_each(|application| write!(f, " ({application})"))?;
-        write!(f, ", {}", self.state)?;
-        self.transaction.iter().try_for_each(|&transaction| write!(f, " with a transaction open for {}", elapsed(transaction)))
-    }
-}
-
-impl fmt::Display for Slot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "slot {} is {}", self.name, self.state)?;
-        self.invalidation_reason.iter().try_for_each(|reason| write!(f, " ({reason}). Its consumer needs a new copy"))?;
-        self.inactive.iter().try_for_each(|&inactive| write!(f, " for {}", elapsed(inactive)))?;
-        self.retained_wal_bytes.iter().try_for_each(|&bytes| write!(f, " and keeps {} of WAL", ByteSize(bytes)))?;
-        self.safe_wal_bytes.iter().try_for_each(|&bytes| write!(f, ", {} before it is lost", ByteSize(bytes)))
-    }
-}
-
-impl fmt::Display for WalSender {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} at {}", self.application.as_deref().unwrap_or("unknown"), self.client)?;
-        [&self.state, &self.sync_state].into_iter().flatten().try_for_each(|state| write!(f, ", {state}"))?;
-        self.replay_lag_bytes.iter().try_for_each(|&bytes| write!(f, ", {} behind", ByteSize(bytes)))?;
-        self.replay_lag.iter().try_for_each(|&lag| write!(f, ", {} replay lag", elapsed(lag)))
-    }
-}
-
 impl fmt::Display for ServerSample {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let clients = |selected: fn(&Backends) -> bool| self.clients().filter(|backends| selected(backends)).map(|backends| backends.count).sum::<u64>();
-        write!(f, "  PostgreSQL {}.{} {} at {} · ", self.version / 10_000, self.version % 10_000, if self.standby.is_some() { "standby" } else { "primary" }, self.time)?;
-        if self.has_monitor_privileges {
-            writeln!(
-                f,
+        let sessions = if self.has_monitor_privileges {
+            format!(
                 "{} of {} connections, {} active, {} idle in transaction, {} waiting for a lock",
-                clients(|_| true),
+                self.connections(|_| true),
                 self.available_connections(),
-                clients(|backends| backends.state == "active"),
-                clients(|backends| backends.state.starts_with("idle in transaction")),
-                clients(|backends| backends.wait_event_type == "Lock")
+                self.connections(|backends| backends.state == "active"),
+                self.connections(|backends| backends.state.starts_with("idle in transaction")),
+                self.connections(|backends| backends.wait_event_type == "Lock")
             )
         } else {
-            writeln!(f, "sessions, locks and replication are hidden from a role without pg_read_all_stats")
-        }?;
-        self.problems().try_for_each(|problem| writeln!(f, "  Problem: {problem}"))?;
-        self.oldest_transaction.iter().try_for_each(|session| writeln!(f, "  Oldest transaction: {session}"))?;
-        self.oldest_statement
-            .iter()
-            .filter_map(|session| Some((session, session.statement?)))
-            .try_for_each(|(session, statement)| writeln!(f, "  Oldest statement: {}, by {session}", elapsed(statement)))?;
-        self.prepared.iter().try_for_each(|PreparedTransaction { name, database, transaction }| writeln!(f, "  Prepared transaction: `{name}` on {database} for {}", elapsed(*transaction)))?;
-        self.standby.iter().filter_map(|standby| Some((standby, standby.receiver.as_ref()?))).try_for_each(|(standby, receiver)| {
-            write!(f, "  Replay: {receiver}")?;
-            standby.replay_backlog_bytes.iter().try_for_each(|&bytes| write!(f, ", {} waiting", ByteSize(bytes)))?;
-            standby.replay_delay.iter().try_for_each(|&delay| write!(f, ", {} behind", elapsed(delay)))?;
-            writeln!(f)
-        })?;
-        self.senders.iter().try_for_each(|sender| writeln!(f, "  Standby or subscriber: {sender}"))?;
-        self.maintenance.iter().try_for_each(|(command, running)| writeln!(f, "  Maintenance: {running} {command}"))?;
-        (!self.pending_restart.is_empty()).then(|| writeln!(f, "  Settings awaiting a restart: {}", self.pending_restart.iter().format(", "))).transpose().map(drop)
+            "sessions, locks and replication are hidden from a role without pg_read_all_stats".to_owned()
+        };
+        let role = if self.standby.is_some() { "standby" } else { "primary" };
+        writeln!(f, "  PostgreSQL {}.{} {role} at {} · {sessions}", self.version / 10_000, self.version % 10_000, self.time)?;
+        chain!(
+            self.problems().map(|problem| format!("Problem: {problem}")),
+            self.oldest_transaction.iter().map(|session| format!("Oldest transaction: {session}")),
+            self.oldest_statement.iter().filter_map(|session| Some(format!("Oldest statement: {}, by {session}", elapsed(session.statement?)))),
+            self.prepared.iter().map(|prepared| format!("Prepared transaction: {prepared}")),
+            self.standby.iter().map(|standby| format!("Replay: {standby}")),
+            self.senders.iter().map(|sender| format!("Standby or subscriber: {sender}")),
+            self.maintenance.iter().dedup_with_count().map(|(running, command)| format!("Maintenance: {running} {command}")),
+            (!self.pending_restart.is_empty()).then(|| format!("Settings awaiting a restart: {}", self.pending_restart.iter().format(", "))),
+        )
+        .try_for_each(|line| writeln!(f, "  {line}"))
     }
 }
 

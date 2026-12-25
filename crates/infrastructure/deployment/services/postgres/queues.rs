@@ -124,14 +124,14 @@ fn relay_login(roles: &RoleNames, direct_connections: u64) -> Option<LoginSpec<'
 
 pub(super) async fn review<'request>(
     server: &Server<'_>,
-    (desired, recorded): (&'request [DatabaseRequest<'request>], &'request BTreeMap<String, RoleNames>),
+    (desired, recorded): (&'request [DatabaseRequest<'request>], &'request [(String, RoleNames)]),
     stored: &Instance,
     live: &LiveState,
     draining: Option<&BTreeSet<String>>,
 ) -> (BTreeMap<&'request str, QueueWork<'request>>, BTreeMap<&'request str, DeploymentError>) {
     let homes = recorded.iter().filter_map(|(database, roles)| {
         let held = live.databases.get(database);
-        let wanted = desired.iter().find(|request| request.native_name == database).map_or(&[][..], |request| &request.queues.definitions);
+        let wanted = desired.iter().find(|request| request.roles.writer == roles.writer).map_or(&[][..], |request| &request.queues.definitions);
         let has_relay = roles.additional.first().is_some_and(|relay| stored.share_secret(relay, Generated::Password).is_some());
         (!wanted.is_empty() || has_relay && held.is_some_and(|state| state.claim == Claim::Own)).then_some((database.as_str(), roles, wanted, held.is_some()))
     });

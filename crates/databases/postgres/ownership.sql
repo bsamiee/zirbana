@@ -4,11 +4,16 @@ select current_setting('max_connections')::int as max_connections,
        (select coalesce(jsonb_object_agg(datname, jsonb_build_object('owner', pg_get_userbyid(datdba), 'comment', shobj_description(oid, 'pg_database'))), '{}')
         from pg_database where datname = any($1)) as databases,
        (select coalesce(jsonb_object_agg(rolname, jsonb_build_object(
-                   'comment', shobj_description(oid, 'pg_authid'), 'is_enabled', rolcanlogin,
-                   'is_widened', exists (select from restrictions where role = rolname),
-                   'connection_limit', nullif(rolconnlimit, -1), 'is_expiring', coalesce(rolvaliduntil <> 'infinity', false), 'is_connected', exists (select from pg_stat_activity where usesysid = r.oid), 'verifier', verifier)), '{}')
-        from accounts r left join lateral (
-            select jsonb_build_object('rounds', scram[1]::int, 'salt', encode(decode(scram[2], 'base64'), 'hex'), 'server_key', encode(decode(scram[3], 'base64'), 'hex'))
-            from regexp_match(rolpassword, '^SCRAM-SHA-256\$(\d+):([^$]+)\$[^:]+:(.+)$') scram where scram is not null
-        ) stored(verifier) on true
-        where rolname = any($2)) as roles
+                   'comment', shobj_description(oid, 'pg_authid'), 'connection_limit', nullif(rolconnlimit, -1), 'is_enabled', rolcanlogin,
+                   'restrictions', to_jsonb(array(
+                       select format('ALTER ROLE %I %s', rolname, attribute) from (values
+                           (rolsuper, 'NOSUPERUSER'), (rolcreatedb, 'NOCREATEDB'), (rolcreaterole, 'NOCREATEROLE'), (rolreplication, 'NOREPLICATION'), (rolbypassrls, 'NOBYPASSRLS')) held(is_held, attribute)
+                           where is_held and rolname <> current_user
+                       union all select format('REVOKE %I FROM %I GRANTED BY %I CASCADE', pg_get_userbyid(roleid), rolname, pg_get_userbyid(grantor))
+                           from pg_auth_members where member = accounts.oid and rolname <> current_user and pg_has_role(grantor, 'USAGE'))),
+                   'entered', to_jsonb(array(select distinct datname::text from pg_database cross join aclexplode(datacl) where grantee = accounts.oid and datallowconn)),
+                   'is_connected', exists (select from pg_stat_activity where usesysid = accounts.oid),
+                   'needs_password', rolpassword is null or coalesce(rolvaliduntil <> 'infinity', false),
+                   'verifier', (select jsonb_build_object('rounds', scram[1]::int, 'salt', scram[2], 'server_key', scram[3])
+                                from regexp_match(rolpassword, '^SCRAM-SHA-256\$(\d+):([^$]+)\$[^:]+:(.+)$') scram where scram is not null))), '{}')
+        from accounts where rolname = any($2)) as roles

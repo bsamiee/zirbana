@@ -8,9 +8,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use futures::future::join_all;
 use rstest::rstest;
 use secrecy::SecretString;
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
 use zirbana_docker::DockerError;
-use zirbana_postgres::databases::ServerPlan;
+use zirbana_postgres::databases::{Acquisition, ServerPlan};
 use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::schema::Declaration;
 use zirbana_postgres::schema::changes::{HazardKind, Lock, Work};
@@ -22,8 +22,6 @@ use crate::support::shared::{self, Shared};
 use crate::support::unique;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-static UNRECORDED: BTreeMap<String, RoleNames> = BTreeMap::new();
 
 #[derive(Clone)]
 pub(super) struct Declared<'held> {
@@ -46,11 +44,11 @@ impl<'held> Declared<'held> {
     pub(super) fn spec(&self) -> DatabaseSpec<'_> { DatabaseSpec { name: &self.name, roles: &self.roles, extensions: &self.extensions, settings: &self.settings, schema: None, replicas: 1, .. } }
 
     pub(super) async fn reconcile(&self, spec: DatabaseSpec<'_>) -> Result<(), PostgresError> {
-        self.server.reconcile(&ServerSpec { databases: &[spec], logins: &[], recorded: &UNRECORDED }, &self.credentials).await.map(drop)
+        self.server.reconcile(&ServerSpec { databases: &[spec], logins: &[], recorded: &[] }, &self.credentials).await.map(drop)
     }
 
     pub(super) async fn plan(&self, spec: DatabaseSpec<'_>) -> Result<ServerPlan, PostgresError> {
-        let spec = ServerSpec { databases: &[spec], logins: &[], recorded: &UNRECORDED };
+        let spec = ServerSpec { databases: &[spec], logins: &[], recorded: &[] };
         let (observed, unread) = self.server.observe(&spec, &self.credentials).await?;
         let (plan, failures) = self.server.plan(&spec, &observed, unread).await;
         failures.into_values().next().map_or(Ok(plan), Err)
@@ -366,6 +364,53 @@ async fn an_unchanged_folder_compares_nothing_until_somebody_changes_the_databas
     assert!(differences.is_empty(), "{differences}");
     sqlx::raw_sql("ALTER TABLE event ADD COLUMN note text").execute(&pool).await?;
     assert_eq!(named(declared.plan(first.spec(&declared)).await)?, [("drop-column".to_owned(), "public.event.note".to_owned())].into(), "a column added by hand");
+    Ok(declared.dropped().await?)
+}
+
+// --- [APPS]
+
+#[tokio::test]
+async fn two_apps_read_one_database_with_a_login_each_and_one_leaves_the_other_alone() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    declared.reconcile(declared.spec()).await?;
+    let pool = shared.connected(&declared.name);
+    sqlx::raw_sql(AssertSqlSafe(format!("SET ROLE {}; CREATE TABLE entry (n bigint); INSERT INTO entry VALUES (1201)", declared.roles.writer))).execute(&pool).await?;
+
+    let apps @ [_, blog] = &["shop", "blog"].map(|app| RoleNames::derived(&format!("{}_{app}", declared.name)));
+    let logins = || apps.iter().flat_map(RoleNames::runtime);
+    let credentials = logins().map(|role| (role.to_owned(), &password)).collect::<BTreeMap<_, _>>();
+    let databases = apps.each_ref().map(|roles| DatabaseSpec { acquisition: Acquisition::Read, roles, ..declared.spec() });
+    let (both, (first, _)) = (databases.as_slice(), databases.split_at(1));
+    let spec = |databases| ServerSpec { databases, logins: &[], recorded: &[] };
+    let changes = async || {
+        let (observed, unread) = declared.server.observe(&spec(both), &credentials).await?;
+        Ok::<_, PostgresError>(declared.server.plan(&spec(both), &observed, unread).await.0.changes)
+    };
+    declared.server.reconcile(&spec(first), &credentials).await?;
+    let granting = changes().await?.into_iter().filter_map(|change| if let DatabaseChange::GrantAccess { roles, .. } = change { Some(roles) } else { None }).collect::<Vec<_>>();
+    assert_eq!(granting, [blog.clone()], "the second app alone lacks access");
+
+    declared.server.reconcile(&spec(both), &credentials).await?;
+    for login in logins() {
+        let mut reader = shared.login(&declared.name).username(login).connect().await?;
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT n FROM entry").fetch_one(&mut reader).await?, 1201, "read as {login}");
+    }
+    assert_eq!(changes().await?, [], "a second plan");
+    declared.dropped().await?;
+    Ok(shared.administered(format!("DROP ROLE {}", logins().collect::<Vec<_>>().join(", "))).await?)
+}
+
+#[tokio::test]
+async fn the_copies_of_a_release_connect_beside_the_ones_they_replace() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    declared.reconcile(DatabaseSpec { replicas: 3, surge: 3, ..declared.spec() }).await?;
+    for login in declared.roles.runtime() {
+        let options = shared.login(&declared.name).username(login);
+        let sessions = stream::iter(0..6).map(async |_| options.connect().await).buffered(6).try_collect::<Vec<_>>().await?;
+        assert_eq!(sessions.len(), 6, "sessions of {login}");
+    }
     Ok(declared.dropped().await?)
 }
 

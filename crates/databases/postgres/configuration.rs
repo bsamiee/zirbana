@@ -34,6 +34,8 @@ pub struct SettingChanges {
     pub restart: BTreeSet<String>,
     pub reconnect: BTreeSet<String>,
     pub loaded: bool,
+    #[serde(skip)]
+    pub outdated: Vec<i32>,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +48,7 @@ struct Reading {
     reload: BTreeSet<String>,
     restart: BTreeSet<String>,
     reconnect: BTreeSet<String>,
+    outdated: Vec<i32>,
 }
 
 impl Reading {
@@ -69,14 +72,14 @@ impl SettingsFile<'_> {
     }
 
     pub async fn plan(&self, connection: &mut PgConnection, desired: &BTreeMap<String, String>, recorded: Option<u64>) -> Result<SettingChanges, PostgresError> {
-        let Reading { system: found, overridden, unavailable, errors, stale, reload, restart, reconnect } = self.read(connection, desired).await?;
+        let Reading { system: found, overridden, unavailable, errors, stale, reload, restart, reconnect, outdated } = self.read(connection, desired).await?;
         recorded.filter(|&expected| expected != found).map_or(Ok(()), |expected| Err(PostgresError::ClusterMismatch { expected, found }))?;
         let refusals = [
             (!overridden.is_empty()).then(|| format!("overrides {} in postgresql.auto.conf or on its command line", overridden.iter().format(", "))),
             (!unavailable.is_empty()).then(|| format!("cannot configure {}", unavailable.iter().format(", "))),
         ];
         let refusal = refusals.into_iter().flatten().join(", ");
-        let changes = SettingChanges { reload, restart, reconnect, loaded: errors.is_empty() && stale.is_none() };
+        let changes = SettingChanges { reload, restart, reconnect, loaded: errors.is_empty() && stale.is_none(), outdated };
         refusal.is_empty().then_some(changes).ok_or_else(|| PostgresError::refused("server", refusal))
     }
 
@@ -85,7 +88,7 @@ impl SettingsFile<'_> {
         Ok(settings)
     }
 
-    pub async fn reload(&self, connection: &mut PgConnection, within: Duration) -> Result<(), PostgresError> {
+    pub async fn reload(&self, connection: &mut PgConnection, within: Duration) -> Result<Vec<i32>, PostgresError> {
         self.read(connection, const { &BTreeMap::new() }).await?.accepted()?;
         let signalled = sqlx::query_scalar::<_, bool>("SELECT pg_reload_conf()").fetch_one(&mut *connection).await?;
         signalled.ok_or_else(|| PostgresError::refused("server", "could not signal a reload of its configuration"))?;
@@ -93,13 +96,13 @@ impl SettingsFile<'_> {
         loading.await.1
     }
 
-    async fn loaded<'session>(&self, connection: &'session mut PgConnection, within: Duration) -> (&'session mut PgConnection, Result<(), PostgresError>) {
+    async fn loaded<'session>(&self, connection: &'session mut PgConnection, within: Duration) -> (&'session mut PgConnection, Result<Vec<i32>, PostgresError>) {
         let reading = self.read(connection, const { &BTreeMap::new() }).await.and_then(Reading::accepted);
         let overdue = |reason: String| {
             let within = SpanPrinter::new().unsigned_duration_to_string(&within);
             Err(PostgresError::refused("server", format_args!("did not load its configuration file within {within}, as {reason}")))
         };
-        let loaded = reading.and_then(|Reading { stale, .. }| stale.map_or(Ok(()), overdue));
+        let loaded = reading.and_then(|Reading { stale, outdated, .. }| stale.map_or(Ok(outdated), overdue));
         (connection, loaded)
     }
 
@@ -107,13 +110,4 @@ impl SettingsFile<'_> {
         let Json(reading) = sqlx::query_scalar(include_str!("configuration.sql")).bind(Json(desired)).bind(self.revision_setting).fetch_one(connection).await?;
         Ok(reading)
     }
-}
-
-#[cfg(feature = "docker")]
-#[must_use]
-pub(crate) fn memory_settings(bytes: u64) -> [(&'static str, String); 3] {
-    let kibibytes = bytes >> 10;
-    let quarter = kibibytes / 4;
-    let sizes = [("shared_buffers", quarter), ("effective_cache_size", quarter * 3), ("maintenance_work_mem", (kibibytes / 16).clamp(64 << 10, 2 << 20))];
-    sizes.map(|(name, size)| (name, format!("{size}kB")))
 }

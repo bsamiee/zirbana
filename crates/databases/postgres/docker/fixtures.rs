@@ -3,7 +3,6 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::error::Report;
-use std::io;
 use std::path::Path;
 
 use bollard::models::{ContainerInspectResponse, HealthStatusEnum};
@@ -18,7 +17,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use tokio::runtime::Handle;
 use validated::Validated;
 use zirbana_docker::containers::ports::endpoint;
-use zirbana_docker::containers::{is_running, labels, name_of};
+use zirbana_docker::containers::{has_ended, is_running, labels, name_of};
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_filesystem::locks::{Access, Lock};
@@ -39,6 +38,8 @@ use crate::statements::{Description, describe_all};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const NAME: &str = "postgres";
+
+const CONCURRENCY: NonZero<usize> = NonZero::new(4).unwrap();
 
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -64,12 +65,9 @@ impl FixtureDatabase<'_> {
 
     fn copy(&self) -> String {
         let suffix = format!("_{:016x}", UnwrapErr(SysRng).random::<u64>());
-        let longest = RoleNames::derived(&suffix).iter().map(str::len).max().unwrap_or_default();
-        let (name, _) = self.name.split_at(self.name.floor_char_boundary(MAX_IDENTIFIER_LENGTH - longest));
+        let (name, _) = self.name.split_at(self.name.floor_char_boundary(MAX_IDENTIFIER_LENGTH - RoleNames::derived(&suffix).owner.len()));
         format!("{name}{suffix}")
     }
-
-    fn owner<'names>(&self, roles: &'names RoleNames) -> &'names str { if self.schema.is_some() { &roles.owner } else { &roles.writer } }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -99,7 +97,22 @@ struct Allocation {
 #[derive(Debug)]
 enum Held {
     Server,
-    Database { name: String, ports: Ports, administrator: SecretString },
+    Database { name: String, serving: Serving },
+}
+
+#[derive(Debug, Clone)]
+struct Serving {
+    ports: Ports,
+    password: SecretString,
+    id: String,
+}
+
+impl Serving {
+    const fn server<'server>(&'server self, docker: &'server Docker, project: &'server Project, reserved_schemas: &'server [&'server str]) -> Server<'server> {
+        let container = Some(Container { docker, project, name: NAME });
+        let endpoints = Endpoints { server: self.ports.server, pooler: Some(self.ports.pooler), password: &self.password, container, .. };
+        Server { endpoints, owner: NAME, reserved_schemas, concurrency: CONCURRENCY, .. }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -108,38 +121,36 @@ enum Held {
 
 impl Fixture {
     pub async fn lease(docker: &Docker, project: &Project, configuration: &Configuration<'_>, declared: &FixtureDatabase<'_>, isolation: Isolation<'_>) -> Result<Self, PostgresError> {
-        let runtime = Handle::try_current().map_err(io::Error::other)?;
         let scope = match isolation {
             Isolation::Exclusive => format!("{:032x}", UnwrapErr(SysRng).random::<u128>()),
             Isolation::Shared { .. } => {
-                let started = serde_json::json!([env!("CARGO_PKG_VERSION"), configuration.image.reference, configuration.parameters(), configuration.planned()]);
+                let started = serde_json::json!([env!("CARGO_PKG_VERSION"), configuration.image.reference, configuration.parameters()?, configuration.planned()]);
                 format!("{:.16}", digest([started.to_string()]))
             }
         };
         let project = Project { name: format!("{project}.{scope}"), ..project.clone() };
-        let (password, reader_password) = (draw(), draw());
-        let allocated = |held| Allocation { docker: docker.clone(), project: project.clone(), runtime, held: Some(held) };
-        match isolation {
+        let passwords = [draw(), draw()];
+        let allocated = |held| Allocation { docker: docker.clone(), project: project.clone(), runtime: Handle::current(), held: Some(held) };
+        let (allocation, database, ports) = match isolation {
             Isolation::Exclusive => {
-                let prepared = allocated(Held::Server).completed(Box::pin(async {
-                    let (ports, administrator) = start(docker, &project, configuration).await?;
-                    let server = Server { reserved_schemas: declared.reserved_schemas, ..server(docker, &project, ports, &administrator) };
-                    provision(&server, declared, declared.name, [&password, &reader_password]).await?;
-                    Ok(ports)
-                }));
-                let (allocation, ports) = prepared.await?;
-                Ok(Self { database: declared.name.to_owned(), ports, password, reader_password, allocation })
+                let prepared = Box::pin(async {
+                    let serving = start(docker, &project, configuration).await?;
+                    provision(&serving.server(docker, &project, declared.reserved_schemas), declared, declared.name, &passwords).await?;
+                    Ok(serving.ports)
+                });
+                let (allocation, ports) = allocated(Held::Server).completed(prepared).await?;
+                (allocation, declared.name.to_owned(), ports)
             }
             Isolation::Shared { lock } => {
-                let (ports, administrator) = reached(docker, &project, configuration, lock).await?;
-                let server = Server { reserved_schemas: declared.reserved_schemas, ..server(docker, &project, ports, &administrator) };
-                let database = declared.copy();
-                let copied = copy(&server, declared, &database, [&password, &reader_password]);
-                let held = Held::Database { name: database.clone(), ports, administrator: administrator.clone() };
-                let (allocation, ()) = allocated(held).completed(copied).await?;
-                Ok(Self { database, ports, password, reader_password, allocation })
+                let serving = reached(docker, &project, configuration, lock).await?;
+                let (server, database) = (serving.server(docker, &project, declared.reserved_schemas), declared.copy());
+                let held = Held::Database { name: database.clone(), serving: serving.clone() };
+                let (allocation, ()) = allocated(held).completed(copy(&server, declared, &database, &passwords)).await?;
+                (allocation, database, serving.ports)
             }
-        }
+        };
+        let [password, reader_password] = passwords;
+        Ok(Self { database, ports, password, reader_password, allocation })
     }
 
     pub async fn release(&mut self) -> Result<(), PostgresError> { self.allocation.release().await }
@@ -178,6 +189,7 @@ impl Drop for Allocation {
         if let Some(held) = self.held.take() {
             let (docker, project) = (self.docker.clone(), self.project.clone());
             drop(self.runtime.spawn(async move {
+                docker.finished().await;
                 released(&docker, &project, &held).await.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not release the abandoned fixture"));
             }));
         }
@@ -193,127 +205,114 @@ async fn released(docker: &Docker, project: &Project, held: &Held) -> Result<(),
             let joined = docker.network(&network).await?.map(|_| docker.api().remove_network(&network));
             Ok(OptionFuture::from(joined).await.transpose().map(drop).map_err(DockerError::from)?)
         }
-        Held::Database { name, ports, administrator } => dropped(&server(docker, project, *ports, administrator), name).await,
-    }
-}
-
-async fn dropped(server: &Server<'_>, database: &str) -> Result<(), PostgresError> {
-    let roles = RoleNames::derived(database);
-    match server.drop_database(database, &roles).await {
-        Err(failure) if matches!(failure.code(), Some("2BP01" | "55P03")) => server.drop_database(database, &roles).await,
-        settled => settled,
-    }
-}
-
-// --- [SERVERS]
-
-const CONCURRENCY: NonZero<usize> = NonZero::new(4).unwrap();
-
-const fn server<'server>(docker: &'server Docker, project: &'server Project, ports: Ports, password: &'server SecretString) -> Server<'server> {
-    let endpoints = Endpoints { server: ports.server, pooler: Some(ports.pooler), password, container: Some(Container { docker, project, name: NAME }), .. };
-    Server { endpoints, owner: NAME, concurrency: CONCURRENCY, .. }
-}
-
-async fn reached(docker: &Docker, project: &Project, configuration: &Configuration<'_>, lock: &Path) -> Result<(Ports, SecretString), PostgresError> {
-    let is_healthy = |held: &ContainerInspectResponse| is_running(held) && held.state.as_ref().and_then(|state| state.health.as_ref()?.status) == Some(HealthStatusEnum::HEALTHY);
-    let started = Lock::acquire_async(lock, Access::Shared).await?;
-    let ready = serving(docker, project, is_healthy).await?;
-    drop(started);
-    match ready {
-        Some(found) => Ok(found),
-        None => {
-            let _starting = Lock::acquire_async(lock, Access::Exclusive).await?;
-            match serving(docker, project, is_healthy).await? {
-                Some(found) => Ok(found),
-                None => start(docker, project, configuration).await,
+        Held::Database { name, serving } => {
+            let endpoints = serving.server(docker, project, &[]).endpoints;
+            match endpoints.with_session(endpoints.database, async |connection| dropped(connection, name).await).await {
+                Err(_) if docker.container(&serving.id).await.is_ok_and(|found| found.as_ref().is_none_or(has_ended)) => Ok(()),
+                settled => settled,
             }
         }
     }
 }
 
-async fn start(docker: &Docker, project: &Project, configuration: &Configuration<'_>) -> Result<(Ports, SecretString), PostgresError> {
+// --- [SERVERS]
+
+async fn reached(docker: &Docker, project: &Project, configuration: &Configuration<'_>, lock: &Path) -> Result<Serving, PostgresError> {
+    let is_healthy = |held: &ContainerInspectResponse| is_running(held) && held.state.as_ref().and_then(|state| state.health.as_ref()?.status) == Some(HealthStatusEnum::HEALTHY);
+    let waiting = Lock::acquire_async(lock, Access::Shared).await?;
+    if let Some(found) = serving(docker, project, is_healthy).await? {
+        return Ok(found);
+    }
+    drop(waiting);
+    let _starting = Lock::acquire_async(lock, Access::Exclusive).await?;
+    docker.finished().await;
+    match serving(docker, project, is_healthy).await? {
+        Some(found) => Ok(found),
+        None => start(docker, project, configuration).await,
+    }
+}
+
+async fn start(docker: &Docker, project: &Project, configuration: &Configuration<'_>) -> Result<Serving, PostgresError> {
     let mut observed = docker.observe_project(project, CONCURRENCY).await?;
     observed.retain_others = true;
     let name = project.container_name(NAME);
     let password = observed.containers.iter().find(|held| name_of(held) == Some(&name)).and_then(administrator).unwrap_or_else(draw);
-    let plan = Plan::new(project, &[], &[containers::specs((project, NAME, &password), configuration, None)], &observed)?;
+    let plan = Plan::new(project, &[], &[containers::specs((project, NAME, &password), configuration, None)?], &observed)?;
     docker.apply_plan(project, plan, CONCURRENCY).await?;
     Ok(serving(docker, project, is_running).await?.ok_or_else(|| DockerError::Missing { subject: format!("published ports of server {name} and its pooler") })?)
 }
 
-async fn serving(docker: &Docker, project: &Project, is_ready: impl Fn(&ContainerInspectResponse) -> bool) -> Result<Option<(Ports, SecretString)>, DockerError> {
+async fn serving(docker: &Docker, project: &Project, is_ready: impl Fn(&ContainerInspectResponse) -> bool) -> Result<Option<Serving>, DockerError> {
     let (server, pooler) = (project.container_name(NAME), containers::pooler(project, NAME));
     let (server, pooler) = tokio::join!(docker.container(&server), docker.container(&pooler));
     let ready = |held: Option<ContainerInspectResponse>| held.filter(|held| project.owns(labels(held)) && is_ready(held));
     let published = |held: &ContainerInspectResponse, inside: NonZero<u16>| NonZero::new(endpoint(held, inside, |_| true)?.port());
-    Ok(ready(server?).zip(ready(pooler?)).and_then(|(server, pooler)| Some((Ports { server: published(&server, server::PORT)?, pooler: published(&pooler, pgbouncer::PORT)? }, administrator(&server)?))))
+    Ok(ready(server?).zip(ready(pooler?)).and_then(|(server, pooler)| {
+        let ports = Ports { server: published(&server, server::PORT)?, pooler: published(&pooler, pgbouncer::PORT)? };
+        Some(Serving { ports, password: administrator(&server)?, id: server.id? })
+    }))
 }
 
 fn administrator(held: &ContainerInspectResponse) -> Option<SecretString> {
-    let environment = held.config.as_ref()?.env.as_ref()?;
-    environment.iter().filter_map(|setting| setting.split_once('=')).find_map(|(variable, value)| (variable == PASSWORD).then(|| value.into()))
+    held.config.as_ref()?.env.as_ref()?.iter().find_map(|setting| Some(setting.strip_prefix(PASSWORD)?.strip_prefix('=')?.into()))
 }
 
 // --- [DATABASES]
 
-async fn provision(server: &Server<'_>, declared: &FixtureDatabase<'_>, name: &str, [writer, reader]: [&SecretString; 2]) -> Result<(), PostgresError> {
+async fn provision(server: &Server<'_>, declared: &FixtureDatabase<'_>, name: &str, [writer, reader]: &[SecretString; 2]) -> Result<(), PostgresError> {
     let FixtureDatabase { extensions, settings, schema, reserved_connections, temp_file_percent, .. } = *declared;
     let (roles, owner) = (RoleNames::derived(name), draw());
     let credentials = iter::zip([&roles.writer, &roles.reader, &roles.owner], [writer, reader, &owner]).map(|(role, password)| (role.clone(), password)).collect();
     let database = DatabaseSpec { name, roles: &roles, extensions, settings, schema: schema.map(Into::into), replicas: 1, reserved_connections, temp_file_percent, .. };
-    let spec = ServerSpec { databases: &[database], logins: &[], recorded: const { &BTreeMap::new() } };
-    server.reconcile(&spec, &credentials).await.map(drop)
-}
-
-async fn is_template(connection: &mut PgConnection, template: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = $1 AND datistemplate)").bind(template).fetch_one(connection).await
+    server.reconcile(&ServerSpec { databases: &[database], logins: &[], recorded: &[] }, &credentials).await.map(drop)
 }
 
 async fn publish(connection: &mut PgConnection, server: &Server<'_>, declared: &FixtureDatabase<'_>, template: &str) -> Result<(), PostgresError> {
-    if is_template(connection, template).await? {
+    const PUBLISHED: &str = "SELECT EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = $1 AND datistemplate)";
+    let is_published = async |session: &mut PgConnection| sqlx::query_scalar::<_, bool>(PUBLISHED).bind(template).fetch_one(session).await;
+    if is_published(&mut *connection).await? {
         return Ok(());
     }
-    let key = format!("hashtextextended({}, 0)", literal(template));
-    execute(connection, format!("SET LOCAL lock_timeout = 0; SELECT pg_advisory_lock({key})")).await?;
-    if !is_template(connection, template).await? {
-        let server = Server { endpoints: Endpoints { pooler: None, ..server.endpoints }, ..*server };
-        let (roles, name) = (RoleNames::derived(template), identifier(template));
-        dropped(&server, template).await?;
-        Box::pin(provision(&server, declared, template, [&draw(), &draw()])).await?;
-        let others = roles.runtime().into_iter().filter(|role| *role != declared.owner(&roles)).map(identifier).join(", ");
-        server.endpoints.with_session(template, async |session| Ok(execute(session, format!("DROP OWNED BY {others}")).await?)).await?;
-        let administrator = identifier(server.endpoints.administrator);
-        execute(connection, format!("ALTER DATABASE {name} OWNER TO {administrator}; ALTER DATABASE {name} IS_TEMPLATE true ALLOW_CONNECTIONS false")).await?;
+    execute(&mut *connection, locked(template)).await?;
+    if !is_published(&mut *connection).await? {
+        dropped(&mut *connection, template).await?;
+        let direct = Server { endpoints: Endpoints { pooler: None, ..server.endpoints }, ..*server };
+        if let Err(refused) = Box::pin(provision(&direct, declared, template, &[draw(), draw()])).await {
+            return PostgresError::cleaned(Err(refused), dropped(connection, template).await);
+        }
+        let ungranted = RoleNames::derived(template).runtime().map(|login| format!("DROP OWNED BY {}", identifier(login))).join("; ");
+        direct.endpoints.with_session(template, async |session| Ok(execute(session, ungranted).await?)).await?;
+        execute(&mut *connection, format!("ALTER DATABASE {} IS_TEMPLATE true ALLOW_CONNECTIONS false", identifier(template))).await?;
     }
-    Ok(execute(connection, format!("SELECT pg_advisory_unlock({key})")).await?)
+    Ok(execute(connection, "SELECT pg_advisory_unlock_all()".to_owned()).await?)
 }
 
-async fn copy(server: &Server<'_>, declared: &FixtureDatabase<'_>, database: &str, [writer, reader]: [&SecretString; 2]) -> Result<(), PostgresError> {
+async fn copy(server: &Server<'_>, declared: &FixtureDatabase<'_>, database: &str, [writer, reader]: &[SecretString; 2]) -> Result<(), PostgresError> {
     const SETTINGS: &str = "
-        WITH renamed(role, target) AS (
-            SELECT 0::oid, '' UNION ALL
-            SELECT oid, format('ROLE %I IN ', given) FROM unnest($3::text[], $4::text[]) pair(held, given) JOIN pg_catalog.pg_roles ON rolname = held
-        )
-        SELECT string_agg(format('SELECT set_config(%1$L, %2$L, true); ALTER %3$sDATABASE %4$I SET %1$I FROM CURRENT',
-                                 split_part(entry, '=', 1), substring(entry FROM strpos(entry, '=') + 1), target, $2::text), '; ')
-        FROM pg_catalog.pg_db_role_setting JOIN pg_catalog.pg_database ON oid = setdatabase AND datname = $1 JOIN renamed ON role = setrole CROSS JOIN unnest(setconfig) entry
+        SELECT string_agg(format('SELECT set_config(%1$L, %2$L, true); ALTER %3$sDATABASE %4$I SET %1$I FROM CURRENT', split_part(entry, '=', 1),
+                                 substring(entry FROM strpos(entry, '=') + 1), 'ROLE ' || quote_ident(replace(rolname, $1, $2)) || ' IN ', $2), '; ')
+        FROM pg_catalog.pg_db_role_setting JOIN pg_catalog.pg_database held ON held.oid = setdatabase AND datname = $1
+        LEFT JOIN pg_catalog.pg_roles role ON role.oid = setrole CROSS JOIN unnest(setconfig) entry
         HAVING count(*) > 0";
-    let (template, unused) = (declared.template(), draw());
-    let (held, given) = (RoleNames::derived(&template), RoleNames::derived(database));
-    let [previous, owner] = [&held, &given].map(|roles| identifier(declared.owner(roles)));
-    let passwords = [(&given.writer, writer), (&given.reader, reader)].into_iter().chain(declared.schema.map(|_| (&given.owner, &unused)));
-    let logins = passwords.map(|(role, password)| login("CREATE", role, password, server.owner)).join("; ");
-    let created = server.endpoints.with_session(server.endpoints.database, async |connection| {
-        publish(connection, server, declared, &template).await?;
-        execute(connection, format!("{logins}; SET file_copy_method = clone")).await?;
-        execute(connection, format!("CREATE DATABASE {} OWNER {owner} TEMPLATE {} STRATEGY file_copy", identifier(database), identifier(&template))).await?;
-        let settings = sqlx::query_scalar(SETTINGS).bind(&template).bind(database).bind(held.iter().collect::<Vec<_>>()).bind(given.iter().collect::<Vec<_>>());
-        Ok(execute_formatted(connection, settings).await?)
+    let (endpoints, template) = (server.endpoints, declared.template());
+    let roles = RoleNames { owner: RoleNames::derived(&template).owner, ..RoleNames::derived(database) };
+    let owner = declared.schema.map_or(&roles.writer, |_| &roles.owner);
+    let logins = [(&roles.writer, writer), (&roles.reader, reader)].map(|(role, password)| login("CREATE", role, password, server.owner)).join("; ");
+    let created = endpoints.with_session(endpoints.database, async |connection| {
+        publish(&mut *connection, server, declared, &template).await?;
+        execute(&mut *connection, format!("{}; {logins}; SET file_copy_method = clone", locked(database))).await?;
+        execute(&mut *connection, format!("CREATE DATABASE {} OWNER {} TEMPLATE {} STRATEGY file_copy", identifier(database), identifier(owner), identifier(&template))).await?;
+        Ok(execute_formatted(connection, sqlx::query_scalar(SETTINGS).bind(&template).bind(database)).await?)
     });
     created.await?;
-    let granted = server.endpoints.with_session(database, async |connection| {
-        execute(&mut *connection, format!("REASSIGN OWNED BY {previous} TO {owner}; DROP OWNED BY {previous}")).await?;
-        server.reconcile_privileges(connection, &given, Reach::Managed).await
-    });
-    granted.await
+    endpoints.with_session(database, async |connection| server.reconcile_privileges(connection, &roles, Reach::Managed).await).await
+}
+
+fn locked(database: &str) -> String { format!("SET LOCAL lock_timeout = 0; SELECT pg_advisory_lock(hashtextextended({}, 0))", literal(database)) }
+
+async fn dropped(connection: &mut PgConnection, database: &str) -> Result<(), PostgresError> {
+    let roles = RoleNames::derived(database);
+    execute(&mut *connection, locked(database)).await?;
+    execute(&mut *connection, format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", identifier(database))).await?;
+    Ok(execute(connection, roles.iter().map(|role| format!("DROP ROLE IF EXISTS {}", identifier(role))).join("; ")).await?)
 }
