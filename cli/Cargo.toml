@@ -91,6 +91,7 @@ zirbana-backup.workspace = true
 zirbana-build.workspace = true
 zirbana-configuration.workspace = true
 zirbana-docker.workspace = true
+zirbana-backup-tests.workspace = true
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache"] }

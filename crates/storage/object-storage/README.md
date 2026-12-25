@@ -37,6 +37,8 @@ Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/
 - `change` keeps policy statements, lifecycle rules and locks of others, and refuses a statement that already decides anonymous access
 - `Bucket` holds each setting as a `Result`. `unread` lists settings the store refused to show, and a change that needs one is refused
 - Settings a store lacks refuse only the request that needs them
+- Turning `public` on opens the public access block of the bucket, and turning it off closes the block again
+- Unlocking ends the default retention `append_only` set and removes replaced versions a day after their hold ends. A lock of others stays
 - `append_only` locks all versions until they expire, for at most 36,500 days. Existing versions take the same deadline
 - Expiry also removes replaced versions and aborts unfinished multipart uploads
 - Object Lock protects versions. A newer version or delete marker can still hide an object
@@ -50,4 +52,4 @@ Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/
 
 ## [04]-[SEAWEEDFS]
 
-Feature `seaweedfs` declares buckets with a user and access key each on a SeaweedFS server. `Server::observe` reads them, `Tenant::plan` compares one with its `BucketSpec` and `Server::apply` runs the changes. A `Tenancy` names the user and the bucket, which can differ. A `Grant` with `is_read` gives the user its key and policy, and leaves the settings of the bucket alone. `append_only` also removes delete access from the user.
+Feature `seaweedfs` declares buckets with a user and access key each on a SeaweedFS server. `Server::observe` reads them, `Tenant::plan` compares one with its `BucketSpec` and `Server::apply` runs the changes of each tenant in their order, and tenants at the same time. A `Tenancy` names the user and the bucket, which can differ. A `Grant` with `is_read` gives the user its key and policy, and leaves the settings of the bucket alone. `append_only` also removes delete access from the user.

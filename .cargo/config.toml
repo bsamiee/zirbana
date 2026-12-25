@@ -22,7 +22,6 @@ rustflags = ["-Zuse-sync-unwind=yes"]
 
 [env]
 CLIPPY_CONF_DIR                      = { value = ".config", relative = true }
-INSTA_UPDATE                         = "no"
 PROPTEST_DISABLE_FAILURE_PERSISTENCE = "1"
 
 # --- [RESOLVER] -------------------------------------------------------------------------

@@ -3,16 +3,19 @@ use core::error::Error;
 use core::net::Ipv4Addr;
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::io;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use axum::Router;
 use jiff::Timestamp;
 use reqwest::StatusCode;
 use tempfile::TempDir;
-use tiny_http::{Response, Server};
-use zirbana_monitoring::MonitoringStore;
+use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 use zirbana_monitoring::alerts::{Alert, AlertIdentity};
-use zirbana_monitoring::probes::{Answer, Check, ProbeIdentity};
-use zirbana_monitoring::storage::{Webhook, WebhookError};
+use zirbana_monitoring::objectives::Availability;
+use zirbana_monitoring::probes::{Answer, Check, Failure, ProbeIdentity};
+use zirbana_monitoring::storage::{StoreError, Webhook, WebhookError};
+use zirbana_monitoring::{MonitoringStore, ServiceLevelObjective};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -84,18 +87,12 @@ async fn a_refused_notification_withholds_the_later_ones_of_its_alert_alone() ->
     for (at, identity, firing) in [(24, &cart, true), (25, &cart, false), (26, &mail, true)] {
         store.record_alerts("shop", &["availability"], [Alert { identity: identity.clone(), firing: Some(firing), evidence: () }], &["oncall"], Timestamp::from_second(at)?).await?;
     }
-    let server = Server::http((Ipv4Addr::LOCALHOST, 0)).map_err(io::Error::other)?;
-    let webhook = Webhook::new(format!("http://{}/alerts", server.server_addr()).parse()?, BUDGET)?;
-    let peer = tokio::task::spawn_blocking(move || {
-        [503, 200].map(|status| {
-            let request = server.recv_timeout(BUDGET)?.ok_or_else(|| io::Error::other("missing notification"))?;
-            request.respond(Response::empty(status))
-        })
-    });
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let webhook = Webhook::new(format!("http://{}/alerts", listener.local_addr()?).parse()?, BUDGET)?;
+    let answers = Arc::new(Mutex::new(vec![StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE]));
+    let answer = async move || answers.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or(StatusCode::GONE);
+    let _serving = JoinSet::from_iter([axum::serve(listener, Router::new().fallback(answer)).into_future()]);
     let deliveries = store.deliver("oncall", &webhook).await?;
-    for answered in peer.await? {
-        answered?;
-    }
     assert_eq!(deliveries.accepted, 1);
     assert_matches!(deliveries.failures.as_slice(), [(alert, WebhookError::Status(StatusCode::SERVICE_UNAVAILABLE))] if *alert == cart);
     assert_eq!(store.pending(None).await?.iter().map(|held| (&held.item.alert, held.item.firing)).collect::<Vec<_>>(), [(&cart, true), (&cart, false)]);
@@ -128,5 +125,27 @@ async fn checks_leave_with_their_age_unless_a_firing_alert_covers_them() -> Resu
     assert_eq!((held(cart).await?, held(mail).await?, held(ship).await?), (vec![20], vec![], vec![100]));
     record(mail, 110).await?;
     assert_eq!((held(cart).await?, held(mail).await?), (vec![20], vec![110]), "a probe that returns starts over");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_objective_over_stored_checks_reads_the_checks_of_its_probe_alone() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let store = MonitoringStore::new(&directory.path().join("checks.sqlite"));
+    let [cart, mail] = ["cart", "mail"].map(|name| ProbeIdentity { namespace: "shop", environment: "production", name, location: "external" });
+    let minute = Duration::from_mins(1);
+    let end = Timestamp::from_second(600)?;
+    for (probe, second, failure) in [(cart, 480, None), (cart, 481, Some("503")), (cart, 540, None), (mail, 420, None), (cart, 600, Some("late"))] {
+        let failure = failure.map(|kind: &str| Failure { kind: kind.to_owned(), message: String::new() });
+        let answer = Answer { failure, ..Answer::default() };
+        store.record_check(&Check { probe, endpoint: String::new(), started: Timestamp::from_second(second)?, elapsed: Duration::ZERO, answer }).await?;
+    }
+    let objective = ServiceLevelObjective::new(0.5, 3 * minute, minute, [])?;
+    let report = store.evaluate(cart, &objective, end, end).await?;
+    assert_eq!((report.measured, report.met), (Availability { expected: 3, available: 1, failed: 1 }, None));
+
+    store.retain(2 * minute).await?;
+    assert_matches!(store.evaluate(cart, &objective, end, end).await, Err(StoreError::Query(_)), "the window reaches past what the store keeps");
+    assert_matches!(store.evaluate(cart, &objective, Timestamp::from_second(601)?, end).await, Err(StoreError::Query(_)), "the end lies ahead");
     Ok(())
 }
