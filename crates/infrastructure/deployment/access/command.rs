@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
-use std::{env, process};
+use std::env;
+use std::ffi::OsStr;
 
 use async_trait::async_trait;
 use itertools::Itertools;
@@ -14,7 +14,7 @@ use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::Resources;
 use zirbana_service_manager::supervision::Stop;
 use zirbana_telemetry::ServiceIdentity;
-use zirbana_terminal::process::{ExitStatus, Group};
+use zirbana_terminal::process::{self, ExitStatus, Group};
 
 use crate::accounts::credentials::is_app_variable;
 use crate::application::container::listening;
@@ -31,80 +31,73 @@ use crate::{Cancel, DeploymentError};
 
 #[async_trait(?Send)]
 impl requests::Command for Exec {
-    async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
-        defined(lifetime, host, async |run, definition| {
-            let (command, mut session) = Box::pin(prepare(run, definition.document(), self.app.name(), &self.command, host)).await?;
-            let open = lifetime.unlimited();
-            let interrupted = async {
-                tokio::select! {
-                    failure = session.wait(&host.home) => failure,
-                    cancel = open.cancelled() => open.ended(cancel),
-                }
-            };
-            let ended = Box::pin(zirbana_terminal::process::run(command, <Stop>::GRACE, interrupted)).await;
-            session.finish(ended.map_err(DeploymentError::from).flatten()).await
-        })
-        .await
-    }
-
-    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
+    async fn execute(self, lifetime: &Run, host: &Host, streams: Option<Streams<'_>>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
         Box::pin(defined(lifetime, host, async |run, definition| {
-            let (mut command, mut session) = Box::pin(prepare(run, definition.document(), self.app.name(), &self.command, host)).await?;
-            let mut lost = None;
+            let (mut command, mut session) = Box::pin(self.prepare(run, definition.document(), host)).await?;
+            let (open, is_captured, mut lost) = (lifetime.unlimited(), streams.is_some(), None);
             let interrupted = async {
                 tokio::select! {
                     failure = session.wait(&host.home) => {
                         lost = Some(failure);
                         Cancel::Requested
                     }
-                    cancel = run.interrupted() => cancel,
+                    cancel = run.interrupted(), if is_captured => cancel,
+                    cancel = open.cancelled(), if !is_captured => cancel,
                 }
             };
-            let captured = Box::pin(Group::capture(&mut command, self.stdin.as_deref().map(str::as_bytes), (stdout, stderr), <Stop>::GRACE, interrupted)).await;
-            let captured = captured.map_err(|source| DeploymentError::from(source).during("run the command"));
-            session.finish(DeploymentError::cleaned(captured, lost.map_or(Ok(()), Err))).await
+            let ended = match streams {
+                None => Box::pin(process::run(command, <Stop>::GRACE, interrupted)).await.map_err(DeploymentError::from),
+                Some(Streams { stdout, stderr }) => {
+                    let captured = Box::pin(Group::capture(&mut command, self.stdin.as_deref().map(str::as_bytes), (stdout, stderr), <Stop>::GRACE, interrupted)).await;
+                    captured.map_err(|source| DeploymentError::from(source).during("run the command"))
+                }
+            };
+            session.finish(DeploymentError::cleaned(ended, lost.map_or(Ok(()), Err))).await
         }))
         .await
     }
 }
 
-async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<(Command, Session), DeploymentError> {
-    let (program, arguments) = command.split_first().ok_or_else(|| DeploymentError::Destination { name: app.to_string(), reason: "state the command to run in it".to_owned() })?;
-    let app = document.app(app).ok_or_else(|| DeploymentError::Undeclared { kind: Kind::App, name: app.clone(), held: document.apps.iter().map(|held| held.id.name().clone()).collect() })?;
-    let settings = crate::application::configuration::inherited(app)?;
-    let recorded = ClaimStore::local(document, host).read(&literal!(Name, LOCAL)).await?;
-    let declared = local_resources(document, &recorded.native())?;
-    let dependencies = declared.dependencies(document);
-    let addresses = dependencies.needed(&app.id);
-    let instances = &declared.instances;
-    let needed = instances.iter().filter(|instance| addresses.contains(&instance.address())).cloned().collect::<Vec<_>>();
-    run.bounded(async || crate::configuration::write(document, [app], host, run.parallel).await).await?;
-    let resources = Resources { instances: needed, containers: Vec::new(), daemons: Vec::new() };
-    let mut session = Box::pin(LocalEnvironment::new(document, host, recorded, resources, Lifetime::Command, run.parallel).start(run)).await?;
-    let started = DeploymentError::all(core::mem::take(&mut session.outcome.failures));
-    let connected = started.and_then(|()| {
-        let shares = Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record.0), Access::Loopback, &BTreeMap::new())?;
-        Ok((shares, destinations(document, None, |secret| env::var(secret.as_ref()).ok())?))
-    });
-    let (shares, telemetry) = match connected {
-        Ok(connected) => connected,
-        Err(error) => return session.finish(Err(error)).await,
-    };
-    let identity = ServiceIdentity { instance: Some(format!("{}.{}", app.id.name(), process::id())), ..identity(document, None, app) };
-    let folder = app.source.folder().map_or_else(|| host.root.clone(), |folder| host.root.join(&*folder).components().collect());
-    let mut spawned = Command::new(program);
-    let exports = |name: &OsStr| name.as_encoded_bytes().starts_with(EXPORT_PREFIX.as_bytes());
-    env::vars_os().map(|(name, _)| name).filter(|name| is_app_variable(name) || exports(name)).for_each(|name| {
-        spawned.env_remove(name);
-    });
-    spawned
-        .args(arguments)
-        .current_dir(&folder)
-        .env("PWD", &folder)
-        .env("PATH", &host.path)
-        .envs(instrumentation(&identity, None, &telemetry, &app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
-        .envs(app.processes().filter_map(|(_, process)| app.serving_port(process)).exactly_one().map(listening))
-        .envs(settings.iter().map(|(name, value)| (name.as_ref(), value)))
-        .envs(shares.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())));
-    Ok((spawned, session))
+impl Exec {
+    async fn prepare(&self, run: &Run, document: &Document, host: &Host) -> Result<(Command, Session), DeploymentError> {
+        let app = self.app.name();
+        let (program, arguments) = self.command.split_first().ok_or_else(|| DeploymentError::Destination { name: app.to_string(), reason: "state the command to run in it".to_owned() })?;
+        let app = document.app(app).ok_or_else(|| DeploymentError::Undeclared { kind: Kind::App, name: app.clone(), held: document.apps.iter().map(|held| held.id.name().clone()).collect() })?;
+        let settings = crate::application::configuration::inherited(app)?;
+        let recorded = ClaimStore::local(document, host).read(&literal!(Name, LOCAL)).await?;
+        let declared = local_resources(document, &recorded.native())?;
+        let dependencies = declared.dependencies(document);
+        let addresses = dependencies.needed(&app.id);
+        let instances = &declared.instances;
+        let needed = instances.iter().filter(|instance| addresses.contains(&instance.address())).cloned().collect::<Vec<_>>();
+        run.bounded(async || crate::configuration::write(document, [app], host, run.parallel).await).await?;
+        let resources = Resources { instances: needed, containers: Vec::new(), daemons: Vec::new() };
+        let mut session = Box::pin(LocalEnvironment::new(document, host, recorded, resources, Lifetime::Command, run.parallel).start(run)).await?;
+        let started = DeploymentError::all(core::mem::take(&mut session.outcome.failures));
+        let connected = started.and_then(|()| {
+            let shares = Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record.0), Access::Loopback, &BTreeMap::new())?;
+            Ok((shares, destinations(document, None, |secret| env::var(secret.as_ref()).ok())?))
+        });
+        let (shares, telemetry) = match connected {
+            Ok(connected) => connected,
+            Err(error) => return session.finish(Err(error)).await,
+        };
+        let identity = ServiceIdentity { instance: Some(format!("{}.{}", app.id.name(), std::process::id())), ..identity(document, None, app) };
+        let folder = app.source.folder().map_or_else(|| host.root.clone(), |folder| host.root.join(&*folder).components().collect());
+        let mut spawned = Command::new(program);
+        let exports = |name: &OsStr| name.as_encoded_bytes().starts_with(EXPORT_PREFIX.as_bytes());
+        env::vars_os().map(|(name, _)| name).filter(|name| is_app_variable(name) || exports(name)).for_each(|name| {
+            spawned.env_remove(name);
+        });
+        spawned
+            .args(arguments)
+            .current_dir(&folder)
+            .env("PWD", &folder)
+            .env("PATH", &host.path)
+            .envs(instrumentation(&identity, None, &telemetry, &app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
+            .envs(app.processes().filter_map(|(_, process)| app.serving_port(process)).exactly_one().map(listening))
+            .envs(settings.iter().map(|(name, value)| (name.as_ref(), value)))
+            .envs(shares.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())));
+        Ok((spawned, session))
+    }
 }
