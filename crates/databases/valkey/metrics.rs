@@ -2,8 +2,9 @@ use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
+use opentelemetry_semantic_conventions::attribute::DB_NAMESPACE;
 use zirbana_telemetry::metrics::Instrument::{self, Counter, Gauge, UpDownCounter};
-use zirbana_telemetry::metrics::{Series, number};
+use zirbana_telemetry::metrics::{Series, metrics, number};
 
 use crate::statistics::ServerSample;
 
@@ -43,23 +44,19 @@ const READINGS: [(&str, &str, Instrument, &str); 26] = [
 impl ServerSample {
     pub fn metrics(&self) -> impl Iterator<Item = Metric> {
         let started = self.get::<i64>("uptime_in_seconds").and_then(|uptime| Timestamp::from_second(self.time.as_second() - uptime).ok());
-        let series = move |name, unit, instrument: Instrument| Series { time: self.time, start: started.filter(|_| instrument == Counter), name, unit };
-        let server = READINGS.into_iter().filter_map(move |(name, unit, instrument, field)| series(name, unit, instrument).reading(measured(self.info.get(field)?)?, instrument));
+        let series = |name, unit, instrument| Series { time: self.time, start: started.filter(|_| instrument == Counter), name, unit, instrument };
+        let server = READINGS.iter().filter_map(|&(name, unit, instrument, field)| Some(series(name, unit, instrument).point(measured(self.info.get(field)?)?, [])));
         let saved = self.get("rdb_last_save_time").filter(|_| self.get::<u64>("rdb_saves").is_some_and(|saves| saves > 0)).and_then(|time| Timestamp::from_second(time).ok());
-        let age = saved.and_then(|at| series("redis.rdb.last_save.age", "s", Gauge).reading(Value::AsDouble(self.time.duration_since(at).as_secs_f64()), Gauge));
-        let labeled = |name, unit, instrument, label: &'static str, readings: Vec<(String, Value)>| {
-            let series = series(name, unit, instrument);
-            series.metric(readings.into_iter().map(|(held, value)| series.point(value, [KeyValue::new(label, held)])).collect(), instrument)
-        };
-        let family = |prefix: &str| self.info.iter().filter_map(|(field, text)| Some((field.strip_prefix(prefix)?.to_owned(), measured(text)?))).collect();
-        let keys = |field: &str| self.databases.iter().filter_map(|(id, space)| Some((id.to_string(), number(*space.get(field)?)))).collect();
-        let grouped = [
-            labeled("redis.cpu.time", "s", Counter, "state", family("used_cpu_")),
-            labeled("redis.acl.denials", "{denial}", Counter, "reason", family("acl_access_denied_")),
-            labeled("redis.db.keys", "{key}", Gauge, "db", keys("keys")),
-            labeled("redis.db.expires", "{key}", Gauge, "db", keys("expires")),
-        ];
-        server.chain(age).chain(grouped.into_iter().flatten())
+        let age = saved.map(|at| series("redis.rdb.last_save.age", "s", Gauge).point(Value::AsDouble(self.time.duration_since(at).as_secs_f64()), []));
+        let families = [("redis.cpu.time", "s", "state", "used_cpu_"), ("redis.acl.denials", "{denial}", "reason", "acl_access_denied_")].into_iter().flat_map(|(name, unit, attribute, prefix)| {
+            let fields = self.info.iter().filter_map(move |(field, text)| Some((field.strip_prefix(prefix)?, measured(text)?)));
+            fields.map(move |(part, value)| series(name, unit, Counter).point(value, [KeyValue::new(attribute, part.to_owned())]))
+        });
+        let databases = self.databases.iter().flat_map(|(id, space)| {
+            [("redis.db.keys", "keys"), ("redis.db.expires", "expires")]
+                .map(|(name, field)| Some(series(name, "{key}", Gauge).point(number(*space.get(field)?), [KeyValue::new(DB_NAMESPACE, id.to_string())])))
+        });
+        metrics(server.chain(age).chain(families).chain(databases.flatten())).into_iter()
     }
 }
 
