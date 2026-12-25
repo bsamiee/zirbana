@@ -37,14 +37,14 @@ fn service() -> impl Strategy<Value = Service> {
         select(Scope::ALL.to_vec()),
         select(vec![Start::Boot, Start::Login, Start::Manual]),
         select(vec![Restart::Never, Restart::OnFailure, Restart::Always]),
-        select(vec![None, Some("web"), Some("absent")]),
+        select(vec![None, Some("example.web"), Some("elsewhere.absent")]),
         any::<bool>(),
         any::<bool>(),
     );
     stated.prop_map(|((program, argument), scope, start, restart, after, scheduled, environment)| Service {
         start,
         restart: if scheduled { Restart::Never } else { restart },
-        after: after.map(|name| format!("{PREFIX}{name}")).into_iter().collect(),
+        after: after.map(str::to_owned).into_iter().collect(),
         schedule: scheduled.then_some(Schedule::Interval(Duration::from_hours(1))),
         environment: environment.then(|| ("REGION".to_owned(), "west 1".to_owned())).into_iter().collect(),
         program: program.to_owned(),
