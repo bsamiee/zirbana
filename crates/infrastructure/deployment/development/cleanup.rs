@@ -1,3 +1,4 @@
+use core::fmt;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
@@ -8,13 +9,13 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use futures::future;
-use futures::future::OptionFuture;
+use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use semver::Version;
+use serde::Serialize;
 use tokio::task;
-use validated::Validated;
 use zirbana_docker::expiry::Sweep;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_docker::{Docker, DockerError};
@@ -24,13 +25,13 @@ use zirbana_machine::Machine;
 use zirbana_service_manager::supervision::Logs;
 use zirbana_service_manager::{InstalledService, ServiceError, ServiceManager};
 
-use crate::DeploymentError;
 use crate::development::{checkouts, guest, sessions};
 use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX, SESSION_NAME};
 use crate::host::processors;
 use crate::machines::bootstrap::{CLEANUP_INTERVAL, cleanup_name, current_engine, engine_path};
 use crate::machines::daemons::{manager, scope_of};
 use crate::ownership::{NAMESPACE, home_identity};
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,6 +40,23 @@ pub struct EngineFiles {
     pub engines: BTreeMap<String, PathBuf>,
     pub current: Option<PathBuf>,
     pub services: Vec<InstalledService>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Removed {
+    pub engines: BTreeSet<String>,
+    pub checkouts: Vec<PathBuf>,
+    pub readings: usize,
+    #[serde(skip)]
+    pub failures: Vec<DeploymentError>,
+}
+
+impl fmt::Display for Removed {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.engines.iter().try_for_each(|version| writeln!(out, "engine {version}"))?;
+        self.checkouts.iter().try_for_each(|folder| writeln!(out, "checkout {}", folder.display()))?;
+        (self.readings > 0).then(|| writeln!(out, "{} build readings", self.readings)).transpose().map(drop)
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -52,53 +70,49 @@ pub(crate) async fn collect_if_due(folder: &Path) {
         None
     });
     if !timer.is_some_and(|timer| timer.is_active() && timer.enabled != Some(false)) {
-        collect(home).await.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "cleanup could not finish"));
+        let collected = collect(home).await.and_then(|removed| DeploymentError::all(removed.failures));
+        collected.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "cleanup could not finish"));
     }
 }
 
-pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> {
+pub async fn collect(home: EngineHome<'_>) -> Result<Removed, DeploymentError> {
     let bound = processors();
-    let path = home.path(Location::MaintenanceLock);
-    let holding = task::spawn_blocking(move || {
-        Lock::try_acquire(&path, Access::Exclusive).inspect(|held| {
-            if held.is_none() {
-                tracing::info!(lock = %path.display(), "cleanup is running");
-            }
-        })
-    });
-    let Some(_holding) = holding.await.map_err(io::Error::from)?? else { return Ok(()) };
+    let lock = home.path(Location::MaintenanceLock);
+    let Some(_holding) = vacant(lock.clone()).await? else {
+        tracing::info!(lock = %lock.display(), "cleanup is running");
+        return Ok(Removed::default());
+    };
     let now = Timestamp::now();
     let installation = home.path(Location::InstallLock);
     let pruning = async {
         let engines = plan(home, &observe(home).await?);
-        tracing::info!(engines = engines.len(), "removing unused engines");
         let services = services(home);
-        let (pruned, rotated) = tokio::join!(prune(home, engines), services.rotate_logs(RESOURCE_PREFIX, scope_of(home.scope())));
-        NEVec::try_from_vec(pruned.err().into_iter().chain(rotated.err()).flatten().collect()).map_or(Ok(()), Err)
+        let ((engines, failed), rotated) = tokio::join!(prune(home, engines), services.rotate_logs(RESOURCE_PREFIX, scope_of(home.scope())));
+        Ok((engines, failed.into_iter().chain(rotated.err().into_iter().flatten()).collect::<Vec<_>>()))
     };
     let services = Machine::Local.while_locked(&installation, scope_of(home.scope()).into(), pruning, |failed| NEVec::new(ServiceError::from(failed)));
-    let caches = async {
-        let readings = Cache::prune(home.path(Location::Directory(Directory::Readings))).await?;
-        tracing::info!(readings, "removed build inputs nothing needs");
-        Ok(())
-    };
+    let caches = Cache::prune(home.path(Location::Directory(Directory::Readings)));
     let objects = async {
         let (docker, unreachable) = match guest::connect(home).await {
             Ok(docker) => (Some(docker), None),
             Err(DockerError::Stopped { .. }) => (None, None),
-            Err(failure) => (None, Some(failure.into())),
+            Err(failure) => (None, Some(DeploymentError::from(failure))),
         };
         let expired = OptionFuture::from(docker.as_ref().map(|docker| expire(docker, home, now, bound)));
         let (expired, sessions) = tokio::join!(expired, collect_sessions(docker.as_ref(), home, bound));
         let abandoned = match home {
-            EngineHome::User(folder) => checkouts::collect(docker.as_ref(), folder, bound).await,
-            EngineHome::System => Ok(()),
+            EngineHome::User(folder) => checkouts::collect(docker.as_ref(), folder, bound).await.unwrap_or_else(|failure| (Vec::new(), vec![failure])),
+            EngineHome::System => (Vec::new(), Vec::new()),
         };
-        DeploymentError::all(unreachable.into_iter().chain([expired.unwrap_or(Ok(())), sessions, abandoned].into_iter().filter_map(Result::err)))
+        (abandoned, unreachable.into_iter().chain(expired.and_then(Result::err)).chain(sessions.err()).collect::<Vec<_>>())
     };
-    let (services, caches, objects) = tokio::join!(services, caches, Box::pin(objects));
-    DeploymentError::all([services.map_err(DeploymentError::from), caches, objects].into_iter().filter_map(Result::err))
+    let (services, caches, ((checkouts, kept), unfinished)) = tokio::join!(services, caches, Box::pin(objects));
+    let (engines, failed) = services.unwrap_or_else(|failures| (BTreeSet::new(), failures.into_iter().collect()));
+    let (readings, unread) = caches.map_or_else(|failure| (0, Some(failure.into())), |readings| (readings, None));
+    Ok(Removed { engines, checkouts, readings, failures: failed.into_iter().map(DeploymentError::from).chain(unread).chain(unfinished).chain(kept).collect() })
 }
+
+pub(super) async fn vacant(lock: PathBuf) -> io::Result<Option<Lock>> { task::spawn_blocking(move || Lock::try_acquire(&lock, Access::Exclusive)).await? }
 
 async fn expire(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let (identity, deadlines) = (home_identity(home)?, home.path(Location::Directory(Directory::Deadlines)));
@@ -115,18 +129,17 @@ pub(super) async fn collect_sessions(docker: Option<&Docker>, home: EngineHome<'
         Ok(engines) => (engines, None),
         Err(failures) => (BTreeSet::new(), Some(DeploymentError::from(failures))),
     };
-    let mut failures = Vec::from_iter(unread);
-    for engine in engines.iter().map(String::as_str).chain(sockets).filter(|version| Version::parse(version).is_ok()).unique() {
-        match sessions::endpoint(home, engine).try_reclaim() {
-            Ok(Some(_locks)) if let Some(docker) = docker.filter(|_| engines.contains(engine)) => {
-                let removed = docker.remove_scope(Scope { namespace: &NAMESPACE, home: &identity, engine, session: None, project: None }, bound).await;
-                failures.extend(removed.err().map(DeploymentError::from));
-            }
-            Ok(_) => (),
-            Err(source) => failures.push(io::Error::other(source).into()),
+    let versions = engines.iter().map(String::as_str).chain(sockets).filter(|version| Version::parse(version).is_ok()).unique();
+    let ending = versions.map(async |engine| match sessions::endpoint(home, engine).try_reclaim() {
+        Ok(Some(_locks)) if let Some(docker) = docker.filter(|_| engines.contains(engine)) => {
+            let scope = Scope { namespace: &NAMESPACE, home: &identity, engine, session: None, project: None };
+            docker.remove_scope(scope, bound).await.map_err(DeploymentError::from)
         }
-    }
-    DeploymentError::all(failures)
+        Ok(_) => Ok(()),
+        Err(source) => Err(DeploymentError::foreign(FailureClass::Unavailable, source)),
+    });
+    let ended = join_all(ending).await;
+    DeploymentError::all(unread.into_iter().chain(ended.into_iter().filter_map(Result::err)))
 }
 
 // --- [ENGINE_FILES]
@@ -146,7 +159,7 @@ pub(super) async fn entries(folder: PathBuf) -> Result<Vec<(PathBuf, Metadata)>,
     Ok(listed.await.map_err(io::Error::from)??)
 }
 
-pub async fn observe(home: EngineHome<'_>) -> Result<EngineFiles, NEVec<ServiceError>> {
+async fn observe(home: EngineHome<'_>) -> Result<EngineFiles, NEVec<ServiceError>> {
     let supervised = services(home);
     let (engines, installed) = future::join(entries(home.path(Location::Directory(Directory::Engine))), supervised.installed(RESOURCE_PREFIX, scope_of(home.scope()))).await;
     let engines = engines?.into_iter().filter(|(path, metadata)| metadata.is_dir() && path.file_name().is_some_and(|name| !name.as_bytes().starts_with(b".")));
@@ -165,11 +178,11 @@ pub fn plan(home: EngineHome<'_>, EngineFiles { engines, current, services }: &E
     engines.iter().filter(|(_, engine)| known_engines && !words.contains(engine.as_path()) && selected != Some(engine.as_path())).map(|(version, _)| version.clone()).collect()
 }
 
-pub async fn prune(home: EngineHome<'_>, engines: BTreeSet<String>) -> Result<(), NEVec<ServiceError>> {
+async fn prune(home: EngineHome<'_>, engines: BTreeSet<String>) -> (BTreeSet<String>, Vec<ServiceError>) {
     let (folder, session) = (home.path(Location::Directory(Directory::Engine)), home.path(Location::Log { name: SESSION_NAME }));
     let pruned = task::spawn_blocking(move || {
-        let removed = engines.into_iter().map(|version| existing(fs_err::remove_dir_all(folder.join(version))).map(drop));
-        removed.chain([Logs::default().rotate(&session)]).map(|step| step.map_err(ServiceError::from)).collect::<Validated<(), _>>()
+        let (removed, failed): (BTreeSet<_>, Vec<_>) = engines.into_iter().map(|version| existing(fs_err::remove_dir_all(folder.join(&version))).map(|_| version)).partition_result();
+        (removed, failed.into_iter().chain(Logs::default().rotate(&session).err()).map(ServiceError::from).collect())
     });
-    pruned.await.map_err(io::Error::from).map_err(ServiceError::from)?.ok()
+    pruned.await.unwrap_or_else(|failure| (BTreeSet::new(), vec![io::Error::from(failure).into()]))
 }

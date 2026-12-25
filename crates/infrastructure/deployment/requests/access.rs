@@ -1,8 +1,8 @@
 use std::ffi::OsString;
 
-use nonempty_collections::NEVec;
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
+use serde_with::{FromInto, serde_as};
 use zirbana::reference::{Address, Id, Kind, LOCAL};
 
 use super::Moment;
@@ -10,6 +10,7 @@ use crate::plan::Target;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[serde_as]
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Connect {
@@ -20,13 +21,15 @@ pub struct Connect {
     pub environment: Target,
     #[arg(last = true, help = "Run this command and its arguments after `--`")]
     #[schemars(with = "Vec<String>", description = "The command and its arguments. Defaults to the target's shell or client")]
-    #[serde(default, deserialize_with = "words")]
+    #[serde_as(as = "Vec<FromInto<String>>")]
+    #[serde(default)]
     pub command: Vec<OsString>,
     #[arg(skip)]
     #[schemars(description = "Text sent to the command's standard input")]
     pub stdin: Option<String>,
 }
 
+#[serde_as]
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Exec {
@@ -34,7 +37,7 @@ pub struct Exec {
     pub app: Id<{ Kind::App }>,
     #[arg(last = true, required = true, help = "The command and its arguments, after `--`")]
     #[schemars(with = "Vec<String>", length(min = 1), description = "The command and its arguments")]
-    #[serde(deserialize_with = "command")]
+    #[serde_as(as = "Vec<FromInto<String>>")]
     pub command: Vec<OsString>,
     #[arg(skip)]
     #[schemars(description = "Text sent to the command's standard input")]
@@ -49,10 +52,12 @@ pub struct Logs {
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
     pub environment: Target,
-    #[arg(long, short, help = "Continue until the container stops or you interrupt the command")]
+    #[arg(long, short, help = "Continue through restarts until each container is stopped or removed, or you interrupt the command")]
     #[serde(skip)]
     pub follow: bool,
-    #[arg(long, help = "Show only the last N lines of each container before following")]
+    #[arg(long, value_name = "N", help = "Show only the last N lines of each container before following")]
+    #[schemars(description = "Show only the last lines of each container, or every line with null")]
+    #[serde(default = "Logs::recent")]
     pub tail: Option<usize>,
     #[arg(long, help = "Include the recorded timestamp of each line")]
     #[serde(default)]
@@ -63,8 +68,7 @@ pub struct Logs {
     pub until: Option<Moment>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn words<'de, D: Deserializer<'de>>(reader: D) -> Result<Vec<OsString>, D::Error> { Ok(Vec::<String>::deserialize(reader)?.into_iter().map(OsString::from).collect()) }
-
-fn command<'de, D: Deserializer<'de>>(reader: D) -> Result<Vec<OsString>, D::Error> { Ok(NEVec::<String>::deserialize(reader)?.into_iter().map(OsString::from).collect()) }
+impl Logs {
+    #[expect(clippy::unnecessary_wraps, reason = "The default of a field that can also hold no limit")]
+    const fn recent() -> Option<usize> { Some(100) }
+}

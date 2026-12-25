@@ -17,7 +17,7 @@ use tokio::time::timeout;
 use zirbana::names::Name;
 use zirbana::project::Project;
 use zirbana_deployment::development::sessions::held;
-use zirbana_deployment::host::Host;
+use zirbana_deployment::host::{Host, processors};
 use zirbana_deployment::{DeploymentError, configuration};
 use zirbana_leases::LeaseKey;
 use zirbana_postgres::PostgresError;
@@ -69,7 +69,7 @@ async fn generated(host: &Host, backend: &Name, extensions: &[&str]) -> Result<R
     let database = json!({"queries": "queries", "structure": {"folder": "sql"}, "extensions": extensions});
     let app = json!({"id": "app:shop", "source": {"node": {"path": "./shop"}}, "resources": {"db": {"postgres": database}}});
     let document = Project::from_json(json!({"schema": env!("CARGO_PKG_VERSION"), "backend": backend, "apps": [app]}).to_string().as_bytes())?.into_document();
-    Ok(Box::pin(configuration::write(&document.backend, &document.apps, host)).await)
+    Ok(Box::pin(configuration::write(&document.backend, &document.apps, host, processors())).await)
 }
 
 fn declare(host: &Host, backend: &Name, Client { source, manifest, .. }: Client, apps: &[&str], extensions: &[&str]) -> io::Result<()> {

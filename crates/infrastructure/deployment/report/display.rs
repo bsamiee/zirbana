@@ -8,14 +8,18 @@ use zirbana::daemon::{Daemon, Limits};
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
 
-use super::{Application, ObservedContainer, Plan, Process, Scope, Service};
+use super::{Application, Archiving, ObservedContainer, Plan, Process, Scope, Service};
+use crate::continuity::Coverage;
 
 // --- [DISPLAY] -------------------------------------------------------------------------
 
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{} / {}", self.backend, self.environment)?;
-        self.changes.iter().try_for_each(|changes| write!(f, "Changes\n{changes}"))?;
+        match &self.changes {
+            Some(changes) => write!(f, "Changes\n{changes}")?,
+            None => writeln!(f, "No change is planned until what follows is settled")?,
+        }
         if let Scope::Named { selection, .. } = &self.scope {
             let mut affected = selection.affected().peekable();
             if affected.peek().is_some() {
@@ -23,8 +27,8 @@ impl fmt::Display for Plan {
                 affected.try_for_each(|(address, reasons)| writeln!(f, "affected {address}: {}", reasons.iter().format(", ")))?;
             }
         }
-        if let Scope::Local { exec, observed, failures } = &self.scope {
-            failures.iter().try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
+        self.unsettled(f)?;
+        if let Scope::Local { exec, observed, .. } = &self.scope {
             writeln!(f, "Up selects [{}]", self.applications.keys().format(", "))?;
             exec.iter().try_for_each(|(app, instances)| writeln!(f, "Exec {app} starts instances [{}] for loopback access", instances.iter().format(", ")))?;
             match observed {
@@ -32,6 +36,7 @@ impl fmt::Display for Plan {
                     writeln!(f, "Observed Docker containers")?;
                     observed.iter().try_for_each(|(name, container)| write!(f, "  {name}{container}"))?;
                 }
+                None if self.instances.is_empty() && self.containers.is_empty() => (),
                 None => writeln!(f, "Docker has not answered. Volumes, networks and containers are planned once it does")?,
             }
         }
@@ -55,29 +60,50 @@ impl fmt::Display for Plan {
             let limits = [("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())), ("cpus", cpus.map(|count| count.to_string())), ("files", files.map(|count| count.to_string()))];
             writeln!(f, "{} ({keep})", stated(limits))
         })?;
-        if let Scope::Named { scheduling, choices, routes, images, inventory, basis, ingress, private_paths, backup, backup_coverage, .. } = &self.scope {
+        if let Scope::Named { scheduling, choices, routes, images, inventory, basis, ingress, private_paths, archiving, .. } = &self.scope {
             writeln!(f, "Scheduling {scheduling}")?;
             choices.iter().try_for_each(|(workload, choice)| write!(f, "{workload} {choice}"))?;
             basis.iter().try_for_each(|basis| writeln!(f, "State revision {basis}"))?;
             ingress.iter().try_for_each(|ingress| writeln!(f, "Ingress on {ingress}"))?;
             private_paths.iter().try_for_each(|(from, to, path)| writeln!(f, "Private route from {from} to {to}, {path}"))?;
-            backup.iter().try_for_each(|backups| writeln!(f, "PostgreSQL archive bucket {}", backups.store.name()))?;
-            match (backup.as_ref().and_then(|backups| backups.schedule), backup_coverage) {
-                (Some(_), Some(coverage)) if coverage.databases.is_empty() => writeln!(f, "Scheduled backups require a host-managed PostgreSQL database")?,
-                (Some(policy), Some(_)) => writeln!(f, "Archive each covered database every {}, retain {} per database", policy.every, policy.keep)?,
-                (None, Some(coverage)) if coverage.databases.is_empty() => writeln!(f, "No host-managed PostgreSQL databases to archive")?,
-                (_, None) | (None, _) => {}
-            }
-            backup_coverage.iter().try_for_each(|coverage| {
-                coverage.databases.iter().try_for_each(|database| writeln!(f, "  Archive {database}"))?;
-                coverage.excluded.iter().try_for_each(|share| writeln!(f, "  Outside archive coverage, {share}"))
-            })?;
+            archiving.iter().try_for_each(|archiving| write!(f, "{archiving}"))?;
             routes.iter().try_for_each(|route| writeln!(f, "{route}"))?;
             writeln!(f, "Inventory")?;
             images.iter().try_for_each(|image| writeln!(f, "image {image}"))?;
             write!(f, "{inventory}")?;
         }
         Ok(())
+    }
+}
+
+impl Plan {
+    fn unsettled(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let named = self.inventory();
+        let unread = match &self.scope {
+            Scope::Local { failures, .. } => failures,
+            Scope::Named { inventory, .. } => &inventory.failures,
+        };
+        named.into_iter().flat_map(|inventory| &inventory.unscheduled).chain(unread).try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
+        self.unconnected().try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
+        if self.backup_unavailable() {
+            writeln!(f, "unresolved: scheduled backups need a PostgreSQL database on a machine of this environment")?;
+        }
+        named.into_iter().flat_map(|inventory| &inventory.missing).try_for_each(|item| writeln!(f, "missing: {item}"))?;
+        named.into_iter().flat_map(|inventory| &inventory.notes).try_for_each(|note| writeln!(f, "note: {note}"))
+    }
+}
+
+impl fmt::Display for Archiving {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { backup, coverage: Coverage { databases, excluded } } = self;
+        writeln!(f, "PostgreSQL archive bucket {}", backup.store.name())?;
+        match backup.schedule {
+            Some(policy) if !databases.is_empty() => writeln!(f, "Archive each covered database every {}, retain {} per database", policy.every, policy.keep)?,
+            None if databases.is_empty() => writeln!(f, "No host-managed PostgreSQL databases to archive")?,
+            Some(_) | None => (),
+        }
+        databases.iter().try_for_each(|database| writeln!(f, "  Archive {database}"))?;
+        excluded.iter().try_for_each(|share| writeln!(f, "  Outside archive coverage, {share}"))
     }
 }
 

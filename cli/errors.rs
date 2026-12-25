@@ -1,4 +1,6 @@
+use core::error::Error;
 use std::io;
+use std::path::{Path, PathBuf};
 
 use sysexits::ExitCode;
 use tracing_subscriber::filter::ParseError;
@@ -31,29 +33,47 @@ impl From<TerminalError> for CliError {
     fn from(value: TerminalError) -> Self { Self::Deployment(value.into()) }
 }
 
-impl program::Failure for CliError {
+#[derive(Debug, derive_more::Display)]
+#[display("{error}")]
+pub(crate) struct Failed {
+    pub(crate) error: Box<CliError>,
+    pub(crate) directory: Option<PathBuf>,
+}
+
+impl Error for Failed {
+    fn source(&self) -> Option<&(dyn Error + 'static)> { self.error.source() }
+}
+
+impl program::Failure for Failed {
     fn exit_code(&self) -> ExitCode {
-        let class = match self {
-            Self::MissingHome | Self::Log(_) => return ExitCode::Usage,
-            Self::Worker(ServeError::Connection { source }) => source.into(),
-            Self::Transport(TransportError::Serve(source)) if source.is_panic() => FailureClass::Defect,
-            Self::Transport(_) => FailureClass::Unavailable,
-            Self::Worker(ServeError::Worker(failure)) => failure.into(),
-            Self::Deployment(error) => error.class(),
-        };
-        match class {
-            FailureClass::Refused => ExitCode::DataErr,
-            FailureClass::Unavailable => ExitCode::Unavailable,
-            FailureClass::Defect => ExitCode::Software,
-            FailureClass::Retry => ExitCode::TempFail,
-            FailureClass::Forbidden => ExitCode::NoPerm,
+        match self.error.as_ref() {
+            CliError::MissingHome | CliError::Log(_) => ExitCode::Usage,
+            CliError::Transport(TransportError::Serve(source)) if source.is_panic() => status(FailureClass::Defect),
+            CliError::Transport(_) => status(FailureClass::Unavailable),
+            CliError::Worker(ServeError::Connection { source }) => status(source.into()),
+            CliError::Worker(ServeError::Worker(failure)) => status(failure.into()),
+            CliError::Deployment(error) => status(error.class()),
         }
     }
 
     fn next_command(&self) -> Option<String> {
-        let Self::Deployment(error) = self else { return None };
+        let CliError::Deployment(error) = self.error.as_ref() else { return None };
         let (recovery, environment) = error.recovery()?;
+        let folder = self.directory.as_deref().and_then(Path::to_str).and_then(|folder| shlex::try_quote(folder).ok());
+        let selected = folder.map_or_else(String::new, |folder| format!(" -C {folder}"));
         let contested = error.contested().map_or_else(String::new, |address| format!(" {address}"));
-        Some(format!("{} {} {}{contested}", env!("CARGO_BIN_NAME"), recovery.request(), environment.unwrap_or("<environment>")))
+        Some(format!("{}{selected} {} {}{contested}", env!("CARGO_BIN_NAME"), recovery.request(), environment.unwrap_or("<environment>")))
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+const fn status(class: FailureClass) -> ExitCode {
+    match class {
+        FailureClass::Refused => ExitCode::DataErr,
+        FailureClass::Unavailable => ExitCode::Unavailable,
+        FailureClass::Defect => ExitCode::Software,
+        FailureClass::Retry => ExitCode::TempFail,
+        FailureClass::Forbidden => ExitCode::NoPerm,
     }
 }

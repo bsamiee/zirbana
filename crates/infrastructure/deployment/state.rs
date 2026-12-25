@@ -108,7 +108,7 @@ pub struct Snapshot {
 impl Disclose for Snapshot {
     fn disclosed(self) -> Self {
         let instances = self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), ..held }));
-        let (services, records) = (record::Record { instances: instances.collect() }, self.records.into_iter().map(|(address, record)| (address, record.redacted())).collect());
+        let (services, records) = (record::Record { instances: instances.collect() }, self.records.disclosed());
         Self { records, services, declared: self.declared.map(|environment| Box::new(environment.disclosed())), release_key: None, ..self }
     }
 }

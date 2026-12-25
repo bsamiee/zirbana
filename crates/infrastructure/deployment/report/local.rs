@@ -1,16 +1,17 @@
 use core::net::SocketAddr;
-use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, HealthStatusEnum, PortBinding};
+use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use serde_json::Value;
 use zirbana::errors::grouped;
 use zirbana::project::Document;
 use zirbana_docker::Label;
+use zirbana_docker::containers::ports::bindings;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::{Change, Run};
+use zirbana_docker::projects::plan::{Change, Resource, Run};
+use zirbana_docker::projects::replacement::Member;
 use zirbana_placement::{PlanError, resources};
 use zirbana_provisioning::graph::{self, Interruption, Reason};
 use zirbana_service_manager::plan as supervisor;
@@ -41,25 +42,32 @@ pub struct Effect {
 
 impl Effect {
     #[must_use]
-    pub fn of(change: &Change) -> Option<Self> {
-        let subject = change.resources().first().to_string();
+    pub fn of(change: &Change) -> Vec<Self> {
         let (action, interruption) = match change {
-            Change::Pull(image) => return Some(Self { action: "pull", subject: format!("image {image}"), .. }),
+            Change::Pull(image) => return vec![Self { action: "pull", subject: format!("image {image}"), .. }],
+            Change::Install(members) => return members.iter().map(Self::container).collect(),
             Change::CreateNetwork(_) | Change::CreateVolume(_) => ("create", Interruption::None),
-            Change::Install(members) if members.iter().all(|member| member.predecessor.is_none()) => ("create", Interruption::None),
-            Change::Install(members) if members.len() > NonZero::<usize>::MIN => ("replace", Interruption::Service),
-            Change::Install(_) => ("recreate", Interruption::Service),
             Change::Keep { run: Some(Run::Start), .. } => ("start", Interruption::None),
             Change::Keep { update: Some(_), .. } => ("update", Interruption::None),
             Change::Keep { run: Some(Run::Probe), .. } => ("probe", Interruption::None),
-            Change::Keep { update: None, run: None, .. } => return None,
+            Change::Keep { update: None, run: None, .. } => return Vec::new(),
             Change::Settle { .. } => ("settle", Interruption::Unknown),
             Change::Remove { .. } => ("remove", Interruption::Service),
         };
-        Some(Self { action, subject, interruption, .. })
+        vec![Self { action, subject: change.resources().first().to_string(), interruption, .. }]
     }
 
-    fn supervised(kind: &str, change: &supervisor::Change) -> Option<Self> {
+    fn container(Member { spec, predecessor, reasons }: &Member) -> Self {
+        let subject = Resource::Container(spec.name.clone()).to_string();
+        match predecessor {
+            None => Self { action: "create", subject, .. },
+            Some(_) => Self { action: "recreate", subject: format!("{subject} ({})", reasons.iter().format(", ")), interruption: Interruption::Service, .. },
+        }
+    }
+}
+
+pub fn supervised(kind: &str, plan: &supervisor::Plan) -> impl Iterator<Item = Effect> {
+    plan.stages().flatten().filter_map(move |change| {
         let (action, interruption) = match change.action {
             supervisor::Action::Start(_) => ("start", Interruption::None),
             supervisor::Action::Restart(_) => ("restart", Interruption::Service),
@@ -68,11 +76,9 @@ impl Effect {
             supervisor::Action::Overridden(_) => (BLOCKED, Interruption::None),
             supervisor::Action::Unchanged => return None,
         };
-        Some(Self { action, subject: format!("{kind} {}", change.service.name), interruption, .. })
-    }
+        Some(Effect { action, subject: format!("{kind} {}", change.service.name), interruption, .. })
+    })
 }
-
-pub fn supervised(kind: &str, plan: &supervisor::Plan) -> impl Iterator<Item = Effect> { plan.stages().flatten().filter_map(move |change| Effect::supervised(kind, change)) }
 
 #[must_use]
 pub fn installed(Installation { version, scope, differs, timer }: &Installation) -> Vec<Effect> {
@@ -128,17 +134,13 @@ impl From<&ContainerInspectResponse> for ObservedContainer {
     fn from(container: &ContainerInspectResponse) -> Self {
         let state = container.state.as_ref();
         let published = container.network_settings.as_ref().and_then(|settings| settings.ports.as_ref()).filter(|_| state.and_then(|state| state.running) == Some(true));
-        let address = |binding: &PortBinding| {
-            let port = binding.host_port.as_deref()?.parse::<NonZero<u16>>().ok()?;
-            Some(SocketAddr::new(binding.host_ip.as_deref()?.parse().ok()?, port.get()))
-        };
-        let ports = published.into_iter().flatten().map(|(port, bindings)| (port.clone(), bindings.iter().flatten().filter_map(address).collect::<Vec<_>>()));
+        let ports = bindings(published).filter_map(|(target, address, port)| Some((target.to_owned(), [SocketAddr::new(address?, port?.get())])));
         let ended = |held: &&ContainerState| matches!(held.status, Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::STOPPED));
         Self {
             status: state.and_then(|state| state.status).filter(|status| *status != ContainerStateStatusEnum::EMPTY),
             health: state.and_then(|state| state.health.as_ref()?.status).filter(|health| *health != HealthStatusEnum::EMPTY),
             exit_code: state.filter(ended).and_then(|state| state.exit_code),
-            ports: ports.filter(|(_, addresses)| !addresses.is_empty()).collect(),
+            ports: grouped(ports),
         }
     }
 }

@@ -10,16 +10,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zirbana::environment::Environment;
 use zirbana::names::Name;
+use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, LOCAL, Segment};
+use zirbana_docker::Project;
 use zirbana_machine::Machine;
-use zirbana_service_manager::supervision::{Scope, Start};
+use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{Control, Manager, ProcessState, ServiceId, ServiceManager, ServiceStatus};
 
 use super::{Reply, declared};
 use crate::DeploymentError;
 use crate::accounts::requirements;
 use crate::development::checkouts::locked;
-use crate::disclosure::Kept;
 use crate::host::{Host, Run};
 use crate::machines::daemons::{manager, service_prefix};
 use crate::operator::Operator;
@@ -66,29 +67,22 @@ struct Installation {
     unit: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<ServiceStatus>,
-    #[serde(skip)]
-    services: Kept<ServiceManager>,
-    #[serde(skip)]
-    id: ServiceId,
 }
 
-type Found = Vec<Result<Installation, DeploymentError>>;
+struct Unit {
+    machine: Option<Name>,
+    services: ServiceManager,
+    id: ServiceId,
+    path: PathBuf,
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn operate<const ACTION: DaemonAction>(request: Daemon<ACTION>, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     let Daemon { name, environment, machine } = &request;
     declared(lifetime, host, environment.name(), async |run, document| {
-        let named = environment.environment(document)?;
-        let answered = match named {
-            None => {
-                machine.is_none().ok_or_else(|| request.refused("select a named environment to use --machine"))?;
-                let project = checkout(&document.backend, &host.root);
-                let holding = OptionFuture::from((ACTION == DaemonAction::Restart).then(|| run.bounded(async || locked(&host.home, &project.name).await.map_err(DeploymentError::from))));
-                let _holding = holding.await.transpose()?;
-                let services = manager(Machine::Local, &host.home);
-                run.bounded(async || request.act(run, installed(None, &services, &format!("{}{}", service_prefix(&project), name.name())).await).await).await?
-            }
+        let (instances, failures) = match environment.environment(document)? {
+            None => request.local(run, document, host).await?,
             Some(named) => {
                 let operator = Operator::open(run, document, Some(named), host, requirements::Scope::Access).await?;
                 match ACTION {
@@ -100,15 +94,24 @@ pub(super) async fn operate<const ACTION: DaemonAction>(request: Daemon<ACTION>,
                 }
             }
         };
-        let (instances, failures) = answered;
-        let place = named.map_or(LOCAL, |named| named.id.name().as_ref());
-        reply.send_partial(Report { action: ACTION, name: name.name(), environment: place, machine: machine.as_ref().map(Id::name), instances }, |_| failures)
+        let environment = environment.name().map_or(LOCAL, AsRef::as_ref);
+        reply.send_partial(Report { action: ACTION, name: name.name(), environment, machine: machine.as_ref().map(Id::name), instances }, |_| failures)
     })
     .await
 }
 
 impl<const ACTION: DaemonAction> Daemon<ACTION> {
     fn refused(&self, reason: impl Into<String>) -> DeploymentError { DeploymentError::Destination { name: self.name.to_string(), reason: reason.into() } }
+
+    async fn local(&self, run: &Run, document: &Document, host: &Host) -> Result<(Vec<Installation>, Vec<DeploymentError>), DeploymentError> {
+        self.machine.is_none().ok_or_else(|| self.refused("select a named environment to use --machine"))?;
+        let project = checkout(&document.backend, &host.root);
+        run.bounded(async || {
+            let _holding = OptionFuture::from((ACTION == DaemonAction::Restart).then(|| locked(&host.home, &project.name))).await.transpose()?;
+            self.act(run, self.installed(None, &manager(Machine::Local, &host.home), &project).await).await
+        })
+        .await
+    }
 
     async fn remote(&self, run: &Run, operator: &Operator<'_>, named: &Environment, state: &Snapshot) -> Result<(Vec<Installation>, Vec<DeploymentError>), DeploymentError> {
         let is_held = |machine: &&zirbana::machine::Machine| state.record(&(&machine.id).into()).is_none_or(|record| !record.is_vacant());
@@ -121,34 +124,51 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
         let widened = OptionFuture::from(widened).await.transpose()?;
         let operator = widened.as_ref().unwrap_or(operator);
         let connections = operator.connections(&deployment);
-        let unit = format!("{}{}", service_prefix(&operator.project), self.name.name());
         let reached = stream::iter(targets.iter().copied()).map(async |machine| {
-            let target = machine.id.name();
-            let found = async {
+            let name = machine.id.name();
+            let reaching = async {
                 let platform = Machine::Ssh(connections.client(machine, state).await?);
                 let home = platform.home().await?;
-                Ok(installed(Some(target), &manager(platform, &home), &unit).await)
+                Ok(self.installed(Some(name), &manager(platform, &home), &operator.project).await)
             };
-            found.await.unwrap_or_else(|error: DeploymentError| vec![Err(error.at(Segment::Machine(target.clone())))])
+            let found = reaching.await.unwrap_or_else(|error: DeploymentError| vec![Err(error)]);
+            found.into_iter().map(|unit| unit.map_err(|error| error.at(Segment::Machine(name.clone())))).collect::<Vec<_>>()
         });
-        self.act(run, reached.buffered(run.parallel.get()).collect::<Vec<_>>().await.into_iter().flatten().collect()).await
+        self.act(run, reached.buffered(run.parallel.get()).flat_map(stream::iter).collect().await).await
     }
 
-    async fn act(&self, run: &Run, found: Found) -> Result<(Vec<Installation>, Vec<DeploymentError>), DeploymentError> {
+    async fn installed(&self, machine: Option<&Name>, services: &ServiceManager, project: &Project) -> Vec<Result<Unit, DeploymentError>> {
+        let name = format!("{}{}", service_prefix(project), self.name.name());
+        let discover = async |scope| {
+            let id = ServiceId::new(name.clone(), scope);
+            let files = services.installed(&name, scope).await?.into_iter().filter(|file| file.service == id).map(|file| file.path).collect::<Vec<_>>();
+            match files.as_slice() {
+                [] => Ok(None),
+                [path] => Ok(Some(Unit { machine: machine.cloned(), services: services.clone(), id, path: path.clone() })),
+                several => {
+                    let files = several.iter().map(|path| path.display()).join(", ");
+                    Err(DeploymentError::Destination { name: id.to_string(), reason: format!("it has several files, at {files}") })
+                }
+            }
+        };
+        join_all(Scope::ALL.map(discover)).await.into_iter().filter_map(Result::transpose).collect()
+    }
+
+    async fn act(&self, run: &Run, found: Vec<Result<Unit, DeploymentError>>) -> Result<(Vec<Installation>, Vec<DeploymentError>), DeploymentError> {
         match ACTION {
             DaemonAction::Status => {
-                let observing = stream::iter(found).map(async |unit| match unit {
-                    Ok(unit) => unit.operated(ACTION).await,
-                    Err(error) => Err(error),
-                });
+                let observing = stream::iter(found).map(async |unit| unit?.operated(ACTION).await);
                 Ok(observing.buffered(run.parallel.get()).collect::<Vec<_>>().await.into_iter().partition_result())
             }
             DaemonAction::Restart => {
                 let (units, failures): (Vec<_>, Vec<_>) = found.into_iter().partition_result();
                 DeploymentError::all(failures)?;
-                let unit = units.into_iter().exactly_one().map_err(|units| match units.map(|unit| format!("{} ({})", unit.place(), unit.scope)).join(", ") {
-                    none if none.is_empty() => self.refused(format!("it has no installed unit{}", on(self.machine.as_ref().map(Id::name)))),
-                    several => self.refused(format!("it has installations in {several}. Select one machine with --machine when they are on separate hosts")),
+                let [unit] = <[Unit; 1]>::try_from(units).map_err(|units| match units.as_slice() {
+                    [] => self.refused(format!("it has no installed unit{}", on(self.machine.as_ref().map(Id::name)))),
+                    several => {
+                        let places = several.iter().map(|unit| format!("{} ({})", place(unit.machine.as_ref()), unit.id.scope)).join(", ");
+                        self.refused(format!("it has installations in {places}. Select one machine with --machine when they are on separate hosts"))
+                    }
                 })?;
                 Ok((vec![unit.operated(ACTION).await?], Vec::new()))
             }
@@ -156,45 +176,27 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
     }
 }
 
-async fn installed(machine: Option<&Name>, services: &ServiceManager, name: &str) -> Found {
-    let discover = async |scope| {
-        let id = ServiceId::new(name.to_owned(), scope);
-        let paths = [Start::Login, Start::Manual].map(|start| services.unit_path(&id, start));
-        let mut units = services.installed(name, scope).await?.into_iter().filter(|file| file.service == id && paths.contains(&file.path)).map(|file| file.path);
-        match (units.next(), units.next()) {
-            (Some(first), Some(second)) => {
-                let units = [first, second].into_iter().chain(units).map(|unit| unit.display().to_string()).join(", ");
-                Err(DeploymentError::Destination { name: id.to_string(), reason: format!("it has several files, at {units}") })
-            }
-            (unit, _) => Ok(unit.map(|unit| Installation { machine: machine.cloned(), scope, supervisor: services.manager, unit, status: None, services: Kept(services.clone()), id })),
-        }
-    };
-    let found = join_all([Scope::User, Scope::System].map(discover)).await;
-    found.into_iter().filter_map(|unit| unit.map_err(|error| located(error, machine)).transpose()).collect()
-}
-
-impl Installation {
-    fn place(&self) -> &str { self.machine.as_ref().map_or("this machine", AsRef::as_ref) }
-
-    async fn operated(self, action: DaemonAction) -> Result<Self, DeploymentError> {
-        let Self { services: Kept(services), id, unit, .. } = &self;
+impl Unit {
+    async fn operated(self, action: DaemonAction) -> Result<Installation, DeploymentError> {
+        let Self { machine, services, id, path } = self;
         let operating = async {
             let status = services.status(id.scope, &id.name).await?.unwrap_or_default();
             match (&status.fragment, action) {
-                (Some(loaded), _) if !status.masked && loaded != unit =>
-                    Err(DeploymentError::Destination { name: id.to_string(), reason: format!("it loads `{}`, and the project installed `{}`", loaded.display(), unit.display()) }),
+                (Some(loaded), _) if !status.masked && *loaded != path =>
+                    Err(DeploymentError::Destination { name: id.to_string(), reason: format!("it loads `{}`, and the project installed `{}`", loaded.display(), path.display()) }),
                 (_, DaemonAction::Status) => Ok(Some(status)),
-                (_, DaemonAction::Restart) => Ok(services.control(id, Control::Restart).await.map(|()| None)?),
+                (_, DaemonAction::Restart) => Ok(services.control(&id, Control::Restart).await.map(|()| None)?),
             }
         };
-        match operating.await {
-            Ok(status) => Ok(Self { status, ..self }),
-            Err(error) => Err(located(error, self.machine.as_ref())),
+        match (operating.await, machine) {
+            (Ok(status), machine) => Ok(Installation { machine, scope: id.scope, supervisor: services.manager, unit: path, status }),
+            (Err(error), Some(machine)) => Err(error.at(Segment::Machine(machine))),
+            (Err(error), None) => Err(error),
         }
     }
 }
 
-fn located(error: DeploymentError, machine: Option<&Name>) -> DeploymentError { if let Some(name) = machine { error.at(Segment::Machine(name.clone())) } else { error } }
+fn place(machine: Option<&Name>) -> &str { machine.map_or("this machine", AsRef::as_ref) }
 
 fn on(machine: Option<&Name>) -> String { machine.map_or_else(String::new, |machine| format!(" on {machine}")) }
 
@@ -205,7 +207,7 @@ impl Display for Report<'_> {
             return writeln!(out, "  No observed installation{}", on(self.machine));
         }
         self.instances.iter().try_for_each(|instance| {
-            write!(out, "  {} · {} · {} · {} · ", instance.place(), instance.scope, instance.supervisor, instance.unit.display())?;
+            write!(out, "  {} · {} · {} · {} · ", place(instance.machine.as_ref()), instance.scope, instance.supervisor, instance.unit.display())?;
             let Some(ServiceStatus { process, active, restarts, masked, needs_reload, .. }) = &instance.status else { return writeln!(out, "restart accepted") };
             match process {
                 ProcessState::NotLoaded => write!(out, "no running process"),

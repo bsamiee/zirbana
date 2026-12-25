@@ -1,24 +1,31 @@
 use core::fmt;
+use core::str::FromStr;
 use std::collections::BTreeMap;
 
-use secrecy::SecretBox;
 use secrecy::zeroize::Zeroize;
+use secrecy::{SecretBox, SecretString};
 use serde::Serialize;
+use serde_json::Value;
 use url::Url;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
 use zirbana::environment::{Backups, Environment};
+use zirbana::machine::{Capacity, Machine, Retirement};
 use zirbana::network::{Endpoint, HttpsEndpoint};
-use zirbana::provider::{CompatibleBucket, DatabaseUrl, Store};
+use zirbana::provider::{CompatibleBucket, DatabaseUrl, Store, incus};
+use zirbana::reference::Address;
 use zirbana::route::{Acme, Ingress};
-use zirbana::telemetry::Scrape;
+use zirbana::telemetry::{Exporter, Scrape, Telemetry};
 use zirbana_accounts::ProviderError;
 use zirbana_docker::DockerError;
 use zirbana_docker::statistics::SampleError;
 use zirbana_machine::MachineError;
 use zirbana_placement::PlanError;
 use zirbana_postgres::PostgresError;
+use zirbana_provisioning::graph::{Change, Graph};
+use zirbana_provisioning::record::{Record, Request};
 use zirbana_registry::PinnedImage;
+use zirbana_registry::credentials::{Credential, HostCredential};
 use zirbana_telemetry::export::DeliveryError;
 use zirbana_telemetry::prometheus::ScrapeError;
 use zirbana_valkey::ValkeyError;
@@ -64,7 +71,7 @@ impl<T: Disclose> From<T> for Withheld<T> {
 }
 
 #[derive(Default)]
-pub struct Kept<T>(pub(crate) T);
+pub struct Kept<T>(pub T);
 
 impl<T> Printable for Kept<T> {}
 
@@ -78,63 +85,114 @@ impl<T: Disclose> Disclose for Option<T> {
     fn disclosed(self) -> Self { self.map(Disclose::disclosed) }
 }
 
-// --- [DEFINITION]
-
-impl<Keep, On, Image> Disclose for Container<Keep, On, Image> {
-    fn disclosed(self) -> Self { Self { env: named(self.env), ..self } }
+impl<T: Disclose> Disclose for Vec<T> {
+    fn disclosed(self) -> Self { self.into_iter().map(Disclose::disclosed).collect() }
 }
 
-impl<Keep, Scope, On> Disclose for Daemon<Keep, Scope, On> {
-    fn disclosed(self) -> Self { Self { env: named(self.env), ..self } }
+impl<Key: Ord, T: Disclose> Disclose for BTreeMap<Key, T> {
+    fn disclosed(self) -> Self { self.into_iter().map(|(key, held)| (key, held.disclosed())).collect() }
+}
+
+// --- [VALUES]
+
+impl Disclose for String {
+    fn disclosed(self) -> Self { "<withheld>".to_owned() }
 }
 
 impl Disclose for Endpoint {
-    fn disclosed(self) -> Self { address(self.as_ref()).parse().unwrap_or(self) }
+    fn disclosed(self) -> Self { address(&self) }
 }
 
 impl Disclose for HttpsEndpoint {
-    fn disclosed(self) -> Self { address(self.as_ref()).parse().unwrap_or(self) }
+    fn disclosed(self) -> Self { address(&self) }
 }
 
-impl Disclose for Ingress {
-    fn disclosed(self) -> Self { Self { certificates: self.certificates.map(|acme| Acme { directory: acme.directory.disclosed(), ..acme }), ..self } }
+impl Disclose for Value {
+    fn disclosed(self) -> Self {
+        match self {
+            Self::String(text) => Self::String(text.parse::<Endpoint>().map_or(text, |stated| address(&stated).to_string())),
+            Self::Array(items) => Self::Array(items.disclosed()),
+            Self::Object(fields) => fields.into_iter().map(|(name, held)| (name, held.disclosed())).collect(),
+            plain => plain,
+        }
+    }
 }
 
-impl Disclose for PinnedImage {
-    fn disclosed(self) -> Self { Self { credential: None, ..self } }
+#[expect(clippy::expect_used, reason = "The origin and path of an HTTP address are an HTTP address")]
+fn address<Stated: AsRef<Url> + FromStr<Err: fmt::Debug>>(stated: &Stated) -> Stated {
+    let url = stated.as_ref();
+    format!("{}{}", url.origin().ascii_serialization(), url.path()).parse().expect("an HTTP address")
+}
+
+// --- [RECORDS]
+
+macro_rules! disclosing {
+    ($($holder:ty $(where $($parameter:ident),+)? => $($field:ident),+;)+) => {$(
+        impl$(<$($parameter),+>)? Disclose for $holder {
+            fn disclosed(self) -> Self { Self { $($field: self.$field.disclosed(),)+ ..self } }
+        }
+    )+};
+}
+
+disclosing! {
+    Acme => directory;
+    Backups => store;
+    Change<Address, Value> => work, observed;
+    CompatibleBucket => endpoint;
+    Container<Keep, On, Image> where Keep, On, Image => env;
+    Daemon<Keep, Scope, On> where Keep, Scope, On => env;
+    Environment => machines, retire_machines, backup, ingress, telemetry, prometheus, containers, daemons;
+    Exporter => endpoint;
+    Ingress => certificates;
+    Machine => capacity;
+    Request<Address> => work, receipt;
+    Retirement => capacity;
+    Scrape => endpoint;
+    Telemetry => endpoint, metrics, logs, traces;
+    incus::Machine => endpoint, remote;
+}
+
+impl Disclose for Record<Address> {
+    fn disclosed(self) -> Self {
+        let Self { standing, latest } = self.redacted();
+        Self { standing: standing.disclosed(), latest: latest.disclosed() }
+    }
+}
+
+impl Disclose for Graph<Address, Value> {
+    #[expect(clippy::expect_used, reason = "The changes of a graph keep their addresses and what each needs")]
+    fn disclosed(self) -> Self { Self::try_from(self.into_iter().map(Disclose::disclosed).collect::<Vec<_>>()).expect("the changes of a graph") }
+}
+
+// --- [CHOICES]
+
+impl Disclose for Capacity {
+    fn disclosed(self) -> Self {
+        match self {
+            Self::Incus(machine) => Self::Incus(machine.disclosed()),
+            capacity => capacity,
+        }
+    }
+}
+
+impl Disclose for incus::Endpoint {
+    fn disclosed(self) -> Self {
+        match self {
+            Self::Https(url) => Self::Https(url.disclosed()),
+            Self::Unix(socket) => Self::Unix(socket),
+        }
+    }
 }
 
 impl Disclose for Store {
     fn disclosed(self) -> Self {
         match self {
-            Self::Compatible(bucket) => Self::Compatible(CompatibleBucket { endpoint: bucket.endpoint.disclosed(), ..bucket }),
+            Self::Compatible(bucket) => Self::Compatible(bucket.disclosed()),
             store => store,
         }
     }
 }
 
-impl Disclose for Scrape {
-    fn disclosed(self) -> Self { Self { endpoint: self.endpoint.disclosed(), ..self } }
+impl Disclose for PinnedImage {
+    fn disclosed(self) -> Self { Self { credential: self.credential.map(|held| HostCredential { credential: Credential::Bearer(SecretString::default()), ..held }), ..self } }
 }
-
-impl Disclose for Environment {
-    fn disclosed(self) -> Self {
-        let Self { containers, daemons, prometheus, backup, ingress, .. } = self.clone();
-        Self {
-            containers: containers.into_iter().map(Disclose::disclosed).collect(),
-            daemons: daemons.into_iter().map(Disclose::disclosed).collect(),
-            prometheus: prometheus.into_iter().map(Disclose::disclosed).collect(),
-            backup: backup.disclosed(),
-            ingress: ingress.disclosed(),
-            ..self
-        }
-    }
-}
-
-impl Disclose for Backups {
-    fn disclosed(self) -> Self { Self { store: self.store.disclosed(), ..self } }
-}
-
-fn address(url: &Url) -> String { format!("{}{}", url.origin().ascii_serialization(), url.path()) }
-
-fn named<Variable: Ord>(variables: BTreeMap<Variable, String>) -> BTreeMap<Variable, String> { variables.into_keys().map(|name| (name, "<withheld>".to_owned())).collect() }

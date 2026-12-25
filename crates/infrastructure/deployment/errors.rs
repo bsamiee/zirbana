@@ -203,7 +203,7 @@ impl DeploymentError {
     }
 
     #[must_use]
-    pub fn contested(&self) -> Option<&str> { self.leaves().find_map(|leaf| if let Self::Store(StateFailure::Held { address, .. }) = leaf { Some(address.as_str()) } else { None }) }
+    pub fn contested(&self) -> Option<&str> { self.leaves().find_map(|leaf| if let Self::Store(StateFailure::Held { address, .. }) = leaf { Some(address.as_str()).filter(|address| !address.is_empty()) } else { None }) }
 
     #[must_use]
     pub fn recovery(&self) -> Option<(Recovery, Option<&str>)> {

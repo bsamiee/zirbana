@@ -1,9 +1,14 @@
 # [CLI]
 
-`zirbana` plans, deploys and operates a backend from the definition in the current folder.
+`zirbana` runs a backend on this computer, deploys it and operates it. [Build the engine](../README.md#02-run), write a [definition](../README.md#01-definition) as `backend.ts` or `backend.py`, and start it from that folder.
 
 ```sh
 zirbana up
+```
+
+`up` starts every app with the services it needs and prints their addresses. Ctrl+C ends the session and keeps its databases. The other commands read the same definition.
+
+```sh
 zirbana plan production
 zirbana apply production
 zirbana plan production app:shop
@@ -41,13 +46,25 @@ Every change of a named environment can be saved, including machines, networks, 
 `apply --plan` also runs the plans `rollback --out` and `destroy --out` save. Run the same command to resume a deployment, which continues when everything left of a change was reviewed. If an input, recorded state or a live resource changed independently, the command names the address that changed and does nothing. A plan for chosen apps compares what those apps use, so a release of another app leaves it valid. Repeating a completed plan verifies that its containers keep their IDs and remain running, then returns its release.
 
 - Reports print as text, or as JSON with `--json`. `up --json` prints the ports and endpoints of a session once it runs
-- `-C <folder>` selects another project and `--timeout <duration>` bounds a project operation. An open `connect`, `exec` or `up` session outlives it
+- `-C <folder>` or `ZIRBANA_DIR` selects another project. File arguments and the command of `exec` start from that folder
+- `--timeout <duration>` or `ZIRBANA_TIMEOUT` bounds a project operation. An open `connect`, `exec` or `up` session outlives it
 - Failures print causes and recovery commands on standard error and return the exit status below
-- `-v` to `-vvv` show what the engine does. Set `ZIRBANA_LOG` to filter directives such as `aws_smithy_runtime=debug` for the libraries it calls, which can log credentials
+- `connect` and `exec` return the status of the command they ran
+- In a Python virtual environment, the engine runs `backend.py` with the environment's Python, also before you activate it
+- `-v` to `-vvv` show what the engine does. `ZIRBANA_LOG` takes filter directives instead, such as `zirbana=debug`
+- Directives for libraries, such as `aws_smithy_runtime=debug`, can log credentials
 - `zirbana mcp` serves the same operations to an agent over standard input and output
-- `zirbana prune` removes what ended sessions, expired containers and unused engines left in this home, and on a machine with `--system`
-- `zirbana prune` also removes the build inputs no existing checkout needs
+- `zirbana prune` removes what ended sessions, expired containers, deleted checkouts, unused engines and unneeded build inputs left in this home
+- `zirbana prune --system` does so for the engine's system folder on a machine
 - `zirbana internal` holds the commands a service or library starts
+
+To complete commands, options and files with Tab, add the line of your shell to its start file, in `zsh` after `compinit`.
+
+```sh
+source <(ZIRBANA_COMPLETE=bash zirbana)
+source <(ZIRBANA_COMPLETE=zsh zirbana)
+ZIRBANA_COMPLETE=fish zirbana | source
+```
 
 | [INDEX] | [STATUS] | [FAILURE]                                                                       |
 | :-----: | :------: | :------------------------------------------------------------------------------ |
