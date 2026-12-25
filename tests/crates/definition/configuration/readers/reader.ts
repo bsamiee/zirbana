@@ -10,7 +10,7 @@ interface Bindings {
     readonly fixtures?: Readonly<Record<string, { readonly request: unknown }>>;
 }
 
-const print = (...cells: readonly unknown[]): void => { stdout.write(`${cells.map(String).join('\x1F')}\x1E`); };
+const print = (...cells: readonly unknown[]): void => { stdout.write(`${cells.map(String).join('\u001F')}\u001E`); };
 
 const cells = (name: string, held: unknown): readonly (readonly [string, unknown])[] =>
     typeof held === 'object' && held !== null
