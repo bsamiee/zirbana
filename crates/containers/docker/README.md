@@ -81,7 +81,7 @@ What an interruption leaves:
 - Process killed after the name moved -> Next plan completes if the new one is still ready, or goes back
 - Process killed with an old one removed -> Next plan removes the others
 
-A dropped replacement goes on in the runtime, so await `Docker::finished` before your process ends. Within the process, observing, applying and settling the project wait for it, through any `Docker`. A task you abort counts as dropped once you have joined it. `recover_replacements` does what the next plan would do.
+A dropped replacement goes on in the runtime, so await `Docker::finished` before your process ends. Within the process, observing, applying and settling the project wait for it, through any `Docker`. A task you abort counts as dropped once you have joined it.
 
 ### [02.2]-[KEEP_THE_OLD_VERSION]
 
@@ -124,12 +124,11 @@ Removing a container for good also deletes its anonymous volumes, those its imag
 
 ### [04.2]-[IMAGES]
 
-`prune_images` asks `keep` about each name of each unused image, also of those that other programs pulled, so return `true` for names that are not yours. An image goes with its last name, and one without a name is asked about by its ID. `keep` answers for the listed image, and again for its present names before one is removed. A pattern limits the images, not the names of each.
+`prune_images` asks `keep` about each name of each unused image, also of those that other programs pulled, so return `true` for names that are not yours. `keep` answers for the listed image, and again for its present names before one is removed.
 
 ## [05]-[FILES_AND_IMAGES]
 
 - `ContainerSpec::uploads` are written before the start. New content replaces the container, unless `UploadChange::Keep` leaves it to `replace_file`
-- Uploads into storage that the old version still uses are refused as `DockerError::Occupied`
 - `export_image` writes an image to the [temporary folder](../registry/README.md#05-limits), and `import_image` gives it to another engine with its names
 - Engines behind SSH pull the layers they lack, or get the whole image where the server forwards no port
 

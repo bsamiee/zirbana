@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use bollard::models::{ContainerCreateBody, DeviceRequest, EndpointSettings, HostConfig, Mount, MountType, NetworkingConfig};
 use nonempty_collections::nev;
 use url::Host;
+use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Start};
 use zirbana::container::{Container, Lifetime};
@@ -33,6 +34,7 @@ use crate::containers::spec;
 use crate::host::paths::RESOURCE_PREFIX;
 use crate::observation::{RESOURCE_ATTRIBUTES, instrumentation};
 use crate::ownership::{NAMESPACE, WorkloadLabel};
+use crate::release::{MountPoint, Replica};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -68,13 +70,13 @@ impl Workload<'_> {
         const FIRST: NonZero<usize> = NonZero::<usize>::MIN;
         let Self { app, name: process, process: stated, mode, image, configuration: Configuration { variables, site, authorities } } = *self;
         let (reference, once) = (ProcessReference { app: app.id.clone(), process: process.clone() }, stated.run.is_task());
-        let run = Run::of(app, process, stated, Start::Manual);
+        let run = Run::of(app, reference.clone(), stated, Start::Manual);
         let entrypoint = run.command(&app.source)?.map(|words| words.iter().cloned().collect());
         let port = run.port;
         let represented =
             |bytes: Size| i64::try_from(bytes.0.get()).map_err(|_| Site::from(&app.id).keys(&["processes", process.as_ref(), "memory"]).refuse("exceeds the memory Docker can represent"));
         let memory = stated.memory.map(represented).transpose()?;
-        let nano_cpus = stated.cpus.map(|cores| i64::from(cores.get()) * 1_000_000_000);
+        let nano_cpus = stated.cpus.map(|count| i64::from(count.thousandths().get()) * 1_000_000);
         let device = stated.gpus.map(|devices| {
             let assigned = match mode {
                 Mode::Session => Some(gpu_request(devices)),
@@ -86,7 +88,8 @@ impl Workload<'_> {
         let device_requests = device.transpose()?.map(|device| vec![device]);
         let (address, name) = (reference.hostname().to_string(), process_name(project, app.id.name(), process, replica));
         let release = if let Mode::Release { runtime, document, environment } = mode { Some((runtime, document, environment)) } else { None };
-        let mounts = image.volumes.iter().filter(|_| release.is_some()).map(|target| storage(&name, target)).collect::<Result<Vec<_>, _>>()?;
+        let mounted = release.iter().flat_map(|(runtime, ..)| runtime.volumes).filter(|(point, _)| point.replica.number == replica);
+        let mounts = mounted.map(|(point, volume)| Mount { typ: Some(MountType::VOLUME), source: Some(volume.clone()), target: Some(point.path.clone()), ..Mount::default() }).collect::<Vec<_>>();
         let is_routed = release.is_some_and(|(runtime, ..)| runtime.is_routed);
         let origin = release.and_then(|(runtime, ..)| runtime.origin).filter(|_| is_routed);
         let published = run.published.filter(|_| !is_routed && replica.is_none_or(|replica| replica == FIRST));
@@ -142,6 +145,16 @@ pub(crate) fn process_name(project: &Project, app: &Name, process: &Name, replic
     }
 }
 
+pub(crate) fn volume_name(project: &Project, point: &MountPoint, recorded: &BTreeMap<MountPoint, String>) -> Result<String, serde_json::Error> {
+    let MountPoint { replica: Replica { machine, process, number }, path } = point;
+    let derived = format!("{RESOURCE_PREFIX}{}", Fingerprint::of(&(process_name(project, process.app.name(), &process.process, *number), path))?);
+    Ok(match recorded.get(point) {
+        Some(volume) => volume.clone(),
+        None if recorded.iter().any(|(other, volume)| other.replica.machine == *machine && *volume == derived) => format!("{derived}.{}", Uuid::new_v4().simple()),
+        None => derived,
+    })
+}
+
 pub(crate) fn gpu_request(devices: NonZero<u16>) -> DeviceRequest {
     DeviceRequest { count: Some(NonZero::<i64>::from(devices).get()), capabilities: Some(vec![vec!["gpu".to_owned()]]), ..DeviceRequest::default() }
 }
@@ -150,9 +163,4 @@ pub(crate) fn hostnames<'run>(project: &Project, runs: impl IntoIterator<Item = 
     let network = project.network().name;
     let hosts = runs.into_iter().map(|(run, replica)| (run.clone(), Host::Domain(format!("{}.{network}", process_name(project, run.app.name(), &run.process, replica)))));
     hosts.collect()
-}
-
-fn storage(container: &str, target: &str) -> Result<Mount, DeploymentError> {
-    let source = Some(format!("{RESOURCE_PREFIX}{}", Fingerprint::of(&(container, target, Option::<&str>::None))?));
-    Ok(Mount { typ: Some(MountType::VOLUME), source, target: Some(target.to_owned()), ..Mount::default() })
 }

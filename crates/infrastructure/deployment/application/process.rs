@@ -78,7 +78,7 @@ impl AppHost<'_> {
     pub(crate) async fn launch(self, workload: &Workload<'_>, replicas: &[Option<NonZero<usize>>], desired: &BTreeSet<String>) -> Result<(Vec<Launch>, Vec<DeploymentError>), DeploymentError> {
         let containers = replicas.iter().map(|&replica| workload.container(self, replica, replicas.len())).collect::<Result<Vec<_>, _>>()?;
         let launching = containers.into_iter().map(|process| {
-            let replaces = self.port_holder(&process.spec, workload.app, desired);
+            let replaces = self.holder(&process.spec, workload.app, desired);
             Box::pin(self.replace(ProcessContainer { spec: Box::new(ContainerSpec { replaces, ..*process.spec }), ..process }))
         });
         Ok(join_all(launching).await.into_iter().partition_result())
@@ -120,17 +120,19 @@ impl AppHost<'_> {
         Ok(ports::endpoint(&actual, target, IpAddr::is_loopback).ok_or_else(|| missing(name))?)
     }
 
-    fn port_holder(self, spec: &ContainerSpec, app: &App, desired: &BTreeSet<String>) -> Option<String> {
+    fn holder(self, spec: &ContainerSpec, app: &App, desired: &BTreeSet<String>) -> Option<String> {
         let fixed = ports::requested(spec.body.host_config.as_ref()).filter_map(|published| published.port).collect::<BTreeSet<_>>();
+        let volumes = spec.volumes().collect::<BTreeSet<_>>();
         let owner = spec.project.labels();
-        let is_holder = |held: &&ContainerSummary| {
+        let stores = |held: &ContainerSummary| held.mounts.iter().flatten().filter_map(|mount| mount.name.as_deref()).any(|volume| volumes.contains(volume));
+        let publishes = |held: &ContainerSummary| {
             application(held).is_some_and(|running| app.names().any(|name| *name == running))
                 && held.ports.iter().flatten().filter_map(|port| NonZero::new(port.public_port?)).any(|port| fixed.contains(&port))
-                && !names(held).any(|name| desired.contains(name))
-                && spec.project.runs_currently(held)
-                && has_same_owner(held.labels.as_ref(), Some(&owner))
         };
-        self.observed.listed.iter().filter(is_holder).find_map(|held| held.id.clone())
+        let is_holder = |held: &&ContainerSummary| {
+            (stores(held) || publishes(held)) && !names(held).any(|name| desired.contains(name)) && spec.project.runs_currently(held) && has_same_owner(held.labels.as_ref(), Some(&owner))
+        };
+        names(self.observed.listed.iter().filter(is_holder).find_or_first(|held| stores(held))?).next().map(str::to_owned)
     }
 }
 

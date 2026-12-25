@@ -74,7 +74,7 @@ impl ClaimStore {
     #[must_use]
     pub fn renaming(self, document: &Document) -> Self {
         let named = document.environments.iter().map(|environment| (environment.id.name().clone(), document.renames(Some(environment))));
-        let renames = named.chain([(literal!(Name, LOCAL), document.renames(None))]).filter(|(_, renames)| renames.iter().next().is_some());
+        let renames = named.chain([(literal!(Name, LOCAL), document.renames(None))]).filter(|(_, renames)| !renames.is_empty());
         Self { renames: Arc::new(renames.collect()), ..self }
     }
 
@@ -114,8 +114,8 @@ impl ClaimStore {
 
     fn moving(&self, environment: &Name, held: &zirbana_state::Snapshot<Address, Snapshot>) -> BTreeMap<Address, Address> {
         let Some(renames) = self.renames.get(environment) else { return BTreeMap::new() };
-        let is_known = |former: &Address| held.iter().map(|(address, _)| address).chain(held.releases().flat_map(|release| &release.addresses)).any(|address| former.contains(address));
-        renames.iter().filter(|(former, _)| is_known(former)).map(|(former, _)| (former.clone(), renames.current(former))).collect()
+        let known = held.iter().map(|(address, _)| address).chain(held.releases().flat_map(|release| &release.addresses)).collect::<BTreeSet<_>>();
+        known.into_iter().flat_map(|address| renames.moves(address)).collect()
     }
 
     fn renamed(&self, environment: &Name, held: &zirbana_state::Snapshot<Address, Snapshot>) -> Result<zirbana_state::Snapshot<Address, Snapshot>, StateFailure> {

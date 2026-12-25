@@ -8,8 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use futures::future::OptionFuture;
-use hmac_sha256::Hash;
 use secrecy::SecretString;
+use sha2::{Digest, Sha256};
 use sqlx::types::Json;
 use sqlx::{Connection, PgConnection};
 use walkdir::WalkDir;
@@ -60,6 +60,12 @@ pub enum Desired<'files> {
     Applied(&'files str),
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Pending<'plan> {
+    pub(crate) extensions: &'plan [ExtensionChange],
+    pub(crate) settings: Option<&'plan BTreeMap<String, String>>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, PostgresError> {
@@ -88,11 +94,7 @@ pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, PostgresE
 fn is_sql(path: &Path) -> bool { path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("sql")) }
 
 pub(crate) fn digest(pieces: impl IntoIterator<Item = impl AsRef<[u8]>>) -> String {
-    let digest = pieces.into_iter().fold(Hash::new(), |mut digest, piece| {
-        digest.update((piece.as_ref().len() as u64).to_be_bytes());
-        digest.update(piece);
-        digest
-    });
+    let digest = pieces.into_iter().fold(Sha256::new(), |digest, piece| digest.chain_update((piece.as_ref().len() as u64).to_be_bytes()).chain_update(piece));
     hex::encode(digest.finalize())
 }
 
@@ -115,11 +117,13 @@ impl Catalog {
 
 #[cfg(not(feature = "docker"))]
 impl Server<'_> {
-    fn compare(&self, database: &str, _: &str, _: &[(PathBuf, Vec<u8>)], _: &BTreeSet<HazardKind>, _: Option<(&[ExtensionChange], Option<&str>)>) -> Ready<Result<Option<Comparison>, PostgresError>> {
+    fn compare(&self, database: &str, _: &str, _: &[(PathBuf, Vec<u8>)], _: &BTreeSet<HazardKind>, _: Option<(Pending<'_>, Option<&str>)>) -> Ready<Result<Option<Comparison>, PostgresError>> {
         self.incomparable(database)
     }
 
     fn remaining(&self, database: &str, _: &Catalog, _: &BTreeSet<HazardKind>) -> Ready<Result<(Changes, String), PostgresError>> { self.incomparable(database) }
+
+    fn formats(&self, database: &str, _: &str) -> Ready<Result<String, PostgresError>> { self.incomparable(database) }
 
     #[expect(clippy::unused_self, reason = "The server's container supplies it with `docker`")]
     fn incomparable<T>(&self, database: &str) -> Ready<Result<T, PostgresError>> {
@@ -128,13 +132,13 @@ impl Server<'_> {
 }
 
 impl Server<'_> {
-    pub(crate) async fn compared(&self, mut change: DatabaseChange, held: Option<&Database>, extensions: &[ExtensionChange], is_early: bool) -> Result<Option<DatabaseChange>, PostgresError> {
+    pub(crate) async fn compared(&self, mut change: DatabaseChange, held: Option<&Database>, pending: Pending<'_>, is_early: bool) -> Result<Option<DatabaseChange>, PostgresError> {
         if let (DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, compared, .. }, Some(held)) = (&mut change, held) {
             let known = held.schema_basis.as_deref().filter(|_| held.schema.digest() == Some(digest.as_str()));
-            *compared = match self.compare(database, &roles.owner, files, allowed_hazards, Some((extensions, known))).await {
+            *compared = match self.compare(database, &roles.owner, files, allowed_hazards, Some((pending, known))).await {
                 Ok(None) => return Ok(None),
                 Ok(Some(found)) => Some(Ok(Box::new(found))),
-                Err(failure) if is_early && !matches!(failure, PostgresError::Hazards { .. }) => Some(Err(Report::new(failure).to_string())),
+                Err(failure) if is_early && !matches!(failure, PostgresError::Hazards { .. } | PostgresError::Database(_) | PostgresError::Independent(_)) => Some(Err(Report::new(failure).to_string())),
                 Err(failure) => return Err(failure),
             };
         }
@@ -169,13 +173,15 @@ impl Server<'_> {
     }
 
     async fn change_schema(&self, (owner, password): (&str, &SecretString), database: &str, changes: &Changes, lock_timeout: Duration) -> Result<(), PostgresError> {
+        let formats = self.formats(database, owner).await?;
         let bounded = format!("SET LOCAL lock_timeout = {}; ", milliseconds(lock_timeout));
-        let options = self.endpoints.maintaining(owner, password, (database, Duration::ZERO))?.options([("check_function_bodies", "off")]);
+        let options = self.endpoints.maintaining(owner, password, (database, Duration::ZERO))?.options([("check_function_bodies", "off")]).extra_float_digits(None);
         let changing = self.endpoints.opened(options, async |connection| {
             let run = async |held: &mut PgConnection, bound: &str, statement: &String| {
                 let ran = execute(held, format!("{bound}{statement}")).await;
                 ran.map_err(|source| PostgresError::SchemaApply { database: database.to_owned(), statement: statement.clone(), source: Box::new(source.into()) })
             };
+            execute(connection, formats).await?;
             for statement in &changes.before {
                 run(connection, "", statement).await?;
             }
