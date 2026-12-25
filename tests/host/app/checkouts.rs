@@ -152,9 +152,9 @@ async fn prune_takes_the_image_of_a_gone_checkout_and_leaves_the_one_another_hom
     let images = [first?, second?];
     let held = async || {
         let listed = async |name: &String| docker.api().list_images(Some(ListImagesOptions { filters: Some([("reference".to_owned(), vec![name.clone()])].into()), ..ListImagesOptions::default() })).await;
-        let [first, second] = &images;
-        let (first, second) = tokio::join!(listed(first), listed(second));
-        Ok::<_, Box<dyn Error>>([first?.len(), second?.len()])
+        let [of_gone, of_other] = &images;
+        let (left, kept) = tokio::join!(listed(of_gone), listed(of_other));
+        Ok::<_, Box<dyn Error>>([left?.len(), kept?.len()])
     };
     assert_eq!(held().await?, [1; 2], "both images outlast their sessions");
 
