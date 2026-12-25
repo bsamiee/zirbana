@@ -1,12 +1,12 @@
 use core::pin::pin;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::{env, process};
 
+use async_trait::async_trait;
 use futures::future::{Either, select};
 use secrecy::ExposeSecret;
-use tokio::io::AsyncWrite;
 use tokio::process::Command;
 use zirbana::app::process::Stop;
 use zirbana::names::Name;
@@ -20,17 +20,22 @@ use zirbana_terminal::pty;
 use crate::accounts::credentials::is_app_variable;
 use crate::development::{Lifetime, LocalEnvironment, Session};
 use crate::host::{Host, Run};
-use crate::observation::telemetry::{EXPORT_PREFIX, Instrumentation};
+use crate::observation::{EXPORT_PREFIX, Instrumentation};
 use crate::ownership::checkout;
 use crate::plan::local_resources;
-use crate::requests::{Exec, defined};
-use crate::{Cancel, DeploymentError, Operation};
+use crate::requests::access::Exec;
+use crate::requests::{self, Streams, defined};
+use crate::{Cancel, DeploymentError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Exec {
-    pub async fn attach(&self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
-        Box::pin(defined(lifetime, host, async |run, definition| {
+#[async_trait(?Send)]
+impl requests::Command for Exec {
+    const NAME: &'static str = "exec";
+    const ABOUT: &'static str = "Run a local command with the app's settings and service connections";
+
+    async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
+        defined(lifetime, host, async |run, definition| {
             let (command, mut session) = Box::pin(prepare(run, definition.document(), self.app.name(), &self.command, host)).await?;
             let interrupted = async {
                 match select(pin!(session.wait()), pin!(lifetime.cancelled())).await {
@@ -40,11 +45,11 @@ impl Exec {
             };
             let ended = Box::pin(pty::run(command, interrupted)).await;
             session.finish(ended.map_err(DeploymentError::from).flatten()).await
-        }))
+        })
         .await
     }
 
-    pub async fn capture(&self, lifetime: &Run, host: &Host, streams: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<Output<Cancel>, DeploymentError> {
+    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Output<Cancel>, DeploymentError> {
         Box::pin(defined(lifetime, host, async |run, definition| {
             let (mut command, mut session) = Box::pin(prepare(run, definition.document(), self.app.name(), &self.command, host)).await?;
             let mut lost = None;
@@ -57,17 +62,17 @@ impl Exec {
                     Either::Right((cancel, _)) => cancel,
                 }
             };
-            let captured = Group::capture(&mut command, self.stdin.as_deref().map(str::as_bytes), streams, Stop::within().into(), interrupted).await;
-            let captured = captured.map_err(|source| DeploymentError::Io { operation: Operation::Run, source });
-            session.finish(DeploymentError::cleaned(captured, lost.map_or(Ok(()), Err))).await
+            let captured = Box::pin(Group::capture(&mut command, self.stdin.as_deref().map(str::as_bytes), (stdout, stderr), Stop::within().into(), interrupted)).await;
+            session.finish(DeploymentError::cleaned(captured.map_err(not_run), lost.map_or(Ok(()), Err))).await
         }))
         .await
     }
 }
 
+fn not_run(source: io::Error) -> DeploymentError { DeploymentError::from(source).during("run the command") }
+
 async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<(Command, Session), DeploymentError> {
-    let failed = |operation: Operation| move |source| DeploymentError::Io { operation, source };
-    let (program, arguments) = command.split_first().ok_or_else(|| failed(Operation::Run)(ErrorKind::InvalidInput.into()))?;
+    let (program, arguments) = command.split_first().ok_or_else(|| not_run(ErrorKind::InvalidInput.into()))?;
     let app = document.apps.iter().find(|held| held.id.name() == app).ok_or_else(|| DeploymentError::Undeclared {
         kind: Kind::App,
         name: app.clone(),
@@ -91,15 +96,8 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
         Err(errors) => return session.finish(Err(errors.into())).await,
     };
     let service = app.id.name().as_ref();
-    let observed = Instrumentation {
-        namespace: document.backend.as_ref(),
-        environment: LOCAL,
-        service,
-        instance: &format!("{service}.{}", process::id()),
-        revision: None,
-        process: None,
-        settings: document.telemetry.as_ref(),
-    };
+    let observed =
+        Instrumentation { namespace: document.backend.as_ref(), environment: LOCAL, service, instance: &format!("{service}.{}", process::id()), process: None, settings: document.telemetry.as_ref() };
     let mut spawned = Command::new(program);
     let exports = |name: &OsStr| name.as_encoded_bytes().starts_with(EXPORT_PREFIX.as_bytes());
     env::vars_os().map(|(name, _)| name).filter(|name| is_app_variable(name) || exports(name)).for_each(|name| {
