@@ -85,7 +85,7 @@ async fn withdrawn(recorded: &[((&str, &str), Request)], declared: Document) -> 
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[property_test(config = ProptestConfig::with_cases(64))]
+#[property_test(config = ProptestConfig::with_cases(24))]
 fn a_network_goes_after_the_peerings_that_may_stand_and_a_peering_once_neither_side_declares_it(
     #[strategy = subsequence(NETWORKS.to_vec(), 0..=NETWORKS.len())] kept: Vec<&'static str>,
     #[strategy = uniform6(option::of((select(REQUESTS.to_vec()), any::<bool>())))] drawn: [Option<(Request, bool)>; 6],

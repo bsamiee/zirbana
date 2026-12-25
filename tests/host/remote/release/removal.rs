@@ -241,10 +241,9 @@ async fn protection_added_later_outlasts_a_backup() -> Result<(), Box<dyn Error>
         let plan = String::from_utf8(succeeded(trial.run(&["plan", trial.environment.as_ref()]).await?)?)?;
         assert!(plan.contains("nothing to change"), "{plan}");
         trial.converge().await?;
-        let released: Value = guarded.to_string().replace(r#""protect":true"#, r#""protect":false"#).parse()?;
-        for (declared, is_kept) in [(None, true), (Some(guarded), true), (Some(released), false)] {
-            if let Some(shop) = declared {
-                trial.define(&[neighbor.clone(), shop], &[], &[])?;
+        for (declared, is_kept) in [(None, true), (Some(shop(true)), true), (Some(shop(false)), false)] {
+            if let Some(declared) = declared {
+                trial.define(&[neighbor.clone(), declared], &[], &[])?;
                 trial.converge().await?;
             }
             trial.define(core::slice::from_ref(&neighbor), &[], &[])?;

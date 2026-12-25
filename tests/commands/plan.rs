@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 use zirbana::reference::{Address, LOCAL};
 use zirbana_provisioning::execution::Outputs;
-use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
+use zirbana_provisioning::graph::{Action, Graph, Reason};
 
 use super::{Answer, Project, parsed};
 
@@ -40,9 +40,10 @@ fn a_rotated_variable_changes_its_container_and_nothing_else() -> Result<(), Box
     let project = Project::new(&[("backend.ts", &definition("first"))])?;
     let (missing, _) = planned(&project)?;
     project.record(LOCAL, |state| {
-        for Change { address, action, work, .. } in missing.changes() {
-            let record = state.records.entry(address.clone()).or_default();
-            record.intend(*action, work.clone(), Value::Null);
+        for change in missing.changes() {
+            let record = state.records.entry(change.address.clone()).or_default();
+            record.intend(change.action, change.work.clone(), Value::Null);
+            record.latest.iter_mut().for_each(|request| request.dependencies = change.needs().into_iter().cloned().collect());
             record.complete(Outputs::default());
         }
         Ok(())
