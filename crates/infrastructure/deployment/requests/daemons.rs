@@ -180,7 +180,7 @@ impl Installation {
         let operating = async {
             let status = services.status(id.scope, &id.name).await?.unwrap_or_default();
             match (&status.fragment, action) {
-                (Some(loaded), _) if !status.masked && loaded != unit =>
+                (Some(loaded), _) if !status.masked && !services.owned_paths(id).contains_key(loaded) =>
                     Err(DeploymentError::Destination { name: id.to_string(), reason: format!("it loads `{}`, and the project installed `{}`", loaded.display(), unit.display()) }),
                 (_, DaemonAction::Status) => Ok(Some(status)),
                 (_, DaemonAction::Restart) => Ok(services.control(id, Control::Restart).await.map(|()| None)?),
