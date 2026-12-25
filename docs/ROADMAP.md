@@ -204,7 +204,7 @@ Ledger reconciles at night, analytics exports, marketplace pays sellers and deve
 
 Works: workers that a team writes run cron schedules with time zones and a rule for missed runs (`messaging/jobs/schedule.rs`). Definitions run a command for a release or a new database, never at a time.
 
-Within reach: `Schedule::Calendar` in `hosts/service-manager/schedule.rs` runs a program by cron pattern and zone under systemd and launchd, catches up after a reboot and reports its next and last run. Daemons cannot state it.
+Within reach: `Timing::Calendar` in `hosts/service-manager/schedule.rs` runs a program by cron pattern and zone under systemd and launchd, ends a run past its limit, catches up after a reboot and reports its next and last run. Daemons cannot state it.
 
 Missing:
 - Schedules for processes and daemons, with a time limit and rules for overlap and missed runs
