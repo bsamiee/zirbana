@@ -12,7 +12,7 @@ use zirbana::app::source::{ImageDigest, ImageRepository};
 use zirbana::daemon::{Program, WorkingDirectory};
 use zirbana::errors::InvalidValue;
 use zirbana::names::{ContainerVariable, Domain, Folder, Host, Key, Name, Platform, UserName, VariableName};
-use zirbana::network::Endpoint;
+use zirbana::network::{Endpoint, HttpsEndpoint};
 use zirbana::provider::DatabaseUrl;
 use zirbana::provider::github::{Branch, Repository};
 use zirbana::quantities::{Days, Duration, Size};
@@ -97,6 +97,7 @@ fn bytes(text: &str) -> Option<u128> { text.parse::<Size>().ok().map(|Size(bytes
     &["", "/callback", "http://shop.example/a", "http://192.0.2.1/a"]
 )]
 #[case::endpoint(kept::<Endpoint>, &["https://a.example/v1", "http://192.0.2.1:4318/"], &["", "a.example", "ftp://a.example/", "unix:/run/a"])]
+#[case::https_endpoint(kept::<HttpsEndpoint>, &["https://a.example/v1"], &["", "a.example", "http://a.example/v1", "https://"])]
 #[case::zone(kept::<ZoneId>, &["zone:example.com"], &["example.com", "machine:example.com", "zone:Example.com"])]
 #[case::environment(kept::<Id<{ Kind::Environment }>>, &["environment:pg"], &["environment:local", "production", "machine:web", "environment:Web"])]
 #[case::app(kept::<Id<{ Kind::App }>>, &["app:local"], &["app:pg", "app:", "app:shop/process:web"])]

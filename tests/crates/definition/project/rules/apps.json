@@ -6,6 +6,7 @@
             "id": "app:docs",
             "source": { "files": { "folder": "./shop" } },
             "resources": { "events": { "stream": {} }, "api": { "refused": { "process": "app:shop/process:web" } } },
+            "processes": { "web": { "entry": { "refused": ["serve"] } } },
             "settings": { "title": "Docs", "toJSON": { "refused": "x" }, "token": { "refused": { "secret": {} } } }
         },
         {
@@ -19,7 +20,7 @@
                 "events": { "related": { "stream": { "database": { "refused": "cache" } } } },
                 "jobs": { "queue": { "refused": {} } },
                 "imports": { "queue": { "database": { "refused": "warehouse" } } },
-                "uploads": { "related": { "queue": { "name": "uploads", "retention": "3d", "database": "db" } } },
+                "uploads": { "refused": { "related": { "queue": { "name": "uploads", "retention": "3d", "database": "db" } } } },
                 "images": { "related": { "bucket": { "name": "images", "public": true } } },
                 "invoices": { "bucket": { "name": "invoices", "lock": true } }
             },
@@ -70,14 +71,19 @@
         {
             "id": "app:right",
             "source": { "node": { "path": "./right" } },
-            "resources": { "refused": { "left": { "process": "app:left/process:web" }, "own": { "refused": { "process": "app:right/process:web" } } } },
+            "resources": { "refused": { "left": { "process": "app:left/process:web" }, "mail": { "receive": { "queue": { "name": "mail" } } }, "own": { "refused": { "process": "app:right/process:web" } } } },
             "processes": { "web": { "port": 3002 } }
         },
         {
             "id": "app:pair",
             "source": { "node": { "path": "./pair" } },
-            "resources": { "api": { "process": "app:pair/process:api" } },
-            "processes": { "api": { "port": 3003 }, "web": { "port": 3004 } }
+            "resources": { "api": { "process": "app:pair/process:api" }, "sent": { "refused": { "queue": { "name": "mail" } } } },
+            "processes": {
+                "api": { "port": 3003, "keep": { "ready": { "http": "/health" } } },
+                "web": { "port": 3004, "keep": { "ready": { "refused": "notify" } } },
+                "work": { "keep": { "ready": { "refused": { "http": "/health" } } } },
+                "watch": { "keep": { "ready": { "http": ":9100/health" } } }
+            }
         },
         {
             "id": "app:release",

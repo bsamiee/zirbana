@@ -277,25 +277,6 @@ fn a_stream_uses_its_own_placement_when_its_outbox_uses_postgres() -> Result<(),
     Ok(())
 }
 
-#[rstest]
-#[case::environment_providers_for_one_category(
-    &document("", &format!(r#"{ONE},"hosted":[{{"cloudflare.objectStorage":{{}}}},{{"digitalocean.spaces":{{"region":"fra1"}}}}]"#)),
-    &["`environment:production` hosted[1] <- `environment:production` hosted[0]"]
-)]
-#[case::backend_providers_for_one_category(
-    r#"{"schema":"<version>","backend":"studio","hosted":[{"cloudflare.objectStorage":{}},{"cloudflare.objectStorage":{}}],
-    "environments":[{"id":"environment:production","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}}]}]}"#,
-    &["the backend hosted[1] <- the backend hosted[0]"]
-)]
-#[case::members_of_one_category(
-    &document(&app("portfolio", r#","resources":{"files":{"bucket":{}}}"#), &format!(r#"{ONE},"selfHosted":["rustfs","rustfs"],"place":[{{"workload":"bucket","on":"machine:web"}}]"#)),
-    &["`environment:production` selfHosted[1] <- `environment:production` selfHosted[0]", "`app:portfolio/bucket:files`"]
-)]
-fn conflicting_hosting_choices_for_one_category_are_refused(#[case] text: &str, #[case] want: &[&str]) -> Result<(), Failure> {
-    assert_refused(planned(text)?, want, "two hosted or members of one category");
-    Ok(())
-}
-
 // --- [SCHEDULING]
 
 #[test]

@@ -114,7 +114,7 @@ export default backend("tools", local(web));"#,
     let output = Process::captured(&mut project.command(&["plan"]))?;
     assert_eq!(
         (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).as_ref(), output.stdout.as_slice()),
-        (Ok(ExitCode::DataErr), "error: the definition printed a document this engine refuses, written at backend.ts:2: `container:web` keep.start: Docker cannot honor this value\n", b"".as_slice(),),
+        (Ok(ExitCode::DataErr), "error: the definition printed a document this engine refuses, written at backend.ts:2: `local` containers[0].keep.start: `container:web` starts at `login`, which Docker does not know. State `boot` or `manual`\n", b"".as_slice(),),
     );
     project.assert_unchanged()
 }
