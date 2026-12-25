@@ -74,6 +74,8 @@ Prove that an object is ours before you change it. Somebody else can own an obje
 
 Check the claim before an effect that cannot be repeated. Another run can take over after `state unlock`, or when a claim in a shared store was not renewed for a minute. The former holder learns of it at its next write to `state`, or from `require_current`. An order that a supplier accepted goes on, and the new holder finds it open in the records.
 
+Pass what a change makes to the next one as an output of the graph, such as the native identity of a new machine. State from earlier runs is read once, when the run starts. A step that reads it again can meet a value of another change, and the plan cannot show what it waits for.
+
 ### [03.3]-[OUTCOMES]
 
 Keep what you could not read apart from what does not exist. If a failed read counted as absence, the engine would create a second object, and a missing price would look free. What depends on the unread object waits, and the rest continues. `apply` removes undeclared apps, routes and containers only in a run for the whole environment that could read everything.
