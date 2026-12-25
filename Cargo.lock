@@ -9720,6 +9720,7 @@ dependencies = [
  "rstest",
  "schemars 1.2.3",
  "serde",
+ "serde-untagged",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
