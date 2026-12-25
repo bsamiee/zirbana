@@ -32,7 +32,7 @@ fn refused() -> Batch { logs(&SHOP, vec![LogRecord { severity_number: 17, attrib
 
 fn late() -> Batch { traces(&SHOP, vec![Span { status: Some(Status { message: "late".to_owned(), code: StatusCode::Error.into() }), ..request(0, "/cart", 40, true) }]) }
 
-// --- [POINTS] --------------------------------------------------------------------------
+// --- [POINTS]
 
 #[property_test]
 fn points_read_back_as_stated_under_one_metric_for_each_name(
@@ -71,7 +71,7 @@ fn every_known_state_is_sent_beside_the_one_held(#[case] held: &str, #[case] exp
     assert_eq!(sent, expected.iter().map(|(state, count)| (attributes(&[("state", *state)]), Some(Value::AsInt(*count)))).collect::<Vec<_>>());
 }
 
-// --- [TEXT] ----------------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
 #[case::reading(QueryKind::Batches, waited(), r#"    1970-01-01T00:00:01Z · shop · wait_sum queue="mail" · 2.5 s"#)]

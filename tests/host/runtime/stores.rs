@@ -84,7 +84,7 @@ async fn s3(bucket: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     Ok(Arc::new(builder.with_access_key_id(id).with_secret_access_key(secret).with_conditional_put(S3ConditionalPut::ETagMatch).build()?))
 }
 
-// --- [LAWS] ----------------------------------------------------------------------------
+// --- [LAWS]
 
 async fn keeps_state(store: Arc<dyn Store>) -> Result<(), Box<dyn Error>> {
     let key = StateKey::generate().expose_secret().parse::<StateKey>()?;

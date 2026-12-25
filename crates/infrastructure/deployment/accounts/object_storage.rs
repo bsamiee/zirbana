@@ -27,7 +27,7 @@ use super::credentials::{self, BACKBLAZE, CredentialSets, R2, R2_SESSION_TOKEN, 
 use super::{AccountError, Accounts};
 use crate::DeploymentError;
 
-// --- [STORES] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub(crate) struct Opened {
@@ -72,7 +72,7 @@ impl HttpService for UnechoedClient {
     }
 }
 
-// --- [CREDENTIALS] ---------------------------------------------------------------------
+// --- [CREDENTIALS]
 
 #[derive(Debug)]
 struct SharedCredentials {

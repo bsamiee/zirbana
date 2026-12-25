@@ -48,7 +48,7 @@ fn limits(plan: &ServerPlan) -> (BTreeMap<&str, i32>, BTreeMap<&str, i32>) {
     limited.partition_map(identity)
 }
 
-// --- [LAWS] ----------------------------------------------------------------------------
+// --- [LAWS]
 
 fn sessions_fit(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState, administrators: u64) -> Result<(), TestCaseError> {
     let ((seats, _), (direct, through_pool)) = (limits(plan), demand(wanted));

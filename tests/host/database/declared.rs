@@ -50,6 +50,9 @@ impl<'held> Declared<'held> {
         let spec = ServerSpec { databases: &[spec], logins: &[], recorded: &[] };
         let (observed, unread) = self.server.observe(&spec, &self.credentials).await?;
         let (plan, failures) = self.server.plan(&spec, &observed, unread).await;
+        let is_limited = observed.databases.get(&self.name).is_some_and(|held| !held.temp_file_limits.is_empty() && held.temp_file_limits.iter().all(Option::is_some));
+        let follows_the_disk = |change: &DatabaseChange| is_limited && matches!(change, DatabaseChange::SetTempFileLimit { kibibytes: Some(_), .. });
+        let plan = ServerPlan { changes: plan.changes.into_iter().filter(|change| !follows_the_disk(change)).collect(), ..plan };
         failures.into_values().next().map_or(Ok(plan), Err)
     }
 

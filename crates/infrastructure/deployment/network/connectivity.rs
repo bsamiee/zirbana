@@ -34,7 +34,7 @@ use crate::application::container::hostnames;
 use crate::record::Record;
 use crate::services::serving;
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) struct Connectivity {
     links: BTreeMap<(Id<{ Kind::Machine }>, Id<{ Kind::Machine }>), Result<NEVec<IpAddr>, Arc<PathError>>>,
@@ -72,7 +72,7 @@ impl PathError {
     fn missing(source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Arc<Self> { Self::new(source, format!("has no private path to {destination}")) }
 }
 
-// --- [PATHS] ---------------------------------------------------------------------------
+// --- [PATHS]
 
 impl Paths<'_> {
     pub(crate) fn active(&self, machine: &Id<{ Kind::Machine }>) -> Result<impl Iterator<Item = IpAddr> + '_, Arc<PathError>> {
@@ -87,7 +87,7 @@ impl Paths<'_> {
     }
 }
 
-// --- [CONNECTIONS] ---------------------------------------------------------------------
+// --- [CONNECTIONS]
 
 impl Connectivity {
     pub(crate) fn observe(document: &Document, paths: &Paths<'_>) -> Self {

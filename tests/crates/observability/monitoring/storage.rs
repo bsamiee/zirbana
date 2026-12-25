@@ -86,7 +86,7 @@ impl Receiver {
     }
 }
 
-// --- [MODEL] ---------------------------------------------------------------------------
+// --- [MODEL]
 
 const RECEIVERS: [&str; 2] = ["oncall", "archive"];
 const ALERTS: [(&str, &str, &str); 4] = [("mail", "page", "cart"), ("shop", "page", "blog"), ("shop", "page", "cart"), ("shop", "ticket", "cart")];

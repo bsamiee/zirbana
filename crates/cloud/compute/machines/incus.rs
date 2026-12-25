@@ -122,7 +122,7 @@ pub(crate) struct Task {
     pub(crate) resources: Option<BTreeMap<String, Vec<String>>>,
 }
 
-// --- [MACHINES] ------------------------------------------------------------------------
+// --- [MACHINES]
 
 #[async_trait]
 impl Kind<Project> for Machine {

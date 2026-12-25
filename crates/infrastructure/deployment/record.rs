@@ -24,7 +24,7 @@ use zirbana_provisioning::execution::Exposed;
 use crate::RecordError;
 use crate::services::postgres::role_names;
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

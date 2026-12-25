@@ -12,7 +12,7 @@ use zirbana_service_manager::supervision::Limits;
 use super::{Application, Archiving, ObservedContainer, Plan, Process, Scope, Service};
 use crate::continuity::Coverage;
 
-// --- [DISPLAY] -------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl fmt::Display for Plan {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
