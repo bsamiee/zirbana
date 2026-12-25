@@ -29,7 +29,6 @@ use zirbana_machine::Machine;
 use zirbana_placement::catalog::{ServiceEngine, service_memory};
 use zirbana_placement::resources::Resources;
 use zirbana_provisioning::graph::Graph;
-use zirbana_registry::RegistryError;
 use zirbana_service_manager::ServiceError;
 
 use self::graph::{Reading, here};
@@ -313,7 +312,7 @@ impl<'run> LocalEnvironment<'run> {
         let observed = Observation { home: Some(owner.home.clone()), retain_others, ..observed };
         let image = |reference: &_| {
             let resolved = images.get(reference).ok_or_else(|| DockerError::Missing { subject: ToString::to_string(reference) })?;
-            resolved.clone().map_err(|error| RegistryError::from(error).into())
+            Ok(resolved.clone()?)
         };
         let operations =
             services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;
