@@ -10,18 +10,16 @@ use futures::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{COMPUTE_API, NetworkInterface, Reference, Resource as Native, ResourceType, Subscription};
+use zirbana_accounts::azure::{NETWORK_INTERFACES, NetworkInterface, NetworkProfile, Reference, Resource as Native, ResourceType, Subscription, VIRTUAL_MACHINES};
 use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Resource, Standing, Submission, Supplier, is_same};
 
-use super::{NETWORKS, PROVIDER, attached, edit, observed, owner_of, parent, refer, rewrite, sibling};
+use super::{NETWORKS, PROVIDER, attached, observed, owner_of, parent, refer, rewrite, sibling};
 use crate::networks::{named, part_name};
 use crate::resources::{Forwarder, IpForwarding, NextHop, Route, RouteTable, Routing};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const TABLES: ResourceType = ResourceType { name: "routeTables", ..NETWORKS };
-const MACHINES: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "virtualMachines", version: COMPUTE_API };
-const INTERFACES: ResourceType = ResourceType { name: "networkInterfaces", ..NETWORKS };
 
 const FORWARDING: &str = "ip-forwarding";
 
@@ -42,20 +40,6 @@ struct TableRoute {
     address_prefix: Option<String>,
     next_hop_ip_address: Option<String>,
     provisioning_state: Option<PollerStatus>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VirtualMachine {
-    vm_id: String,
-    network_profile: NetworkProfile,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NetworkProfile {
-    #[serde(default)]
-    network_interfaces: Vec<Reference>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -88,7 +72,7 @@ impl Kind<Subscription> for RouteTable {
         let joined = found.clone().map(|table| Self { subnets: BTreeSet::from([wanted.subnet.to_owned()]), ..table });
         match Self::compare(&joined, wanted, PROVIDER) {
             Standing::Settled => refer(account, TABLES, id, wanted.subnet, true, attempt).await,
-            _ => edit(account, TABLES, id, attempt, |native| rewrite(native, "routes", |rows| routed(wanted, owner, rows))).await,
+            _ => account.edit(TABLES, id, attempt, |native| rewrite(native, "routes", |rows| routed(wanted, owner, rows))).await,
         }
     }
 
@@ -123,21 +107,21 @@ fn routed(wanted: &Routing<'_>, owner: Uuid, held: Vec<Native<Value>>) -> Result
 impl Kind<Subscription> for IpForwarding {
     type Native = Native<Value>;
 
-    const ENDPOINT: ResourceType = INTERFACES;
+    const ENDPOINT: ResourceType = NETWORK_INTERFACES;
     const MARKS: bool = false;
 
     fn rows<'scope>(account: &'scope Subscription, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Native<Value>, ProviderError>> {
-        account.resources(INTERFACES).try_filter(|native: &Native<Value>| ready(native.properties.as_ref().is_some_and(|held| held["enableIPForwarding"] == true))).boxed()
+        account.resources(NETWORK_INTERFACES).try_filter(|native: &Native<Value>| ready(native.properties.as_ref().is_some_and(|held| held["enableIPForwarding"] == true))).boxed()
     }
 
     async fn observe(_: &Subscription, native: Native<Value>) -> Result<Observation<Self>, ProviderError> { forwarding(native).map(|(_, found)| found) }
 
     async fn recover(account: &Subscription, Forwarder { subnet, machine, .. }: &Forwarder<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        let Some(native) = account.fetch(MACHINES, &machine.identity.id).await? else { return Ok(None) };
-        let VirtualMachine { vm_id, network_profile } = native.decode()?;
-        let is_recorded = is_same(PROVIDER, &vm_id, &machine.identity.immutable);
-        let interfaces = network_profile.network_interfaces.into_iter().filter(|_| is_recorded).filter_map(|interface| interface.id);
-        let held = join_all(interfaces.map(async |interface| account.fetch(INTERFACES, &interface).await?.map(forwarding).transpose())).await;
+        let Some(native) = account.fetch(VIRTUAL_MACHINES, &machine.identity.id).await? else { return Ok(None) };
+        let (immutable, profile) = native.properties.as_ref().and_then(|settings| Some((settings["vmId"].as_str()?, settings.get("networkProfile")?))).ok_or_else(|| native.incomplete())?;
+        let is_recorded = is_same(PROVIDER, immutable, &machine.identity.immutable);
+        let interfaces = PROVIDER.decode::<NetworkProfile>(profile)?.network_interfaces.into_iter().filter(|_| is_recorded).filter_map(|interface| interface.id);
+        let held = join_all(interfaces.map(async |interface| account.fetch(NETWORK_INTERFACES, &interface).await?.map(forwarding).transpose())).await;
         let held = held.into_iter().collect::<Result<Vec<_>, ProviderError>>()?.into_iter().flatten();
         let inside = held.filter(|(place, _)| place == *subnet).map(|(_, found)| found);
         let found = inside.max_by_key(|found| (found.observed.enabled, found.is_owned_by(owner)));
@@ -178,5 +162,5 @@ async fn forward(account: &Subscription, found: &Observation<IpForwarding>, enab
         native.tags = Some(tags.chain(owner.map(|owner| (FORWARDING.to_owned(), owner.to_string()))).collect());
         Ok(())
     };
-    edit(account, INTERFACES, &found.identity.id, attempt, change).await
+    account.edit(NETWORK_INTERFACES, &found.identity.id, attempt, change).await
 }

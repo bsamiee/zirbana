@@ -11,7 +11,7 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{Reference, Resource as Native, ResourceType, Revision, Subscription, failure, is_pending};
 use zirbana_accounts::{Kind, Natives, Observation, Operation, Owner, ProviderError, Refusal, Submission};
 
-use super::{NETWORKS, NativeSubnet, PROVIDER, VirtualNetwork, attached, edit, observed, owner_of, refer, rewrite, sibling};
+use super::{NETWORKS, NativeSubnet, PROVIDER, VirtualNetwork, attached, observed, owner_of, refer, rewrite, sibling};
 use crate::networks::{named, part_name};
 use crate::resources::{Firewall, IngressRule, Perimeter, Protocol};
 
@@ -116,7 +116,7 @@ impl Kind<Subscription> for Firewall {
         let is_ruled = held.opens(wanted).is_empty() && held.closes(wanted).is_empty();
         match wanted.subnets.iter().find(|(range, _)| is_ruled && !held.covers([*range])) {
             Some((_, subnet)) => refer(account, GROUPS, &group, subnet, true, attempt).await,
-            None => edit(account, GROUPS, &group, attempt, |native| rewrite(native, "securityRules", |rows| governed(wanted, owner, rows))).await,
+            None => account.edit(GROUPS, &group, attempt, |native| rewrite(native, "securityRules", |rows| governed(wanted, owner, rows))).await,
         }
     }
 
