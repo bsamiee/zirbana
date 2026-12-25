@@ -1,7 +1,8 @@
-#![feature(default_field_values)]
+#![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::nonpoison::Mutex;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -54,14 +55,14 @@ impl Memory {
 impl Store for Memory {
     async fn read(&self, key: &Path) -> Result<Option<Stored>> {
         let found = self.line.call(Store::read(&self.objects, key), lost).await?;
-        let modified = self.written.lock().unwrap_or_else(PoisonError::into_inner).get(key).copied();
+        let modified = self.written.lock().get(key).copied();
         Ok(found.map(|found| Stored { modified: modified.unwrap_or(found.modified), ..found }))
     }
 
     async fn write(&self, key: &Path, at: Option<&UpdateVersion>, bytes: Bytes) -> Result<Option<UpdateVersion>> {
         let writing = async {
             let written = Store::write(&self.objects, key, at, bytes).await?;
-            self.written.lock().unwrap_or_else(PoisonError::into_inner).extend(written.iter().map(|_| (key.clone(), self.now())));
+            self.written.lock().extend(written.iter().map(|_| (key.clone(), self.now())));
             Ok(written)
         };
         self.line.call(writing, lost).await

@@ -2,7 +2,7 @@ use core::cell::RefCell;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use futures::FutureExt;
 use jiff::SignedDuration;
@@ -87,7 +87,7 @@ async fn a_secret_reaches_the_change_that_reads_it_and_no_output_of_the_run() ->
     let database = Change { inputs: [("password".to_owned(), Input::of::<SecretString>("password".to_owned(), "password"))].into(), ..change("database".to_owned(), Action::Create, ()) };
     let graph = Graph::new([database, password], [])?;
     let (seen, read) = (Mutex::new(vec![format!("{graph}{graph:?}")]), RefCell::new(None));
-    let tell = |address: &String, event: Event<'_, String, Failed>| seen.lock().unwrap_or_else(PoisonError::into_inner).push(format!("{address} {event:?}"));
+    let tell = |address: &String, event: Event<'_, String, Failed>| seen.lock().push(format!("{address} {event:?}"));
     let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), events: Some(&tell), .. };
     let execution = graph.execute(&run, async |step, ()| {
         if step.change.outputs.is_empty() {
@@ -97,7 +97,7 @@ async fn a_secret_reaches_the_change_that_reads_it_and_no_output_of_the_run() ->
         Ok(Outputs::default().with_secret("password", secret()))
     });
     let ended = execution.await;
-    let shown = format!("{:?}{ended:?}", seen.lock().unwrap_or_else(PoisonError::into_inner));
+    let shown = format!("{:?}{ended:?}", seen.lock());
     assert_eq!((read.into_inner().as_deref(), shown.contains(secret().expose_secret())), (Some("correct horse"), false), "{shown}");
     Ok(())
 }

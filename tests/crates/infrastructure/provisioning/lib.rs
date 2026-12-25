@@ -1,6 +1,9 @@
+#![feature(nonpoison_mutex, sync_nonpoison)]
+
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+use std::sync::nonpoison::{Mutex, MutexGuard};
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -19,7 +22,7 @@ pub struct Cloud<T: Resource> {
     replies: Duration,
     finishes: Duration,
     made: fn(T::Request<'_>) -> T,
-    changed: fn(&T, &T::Change<'_>) -> T,
+    changed: fn(&T, &T::Change<'_>) -> Result<T, Refusal>,
     held: Arc<Mutex<Held<T>>>,
     line: Arc<Line>,
 }
@@ -30,6 +33,7 @@ struct Held<T> {
     unreadable: Option<Refusal>,
     unwritable: Option<Refusal>,
     fate: Option<(Progress, bool)>,
+    looks: Option<usize>,
 }
 
 impl<T: Resource + Clone> Clone for Cloud<T> {
@@ -38,8 +42,8 @@ impl<T: Resource + Clone> Clone for Cloud<T> {
 
 impl<T: Resource + Clone> Cloud<T> {
     #[must_use]
-    pub fn new(replay: Replay, made: fn(T::Request<'_>) -> T, changed: fn(&T, &T::Change<'_>) -> T) -> Self {
-        let held = Held { objects: BTreeMap::new(), sent: Vec::new(), unreadable: None, unwritable: None, fate: None };
+    pub fn new(replay: Replay, made: fn(T::Request<'_>) -> T, changed: fn(&T, &T::Change<'_>) -> Result<T, Refusal>) -> Self {
+        let held = Held { objects: BTreeMap::new(), sent: Vec::new(), unreadable: None, unwritable: None, fate: None, looks: None };
         Self { replay, replies: Duration::ZERO, finishes: Duration::ZERO, made, changed, held: Arc::new(Mutex::new(held)), line: Arc::new(Line::intact()) }
     }
 
@@ -61,6 +65,8 @@ impl<T: Resource + Clone> Cloud<T> {
 
     pub fn end_operations(&self, fate: Progress, takes_effect: bool) { self.held().fate = Some((fate, takes_effect)); }
 
+    pub fn vanish_after(&self, looks: usize) { self.held().looks = Some(looks); }
+
     pub fn alter(&self, id: &str, change: impl FnOnce(&mut Observation<T>)) {
         if let Some((found, _)) = self.held().objects.get_mut(id) {
             change(found);
@@ -76,9 +82,9 @@ impl<T: Resource + Clone> Cloud<T> {
         recorded
     }
 
-    fn held(&self) -> MutexGuard<'_, Held<T>> { self.held.lock().unwrap_or_else(PoisonError::into_inner) }
+    fn held(&self) -> MutexGuard<'_, Held<T>> { self.held.lock() }
 
-    async fn send<U: Send>(&self, effect: impl FnOnce() -> U + Send) -> Result<(Option<U>, Option<Operation>), ProviderError> {
+    async fn send<U: Send>(&self, effect: impl FnOnce() -> Result<U, Refusal> + Send) -> Result<(Option<U>, Option<Operation>), ProviderError> {
         let (takes_effect, order) = {
             let mut held = self.held();
             held.unwritable.map_or(Ok(()), |refusal| Err(Provider::Digitalocean.refuse("the order", refusal)))?;
@@ -87,7 +93,7 @@ impl<T: Resource + Clone> Cloud<T> {
             (held.fate.as_ref().is_none_or(|(_, takes_effect)| *takes_effect), order)
         };
         let sending = async {
-            let done = takes_effect.then(effect);
+            let done = takes_effect.then(effect).transpose().map_err(|refusal| Provider::Digitalocean.refuse("the order", refusal))?;
             OptionFuture::from((!self.replies.is_zero()).then(|| sleep(self.replies))).await;
             Ok((done, order))
         };
@@ -99,7 +105,13 @@ impl<T: Resource + Clone> Cloud<T> {
     pub fn list(&self) -> Discovery<'_, T> {
         let reading = async {
             let unreadable = self.held().unreadable;
-            unreadable.map_or_else(|| Ok(self.objects()), |refusal| Err(Provider::Digitalocean.refuse("the listing", refusal)))
+            unreadable.map_or(Ok(()), |refusal| Err(Provider::Digitalocean.refuse("the listing", refusal)))?;
+            let (found, mut held) = (self.objects(), self.held());
+            held.looks = held.looks.map(|left| left.saturating_sub(1));
+            if held.looks == Some(0) {
+                held.objects.clear();
+            }
+            Ok(found)
         };
         let listing = self.line.call(reading, lost);
         stream::once(listing).map_ok(|found| stream::iter(found.into_iter().map(Ok))).try_flatten().boxed()
@@ -114,20 +126,24 @@ impl<T: Resource + Clone> Cloud<T> {
             if let Some((found, finished)) = held.objects.get_mut(&id) {
                 (found.failure, *finished) = (reason, Instant::now() + self.replies + self.finishes);
             }
-            id
+            Ok(id)
         };
         self.send(order).await.map(|(id, operation)| Submission { id, operation })
     }
 
     pub async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.send(|| self.alter(&found.identity.id, |held| held.owner = Some(Owner::Request(owner)))).await.map(|(_, operation)| operation)
+        let marking = || {
+            self.alter(&found.identity.id, |held| held.owner = Some(Owner::Request(owner)));
+            Ok(())
+        };
+        self.send(marking).await.map(|(_, operation)| operation)
     }
 
     pub async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>) -> Result<Option<Operation>, ProviderError> {
-        self.send(|| self.alter(&found.identity.id, |held| held.observed = (self.changed)(&held.observed, change))).await.map(|(_, operation)| operation)
+        self.send(|| (self.changed)(&found.observed, change).map(|observed| self.alter(&found.identity.id, |held| held.observed = observed))).await.map(|(_, operation)| operation)
     }
 
-    pub async fn delete(&self, found: &Observation<T>) -> Result<Option<Operation>, ProviderError> { self.send(|| drop(self.held().objects.remove(&found.identity.id))).await.map(|(_, operation)| operation) }
+    pub async fn delete(&self, found: &Observation<T>) -> Result<Option<Operation>, ProviderError> { self.send(|| Ok(self.held().objects.remove(&found.identity.id))).await.map(|(_, operation)| operation) }
 
     pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let asking = async {

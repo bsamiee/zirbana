@@ -1,4 +1,4 @@
-#![feature(default_field_values)]
+#![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 mod execution;
 mod graphs;
@@ -97,7 +97,7 @@ struct Work {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn cloud(replay: Replay) -> Cloud { Cloud::new(replay, Server::made, |held, change| held.changed(*change)) }
+fn cloud(replay: Replay) -> Cloud { Cloud::new(replay, Server::made, |held, change| Ok(held.changed(*change))) }
 
 fn nodes() -> impl Strategy<Value = Vec<Node>> {
     let works = (0_u64..4, weighted(0.2), any::<bool>()).prop_map(|(seconds, is_failing, is_idle)| Work { seconds, is_failing, is_idle });

@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use core::ops::Range;
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -178,16 +179,36 @@ async fn nothing_is_sent_to_an_object_that_changed_since_the_review() -> Result<
     Ok(())
 }
 
+#[rstest]
+#[case::after_half_the_time_when_the_first_does_nothing(|held: &Server, change: &Alteration| Ok(if matches!(change, Alteration::Stop) { held.clone() } else { held.changed(*change) }), 60..120)]
+#[case::at_once_when_the_first_is_refused(|held: &Server, change: &Alteration| if matches!(change, Alteration::Stop) { Err(Refusal::State("no agent answers")) } else { Ok(held.changed(*change)) }, 0..1)]
 #[tokio::test(start_paused = true)]
-async fn a_stronger_change_goes_out_after_half_the_time_of_a_step() -> Result<(), Failed> {
-    let deaf = |held: &Server, change: &Alteration| if matches!(change, Alteration::Stop) { held.clone() } else { held.changed(*change) };
-    let (claim, cloud, began) = (claimed().await?, Cloud::new(Replay::Name, Server::made, deaf), Instant::now());
+async fn the_stronger_form_of_a_change_goes_out_once(#[case] changed: fn(&Server, &Alteration) -> Result<Server, Refusal>, #[case] seconds: Range<u64>) -> Result<(), Failed> {
+    let (claim, cloud, began) = (claimed().await?, Cloud::new(Replay::Name, Server::made, changed), Instant::now());
     let held = placed(&cloud);
     let change = Change { within: Some(SignedDuration::from_mins(2)), ..wanted(Act::Resize) };
     assert_eq!(ordered(&claim, &cloud, change, Some(&held), false).await?, Answer::Done);
-    let sent = cloud.sent().into_iter().map(|at| at.duration_since(began)).collect::<Vec<_>>();
-    assert!(matches!(sent.as_slice(), [stop, cut, _] if stop.is_zero() && (Duration::from_mins(1)..Duration::from_mins(2)).contains(cut)), "{sent:?}");
+    let sent = cloud.sent().into_iter().map(|at| at.duration_since(began).as_secs()).collect::<Vec<_>>();
+    assert!(matches!(sent.as_slice(), [0, stronger, _] if seconds.contains(stronger)), "{sent:?}");
     assert_eq!(cloud.objects().iter().map(|found| found.observed.clone()).collect::<Vec<_>>(), [Server { size: 2, running: false }]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_whose_object_vanishes_after_any_look_fails_long_before_its_time() -> Result<(), Failed> {
+    for looks in 2.. {
+        let (claim, cloud, began) = (claimed().await?, cloud(Replay::Name), Instant::now());
+        cloud.end_operations(Progress::Finished, true);
+        cloud.vanish_after(looks);
+        let change = Change { within: Some(SignedDuration::from_hours(1)), ..wanted(Act::Create(1)) };
+        let answer = ordered(&claim, &cloud.slowed(Duration::ZERO, Duration::from_mins(1)), change, None, false).await?;
+        assert!(began.elapsed() < Duration::from_mins(2), "gone after {looks} looks and told after {:?}", began.elapsed());
+        if answer == Answer::Done {
+            assert!(looks > 3, "the object was ready after {looks} looks");
+            break;
+        }
+        assert_eq!((answer, cloud.sent().len(), record(&claim).open().is_none()), (Answer::Rejected, 1, true), "gone after {looks} looks");
+    }
     Ok(())
 }
 
@@ -206,6 +227,7 @@ async fn a_run_that_settles_records_what_shows_and_sends_nothing(#[case] cut: Op
 }
 
 #[rstest]
+#[case::an_order_known_by_its_name(Act::Create(1), Progress::Expired, 10)]
 #[case::a_change_that_does_nothing(Act::Resize, Progress::Finished, 2)]
 #[tokio::test(start_paused = true)]
 async fn an_order_without_effect_is_not_repeated_in_a_rush_and_never_after_the_time_of_its_change(#[case] act: Act, #[case] fate: Progress, #[case] most: usize) -> Result<(), Failed> {
