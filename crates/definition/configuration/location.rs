@@ -1,21 +1,19 @@
 use core::iter;
 use core::num::NonZero;
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
+use tokio::task::spawn_blocking;
 use zirbana::app::App;
 use zirbana::app::source::{Base, Files, Package, Source};
-use zirbana::names::Name;
 
 use crate::errors::{ProjectError, refused, unread};
 use crate::variables::Variables;
@@ -37,43 +35,17 @@ pub struct SourceTree<'root> {
 }
 
 impl SourceTree<'_> {
-    pub async fn locate(&self, source: &Source) -> Result<Option<GeneratedFile>, ProjectError> { self.resolve([source]).await.pop().transpose().map(|located| located.flatten().map(|(file, _)| file)) }
-
-    pub async fn locate_all<'app>(&self, apps: impl IntoIterator<Item = &'app App>) -> Result<Vec<(&'app App, GeneratedFile)>, NEVec<(Name, ProjectError)>> {
+    pub async fn locate<'app>(&self, apps: impl IntoIterator<Item = &'app App>) -> Result<Vec<(&'app App, Result<GeneratedFile, ProjectError>)>, ProjectError> {
         let apps = apps.into_iter().collect::<Vec<_>>();
-        let located = self.resolve(apps.iter().map(|app| &app.source)).await;
-        let mut owners = BTreeMap::new();
-        let (files, errors): (Vec<_>, Vec<_>) = iter::zip(apps, located)
-            .filter_map(|(app, located)| located.transpose().map(|located| (app, located)))
-            .map(|(app, located)| {
-                let name = app.id.name();
-                match located.map(|(file, canonical)| (file, owners.entry(canonical))) {
-                    Ok((file, Entry::Vacant(entry))) => {
-                        entry.insert(name);
-                        Ok((app, file))
-                    }
-                    Ok((file, Entry::Occupied(entry))) => Err((name.clone(), ProjectError::Taken { target: self.root.join(file.path), holder: format!("app `{}`", entry.get()) })),
-                    Err(error) => Err((name.clone(), error)),
-                }
-            })
-            .partition_result();
-        NEVec::try_from_vec(errors).map_or(Ok(files), Err)
-    }
-
-    async fn resolve<'source>(&self, sources: impl IntoIterator<Item = &'source Source>) -> Vec<Result<Option<(GeneratedFile, PathBuf)>, ProjectError>> {
-        let sources = sources.into_iter().collect::<Vec<_>>();
-        let root = match fs_err::tokio::canonicalize(self.root).await.map_err(unread(self.root)) {
-            Ok(root) => root,
-            Err(error) => return vec![Err(error); sources.len()],
-        };
+        let root = fs_err::tokio::canonicalize(self.root).await.map_err(unread(self.root))?;
         let slots = Semaphore::new(self.bound.or_else(|| std::thread::available_parallelism().ok()).map_or(1, NonZero::get));
         let workspace = &Workspace { root, toolchain: self.toolchain, slots };
         let at = |package: &Package| workspace.root.join(&*package.path);
-        let folders = sources.iter().filter_map(|source| if let Some(Base::Node(package)) = source.base() { Some(at(package)) } else { None });
-        let scripts = &typescript::locate(workspace, folders.collect()).await;
-        let located = sources.into_iter().map(async |source| {
+        let folders = &apps.iter().filter_map(|app| if let Some(Base::Node(package)) = app.source.base() { Some(at(package)) } else { None }).collect::<BTreeSet<_>>();
+        let scripts = &OnceCell::new();
+        let located = join_all(apps.iter().map(|app| &app.source).map(async |source| {
             let file = match (source.base(), source) {
-                (Some(Base::Node(package)), _) => scripts.get(&at(package)).cloned().unwrap_or(Ok(None)),
+                (Some(Base::Node(package)), _) => scripts.get_or_init(|| typescript::locate(workspace, folders.clone())).await.get(&at(package)).cloned().unwrap_or(Ok(None)),
                 (Some(Base::Python(package)), _) => python::locate(&at(package)).await,
                 (Some(Base::Rust(krate)), _) => cargo::locate(workspace, &at(&krate.package), krate.bin.as_deref()).await,
                 (Some(Base::Dotnet(package)), _) => dotnet::locate(workspace, &at(package)).await,
@@ -81,8 +53,17 @@ impl SourceTree<'_> {
                 _ => Ok(None),
             }?;
             OptionFuture::from(file.map(|file| workspace.inside(file))).await.transpose()
+        }))
+        .await;
+        let mut holders = BTreeMap::new();
+        let files = iter::zip(apps, located).filter_map(|(app, located)| {
+            let file = located.transpose()?.and_then(|file| match *holders.entry(file.path.clone()).or_insert(app.id.name()) {
+                holder if holder == app.id.name() => Ok(file),
+                holder => Err(ProjectError::Taken { target: file.path, holder: format!("app `{holder}`") }),
+            });
+            Some((app, file.map_err(|error| error.within(&workspace.root))))
         });
-        join_all(located).await
+        Ok(files.collect())
     }
 }
 
@@ -93,11 +74,11 @@ struct Workspace<'root> {
 }
 
 impl Workspace<'_> {
-    async fn inside(&self, GeneratedFile { path, target }: GeneratedFile) -> Result<(GeneratedFile, PathBuf), ProjectError> {
-        let canonical = canonical_target(&path).await?;
-        let inside = canonical.strip_prefix(&self.root).map_err(|_| refused(&path, format_args!("is outside workspace `{}`", self.root.display())))?;
-        let relative = path.strip_prefix(&self.root).ok().filter(|candidate| candidate.components().all(|component| matches!(component, Component::Normal(_)))).unwrap_or(inside);
-        Ok((GeneratedFile { path: relative.into(), target }, canonical))
+    async fn inside(&self, GeneratedFile { path, target }: GeneratedFile) -> Result<GeneratedFile, ProjectError> {
+        let folder = path.parent().unwrap_or(&path).to_owned();
+        let folder = spawn_blocking(move || real(&folder)).await.map_err(io::Error::from).flatten().map_err(unread(&path))?;
+        let inside = folder.strip_prefix(&self.root).map_err(|_| refused(&path, "is outside the source tree"))?;
+        Ok(GeneratedFile { path: inside.join(path.file_name().unwrap_or_default()), target })
     }
 
     async fn evaluated<T: DeserializeOwned>(&self, command: Command, project: &Path, tool: &'static str, input: &[u8]) -> Result<T, ProjectError> {
@@ -124,11 +105,6 @@ impl Workspace<'_> {
 pub struct GeneratedFile {
     pub path: PathBuf,
     pub target: Target,
-}
-
-impl GeneratedFile {
-    #[must_use]
-    pub fn render(&self, app: &App) -> String { self.target.render(app) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,14 +151,9 @@ pub(crate) fn present<T>(found: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-pub(crate) async fn canonical_target(path: &Path) -> Result<PathBuf, ProjectError> {
-    let path = path.normalize_lexically().unwrap_or_else(|_| path.to_owned());
-    for ancestor in path.ancestors() {
-        match fs_err::tokio::canonicalize(ancestor).await {
-            Ok(real) => return Ok(path.strip_prefix(ancestor).map_or_else(|_| real.clone(), |rest| real.join(rest))),
-            Err(absent) if absent.kind() == ErrorKind::NotFound && !fs_err::tokio::symlink_metadata(ancestor).await.is_ok_and(|held| held.is_symlink()) => (),
-            Err(source) => return Err(unread(ancestor)(source)),
-        }
+fn real(path: &Path) -> io::Result<PathBuf> {
+    match (fs_err::canonicalize(path), path.parent(), path.file_name()) {
+        (Err(absent), Some(parent), Some(name)) if absent.kind() == ErrorKind::NotFound && fs_err::symlink_metadata(path).is_err() => Ok(real(parent)?.join(name)),
+        (found, ..) => found,
     }
-    Err(unread(&path)(ErrorKind::NotFound.into()))
 }

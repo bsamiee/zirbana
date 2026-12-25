@@ -13,7 +13,7 @@ Write `backend.ts` or `backend.py`, or construct a document with the Rust librar
 
 Projects compose ordinary modules under one entry point. Discovery reports every candidate when the directory supplies competing entry points. Each host runs in the project directory with its toolchain and writes a document and source positions to the supplied output directory. Compiler errors and user logs stay separate from the document. Container-only and daemon-only definitions use the same entry point.
 
-Rust publishes one JSON Schema. Schema annotations describe builder names, positional arguments and variants. Builders leave out an omitted option and keep an empty collection. TypeScript evaluation refuses an undefined variable or an uncalled builder and names the path that holds it. Constant defaults belong to the model. Platform and supplier defaults belong to resolution. Definition identity excludes diagnostic positions and host-specific absolute paths.
+Rust publishes one JSON Schema. Schema annotations describe builder names, positional arguments and variants. Builders leave out an omitted option and keep an empty collection. TypeScript evaluation refuses an undefined variable, an uncalled builder, an unawaited promise and any other value JSON cannot hold. It names the path that holds the value and the line of the declaration around it. An error a builder throws shows the frames of the project alone. Constant defaults belong to the model. Platform and supplier defaults belong to resolution. Definition identity excludes diagnostic positions and host-specific absolute paths.
 
 ## [02]-[IDENTITY]
 
@@ -55,6 +55,8 @@ const production = environment(
     override(orders, { resources: { db: { existing: 'orders' } } }),
 );
 ```
+
+In TypeScript, `override` knows its app. The editor completes the app's setting and resource keys, and the type checker refuses any other key or a setting of another type.
 
 Compilation refuses a former address claimed by more than one declaration, an alias of a live declaration and an alias of another kind. `override` selects the native object of an app request in one environment. An environment can state `existing` or `adopt` for a declaration, never both.
 
@@ -129,11 +131,13 @@ Read variables directly or import generated readers. A database under `resources
 
 Node projects with `jsconfig.json` alone and static `files(...)` apps emit `zirbana/resources.js`. Generation follows inherited projects and workspaces and leaves app-owned files alone. Reading a single resource reports the missing or malformed fields of that resource. Loading all resources collects every such fault.
 
-- TypeScript uses `getDb()` and Python uses `get_db()`. Both expose `resources()` to load the full set
+- TypeScript uses `getDb()` and Python uses `get_db()`. Both expose `resources()` to load the full set. `resources.js` gives an editor the same types
 - Rust uses `resources::DB.read()?` or `resources::RESOURCES.read()?`. Use `read_from` to supply another source
 - C# uses `Resources.Db.Read()` or `Resources.Load()`. Pass a lookup to read values from application configuration
 
-Rust and C# apps that depend on [zirbana-resources](../../crates/definition/resources/) or [Zirbana](../../sdks/dotnet/Zirbana/) use those shared types. Other apps receive self-contained readers. TypeScript hides connection credentials in default JSON and Node inspection output. Python excludes them from generated representations. Drivers receive the actual values. Custom serializers can expose them.
+Rust and C# apps that depend on [zirbana-resources](../../crates/definition/resources/) or [Zirbana](../../sdks/dotnet/Zirbana/) use those shared types. Other apps receive a file that holds the types they use and the code that reads them. A printed record shows `<hidden>` for each credential, in the JSON and inspection output of Node, in the `repr` of Python, in `Debug` of Rust and in `ToString` of C#. Drivers receive the actual values. Custom serializers can expose them.
+
+A generated file sits beside a `.gitignore` that leaves it out of the repository. A team that checks the file in deletes the `.gitignore`, and generation leaves it deleted.
 
 Use text, numbers and booleans for plain app settings and `secret()` for runtime values from the selected secret store. Readers return a number or a boolean for a setting declared as one, and an environment overrides it with the same type. The text `"secret"` stays literal. Browser code in a file app calls `await loadResources()` to read public settings from the file server.
 
