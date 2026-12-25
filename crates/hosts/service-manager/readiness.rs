@@ -5,6 +5,7 @@ use core::time::Duration;
 use std::io;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
+use futures::future::{self, OptionFuture};
 use http::header::HOST;
 use http::uri::PathAndQuery;
 use http::{Request, StatusCode};
@@ -83,27 +84,11 @@ pub async fn wait(machine: &Machine, scope: Scope, name: &str, readiness: &Readi
 pub(crate) async fn wait_unless(ended: impl Future<Output = ()>, machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<(), ServiceError> {
     let Readiness::Check { check, within, .. } = readiness else { return Ok(()) };
     let within = *within;
-    let started = Instant::now();
-    let left = || within.saturating_sub(started.elapsed());
-    let look = (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5));
-    let attempt = async || match check {
-        Check::Tcp(port) => answer(machine, *port, None, look).await,
-        Check::Http { port, path } => answer(machine, *port, Some(path.as_str()), look).await,
-        Check::Command(words) => run(machine, scope, words, left().max(look)).await,
-    };
     let answered = async {
-        let mut pauses = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_secs(1)).without_max_times().build();
-        let mut last = CheckError::Stalled;
-        loop {
-            match attempt().await {
-                Err(CheckError::Stalled) if last.is_answer() => (),
-                Err(error) if !error.is_final(machine) => last = error,
-                settled => break settled,
-            }
-            match pauses.next().map(|pause| pause.min(left())).filter(|pause| !pause.is_zero()) {
-                Some(pause) => time::sleep(pause).await,
-                None => break Err(last),
-            }
+        match check {
+            Check::Tcp(port) => listening(machine, *port, None, within).await,
+            Check::Http { port, path } => listening(machine, *port, Some(PathAndQuery::try_from(path.as_str()).map_err(http::Error::from)?), within).await,
+            Check::Command(words) => repeated(machine, within, async |left| run(machine, scope, words, left).await).await,
         }
     };
     let settled = tokio::select! {
@@ -112,6 +97,25 @@ pub(crate) async fn wait_unless(ended: impl Future<Output = ()>, machine: &Machi
         settled = answered => settled,
     };
     settled.map_err(|source| ServiceError::NotReady { service: name.to_owned(), check: check.clone(), within, source: Box::new(source) })
+}
+
+async fn repeated(machine: &Machine, within: Duration, attempt: impl AsyncFn(Duration) -> Result<(), CheckError>) -> Result<(), CheckError> {
+    const SHORTEST: Duration = Duration::from_millis(10);
+    let started = Instant::now();
+    let left = || within.saturating_sub(started.elapsed());
+    let mut last = CheckError::Stalled;
+    let repeating = async {
+        let mut pauses = ExponentialBuilder::default().with_min_delay(SHORTEST).with_max_delay(Duration::from_secs(1)).without_max_times().build();
+        loop {
+            match attempt(left()).await {
+                Err(CheckError::Stalled) if last.is_answer() => (),
+                Err(error) if !error.is_final(machine) => last = error,
+                settled => break settled,
+            }
+            time::sleep(pauses.next().unwrap_or_default().min(left() / 2).max(SHORTEST)).await;
+        }
+    };
+    time::timeout(within, repeating).await.unwrap_or(Err(last))
 }
 
 async fn process_end() {
@@ -131,30 +135,32 @@ async fn process_end() {
 
 // --- [COMMANDS]
 
-async fn run(machine: &Machine, scope: Scope, words: &NEVec<String>, limit: Duration) -> Result<(), CheckError> {
+async fn run(machine: &Machine, scope: Scope, words: &NEVec<String>, left: Duration) -> Result<(), CheckError> {
     let reaper = match machine {
         Machine::Local => None,
-        Machine::Ssh(_) => Some(["timeout".to_owned(), "-s".to_owned(), "KILL".to_owned(), limit.as_secs().saturating_add(1).to_string()]),
+        Machine::Ssh(_) => Some(["timeout".to_owned(), "-s".to_owned(), "KILL".to_owned(), left.as_secs().saturating_add(1).to_string()]),
     };
     let command = reaper.into_iter().flatten().chain(words.iter().cloned());
-    Ok(time::timeout(limit, machine.exec(command, &[], scope.into())).await?.map(drop)?)
+    Ok(machine.exec(command, &[], scope.into()).await.map(drop)?)
 }
 
 // --- [PORTS]
 
-async fn answer(machine: &Machine, port: NonZero<u16>, path: Option<&str>, look: Duration) -> Result<(), CheckError> {
-    let path = path.map(PathAndQuery::try_from).transpose().map_err(http::Error::from)?;
-    let ask = async |address: IpAddr| {
-        let (address, until) = (SocketAddr::new(address, port.get()), Instant::now() + look);
+async fn listening(machine: &Machine, port: NonZero<u16>, path: Option<PathAndQuery>, within: Duration) -> Result<(), CheckError> {
+    let look = (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5));
+    let ask = async |address: SocketAddr| {
+        let until = Instant::now() + look;
         let stream = time::timeout_at(until, connect(machine, address)).await??;
-        match path.clone() {
-            None => Ok(()),
-            Some(path) => request(stream, address, path, until).await,
-        }
+        OptionFuture::from(path.clone().map(|path| request(stream, address, path, until))).await.unwrap_or(Ok(()))
     };
-    match ask(Ipv6Addr::LOCALHOST.into()).await {
-        Err(first) => ask(Ipv4Addr::LOCALHOST.into()).await.map_err(|second| if matches!(first, CheckError::Connect(_) | CheckError::Machine(_)) { second } else { first }),
-        ready => ready,
+    let looking = |address: IpAddr| {
+        let (ask, address) = (&ask, SocketAddr::new(address, port.get()));
+        Box::pin(repeated(machine, within, async move |_| ask(address).await))
+    };
+    match future::select(looking(Ipv6Addr::LOCALHOST.into()), looking(Ipv4Addr::LOCALHOST.into())).await {
+        future::Either::Left((Err(first), other)) | future::Either::Right((Err(first), other)) =>
+            other.await.map_err(|last| if last.is_answer() || matches!(first, CheckError::Connect(_) | CheckError::Machine(_)) { last } else { first }),
+        ready => ready.factor_first().0,
     }
 }
 
@@ -173,19 +179,14 @@ async fn request(stream: impl AsyncRead + AsyncWrite + Unpin, address: SocketAdd
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
     let exchange = async {
         let mut answer = time::timeout_at(until, sender.send_request(request)).await??;
-        match answer.status() {
-            status if status < StatusCode::BAD_REQUEST => Ok(()),
-            status => {
-                let mut body = Capture::default();
-                let reading = async {
-                    while let Some(Ok(frame)) = answer.body_mut().frame().await {
-                        frame.data_ref().into_iter().for_each(|data| body.push(data));
-                    }
-                };
-                drop(time::timeout_at(until, reading).await);
-                Err(CheckError::Answered { status, body: String::from_utf8_lossy_owned(body.finish().into()) })
-            }
+        let status = answer.status();
+        let mut body = Capture::default();
+        while status >= StatusCode::BAD_REQUEST
+            && let Ok(Some(Ok(frame))) = time::timeout_at(until, answer.body_mut().frame()).await
+        {
+            frame.data_ref().into_iter().for_each(|data| body.push(data));
         }
+        (status < StatusCode::BAD_REQUEST).ok_or_else(|| CheckError::Answered { status, body: String::from_utf8_lossy_owned(body.finish().into()) })
     };
     tokio::select! {
         answered = exchange => answered,
