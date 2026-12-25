@@ -66,6 +66,7 @@ Your list is complete: `plan` removes every service under the prefix that the li
 
 - `Scope::System` starts a service at boot, as `root` unless `user` names somebody else
 - `Scope::User` starts it at login and stops it with the last session of the user, so use system scope on a server
+- `home` has to be the home of the user whose systemd runs. Under another one, or while no systemd of the user runs, `apply` writes the units, starts nothing and warns, and `control` fails with `ServiceError::Offline`
 - `upload` sends a file of this computer. Without it, `program` is a path on the host, whose updates no plan notices
 - `restart` is `Never` by default. `OnFailure` leaves a program alone that ended with success, `Always` starts it again
 - `after` names services of your list, or units of the host such as `postgresql`, that start first

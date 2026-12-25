@@ -53,7 +53,7 @@ impl Live {
         let is_interrupted = differences.contains(&Difference::Interrupted);
         let effects = (if is_interrupted || matches!(change.action, Action::Restart(_)) { Interruption::Service } else { Interruption::None }, DataEffect::None);
         let process = match status {
-            _ if observed.offline.contains(&wanted.id.scope) => "unknown, as its manager does not run".to_owned(),
+            _ if observed.offline.contains(&wanted.id.scope) => "unknown, as no manager reads its unit".to_owned(),
             Some(ServiceStatus { process: ProcessState::Running { .. }, .. }) => "running".to_owned(),
             Some(ServiceStatus { process: ProcessState::Ended(status), .. }) => status.to_string(),
             Some(ServiceStatus { active: Some(state), .. }) => state.to_string(),

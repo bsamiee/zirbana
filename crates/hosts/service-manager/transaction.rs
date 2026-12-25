@@ -207,6 +207,10 @@ impl Transaction<'_> {
                     None => Ok(()),
                 }
             }
+            (None, Some(Change { action: Action::Install(_), .. })) => {
+                tracing::warn!(service = id.name, reason = %manager.offline(id.scope), "installed and not started");
+                Ok(())
+            }
             _ => Ok(()),
         })
         .await;
