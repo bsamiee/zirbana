@@ -1,5 +1,4 @@
 use core::assert_matches;
-use std::collections::BTreeMap;
 
 use futures::{StreamExt, TryStreamExt};
 use jiff::{SignedDuration, Timestamp};
@@ -95,9 +94,10 @@ async fn a_removed_container_leaves_its_volume_for_the_one_that_states_it_and_on
         left.push((engine.container(id).await?.is_some(), engine.volume(volume).await?.is_some()));
     }
     assert_eq!(left, [(false, true), (false, true), (false, false), (false, false)], "whether container and volume stand after a plan without it, a removal by ID, its deadline and its only run");
-    let returned = ContainerSpec { name: project.container_name("returned"), storage: BTreeMap::from([("/data".into(), dropped_first.0.clone())]), ..dropped };
+    let mounted = json!({ "HostConfig": { "Mounts": [{ "Type": "volume", "Source": dropped_first.0, "Target": "/data" }] } });
+    let returned = stated(ContainerSpec { name: project.container_name("returned"), ..dropped }, &mounted)?;
     let again = engine.converge(&returned).await.map_err(shown)?;
-    assert_eq!(volumes(&engine, &again).await?, [dropped_first.0.as_str()], "the container returns to the volume its caller kept for that path");
+    assert_eq!(volumes(&engine, &again).await?, [dropped_first.0.as_str()], "the container returns to the volume its caller mounts by name");
     for covering in [json!({ "Binds": ["/tmp:/data"] }), json!({ "Tmpfs": { "/data": "" } })] {
         let covered = engine.converge(&stated(returned.clone(), &json!({ "HostConfig": covering }))?).await.map_err(shown)?;
         assert_eq!(volumes(&engine, &covered).await?, [""; 0], "a version that mounts {covering} at the path of the volume");

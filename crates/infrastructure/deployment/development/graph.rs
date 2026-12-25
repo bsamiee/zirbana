@@ -131,9 +131,9 @@ impl LocalEnvironment<'_> {
         let (contained, unplanned, (databases, unanswered)) = match engine.as_ref().filter(|_| is_docker_used) {
             None => (Vec::new(), Vec::new(), self.databases(state, &inputs.0, None).await),
             Some(((docker, daemon), observed)) => {
-                let (mut record, disposable) = (state.services.clone(), self.disposable(docker, observed.clone(), state).await?);
-                record.forget_lost(project, observed);
-                let (_, _, operations) = self.operations(&services, docker, daemon, disposable, record, &services.reserved_ports()).await?;
+                let (mut seen, disposable) = (Snapshot::clone(state), self.disposable(docker, observed.clone(), state).await?);
+                seen.forget_gone(observed, |point| point.machine.is_none());
+                let (_, _, operations) = self.operations(&services, docker, daemon, disposable, (seen.services, &seen.volumes, None), &services.reserved_ports()).await?;
                 let read = self.databases(state, &inputs.0, Some((docker, observed, &operations))).await;
                 let effects = operations.plan.steps.iter().flat_map(|step| {
                     let owner = operations.units.get(step.change.resources().first().name()).map_or_else(|| here(Some(Segment::Services)), part);

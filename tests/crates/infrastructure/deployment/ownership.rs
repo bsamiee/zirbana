@@ -13,6 +13,7 @@ use zirbana::project::Project;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
+use zirbana_deployment::record::{MountPoint, Retained, Volumes};
 use zirbana_deployment::plan::Proposal;
 use zirbana_deployment::retirement::report::{Settlement, Target};
 use zirbana_deployment::retirement::{Applied, Selection, plan};
@@ -101,7 +102,9 @@ fn data_on(state: &mut Snapshot, machine: &str, (address, protected): (&str, Opt
         "ownership": { "category": category, "engine": engine, "declared": protected.filter(|held| *held == SERVER), "shares": { "shop": address } },
     } });
     state.services = serde_path_to_error::deserialize(json!({ "instances": held }))?;
-    state.volumes = BTreeMap::from([(literal!(Name, "store"), machine.parse()?)]);
+    let owner = if protected == Some(SERVER) { SERVER } else { "instance:store" };
+    let point = MountPoint { owner: owner.parse()?, machine: Some(machine.parse()?), copy: None, path: "/data".to_owned() };
+    state.volumes = Volumes(BTreeMap::from([(point, Retained { volume: "store".to_owned(), created: None })]));
     state.hosts.insert(machine.parse()?, "ssh-ed25519 AAAA".to_owned());
     record(state, address, protected == Some(address), (json!({ "name": "shop" }), &[]))?;
     record(state, &format!("{SERVER}/runtime"), protected == Some(SERVER), (Value::Null, &[]))
@@ -207,11 +210,11 @@ async fn data_on_a_machine_that_is_gone_is_given_up_by_name_once_nothing_protect
         assert!(matches!(&kept, Err(DeploymentError::Destination { name, .. }) if name == data), "recorded as protected and {reason}: {kept:?}");
     }
     let unnamed = studio.destroy(&released, &[]).await?;
-    assert_eq!(studio.state().await?.volumes.len(), 1, "data nobody named stays: {unnamed}");
+    assert_eq!(studio.state().await?.volumes.0.len(), 1, "data nobody named stays: {unnamed}");
     let applied = studio.destroy(&released, &[data]).await?;
     let target = Target::Resource(data.parse()?);
     assert!(applied.outcomes.iter().any(|outcome| outcome.target == target && outcome.settlement == Settlement::Forgotten), "{applied}");
     let state = studio.state().await?;
-    assert_eq!((state.volumes.len(), state.services.is_empty(), state.record(&data.parse()?).is_some_and(|held| held.standing.is_some())), (0, true, false), "{applied}");
+    assert_eq!((state.volumes.0.len(), state.services.is_empty(), state.record(&data.parse()?).is_some_and(|held| held.standing.is_some())), (0, true, false), "{applied}");
     Ok(())
 }

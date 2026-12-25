@@ -7,7 +7,7 @@ use jiff::{SignedDuration, Timestamp};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_with::{DisplayFromStr, TryFromInto, serde_as, skip_serializing_none};
+use serde_with::{TryFromInto, serde_as, skip_serializing_none};
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::assets::Asset;
@@ -140,12 +140,20 @@ impl Snapshot {
 
     pub(crate) fn stored(&self) -> impl Iterator<Item = (&Name, &Name)> { self.services.instances.keys().filter_map(|name| Some((name, self.home(name)?))) }
 
+    pub(crate) fn owners(&self, volume: &str) -> Option<BTreeSet<Address>> {
+        let owner = self.volumes.owner(volume)?;
+        let server = self.services.instances.iter().find(|(name, held)| held.address(name) == *owner);
+        let owners = server.iter().flat_map(|(_, held)| held.ownership.iter().flat_map(|held| held.shares.values())).cloned().collect::<BTreeSet<_>>();
+        let whole = owners.is_empty().then(|| server.map_or_else(|| owner.clone(), |_| owner.child(Segment::Runtime)));
+        Some(whole.into_iter().chain(owners).collect())
+    }
+
     pub(crate) fn forget_gone(&mut self, observed: &Observation, is_forgotten: impl Fn(&record::MountPoint) -> bool) -> Vec<String> {
-        let gone = self.volumes.lost(observed, is_forgotten).filter(|(_, loss, _)| *loss == record::Loss::Gone).map(|(point, ..)| point.clone()).collect::<Vec<_>>();
-        let forgotten = gone.into_iter().filter_map(|point| {
-            let emptied = self.services.instances.iter_mut().filter(|(name, held)| held.address(name) == point.owner);
-            emptied.for_each(|(_, held)| *held = record::Instance { ports: core::mem::take(&mut held.ports), ..record::Instance::default() });
-            Some(self.volumes.0.remove(&point)?.volume)
+        let gone = self.volumes.lost(observed, is_forgotten).filter(|(_, loss, _)| *loss == record::Loss::Gone).map(|(point, ..)| point.clone()).collect::<BTreeSet<_>>();
+        let forgotten = self.volumes.0.extract_if(.., |point, _| gone.contains(point)).map(|(point, held)| {
+            let emptied = self.services.instances.iter_mut().filter(|(name, server)| server.address(name) == point.owner);
+            emptied.for_each(|(_, server)| *server = record::Instance { ports: core::mem::take(&mut server.ports), ..record::Instance::default() });
+            held.volume
         });
         forgotten.collect()
     }

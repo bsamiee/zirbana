@@ -2,6 +2,7 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
+use bollard::models::MountType;
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use oci_spec::distribution::Reference;
@@ -214,8 +215,6 @@ impl<'definition> Services<'definition> {
 
     pub(crate) fn names(&self) -> impl Iterator<Item = &Name> { self.entries.iter().map(|plan| plan.source.name()) }
 
-    pub(crate) fn volumes(&self) -> impl Iterator<Item = &Name> { self.entries.iter().filter(|plan| interface(plan.source.category).keeps_data).map(|plan| plan.source.name()) }
-
     pub(crate) fn ports(&self) -> impl Iterator<Item = (&Name, NonZero<u16>)> { self.entries.iter().flat_map(|plan| ports(plan.source.placed).iter().map(|&port| (plan.source.name(), port))) }
 
     pub(crate) fn reserved_ports(&self) -> BTreeSet<NonZero<u16>> { self.entries.iter().filter(|plan| plan.is_proxy()).map(|_| traefik::ADMINISTRATION.port).collect() }
@@ -313,7 +312,7 @@ impl<'definition> Services<'definition> {
         let containers = host.declared.iter().map(|container| (self.project.container_name(container.id.name()), Address::from(&container.id)));
         let units = owned.chain(containers).collect();
         let stateful = iter::zip(services, &parts).filter(|((service, _), _)| interface(service.source.category).keeps_data).map(|(service, set)| {
-            let mounts = set.iter().flat_map(|spec| spec.body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()));
+            let mounts = set.iter().flat_map(|spec| spec.body.host_config.iter().flat_map(|settings| settings.mounts.iter().flatten()));
             (service, mounts.filter(|mount| mount.typ == Some(MountType::VOLUME)).filter_map(|mount| Some((mount.target.clone()?, mount.source.clone()?))).collect())
         });
         Ok(Operations {

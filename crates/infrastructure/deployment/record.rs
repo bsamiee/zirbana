@@ -169,6 +169,15 @@ pub struct MountPoint {
 }
 
 impl MountPoint {
+    pub(crate) fn refusal(&self, held: &Retained, loss: Loss) -> String {
+        let (Retained { volume, .. }, owner, kept) = (held, &self.owner, self.kept(held));
+        match loss {
+            Loss::Gone => format!("retained volume {volume} is missing, where {owner} kept {kept}"),
+            Loss::Remade { made: Some(made), expected } => format!("retained volume {volume} was created at {made}, expected {expected}, so it is another one than {owner} kept {kept}"),
+            Loss::Remade { made: None, expected } => format!("retained volume {volume} has no creation timestamp to match {expected}, where {owner} kept {kept}"),
+        }
+    }
+
     fn kept<'held>(&'held self, held: &'held Retained) -> impl fmt::Display {
         fmt::from_fn(move |out| {
             write!(out, "`{}` in volume {}", self.path, held.volume)?;
@@ -204,21 +213,15 @@ pub enum Loss {
 #[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Volumes(#[serde_as(as = "Vec<(_, _)>")] pub(crate) BTreeMap<MountPoint, Retained>);
+pub struct Volumes(#[serde_as(as = "Vec<(_, _)>")] pub BTreeMap<MountPoint, Retained>);
 
 impl Volumes {
     #[must_use]
-    pub fn is_empty(&self) -> bool { self.0.is_empty() }
-
-    pub(crate) fn of<'held>(&'held self, owner: &'held Address, machine: Option<&'held Name>) -> impl Iterator<Item = (&'held MountPoint, &'held Retained)> {
-        self.0.iter().filter(move |(point, _)| point.owner == *owner && point.machine.as_ref() == machine)
-    }
+    pub const fn is_empty(&self) -> bool { self.0.is_empty() }
 
     pub(crate) fn home(&self, owner: &Address) -> Option<&Name> { self.0.keys().find(|point| point.owner == *owner)?.machine.as_ref() }
 
-    pub(crate) fn owner(&self, machine: &Name, volume: &str) -> Option<&Address> {
-        self.0.iter().find(|(point, held)| point.machine.as_ref() == Some(machine) && held.volume == volume).map(|(point, _)| &point.owner)
-    }
+    pub(crate) fn owner(&self, volume: &str) -> Option<&Address> { self.0.iter().find(|(_, held)| held.volume == volume).map(|(point, _)| &point.owner) }
 
     pub(crate) fn keep(&mut self, point: MountPoint, name: impl FnOnce() -> String) -> &Retained { self.0.entry(point).or_insert_with(|| Retained { volume: name(), created: None }) }
 
@@ -239,13 +242,7 @@ impl Volumes {
         let asked = self.0.iter().filter(move |(point, _)| is_asked(point));
         asked.filter_map(|(point, held)| {
             let loss = held.loss(observed.volumes.iter().find(|standing| standing.name == held.volume)).filter(|loss| observed.volumes_complete || *loss != Loss::Gone)?;
-            let reason = match loss {
-                Loss::Gone => format!("retained volume {} is missing, with what {} kept at {}", held.volume, point.owner, point.kept(held)),
-                Loss::Remade { made: Some(made), expected } =>
-                    format!("retained volume {} was created at {made}, expected {expected}, so it is another one than {} kept {}", held.volume, point.owner, point.kept(held)),
-                Loss::Remade { made: None, expected } => format!("retained volume {} has no creation timestamp to match {expected}, where {} kept {}", held.volume, point.owner, point.kept(held)),
-            };
-            Some((point, loss, reason))
+            Some((point, loss, point.refusal(held, loss)))
         })
     }
 }

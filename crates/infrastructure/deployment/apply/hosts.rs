@@ -288,14 +288,16 @@ impl<'run> Deploying<'run> {
         let serving = retained_backends(&state)?.remove(id.name()).unwrap_or_default();
         let routed = Routed { origin: self.paths(|paths| crate::ingress::origin(paths, id))?, containers: &self.routed_containers, serving: &serving };
         let image = |image: &_| self.deployment.artifacts.images.get(image).cloned().ok_or_else(|| DockerError::Missing { subject: image.whole() }.into());
-        let kept = containers::kept(self.claim, (docker, project, &observed), Some(id.name()), declared, image).await?;
-        let machine = ContainerHost { files: self.host, docker, daemon, declared, ingress: Some(routed), private, kept, lifetime: ServiceLifetime::Durable };
+        let stored = containers::kept(Some(self.claim), &state.volumes, (docker, project, &observed), Some(id.name()), declared, &image).await?;
+        let machine = ContainerHost { files: self.host, docker, daemon, declared, ingress: Some(routed), private, kept: stored, lifetime: ServiceLifetime::Durable };
         let operations = services.changes(&machine, &record, refused, observed, image).await?;
-        let keeping = self.claim.update(|next| {
-            operations.kept(Some(id.name())).filter(|(point, _)| self.claim.writes(&point.owner)).for_each(|(point, volume)| drop(next.volumes.keep(point, || volume.to_owned())));
+        let recording = self.claim.update(|next| {
+            operations.kept(Some(id.name())).filter(|(point, _)| self.claim.writes(&point.owner)).for_each(|(point, volume)| {
+                next.volumes.keep(point, || volume.to_owned());
+            });
             Ok::<_, DeploymentError>(())
         });
-        keeping.await.map(|()| operations)
+        recording.await.map(|()| operations)
     }
 
     async fn contents(&self, on: &Name, instance: &Name, retires: bool, settled: impl Fn(&Address, Result<(), DeploymentError>)) -> Result<bool, DeploymentError> {

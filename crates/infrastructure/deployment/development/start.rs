@@ -38,6 +38,7 @@ use crate::rollout::Outcome;
 use crate::services::Services;
 use crate::services::ports::{settle, start};
 use crate::services::postgres::schemas::SchemaInputs;
+use crate::record::stamp;
 use crate::state::{Claim, sealed};
 use crate::worker::{Relays, awaited};
 
@@ -220,10 +221,13 @@ impl<'run> Starting<'run> {
             };
             let state = self.claim.state();
             let disposable = self.environment.disposable(docker, observed, &state).await?;
-            let (record, replaced, operations) = self.environment.operations(services, docker, daemon, disposable, state.services.clone(), taken).await?;
+            let (record, replaced, operations) = self.environment.operations(services, docker, daemon, disposable, (state.services.clone(), &state.volumes, Some(self.claim)), taken).await?;
             let drawn = services.names().filter(|name| owners.is_none_or(|owners| owners.contains(&services.address(name))));
             let drawn = drawn.filter_map(|name| Some((name.clone(), record.instances.get(name)?.clone()))).collect::<Vec<_>>();
             let drawing = self.claim.update(|next| {
+                operations.kept(None).for_each(|(point, volume)| {
+                    next.volumes.keep(point, || volume.to_owned());
+                });
                 next.services.instances.extend(drawn);
                 Ok::<_, DeploymentError>(())
             });
@@ -232,7 +236,8 @@ impl<'run> Starting<'run> {
             session.moved = replaced.into_iter().chain(core::mem::take(&mut session.moved)).collect();
             Ok(operations)
         };
-        start(docker, project, *bound, &services.reserved_ports(), prepare, self.claim, step).await
+        let started = start(docker, project, *bound, &services.reserved_ports(), prepare, self.claim, step).await;
+        started.and(stamp(self.claim, docker, None).await)
     }
 
     async fn contents(&self, address: &Address, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
@@ -310,7 +315,7 @@ impl<'run> Starting<'run> {
         let state = self.claim.state();
         let key = state.key().ok_or(DeploymentError::Unresolved("keys of the checkout's state"))?;
         let shares = data_shares(&resources.dependencies(document), &resources.instances, &held.app.id);
-        let data = data_identity(&state.services, &self.project, shares, |_| Ok(Some(&self.engine()?.docker))).await?;
+        let data = data_identity(&state, &self.project, shares, |_| Ok(Some(&self.engine()?.docker))).await?;
         Ok(Purpose::Release { contents: sealed(&key, &(process, settings, &held.acquired()?.source))?, data })
     }
 

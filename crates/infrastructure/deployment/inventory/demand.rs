@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
 use microlp::SolveOptions;
+use nonempty_collections::NEVec;
 use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -223,8 +224,8 @@ impl Inventory {
         self.failures.extend(crate::ingress::unreachable(named, &placement).into_iter().chain(uncertified).map(|(subject, error)| error.at(subject)));
         self.failures.extend(state.into_iter().flat_map(|state| works::unusable(&placement, state, &operator.topology(named))));
         self.notes.extend(unrouted_buckets(&placement));
-        let observed = reached.iter().filter_map(|(name, reached)| Some((name, &reached.engine.as_ref()?.2)));
-        let lost = state.into_iter().flat_map(|state| observed.clone().flat_map(|(name, observed)| state.volumes.lost(observed, move |point| point.machine.as_ref() == Some(name))));
+        let engines = reached.iter().filter_map(|(name, reached)| Some((name, &reached.engine.as_ref()?.2)));
+        let lost = state.into_iter().flat_map(|state| engines.clone().flat_map(|(name, seen)| state.volumes.lost(seen, move |point| point.machine.as_ref() == Some(name))));
         let lost = lost.filter(|(point, ..)| placement.dependencies.declares(&point.owner)).map(|(point, _, reason)| DeploymentError::from(RecordError::Retained(NEVec::new(reason))).at(point.owner.clone()));
         self.failures.extend(lost);
         self.notes.extend(state.into_iter().flat_map(|state| state.volumes.undeclared(|owner| placement.dependencies.declares(owner))));

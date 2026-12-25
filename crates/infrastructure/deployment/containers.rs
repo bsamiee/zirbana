@@ -38,7 +38,7 @@ use zirbana_service_manager::supervision::{Logs, Stop};
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::network::connectivity::Publications;
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
-use crate::record::MountPoint;
+use crate::record::{MountPoint, Volumes};
 use crate::services::containers::ServiceLifetime;
 use crate::state::Claim;
 use crate::{DeploymentError, RecordError};
@@ -178,37 +178,41 @@ pub(crate) async fn planned(
 }
 
 pub(crate) async fn kept(
-    claim: &Claim,
+    claim: Option<&Claim>,
+    volumes: &Volumes,
     (docker, project, observed): (&Docker, &Project, &Observation),
     machine: Option<&Name>,
     declared: &[Container<Lifecycle<NonZero<u16>>>],
     images: impl Fn(&Reference) -> Result<PinnedImage, DeploymentError>,
 ) -> Result<BTreeMap<Address, Result<Vec<Mount>, Arc<DeploymentError>>>, DeploymentError> {
-    let state = claim.state();
     let lasting = declared.iter().filter(|container| matches!(container.lifetime, Lifetime::Stable)).map(|container| (Address::from(&container.id), container));
-    let reading = lasting.filter(|(owner, _)| claim.writes(owner)).map(async |(owner, container)| {
+    let reading = lasting.filter(|(owner, _)| claim.is_none_or(|claim| claim.writes(owner))).map(async |(owner, container)| {
         let stored = async {
-            RecordError::retained(state.volumes.lost(observed, |point| point.owner == owner).map(|(.., reason)| reason))?;
+            RecordError::retained(volumes.lost(observed, |point| point.owner == owner).map(|(.., reason)| reason))?;
             Ok::<_, DeploymentError>(docker.acquire(&images(container.image.as_ref())?, None).await?.config.and_then(|config| config.volumes).unwrap_or_default())
         };
-        (owner, stored.await)
+        let paths = stored.await;
+        (owner, paths)
     });
     let read = join_all(reading).await;
-    let drawing = claim.update(|next| {
+    let draw = |held: &mut Volumes| {
         let mounted = read.into_iter().map(|(owner, paths)| {
             let mounts = paths.map_err(Arc::new).map(|paths| {
                 let stored = paths.into_iter().map(|path| {
                     let point = MountPoint { owner: owner.clone(), machine: machine.cloned(), copy: None, path: path.clone() };
-                    let volume = next.volumes.keep(point, || project.container_name(Uuid::new_v4().simple())).volume.clone();
+                    let volume = held.keep(point, || project.container_name(Uuid::new_v4().simple())).volume.clone();
                     Mount { typ: Some(MountType::VOLUME), source: Some(volume), target: Some(path), ..Mount::default() }
                 });
                 stored.collect()
             });
             (owner, mounts)
         });
-        Ok(mounted.collect())
-    });
-    drawing.await
+        mounted.collect()
+    };
+    match claim {
+        Some(claim) => claim.update(|next| Ok(draw(&mut next.volumes))).await,
+        None => Ok(draw(&mut volumes.clone())),
+    }
 }
 
 fn slot(project: &Project, container: &ContainerInspectResponse) -> Option<Id<{ Kind::Container }>> {

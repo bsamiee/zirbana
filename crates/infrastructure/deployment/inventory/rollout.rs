@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use serde::Serialize;
 use serde_with::skip_serializing_none;
 use zirbana::names::Name;
@@ -30,7 +29,7 @@ use crate::services::postgres::indexes::OutdatedIndexes;
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::services::postgres::{self, InstalledServer, Review, invalid};
 use crate::state::Snapshot;
-use crate::{DeploymentError, RecordError};
+use crate::DeploymentError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

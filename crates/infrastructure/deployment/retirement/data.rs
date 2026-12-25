@@ -126,8 +126,8 @@ impl Server<'_> {
         let (occupants, volume) = tokio::join!(target.occupants(), target.docker.volume(&name));
         let (occupants, volume) = (occupants?, volume?);
         (!(is_blocked && occupants.is_running())).ok_or_else(in_use)?;
-        let kept = self.state.volumes.0.iter().filter(|(point, held)| point.owner == self.address && held.volume == name);
-        let remade = kept.filter_map(|(_, held)| held.loss(Some(volume.as_ref()?)).map(|_| format!("retained volume {name} is another one than the recorded, made at {}", held.created?))).next();
+        let recorded = self.state.volumes.0.iter().find(|(point, held)| point.owner == self.address && held.volume == name).zip(volume.as_ref());
+        let remade = recorded.and_then(|((point, held), standing)| Some(point.refusal(held, held.loss(Some(standing))?)));
         remade.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
         let is_last = self.shares().all(|(share, _)| named.contains(share));
         let kept = match volume.filter(|_| !(is_last && named.contains(&self.whole()))) {

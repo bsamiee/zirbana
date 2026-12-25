@@ -144,7 +144,7 @@ impl Removing<'_> {
         }
         let is_forgotten = matches!(effect, Effect::Abandoned(_));
         let forgetting = claim.update(|draft| {
-            if is_forgotten || draft.volumes.values().all(|on| on != name) {
+            if is_forgotten || draft.volumes.0.keys().all(|point| point.machine.as_ref() != Some(name)) {
                 draft.hosts.remove(name);
             }
             Ok::<_, StateFailure>(())

@@ -85,6 +85,7 @@ impl<'run> AppRelease<'run> {
             (Some(_), Some(_)) => Action::Update,
         };
         let standing = standing.unwrap_or_default();
+        let on = assignment.placement.processes.iter().filter(|run| run.process.app.name() == name).flat_map(|run| run.on.keys().into_iter().map(|on| on.name().clone())).collect::<BTreeSet<_>>();
         let running = Mutex::new(running.unwrap_or_else(|| standing.clone()));
         Ok(Self {
             app,
@@ -306,7 +307,7 @@ impl<'run> Deploying<'run> {
         let purpose = async {
             let (contents, state) = (held.identity.ok_or_else(|| DeploymentError::Unplanned { name: held.name.clone() })?, self.claim.state());
             let shares = data_shares(&self.placement.dependencies, &self.placement.resources.instances, &app.id);
-            let data = data_identity(&state.services, &self.operator.project, shares, |instance| {
+            let data = data_identity(&state, &self.operator.project, shares, |instance| {
                 let serving = instance.placed.machine().map(|server| self.host(server.name())?.ready()).transpose()?;
                 Ok(serving.map(|serving| &serving.docker))
             });

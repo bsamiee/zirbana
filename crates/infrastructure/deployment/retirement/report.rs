@@ -7,7 +7,6 @@ use bollard::models::ContainerStateStatusEnum;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use zirbana::machine::StorageDisposition;
-use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_accounts::Provider;
 use zirbana_compute::machines::{DiskRetention, MachineDisk, PowerState, Removal};
@@ -45,7 +44,7 @@ pub struct ProviderImpact {
     pub id: String,
     pub immutable_id: String,
     pub storage: StorageDisposition,
-    pub volumes: BTreeSet<Name>,
+    pub volumes: BTreeSet<Address>,
     pub allocation: Option<Allocation>,
 }
 

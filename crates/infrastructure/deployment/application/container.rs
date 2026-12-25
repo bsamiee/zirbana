@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, HashMap};
 use bollard::models::{ContainerCreateBody, DeviceRequest, EndpointSettings, HostConfig, Mount, MountType, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum};
 use nonempty_collections::nev;
 use url::Host;
-use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::process::Process;
 use zirbana::container::Container;
@@ -22,7 +21,6 @@ use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Label, Project};
 use zirbana_placement::resources::Run;
 use zirbana_service_manager::supervision::Logs;
-use zirbana_state::records::Fingerprint;
 use zirbana_telemetry::ServiceIdentity;
 
 use super::configuration::Configuration;
