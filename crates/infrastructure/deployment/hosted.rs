@@ -21,7 +21,6 @@ use zirbana::provider::digitalocean::Postgres;
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{Declaration, Lookup, Observation, Recorded, Records, Scope, Supplier, Survey};
-use zirbana_managed_databases::offers::Offer;
 use zirbana_managed_databases::pools::{self, Pool};
 use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server};
 use zirbana_placement::catalog::Generated;
@@ -270,7 +269,6 @@ pub(crate) async fn major<Machine>(
     instance: &Instance<InstancePlacement<Machine>>,
     named: &Environment,
     accounts: &Accounts,
-    offers: &BTreeMap<Name, Offer>,
     state: &Snapshot,
 ) -> Result<Option<NonZero<u16>>, DeploymentError> {
     let (name, address) = (instance.name(), instance.address().child(Segment::Runtime));
@@ -287,8 +285,7 @@ pub(crate) async fn major<Machine>(
         }
         (major, _) => major,
     };
-    let major = stated.or_else(|| prior.map(|prior| prior.major)).or_else(|| offers.get(name)?.latest_major());
-    major.map(Some).ok_or_else(|| unsupported_by(name, "the provider listed no available PostgreSQL major"))
+    Ok(stated.or_else(|| prior.map(|prior| prior.major)))
 }
 
 pub(crate) fn is_managed(state: &Snapshot, address: &Address) -> bool { !matches!(configuration(state, address), Ok(None)) }

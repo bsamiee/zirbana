@@ -302,7 +302,7 @@ impl<'definition> Services<'definition> {
         });
         let (restarts, unanswered) = attributed(asking.buffered(self.bound.get()).collect::<Vec<_>>().await);
         observed.pending_restart.extend(restarts.into_iter().flatten());
-        observed.serving.extend(host.ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned());
+        observed.serving.extend(host.ingress.into_iter().flat_map(|routed| routed.serving).cloned());
         let (plan, unspecified) = planned(self.project, host, &parts, &observed, images).await?;
         let owned = iter::zip(&services, &parts).flat_map(|((service, _), set)| set.iter().map(move |spec| (spec, service.source.address())));
         let owned = owned.flat_map(|(spec, owner)| [(spec.image.reference.clone(), owner.clone()), (spec.name.clone(), owner)]);
