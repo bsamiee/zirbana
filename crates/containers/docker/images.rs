@@ -4,7 +4,7 @@ use std::io;
 use backon::{ExponentialBuilder, Retryable};
 use bollard::auth::DockerCredentials;
 use bollard::errors::Error;
-use bollard::models::{ImageConfig, ImageInspect};
+use bollard::models::{ImageConfig, ImageInspect, ImageSummary};
 use bollard::query_parameters::{CreateImageOptions, ExportImageOptions, ImportImageOptions, InspectImageOptions, ListImagesOptions, RemoveImageOptions, TagImageOptions};
 use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
@@ -43,6 +43,11 @@ pub struct Image {
 }
 
 impl Image {
+    fn listed(ImageSummary { id, repo_tags, repo_digests, labels, .. }: ImageSummary) -> Result<Self, DockerError> {
+        let id = id.parse::<Digest>().map_err(|source| DockerError::malformed(format!("digest of image {id}"), source))?;
+        Ok(Self { id, manifest: None, config: Some(ImageConfig { labels: Some(labels), ..ImageConfig::default() }), names: repo_tags, digests: repo_digests, tagged: None })
+    }
+
     fn read(name: &str, platform: Option<&Platform>, held: ImageInspect) -> Result<Self, DockerError> {
         let digest = |text: &str| text.parse::<Digest>().map_err(|source| DockerError::malformed(format!("digest of image {name}"), source));
         let digests = held.repo_digests.unwrap_or_default();
@@ -207,8 +212,9 @@ impl Docker {
 
     pub async fn prune_images(&self, keep: impl Fn(&Image) -> bool, bound: NonZero<usize>) -> Result<Vec<Digest>, NEVec<DockerError>> {
         let summaries = self.api().list_images(None::<ListImagesOptions>).await.map_err(DockerError::from)?;
-        let unused = summaries.into_iter().filter(|summary| summary.containers == 0);
-        let removing = stream::iter(unused).map(async |summary| match self.image(&summary.id, None).await? {
+        let unused = summaries.into_iter().filter(|summary| summary.containers == 0).map(Image::listed).filter_ok(|listed| !keep(listed));
+        let unused = unused.collect::<Result<Vec<_>, _>>()?;
+        let removing = stream::iter(unused).map(async |listed| match self.image(listed.id.as_ref(), None).await? {
             Some(held) if !keep(&held) => self.discard(held).await,
             _ => Ok(None),
         });
