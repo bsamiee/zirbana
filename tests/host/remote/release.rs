@@ -733,27 +733,24 @@ async fn a_review_shows_the_statements_of_a_schema_change_and_a_saved_one_is_ref
                 fs_err::write(checkout.path().join("sql/posts.sql"), sql)
             })
         };
-        let planned = async |arguments: &[&str]| -> Result<(Option<String>, String), Box<dyn Error>> {
+        let planned = async |arguments: &[&str]| -> Result<Result<String, String>, Box<dyn Error>> {
             let printed = timeout(WITHIN, trial.command(&trial.author, &[&["plan", &environment], arguments].concat()).output()).await??;
             let text = String::from_utf8(printed.stdout)?;
             let change = text.split_inclusive('\n').skip_while(|line| !line.contains(" app:web/database:db, as ")).enumerate();
             let change = change.take_while(|(index, line)| *index == 0 || line.starts_with(' ')).map(|(_, line)| line).collect::<String>();
-            Ok(((!change.is_empty()).then_some(change), format!("{text}{}", String::from_utf8_lossy(&printed.stderr))))
+            Ok((!change.is_empty()).then_some(change).ok_or_else(|| format!("{text}{}", String::from_utf8_lossy(&printed.stderr))))
         };
         let saved = trial.path("release.json").display().to_string();
         let run = async |sql: &'static str| Ok::<_, Box<dyn Error>>(sqlx::raw_sql(sql).execute(&mut trial.database(PORT).await?).await.map(drop)?);
 
         write(TABLE)?;
-        let (first, printed) = planned(&[]).await?;
-        let first = first.ok_or_else(|| format!("the first review lists the database: {printed}"))?;
+        let first = planned(&[]).await?.map_err(|printed| format!("the first review lists the database: {printed}"))?;
         assert!(first.starts_with("create ") && first.contains("  schema:\n    first:\n      posts.sql\n  interruption: none, data: none"), "{first}");
         succeeded(timeout(WITHIN, trial.command(&trial.author, &["apply", &environment]).output()).await??)?;
-        let (unchanged, _) = planned(&[]).await?;
-        assert_eq!(unchanged, None, "an applied folder needs no change");
+        assert_eq!(planned(&[]).await?.ok(), None, "an applied folder needs no change");
 
         write(&format!("{TABLE}alter table posts add column stars int;\ncreate index by_body on posts (body);\n"))?;
-        let (changed, printed) = planned(&["--out", &saved]).await?;
-        let changed = changed.ok_or_else(|| format!("the review lists the database: {printed}"))?;
+        let changed = planned(&["--out", &saved]).await?.map_err(|printed| format!("the review lists the database: {printed}"))?;
         let statements = "    statements:\n      ALTER TABLE public.posts ADD COLUMN stars integer\n      CREATE INDEX CONCURRENTLY by_body ON public.posts USING btree (body)\n";
         assert!(changed.contains(statements) && changed.contains("      public.posts blocks reads and writes briefly\n") && changed.contains("interruption: queries, data: retained"), "{changed}");
         run("ALTER TABLE posts ADD COLUMN stars int").await?;
@@ -764,13 +761,11 @@ async fn a_review_shows_the_statements_of_a_schema_change_and_a_saved_one_is_ref
         succeeded(trial.apply(&trial.runner).await?)?;
 
         run("CREATE INDEX stray ON posts (stars)").await?;
-        let (drifted, printed) = planned(&[]).await?;
-        let drifted = drifted.ok_or_else(|| format!("the review lists the changed database: {printed}"))?;
+        let drifted = planned(&[]).await?.map_err(|printed| format!("the review lists the changed database: {printed}"))?;
         assert!(drifted.contains("as schema changed outside the recorded requests") && drifted.contains("DROP INDEX CONCURRENTLY public.stray") && drifted.contains("interruption: none"), "{drifted}");
         let server = trial.workloads().await?.into_keys().find(|name| !name.contains(".app.") && !name.contains(POOLER)).ok_or("PostgreSQL runs")?;
         trial.docker.stop(&server).await?;
-        let (unread, printed) = planned(&[]).await?;
-        let unread = unread.ok_or_else(|| format!("the review lists the unread database: {printed}"))?;
+        let unread = planned(&[]).await?.map_err(|printed| format!("the review lists the unread database: {printed}"))?;
         assert!(unread.contains("  unresolved: its server does not run\n  interruption: unknown"), "{unread}");
         Ok(())
     }))

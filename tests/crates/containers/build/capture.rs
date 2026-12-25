@@ -26,7 +26,7 @@ fn write(checkout: &Path, files: &[(&str, &str)]) -> io::Result<()> {
 }
 
 async fn captured(home: &Path, content: Content, platforms: NEVec<Platform>, printed: Option<&str>) -> Result<Digest, BuildError> {
-    let working = WorkingTree::read(&home.join("snapshots"), &home.join("checkout")).await?;
+    let working = WorkingTree::read(&home.join("checkout")).await?;
     let evaluate = async |_: Evaluation<'_>| printed.map(|text| text.as_bytes().to_vec()).ok_or_else(|| BuildError::from(DockerError::Stopped { socket: "docker.sock".into() }));
     Ok(working.capture(&Image { content, platforms, .. }, evaluate).await?.definition().digest())
 }

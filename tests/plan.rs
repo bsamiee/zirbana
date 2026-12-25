@@ -433,7 +433,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
     let evidence = Evidence {
         machines: BTreeMap::from([
             (web.clone(), Limits { cpus: Some(2), memory_bytes: Some(512 << 20), gpus: Some(0), ..available.clone() }),
-            (box_host.clone(), Limits { cpus: Some(4), memory_bytes: Some(1 << 30), gpus: Some(1), ..available }),
+            (box_host.clone(), Limits { cpus: Some(4), memory_bytes: Some(1536 << 20), gpus: Some(1), ..available }),
         ]),
         addresses: BTreeMap::from([
             (web, BTreeSet::from([Ipv4Addr::new(10, 20, 1, 7).into(), Ipv4Addr::new(10, 21, 3, 9).into()])),

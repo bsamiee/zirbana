@@ -2,7 +2,7 @@
 
 BuildKit turns application source into OCI images. File bundles and prebuilt images follow the same release contract. Definitions supply build and packaging choices.
 
-[Build package](../../crates/containers/build/README.md) operations capture a working tree, build each platform on a BuildKit that runs it and publish one index by digest with its provenance and capture. [Registry package](../../crates/containers/registry/README.md) operations copy, join, attach and serve images. Deployment builds on the machines of the environment and puts the image in the declared `registry`, or in the engine of each machine. Package managers other than pnpm and uv, app LLB generation and hosted builders belong to the target contract below.
+[Build package](../../crates/containers/build/README.md) operations capture a working tree, build each platform on a BuildKit that runs it and publish one index by digest with its provenance and capture. [Registry package](../../crates/containers/registry/README.md) operations copy, join, attach and serve images. Deployment builds on the machines of the environment and puts the image in the declared `registry`, or in the engine of each machine. Python package managers other than uv, app LLB generation and hosted builders belong to the target contract below.
 
 ## [01]-[SOURCES]
 
@@ -29,7 +29,7 @@ Planning captures each app for the platforms of its machines and names it by tha
 
 - Scope the capture to the application's inputs, including workspace manifests, inherited configuration and local dependencies
 - Resolve npm, pnpm, Yarn, Bun and Python lockfiles, MSBuild imports and Cargo workspace paths under their ecosystem's own rules
-- Read dependency graphs through the ecosystem's own tool in a container with no network, which ends with the build that started it
+- Read dependency graphs through the ecosystem's own tool in a container that ends with the build that started it. MSBuild alone has a network there, as it resolves project SDKs from NuGet
 - Run custom commands with declared input paths or the whole workspace. Exclude paths outside the recorded build context
 - Files outside version control can build from a filesystem capture. Their provenance records the tree identity without a source revision
 

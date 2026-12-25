@@ -36,7 +36,7 @@ Pass machines, instances, containers and daemons to a named environment. It runs
 
 Local development uses app requests by default. To group local databases, pass `local(instance('postgres', 'development', { serves: [api] }))` to `backend` alongside `production`. Include local containers and daemons in the same `local` call.
 
-- Sources include Node projects locked by pnpm, Python projects locked by uv, .NET project files, Rust crates, files and existing images
+- Sources include Node projects locked by pnpm, npm, Yarn or Bun, Python projects locked by uv, .NET project files, Rust crates, files and existing images
 - Pass a single-process app to `place(api, { on: host })` or `route(api)`. Evaluation lists the choices when an app has more
 - Give another app `resources: { catalog: api }` to call `api` through `getCatalog().url` on the same host
 - Select one process by name with `route(api.processes.web)` in TypeScript or `route(api.processes["web"])` in Python
