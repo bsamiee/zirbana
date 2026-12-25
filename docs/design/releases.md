@@ -71,7 +71,7 @@ State holds the generated passwords of databases, the owner of each object and e
 
 `rollback production` plans the return to the release before the present one, or to the last complete one while a release is unfinished. After an interrupted rollback, it plans the same return again. Rollbacks make a release of their own, so a second one goes forward again.
 
-While the firewall of a network shuts the declared `operators` out, `rollback --apply` opens SSH first, as `apply` does, and stops before that if the state changed since its plan. Such a rollback cannot be saved. One saved earlier is refused then and changes nothing.
+While the firewall of a network shuts the declared `operators` out, `rollback --apply` opens SSH first, as `apply` does, and stops before that if the state changed since its plan. Such a rollback cannot be saved. One saved earlier is refused then and changes nothing. Run `apply` first, which opens SSH, then plan the rollback again. If that `apply` released an app, name the release to return to with `--to`.
 
 | [INDEX] | [PART]                                                         | [COMES_FROM]                      |
 | :-----: | :------------------------------------------------------------- | :-------------------------------- |
