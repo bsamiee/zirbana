@@ -6,17 +6,13 @@ use google_cloud_compute_v1::model::firewall::{Allowed, Direction};
 use google_cloud_compute_v1::model::firewalls::UpdateRequest;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Mutation, Native, Path};
+use zirbana_accounts::compute_engine::Mutation;
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Submission, Supplier, present};
+use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Submission, Supplier};
 
-use super::{PROVIDER, by_network, mark, together, unless_made, within};
+use super::{PROVIDER, by_network, insert, mark, remove, together, within};
 use crate::networks::part_name;
-use crate::resources::{Firewall, IngressRule, Perimeter, Ports, Protocol};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const DEFAULT_PRIORITY: i32 = 1_000;
+use crate::resources::{Firewall, IngressRule, Perimeter, Protocol};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -51,13 +47,13 @@ async fn write(project: &Project, network: &str, owner: Option<Uuid>, wanted: Op
     let changed = stated.iter().filter(|(name, native)| own.get(name.as_str()) != Some(&admitted(native))).collect_vec();
     if changed.is_empty() {
         let dropped = own.keys().filter(|name| wanted.is_none_or(|wanted| wanted.closes) && !stated.contains_key(**name));
-        together(dropped.map(async |name| present(model::Firewall::delete(Path { place: "", name }).submit(project).await))).await
+        together(dropped.map(|name| remove::<model::Firewall>(project, name))).await
     } else {
         let written = changed.into_iter().map(async |(name, native)| {
             if natives.iter().any(|other| other.name.as_ref() == Some(name)) {
                 UpdateRequest::new().set_firewall(name).set_body(native.clone().set_name(name)).submit(project).await.map(Some)
             } else {
-                unless_made(native.clone().insert(Path { place: "", name }).submit(project).await)
+                insert(project, name, native).await
             }
         });
         together(written).await
@@ -73,7 +69,7 @@ fn parts(network: &str, owner: Uuid, rules: BTreeSet<IngressRule>) -> BTreeMap<S
             Protocol::Tcp(ports) => ("tcp", Some(ports)),
             Protocol::Udp(ports) => ("udp", Some(ports)),
         };
-        let allowed = Allowed::new().set_ip_protocol(name).set_ports(ports.filter(|ports| *ports != Ports::ALL).map(|ports| ports.to_string()));
+        let allowed = Allowed::new().set_ip_protocol(name).set_ports(ports.map(|ports| ports.to_string()));
         let native = model::Firewall::new().set_description(owner).set_network(network).set_source_ranges(alike.map(|rule| rule.source.to_string())).set_allowed([allowed]);
         (part_name(owner, format_args!("{protocol} over {}", if is_ipv4 { "IPv4" } else { "IPv6" })), native)
     });
@@ -82,7 +78,7 @@ fn parts(network: &str, owner: Uuid, rules: BTreeSet<IngressRule>) -> BTreeMap<S
 
 fn firewall(network: &str, natives: &[model::Firewall], asked: Option<Uuid>) -> Observation<Firewall> {
     let owner = natives.iter().filter_map(|native| mark(native.description.as_deref())).find(|owner| asked.is_none_or(|asked| asked == *owner));
-    let priority = |native: &model::Firewall| native.priority.unwrap_or(DEFAULT_PRIORITY);
+    let priority = |native: &model::Firewall| native.priority.unwrap_or(1_000);
     let enforced = natives.iter().filter(|native| native.disabled != Some(true) && native.direction != Some(Direction::Egress));
     let denial = enforced.clone().filter(|native| !native.denied.is_empty()).map(priority).min();
     let rules = enforced.map(|native| {
@@ -95,12 +91,12 @@ fn firewall(network: &str, natives: &[model::Firewall], asked: Option<Uuid>) -> 
 
 fn admitted(native: &model::Firewall) -> Option<BTreeSet<IngressRule>> {
     let limits = [&native.source_tags, &native.source_service_accounts, &native.target_tags, &native.target_service_accounts, &native.destination_ranges];
-    let is_open = native.disabled != Some(true) && native.denied.is_empty() && !native.source_ranges.is_empty() && limits.into_iter().all(Vec::is_empty);
+    let is_open = native.disabled != Some(true) && limits.into_iter().all(Vec::is_empty);
     let rules = native.allowed.iter().filter(|_| is_open).map(|allowed| {
         let (ports, sources) = (allowed.ports.iter().map(String::as_str), native.source_ranges.iter().map(String::as_str));
         IngressRule::read(allowed.ip_protocol.as_deref()?, ports, sources)
     });
-    rules.collect::<Option<Vec<_>>>().filter(|rules| !rules.is_empty()).map(|rules| rules.into_iter().flatten().collect())
+    rules.collect::<Option<Vec<_>>>().map(|rules| rules.into_iter().flatten().collect::<BTreeSet<_>>()).filter(|rules| !rules.is_empty())
 }
 
 fn summary(native: &model::Firewall) -> String {

@@ -1,4 +1,3 @@
-use core::cell::RefCell;
 use core::iter;
 use core::mem::DropGuard;
 use core::num::NonZero;
@@ -6,9 +5,10 @@ use std::collections::BTreeMap;
 use std::error::Report;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::panic::update_hook;
-use std::sync::{Arc, Once, ReentrantLock};
+use std::sync::nonpoison::Mutex;
+use std::sync::{Arc, Once};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Dev, OFlags, fcntl_getfl, fcntl_setfl, fstat};
 use rustix::io::{Errno, retry_on_intr, write};
 use rustix::process::{Signal, getpgrp};
@@ -17,21 +17,22 @@ use tokio::signal::unix::SignalKind;
 
 use crate::errors::{Operation, TerminalError};
 use crate::process::listen;
-use crate::standard_streams::{descriptor_error, duplicate};
+use crate::standard_streams::{descriptor_error, duplicate, restore_before_abort};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-static HELD: ReentrantLock<RefCell<BTreeMap<Identity, (Device, usize)>>> = ReentrantLock::new(RefCell::new(BTreeMap::new()));
+static HELD: Mutex<BTreeMap<Identity, (Device, usize)>> = Mutex::new(BTreeMap::new());
 
 const MODES_ENDED: &str = concat!(
-    "\x1b\\\x1b[?2026l",
-    "\x1b[=0u\x1b7\x1b[?1049l\x1b8\x1b[=0u\x1b[>4m",
+    "\x1b\\",
+    "\x1b[?1049h\x1b[=0u\x1b[?1049l",
+    "\x1b[>4m\x1b[?1l\x1b>",
     "\x1b[?9;1000;1001;1002;1003;1005;1006;1015;1016l",
     "\x1b[?1004;2031;2048l\x1b[?2004l",
-    "\x1b[?1l\x1b>",
     "\x1b[4l\x1b[?7;25h",
     "\x0f\x1b(B\x1b[m",
-    "\x1b7\x1b[r\x1b8",
+    "\x1b7\x1b[=0u\x1b[r\x1b8",
+    "\x1b[?2026l",
 );
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -62,14 +63,15 @@ impl Terminal {
     }
 
     pub fn raw(&self) -> Result<RawGuard<'_>, TerminalError> {
-        recover_before_abort();
+        static INSTALLED: Once = Once::new();
+        restore_before_abort(&INSTALLED, || drop(HELD.try_lock().map(|held| held.values().for_each(|(device, _)| drop(device.recover())))));
         self.hold()?;
         let guard = RawGuard { held: DropGuard::new(self, |terminal| terminal.release(Device::recover).unwrap_or_else(unrestored)), size: None };
         self.make_raw()?;
         Ok(guard)
     }
 
-    pub(crate) fn recover(&self) -> Result<(), TerminalError> { self.devices().map(Device::recover).reduce(Result::and).unwrap_or(Ok(())) }
+    pub(crate) fn recover(&self, is_shown: bool) -> Result<(), TerminalError> { self.devices().map(if is_shown { Device::recover } else { Device::restore }).reduce(Result::and).unwrap_or(Ok(())) }
 
     fn devices(&self) -> impl Iterator<Item = &Device> { iter::chain([&self.output], Some(&self.input).filter(|input| input.identity != self.output.identity)) }
 
@@ -84,8 +86,7 @@ impl Terminal {
     }
 
     fn hold(&self) -> Result<(), TerminalError> {
-        let table = HELD.lock();
-        let mut table = table.borrow_mut();
+        let mut table = HELD.lock();
         let held = self.devices().map(|device| {
             let settings = original(&device.fd, device.identity, &table)?;
             device.is_foreground().ok_or_else(|| {
@@ -96,12 +97,12 @@ impl Terminal {
         });
         let held = held.collect::<Result<Vec<_>, TerminalError>>()?;
         held.into_iter().for_each(|device| table.entry(device.identity).or_insert((device, 0)).1 += 1);
+        drop(table);
         Ok(())
     }
 
     fn release(&self, give_back: fn(&Device) -> Result<(), TerminalError>) -> Result<(), TerminalError> {
-        let table = HELD.lock();
-        let mut table = table.borrow_mut();
+        let mut table = HELD.lock();
         self.devices().for_each(|device| _ = table.entry(device.identity).and_modify(|(_, holders)| *holders -= 1));
         table.extract_if(.., |_, (_, holders)| *holders == 0).map(|(_, (device, _))| give_back(&device)).reduce(Result::and).unwrap_or(Ok(()))
     }
@@ -144,7 +145,7 @@ impl Device {
             Ok((Arc::new(fd), identity))
         });
         let (held, identity) = opened.map_err(descriptor_error)?;
-        let settings = original(&held, identity, &HELD.lock().borrow())?;
+        let settings = original(&held, identity, &HELD.lock())?;
         Ok(Self { fd: held, identity, settings })
     }
 
@@ -171,24 +172,14 @@ fn original(fd: impl AsFd, identity: Identity, held: &BTreeMap<Identity, (Device
     held.get(&identity).map_or_else(|| attributes(fd), |(device, _)| Ok(device.settings.clone()))
 }
 
-fn recover_before_abort() {
-    static INSTALLED: Once = Once::new();
-    let install = || {
-        update_hook(|print, panic| {
-            drop(HELD.lock().try_borrow().map(|held| held.values().for_each(|(device, _)| drop(device.recover()))));
-            print(panic);
-        });
-    };
-    cfg!(panic = "abort").then(|| INSTALLED.call_once(install));
-}
-
 fn end_modes(fd: impl AsFd) {
-    let written = fcntl_getfl(&fd).and_then(|flags| {
+    let patience = Timespec { tv_sec: 1, tv_nsec: 0 };
+    _ = retry_on_intr(|| poll(&mut [PollFd::new(&fd, PollFlags::OUT)], Some(&patience)));
+    _ = fcntl_getfl(&fd).and_then(|flags| {
         fcntl_setfl(&fd, flags | OFlags::NONBLOCK)?;
-        let written = retry_on_intr(|| write(&fd, MODES_ENDED.as_bytes()));
-        fcntl_setfl(&fd, flags).and(written)
+        _ = retry_on_intr(|| write(&fd, MODES_ENDED.as_bytes()));
+        fcntl_setfl(&fd, flags)
     });
-    _ = written;
 }
 
 pub(crate) fn unrestored(error: TerminalError) {

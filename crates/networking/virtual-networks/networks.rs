@@ -8,9 +8,15 @@ use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, TryStreamExt, stream};
 #[cfg(any(feature = "aws", feature = "digitalocean"))]
 use itertools::Itertools;
-use zirbana_accounts::{Discovery, Observation, ProviderError, Supplier};
+#[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
+use zirbana_accounts::Owner;
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-use zirbana_accounts::{Owner, Provider, Refusal, Standing};
+use zirbana_accounts::Provider;
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+use zirbana_accounts::Refusal;
+#[cfg(any(feature = "digitalocean", feature = "google"))]
+use zirbana_accounts::Standing;
+use zirbana_accounts::{Discovery, Observation, ProviderError, Supplier};
 
 use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Peering, Resource, RouteTable, Subnet};
 use crate::topology::NetworkSpec;
@@ -69,7 +75,7 @@ impl dyn Networks + '_ {
         let parts = [listed::<Subnet>(self), listed::<Peering>(self)].into_iter().chain(self.nat_gateways().map(listed));
         let inside = stream::select_all(parts).try_filter(|found| ready(is_inside(found))).try_collect::<Vec<_>>().await?;
         let peers = inside.iter().filter_map(|found| found.observed.try_as_peering_ref()).filter(|peering| peering.network == network).map(|peering| peering.remote.clone()).collect::<BTreeSet<_>>();
-        let is_returned = |found: &Observation<Resource>| found.observed.try_as_peering_ref().is_some_and(|peering| peering.network != network && peers.contains(&peering.network));
+        let is_returned = |found: &Observation<Resource>| found.observed.try_as_peering_ref().is_some_and(|peering| peers.contains(&peering.network));
         Ok(inside.into_iter().filter(|found| !is_returned(found)).collect())
     }
 }
@@ -79,7 +85,7 @@ where Resource: From<T> {
     supplier.list().map_ok(|found| found.map(Resource::from)).boxed()
 }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+#[cfg(any(feature = "digitalocean", feature = "google"))]
 fn held<T: zirbana_accounts::Resource>(found: Observation<T>, wanted: &T::Change<'_>, provider: Provider) -> Option<Observation<T>> {
     Some(found).filter(|found| found.owner.is_some() || T::compare(found, wanted, provider) == Standing::Settled)
 }

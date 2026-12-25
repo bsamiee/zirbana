@@ -81,7 +81,7 @@ fn change(address: &str, action: Action, reason: Reason, work: Value, (interrupt
 
 fn edit(running: bool) -> Vec<Effect> {
     let settings = Map::from_iter([("cpus".to_owned(), json!(4))]);
-    guest(&Needed { needs_tools: false, change: Some(zirbana_lima::Change::Edit { running, settings }) }, &[])
+    guest(&Needed { needs_tools: false, change: Some(if running { zirbana_lima::Change::Restart(settings) } else { zirbana_lima::Change::Edit(settings) }) }, &[])
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
