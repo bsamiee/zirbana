@@ -87,9 +87,9 @@ async fn an_app_returns_to_a_release_unless_one_of_its_own_tasks_ran_since() -> 
 #[case::it_became_a_process("return-changed", json!({ "migrate": { "entry": ["sh", "-c", "exec sleep infinity"] } }), 1)]
 #[tokio::test]
 async fn a_rollback_runs_no_task_again_that_its_release_finished(#[case] case: &str, #[case] beside: Value, #[case] started: usize) -> Result<(), Box<dyn Error>> {
-    let app = |word: &str, beside: Value| {
+    let app = |word: &str, tasks: Value| {
         let serve = json!({ "entry": ["sh", "-c", format!("echo {word}; exec sleep infinity")] });
-        let processes = beside.as_object().into_iter().flatten().map(|(name, process)| (name.clone(), process.clone())).chain([("serve".to_owned(), serve)]).collect::<serde_json::Map<_, _>>();
+        let processes = tasks.as_object().into_iter().flatten().map(|(name, process)| (name.clone(), process.clone())).chain([("serve".to_owned(), serve)]).collect::<serde_json::Map<_, _>>();
         json!([{ "id": "app:web", "source": source(), "processes": processes }])
     };
     let first = app("one", json!({ "migrate": { "entry": ["sh", "-c", "echo first"], "run": "release" } }));
