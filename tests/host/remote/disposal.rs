@@ -375,23 +375,30 @@ async fn what_a_dropped_container_stored_stays_and_each_plan_names_it() -> Resul
 // --- [EXPIRY]
 
 #[tokio::test]
-async fn a_plan_says_when_another_policy_deletes_what_a_bucket_holds() -> Result<(), Box<dyn Error>> {
+async fn a_plan_says_when_another_policy_deletes_what_a_bucket_or_stream_holds() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("expiring").await?;
-    let declare = |policy: &Value| machine.define(&json!([holding("web", &json!({ "media": { "bucket": policy } }))]), &json!({}));
-    declare(&json!({}))?;
+    let declare = |media: &Value, events: &Value| machine.define(&json!([holding("web", &json!({ "media": { "bucket": media }, "events": { "stream": events } }))]), &json!({}));
+    let policies = [
+        ("bucket:media", json!({ "expire": "30d" }), true),
+        ("bucket:media", json!({ "expire": "7d" }), true),
+        ("bucket:media", json!({ "expire": "30d" }), false),
+        ("bucket:media", json!({}), false),
+        ("bucket:media", json!({ "lock": true }), false),
+        ("bucket:media", json!({}), true),
+        ("stream:events", json!({ "retention": "3d" }), true),
+        ("stream:events", json!({ "retention": "9d" }), false),
+        ("stream:events", json!({ "retention": "9d", "size": "2GB" }), true),
+        ("stream:events", json!({ "retention": "9d", "size": "1GB" }), true),
+        ("stream:events", json!({}), true),
+    ];
+    let unlimited = json!({});
+    declare(&unlimited, &unlimited)?;
     machine.converge().await?;
-    for (policy, deletes) in [
-        (json!({ "expire": "30d" }), true),
-        (json!({ "expire": "7d" }), true),
-        (json!({ "expire": "30d" }), false),
-        (json!({}), false),
-        (json!({ "lock": true }), false),
-        (json!({}), true),
-    ] {
-        declare(&policy)?;
+    for (resource, policy, deletes) in policies {
+        if resource == "bucket:media" { declare(&policy, &unlimited) } else { declare(&unlimited, &policy) }?;
         let plan = succeeded(machine.engine(&["plan", "production"]).output().await?)?;
-        let effect = plan.lines().skip_while(|line| !line.contains("app:web/bucket:media,")).find(|line| line.contains("data: ")).ok_or_else(|| format!("no change of the bucket: {plan}"))?;
-        assert_eq!(effect.contains("data: deleted"), deletes, "the policy becomes {policy}: {plan}");
+        let effect = plan.lines().skip_while(|line| !line.contains(&format!("app:web/{resource},"))).find(|line| line.contains("data: ")).ok_or_else(|| format!("no change of {resource}: {plan}"))?;
+        assert_eq!(effect.contains("data: deleted"), deletes, "the policy of {resource} becomes {policy}: {plan}");
         machine.converge().await?;
     }
     Ok(())

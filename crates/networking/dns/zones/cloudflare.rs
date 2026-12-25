@@ -41,12 +41,13 @@ impl Scope for Zones {
     fn provider(&self) -> Provider { PROVIDER }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> {
-        let seen = async || self.client.list::<Account>(|| self.client.request(Method::GET, ["accounts"])).await;
         match &self.account {
             Some(stated) => Ok(Some(stated.clone())),
-            None => Ok(seen().await?.into_iter().map(|account| account.id).exactly_one().ok()),
+            None => Ok(self.client.accounts().await?.into_iter().exactly_one().ok().map(|account| account.id.simple().to_string())),
         }
     }
+
+    async fn reaches(&self, account: &str) -> Result<bool, ProviderError> { Ok(self.client.accounts().await?.into_iter().any(|reached| reached.id.simple().to_string() == account)) }
 }
 
 #[derive(Deserialize)]

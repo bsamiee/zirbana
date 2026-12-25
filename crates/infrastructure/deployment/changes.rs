@@ -15,7 +15,7 @@ use zirbana::environment::Environment;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
-use zirbana::quantities::Days;
+use zirbana::quantities::{self, Size};
 use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana_accounts::Recorded;
 use zirbana_costs::prices::{self, Measure, Period, Price};
@@ -179,9 +179,39 @@ impl Live {
 
 pub(crate) fn within(address: &Address) -> Duration { nature(address, &Value::Null).within.unwrap_or_default() }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Retention {
+    #[serde(alias = "expire")]
+    retention: Option<quantities::Duration>,
+    size: Option<Size>,
+    keep: Option<NonZero<usize>>,
+    lock: bool,
+}
+
+impl Retention {
+    fn of(address: &Address, work: &Value) -> Option<Self> {
+        let stated = match address.segments() {
+            _ if matches!(origin(work), Some(Origin::Existing(_))) => None,
+            [.., Segment::Bucket(_)] => work.get("settings"),
+            [.., Segment::Stream(_)] => work.pointer("/streams/0/stored"),
+            [.., Segment::Queue(_)] => work.pointer("/delivery/stored").or_else(|| work.pointer("/queues/0/stored")),
+            [Segment::Machine(_), Segment::Daemon(_)] => work.get("for"),
+            _ => None,
+        };
+        Self::deserialize(stated?).ok()
+    }
+
+    fn deletes_beyond(&self, held: &Self) -> bool { is_tighter(held.retention, self.retention) || is_tighter(held.size, self.size) || is_tighter(held.keep, self.keep) || held.lock && !self.lock }
+}
+
+fn is_tighter<Limit: Ord>(held: Option<Limit>, stated: Option<Limit>) -> bool { stated.is_some_and(|stated| held.is_none_or(|held| stated < held)) }
+
 fn effects(change: &Change<Address, Value>, held: Option<&Value>, live: Option<&Live>, prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
     let nature = nature(&change.address, &change.work);
     let cost = prices.map_or_else(|| (!nature.is_unpriced).then(Vec::new), charges);
+    let retained = held.and_then(|held| Retention::of(&change.address, held)).or_else(|| matches!(origin(&change.work), Some(Origin::Adopt(_))).then(Retention::default));
+    let is_shortened = Retention::of(&change.address, &change.work).zip(retained).is_some_and(|(stated, held)| stated.deletes_beyond(&held));
     match (change.action, &change.reason) {
         (Action::Keep | Action::Check | Action::Read, _) => (Interruption::None, DataEffect::None, Some(Vec::new())),
         (_, Reason::Declared(fields)) if fields.iter().eq([PROTECT]) => (Interruption::None, DataEffect::None, Some(Vec::new())),
@@ -189,7 +219,7 @@ fn effects(change: &Change<Address, Value>, held: Option<&Value>, live: Option<&
             let (interruption, data) = live.map_or((Interruption::None, DataEffect::Retained), |seen| seen.effects);
             (interruption.max(Interruption::Connections), data, cost)
         }
-        _ if expires_sooner(&change.address, held, &change.work) => (nature.changed.0, DataEffect::Deleted, cost),
+        _ if is_shortened => (live.map_or(nature.changed.0, |seen| seen.effects.0), DataEffect::Deleted, cost),
         _ if let Some(Live { effects: (interruption, data), .. }) = live => (*interruption, *data, cost),
         (Action::Run, _) if change.address.kind() == Kind::Process => (Interruption::None, DataEffect::Unknown, cost),
         (Action::Create | Action::Adopt | Action::Run, _) | (_, Reason::Missing) => (Interruption::None, nature.made, cost),
@@ -367,17 +397,6 @@ pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: V
 }
 
 fn origin(stated: &Value) -> Option<Origin> { Origin::deserialize(stated.get("origin")?).ok() }
-
-fn expires_sooner(address: &Address, held: Option<&Value>, work: &Value) -> bool {
-    let days = |stated: &Value| stated.pointer("/settings/expire")?.as_str()?.parse::<Days>().ok();
-    let is_locked = |stated: &Value| stated.pointer("/settings/lock").and_then(Value::as_bool) == Some(true);
-    let is_shorter = |earlier: Option<Days>| days(work).is_some_and(|next| earlier.is_none_or(|earlier| next < earlier));
-    address.kind() == Kind::Bucket
-        && match held {
-            Some(held) => is_shorter(days(held)) || is_locked(held) && !is_locked(work),
-            None => matches!(origin(work), Some(Origin::Adopt(_))) && is_shorter(None),
-        }
-}
 
 fn taken_over(address: &Address, held: Option<&Value>, work: &Value) -> Option<String> {
     let is_adopted = address.kind() == Kind::Database && matches!((held.and_then(origin), origin(work)), (None | Some(Origin::Existing(_)), Some(Origin::Adopt(_))));

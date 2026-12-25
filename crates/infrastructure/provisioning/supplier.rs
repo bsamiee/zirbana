@@ -63,14 +63,11 @@ impl<T: Native> Wanted<'_, T> {
                 let standing = T::compare(&found, change, supplier.provider());
                 (Some(found), standing)
             }
-            Self::Removed(held) => match supplier.require(held).await {
-                Err(error) if error.refusal() == Some(Refusal::Absent) => (None, Standing::Settled),
-                found => {
-                    let found = found?;
-                    let standing = T::removal(&found);
-                    (Some(found), standing)
-                }
-            },
+            Self::Removed(held) => {
+                let found = supplier.recorded(held).await?;
+                let standing = found.as_ref().map_or(Standing::Settled, T::removal);
+                (found, standing)
+            }
         })
     }
 
@@ -196,6 +193,16 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         self.converge(supplier, Wanted::Removed(held)).await.map(drop)
     }
 
+    pub async fn abandoned<T: Native>(&self, supplier: &dyn Supplier<T>) -> Result<Option<(Uuid, Observation<T>)>, Failure<Address, ProviderError>> {
+        let Some(earlier) = self.standing.as_ref().filter(|request| matches!(request.outcome, Some(Err(_)))) else { return Ok(None) };
+        let found = supplier.read(Lookup::Owner(earlier.id)).await.map_err(Failure::Effect)?;
+        if found.is_none() {
+            let account = self.decoded::<Receipt>("receipt", earlier.receipt.as_ref())?.and_then(|receipt| receipt.account);
+            supplier.verify_account(&format!("the order {}", earlier.id), account.as_deref()).await.map_err(Failure::Effect)?;
+        }
+        Ok(found.map(|found| (earlier.id, found)))
+    }
+
     async fn found<T: Native>(&mut self, supplier: &dyn Supplier<T>, wanted: Wanted<'_, T>) -> Result<Observation<T>, Failure<Address, ProviderError>> {
         self.converge(supplier, wanted).await?.ok_or_else(|| self.refused(Fault::Stale).into())
     }
@@ -281,7 +288,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         let checking = async {
             match order.stage {
                 Stage::Unsent if matches!(wanted, Wanted::Created(_)) => supplier.account().await,
-                Stage::Unanswered => supplier.absent(&format!("the order {}", self.request.id), order.receipt.account.as_deref()).await.map(|()| order.receipt.account.clone()),
+                Stage::Unanswered => supplier.verify_account(&format!("the order {}", self.request.id), order.receipt.account.as_deref()).await.map(|()| order.receipt.account.clone()),
                 _ => Ok(order.receipt.account.clone()),
             }
         };

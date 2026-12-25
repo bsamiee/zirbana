@@ -93,7 +93,7 @@ impl Scope for Account {
         self.config.region().map(AsRef::as_ref).ok_or_else(|| Provider::Aws.refuse("the request", "it needs a region"))
     }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { account_id(&self.config).await.map(Some) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.cached("account", async || account_id(&self.config).await).await.map(Some) }
 
     #[cfg(feature = "aws-dns")]
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { crate::route53::progress(&self.config, &operation.receipt::<String>(Provider::Aws)?).await }

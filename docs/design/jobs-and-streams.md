@@ -224,6 +224,8 @@ Its reader goes on at once. Cancelled records cannot be replayed, so read the `m
 |  [06]   | Message in the outbox | Until delivered, and 1 day after                                           |
 |  [07]   | Message set aside     | Until you [resolve it](#021-messages_set_aside)                            |
 
+Shorter `retention`, and a `size` that is new or smaller, also delete what is stored already. The plan then says `data: deleted`.
+
 Restoring one database takes it back in time alone, and the other keeps what came later:
 - Receiving database: jobs that ended after the backup run again. The relay sends again what it delivered within the last day
 - Jobs delivered earlier than that and missing in the backup are lost, so back this database up more than once a day

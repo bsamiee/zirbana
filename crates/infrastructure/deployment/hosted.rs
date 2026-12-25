@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::nonpoison::Mutex;
 
 use futures::TryStreamExt;
-use futures::future::OptionFuture;
+use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -21,7 +21,7 @@ use zirbana::names::Name;
 use zirbana::provider::digitalocean::Postgres;
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::digitalocean::Team;
-use zirbana_accounts::{Declaration, Lookup, Observation, Owner, Recorded, Records, Supplier, Survey};
+use zirbana_accounts::{Declaration, Lookup, Observation, ProviderError, Recorded, Records, Supplier, Survey};
 use zirbana_managed_databases::pools::{self, Pool};
 use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server};
 use zirbana_placement::catalog::Generated;
@@ -179,7 +179,7 @@ pub(crate) async fn share(
     unsupported(instance).map_or(Ok(()), |refused| Err(unsupported_by(name, refused.reason)))?;
     let held = taken.or_else(|| change.held.clone()).ok_or_else(|| refused(&address, "has no recorded native identity"))?;
     let team = change.configuration.account(accounts)?;
-    let (cluster, owner, pools) = (change.configuration.recorded(&team, &address, &held).await?, holder(&held), &team as &dyn Supplier<Pool>);
+    let (cluster, pools) = (change.configuration.recorded(&team, &address, &held).await?, &team as &dyn Supplier<Pool>);
     let access = team.connection(&cluster, false).await?;
     let ((host, port), endpoints) = (endpoint(name, &access.endpoint)?, administered(name, &access)?);
     let logins = instance.shares.iter().flat_map(|share| [share.native_name.clone(), engine_role(&share.native_name, EngineRole::Reader)]).collect::<Vec<_>>();
@@ -201,9 +201,9 @@ pub(crate) async fn share(
     let pooled = async |request: &DatabaseRequest<'_>, connections: Option<u64>| {
         let (database, user) = (request.native_name, &request.roles.writer);
         let size = connections.and_then(|connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| unsupported_by(name, "invalid pool size"))?;
-        let holder = Uuid::new_v5(&owner, user.as_bytes());
+        let holder = pool_holder(&cluster.identity.id, user);
         let changed = match open.iter().find(|pool| pool.is_owned_by(holder)) {
-            Some(pool) => pools.change(&Recorded { identity: pool.identity.clone(), owner: Some(holder), account: None }, &size, owner).await,
+            Some(pool) => pools.change(&Recorded { identity: pool.identity.clone(), owner: Some(holder), account: None }, &size, holder).await,
             None => pools.create(pools::Request { server: &cluster, database, user, size }, holder).await,
         }?;
         let pool = OptionFuture::from(changed.id.as_deref().map(|id| pools.read(Lookup::Id(id)))).await.transpose()?.flatten();
@@ -228,21 +228,15 @@ pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot
 
 pub(crate) async fn release_pools(change: &Change, unclaimed: &BTreeSet<String>, accounts: &Accounts) -> Result<(), DeploymentError> {
     let Some(held) = &change.held else { return Ok(()) };
-    close_pools(&change.configuration.account(accounts)?, held, unclaimed.iter().map(String::as_str)).await
+    Ok(close_pools(&change.configuration.account(accounts)?, &held.identity.id, unclaimed.iter().map(String::as_str)).await?)
 }
 
-fn holder(held: &Recorded) -> Uuid { held.owner.unwrap_or_else(|| Uuid::new_v5(&Uuid::NAMESPACE_OID, held.identity.id.as_bytes())) }
+fn pool_holder(server: &str, database: &str) -> Uuid { Uuid::new_v5(&Uuid::new_v5(&Uuid::NAMESPACE_OID, server.as_bytes()), database.as_bytes()) }
 
-async fn close_pools(team: &Team, held: &Recorded, databases: impl IntoIterator<Item = &str>) -> Result<(), DeploymentError> {
-    let (owner, supplier) = (holder(held), team as &dyn Supplier<Pool>);
-    let holders = databases.into_iter().map(|database| Uuid::new_v5(&owner, database.as_bytes())).collect::<BTreeSet<_>>();
-    for Observation { identity, owner: mark, .. } in pools::held(team, &held.identity.id).await? {
-        let request = mark.as_ref().and_then(Owner::request).filter(|request| holders.contains(request));
-        if request.is_some() {
-            supplier.remove(&Recorded { identity, owner: request, account: None }, owner).await?;
-        }
-    }
-    Ok(())
+async fn close_pools(team: &Team, server: &str, databases: impl IntoIterator<Item = &str>) -> Result<(), ProviderError> {
+    let (supplier, holders) = (team as &dyn Supplier<Pool>, databases.into_iter().map(|database| pool_holder(server, database)).collect::<BTreeSet<_>>());
+    let held = pools::held(team, server).await?.into_iter().filter_map(|pool| Some((pool.owning_request().filter(|holder| holders.contains(holder))?, pool)));
+    join_all(held.map(async |(holder, pool)| supplier.delete(&pool, holder).await)).await.into_iter().try_for_each(|closed| closed.map(drop))
 }
 
 pub(crate) const fn managed<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<&Postgres> {
@@ -318,9 +312,8 @@ pub(crate) async fn dispose(instance: &Address, database: &str, accounts: &Accou
     let (configuration, held) = configuration(state, &address)?.zip(state.held(&address)?).ok_or_else(|| refused(&address, "has no recorded database"))?;
     let team = configuration.account(accounts)?;
     let found = configuration.recorded(&team, &address, &held).await?;
-    close_pools(&team, &held, [database]).await?;
-    let access = team.connection(&found, false).await?;
-    let name = Name::try_new(&*configuration.resource)?;
+    let (closed, access) = tokio::join!(close_pools(&team, &held.identity.id, [database]), team.connection(&found, false));
+    let (access, name) = (closed.and(access)?, Name::try_new(&*configuration.resource)?);
     Ok(postgres::server(administered(&name, &access)?, bound).drop_database(database, &postgres::role_names(database)).await?)
 }
 

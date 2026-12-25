@@ -2,7 +2,6 @@ use core::fmt::{Debug, Display};
 use core::future::ready;
 
 use async_trait::async_trait;
-use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 use uuid::Uuid;
@@ -56,10 +55,12 @@ pub trait Scope: Debug + Send + Sync {
 
     async fn account(&self) -> Result<Option<String>, ProviderError>;
 
-    async fn absent(&self, id: &str, account: Option<&str>) -> Result<(), ProviderError> {
-        let current = OptionFuture::from(account.map(|_| self.account())).await.transpose()?.flatten();
-        let unknown = || Refusal::Invalid("the login in use is not known to belong to that account, so finding nothing does not prove that it is gone");
-        (current.as_deref() == account).ok_or_else(|| self.provider().refuse(format_args!("{id} of account {}", account.unwrap_or_default()), unknown()))
+    async fn reaches(&self, account: &str) -> Result<bool, ProviderError> { Ok(self.account().await?.as_deref() == Some(account)) }
+
+    async fn verify_account(&self, subject: &str, account: Option<&str>) -> Result<(), ProviderError> {
+        let Some(account) = account else { return Ok(()) };
+        let unknown = || Refusal::Invalid("the login in use is not known to reach that account, and what it does not find can still exist there");
+        self.reaches(account).await?.ok_or_else(|| self.provider().refuse(format_args!("{subject} of account {account}"), unknown()))
     }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Err(self.provider().refuse(operation, "the provider names no operation. Read the resource until it settles")) }
@@ -149,7 +150,7 @@ impl<T: Resource> dyn Supplier<T> + '_ {
 
     pub async fn recorded(&self, held: &Recorded) -> Result<Option<Observation<T>>, ProviderError> {
         match self.read(Lookup::Id(&held.identity.id)).await? {
-            None => self.absent(&held.identity.id, held.account.as_deref()).await.map(|()| None),
+            None => self.verify_account(&held.identity.id, held.account.as_deref()).await.map(|()| None),
             Some(found) if !found.is(self.provider(), &held.identity) => Err(self.provider().refuse(&held.identity.id, Refusal::Replaced)),
             Some(found) if !self.owns(&found, held.owner) => Err(self.provider().refuse(&held.identity.id, Refusal::Foreign)),
             found => Ok(found),
