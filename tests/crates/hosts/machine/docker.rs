@@ -4,34 +4,50 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
 
-use rstest::rstest;
+use itertools::iproduct;
 use semver::Version;
 use zirbana_machine::docker::{Change, GROUP, Installation, Membership, with_group};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const MINIMUM: Version = Version::new(39, 7, 1);
+#[derive(Debug, Clone, Copy)]
+struct Daemon {
+    is_installed: bool,
+    is_running: bool,
+    is_open: bool,
+    membership: Membership,
+}
+
+impl Daemon {
+    const fn after(self, change: Change) -> Self {
+        match (change, self.membership) {
+            (Change::Install, _) => Self { is_installed: true, is_running: false, ..self },
+            (Change::Start, _) => Self { is_running: self.is_installed, ..self },
+            (Change::AddToGroup, Membership::Absent) => Self { membership: Membership::NextLogin, ..self },
+            (Change::Reconnect, Membership::NextLogin) => Self { membership: Membership::Effective, ..self },
+            (Change::AddToGroup | Change::Reconnect, _) => self,
+        }
+    }
+
+    const fn is_serving(self) -> bool { self.is_installed && self.is_running && (self.is_open || matches!(self.membership, Membership::Root | Membership::Effective)) }
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::bare_user(None, false, false, false, Membership::Absent, &[Change::Install, Change::Start, Change::AddToGroup, Change::Reconnect])]
-#[case::distribution_build(Some("39.7.1+distribution.7"), true, true, true, Membership::Effective, &[])]
-#[case::stopped_supported(Some("39.7.1"), false, true, false, Membership::Effective, &[Change::Start])]
-#[case::running_with_an_old_login(Some("39.7.1"), false, true, true, Membership::NextLogin, &[Change::Reconnect])]
-#[case::working_access_through_another_policy(Some("39.7.1"), true, true, true, Membership::Absent, &[])]
-#[case::reachable_prerelease(Some("39.7.1-rc.1"), true, true, true, Membership::Effective, &[Change::Install, Change::Start])]
-#[case::newer_daemon_without_a_cli(Some("40.0.0"), false, false, true, Membership::Effective, &[Change::Install, Change::Start])]
-fn docker_preparation_orders_the_missing_prerequisites(
-    #[case] release: Option<&str>,
-    #[case] reachable: bool,
-    #[case] cli: bool,
-    #[case] service_active: bool,
-    #[case] membership: Membership,
-    #[case] want: &[Change],
-) -> Result<(), semver::Error> {
-    let state = Installation { release: release.map(Version::parse).transpose()?, reachable, cli, service_active, membership };
-    assert_eq!(state.changes(&MINIMUM), want, "{state:?}");
+#[test]
+fn docker_preparation_takes_every_change_the_login_needs_and_no_other() -> Result<(), semver::Error> {
+    const MINIMUM: Version = Version::new(39, 7, 1);
+    let releases = [(None, false), (Some("39.7.0"), false), (Some("39.7.1-rc.1"), false), (Some("39.7.1"), true), (Some("39.7.1+distribution.7"), true), (Some("40.0.0"), true)];
+    let memberships = [Membership::Root, Membership::Effective, Membership::NextLogin, Membership::Absent];
+    for ((stated, is_recent), reachable, cli, service_active, membership) in iproduct!(releases, [false, true], [false, true], [false, true], memberships) {
+        let found = Installation { release: stated.map(Version::parse).transpose()?, reachable, cli, service_active, membership };
+        let daemon = Daemon { is_installed: cli && is_recent, is_running: reachable || service_active, is_open: reachable, membership };
+        let changes = found.changes(&MINIMUM);
+        let without = |skipped: Option<usize>| changes.iter().enumerate().filter(|(index, _)| Some(*index) != skipped).fold(daemon, |held, (_, &change)| held.after(change)).is_serving();
+        assert!(without(None), "{changes:?} leave the login of {found:?} without Docker");
+        let spare = (0..changes.len()).filter(|&index| without(Some(index))).collect::<Vec<_>>();
+        assert_eq!(spare, Vec::<usize>::new(), "{found:?} needs fewer than {changes:?}");
+    }
     Ok(())
 }
 

@@ -1,50 +1,105 @@
-use std::fs::Permissions;
-use std::io;
+use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use proptest::arbitrary::any;
+use proptest::collection::{btree_map, vec};
+use proptest::sample::select;
+use proptest::strategy::{Just, Strategy};
+use proptest::test_runner::Config;
+use proptest::{option, prop_assert_eq, prop_oneof, property_test};
 use tempfile::TempDir;
 use zirbana_filesystem::{replace, replacement};
 
+use crate::fixtures::{Tree, watched};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+struct Source<'case> {
+    file: &'case Path,
+    before: &'case Tree,
+    rest: &'case [u8],
+    is_cut: bool,
+}
+
+impl Read for Source<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        assert_eq!(Tree::at(self.file)?, *self.before, "what stands there while its replacement arrives");
+        if self.is_cut && self.rest.is_empty() { Err(ErrorKind::ConnectionReset.into()) } else { self.rest.read(buffer) }
+    }
+}
+
+fn file() -> impl Strategy<Value = (u32, Vec<u8>)> { (select(vec![0o400, 0o600, 0o644, 0o666, 0o755]), vec(any::<u8>(), 0..24)) }
+
+fn tree() -> impl Strategy<Value = Tree> {
+    let leaf = prop_oneof![file().prop_map(|(mode, bytes)| Tree::File(mode, bytes)), select(vec!["a", "../nowhere", "/etc"]).prop_map(|target| Tree::Link(target.into()))];
+    let held = leaf.prop_recursive(2, 8, 3, |inner| {
+        let entries = btree_map("[a-c]".prop_map(Into::into), inner, 0..3);
+        (select(vec![0o700, 0o755, 0o777]), entries).prop_map(|(mode, entries)| Tree::Folder(mode, entries))
+    });
+    prop_oneof![1 => Just(Tree::Absent), 5 => held]
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[test]
-fn a_replacement_appears_whole_with_its_mode_and_an_abandoned_one_never_does() -> io::Result<()> {
+#[property_test]
+fn a_file_is_replaced_whole_with_its_mode_or_stays_as_it_was(
+    #[strategy = option::of(file())] earlier: Option<(u32, Vec<u8>)>,
+    #[strategy = file()] later: (u32, Vec<u8>),
+    is_cut: bool,
+    is_callers: bool,
+) {
     let folder = TempDir::new()?;
-    let file = folder.path().join("keys/app.key");
-    replace(&file, 0o600, b"first".as_slice())?;
-    let mut reader = fs_err::File::open(&file)?;
-    let mut abandoned = replacement::stage(&file, 0o600)?;
-    io::Write::write_all(&mut abandoned, b"half")?;
-    drop(abandoned);
-    assert_eq!(fs_err::read(&file)?, b"first");
-    replace(&file, 0o640, b"second".as_slice())?;
-    assert_eq!((io::read_to_string(&mut reader)?.as_str(), fs_err::read(&file)?.as_slice()), ("first", b"second".as_slice()), "a reader keeps the file it opened");
-    assert_eq!(fs_err::metadata(&file)?.permissions().mode() & 0o777, 0o640);
-    assert_eq!(fs_err::read_dir(folder.path().join("keys"))?.count(), 1, "no staged file stays");
-    Ok(())
+    let keys = folder.path().join("keys");
+    let file = keys.join("app.key");
+    let before = earlier.map_or(Tree::Absent, |(mode, bytes)| Tree::File(mode, bytes));
+    before.plant(&file)?;
+    let (mode, bytes) = later;
+    let source = Source { file: &file, before: &before, rest: &bytes, is_cut };
+    let placed = if is_callers { replacement::create(&file, mode, source) } else { replace(&file, mode, source) };
+    let want = if is_cut { before } else { Tree::File(mode, bytes) };
+    let entries = usize::from(want != Tree::Absent);
+    prop_assert_eq!((placed.is_ok(), Tree::at(&file)?, fs_err::read_dir(keys)?.count()), (!is_cut, want, entries), "{:?}", placed);
 }
 
 #[test]
-fn a_copy_outlives_its_source_and_puts_back_files_links_folders_and_absence() -> io::Result<()> {
+fn a_reader_in_a_loop_finds_each_version_whole_with_its_mode_and_the_link_beside_it() -> io::Result<()> {
     let folder = TempDir::new()?;
-    let at = |path: &str| folder.path().join(path);
-    replace(&at("live/bin/tool"), 0o750, b"first".as_slice())?;
-    replacement::link(Path::new("bin/tool"), &at("live/current"))?;
-    fs_err::set_permissions(at("live/bin"), Permissions::from_mode(0o700))?;
-    replacement::copy(&at("live"), &at("kept/0"))?;
-    replacement::copy(&at("missing"), &at("kept/1"))?;
-    replace(&at("live/bin/tool"), 0o755, b"second".as_slice())?;
-    replacement::link(Path::new("bin/other"), &at("live/current"))?;
-    replace(&at("missing"), 0o644, b"new".as_slice())?;
-    replacement::copy(&at("kept/0"), &at("live"))?;
-    replacement::copy(&at("kept/1"), &at("missing"))?;
-    replacement::remove(&at("kept"))?;
-    replacement::remove(&at("kept"))?;
-    assert_eq!((fs_err::read(at("live/bin/tool"))?.as_slice(), fs_err::read_link(at("live/current"))?.as_path()), (b"first".as_slice(), Path::new("bin/tool")));
-    let modes = ["live/bin/tool", "live/bin"].map(|path| fs_err::metadata(at(path)).map(|held| held.permissions().mode() & 0o777));
-    assert_eq!(modes.into_iter().collect::<io::Result<Vec<_>>>()?, [0o750, 0o700]);
-    assert!(!fs_err::exists(at("missing"))? && !fs_err::exists(at("kept"))?);
-    assert_eq!(fs_err::read_dir(at("live"))?.count(), 2, "no staged link stays");
-    Ok(())
+    let [file, name] = ["state", "current"].map(|name| folder.path().join(name));
+    let version = |turn: u8| (if turn.is_multiple_of(2) { 0o600 } else { 0o666 }, vec![turn; 1 + 64 * usize::from(turn)]);
+    let place = |turn: u8| {
+        let (mode, bytes) = version(turn);
+        replace(&file, mode, bytes.as_slice())?;
+        replacement::link(Path::new(&turn.to_string()), &name)
+    };
+    place(0)?;
+    watched(
+        || (1..=200).try_for_each(place),
+        || {
+            let mut opened = fs_err::File::open(&file)?;
+            let mode = opened.metadata()?.permissions().mode() & 0o777;
+            let mut bytes = Vec::new();
+            opened.read_to_end(&mut bytes)?;
+            let turn = bytes.first().copied().unwrap_or_default();
+            assert_eq!((mode, bytes), version(turn), "a reader finds a part of version {turn}");
+            fs_err::read_link(&name).map(drop)
+        },
+    )?
+}
+
+#[property_test(config = Config::with_cases(96))]
+fn a_copy_is_its_source_whatever_stood_there_and_outlives_it(#[strategy = tree()] source: Tree, #[strategy = tree()] former: Tree) {
+    let folder = TempDir::new()?;
+    let [live, kept] = ["live", "undo/kept"].map(|path| folder.path().join(path));
+    let held = || Ok::<_, io::Error>([Tree::at(&live)?, Tree::at(&kept)?]);
+    source.plant(&live)?;
+    former.plant(&kept)?;
+    replacement::copy(&live, &kept)?;
+    prop_assert_eq!(held()?, [source.clone(), source.clone()]);
+    replacement::remove(&live)?;
+    prop_assert_eq!(held()?, [Tree::Absent, source.clone()]);
+    replacement::copy(&kept, &live)?;
+    replacement::remove(&kept)?;
+    replacement::remove(&kept)?;
+    prop_assert_eq!(held()?, [source, Tree::Absent]);
 }
