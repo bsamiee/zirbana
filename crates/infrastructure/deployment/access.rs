@@ -99,7 +99,7 @@ impl<'run> Lookup<'run> {
             (_, None) => self.services(&local_resources(document, &state.native())?.instances)?,
         };
         let connections = operator.environment.map(|named| operator.connections(named));
-        let tasks = state.records.values().filter_map(|record| TaskRun::latest(record).map(|run| run.container)).collect::<BTreeSet<_>>();
+        let tasks = state.records.values().filter_map(|record| TaskRun::latest(record).map(|task| task.container)).collect::<BTreeSet<_>>();
         let listed = stream::iter(machines)
             .map(async |(name, machine)| {
                 let listing = async {

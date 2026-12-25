@@ -192,5 +192,6 @@ HTTPS routes order no certificate. Without one, Traefik serves a self-signed cer
 
 - `Resolver` redirects every request on its `http` entry point to HTTPS. Give plain HTTP routes another entry point
 - Orders are proven over HTTP, which gives no wildcard certificates
+- If your program is killed during an order, its file stays. The next `certify` for the same names deletes it
 - `Proxy::certificates` looks once and returns `None` if one hostname is not covered
 - It judges the certificate Traefik serves for the hostname. An expired one of the exact name hides a valid wildcard
