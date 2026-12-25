@@ -9,7 +9,7 @@ use heck::AsUpperCamelCase;
 use itertools::{Either, Itertools};
 use zirbana::names::python_identifier;
 
-use crate::builders::{Bindings, Builder, Child, Conversion, Language, Parameter, ParameterKind, Site, formatted, homed, identifier};
+use crate::builders::{Bindings, Builder, Conversion, Language, Parameter, ParameterKind, Site, formatted, homed, identifier};
 use crate::schema::{Field, SchemaNode, SchemaType};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -191,7 +191,7 @@ fn documented(read: &Bindings<'_>, built: &Builder<'_>, parameters: &[&Parameter
 fn definitions<'description>(read: &Bindings<'description>) -> BTreeMap<String, SchemaNode<'description>> {
     let within = |node: &SchemaNode<'description>| match node.shape.named() {
         _ if read.maker(node).is_some() => Vec::new(),
-        Some(name) => read.shape(name).map(|shape| read.typed(shape, name, name)).into_iter().collect(),
+        Some(name) => read.expanded(name).into_iter().collect(),
         None => node.children().into_iter().cloned().collect(),
     };
     let mut pending = read.builders().flat_map(|built| iter::chain(built.arguments(), built.options()).map(move |parameter| read.accepted(built, parameter))).collect::<Vec<_>>();
@@ -250,18 +250,14 @@ fn dictionary(site: Site<'_, '_>, local: &str, node: &SchemaNode<'_>) -> python:
 
 // --- [BUILDERS]
 
-fn children<'description>(read: &Bindings<'description>, built: &Builder<'description>) -> impl Iterator<Item = Child<'description>> {
-    read.children().filter(move |child| child.parent == built.shape && child.builder == built.name)
-}
-
 fn class<'description>(site: Site<'_, 'description>, built: &Builder<'description>) -> python::Tokens {
     quote! {
         class $(homed(&made(site, built)).1)($(value(site, "Declaration"))):
             $(docstring(summary(site.read, built)))
             $['\n']
             __slots__ = ()
-            $(for child in children(site.read, built) => _children: $(python::import("collections.abc", "Mapping"))[str, $(named(site, &handle(child.row)))])
-            $(for child in children(site.read, built) {
+            $(for child in built.children() => _children: $(python::import("collections.abc", "Mapping"))[str, $(named(site, &handle(child.row)))])
+            $(for child in built.children() {
                 $['\n']
                 @property
                 def $(python_identifier(child.field))(self) -> $(python::import("collections.abc", "Mapping"))[str, $(named(site, &handle(child.row)))]:
@@ -323,7 +319,8 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
         kinds("many", false),
         built.tag.map(|tag| quote!(tag=$(quoted(tag)))),
         built.shared().map(|(key, kind)| quote!(reference=None if $(python_identifier(key)) is None else $(address(kind, &python_identifier(key))))),
-        children(read, built)
+        built
+            .children()
             .next()
             .map(|child| quote!(children=$(helper("Children"))(field=$(quoted(child.field)), kind=$(quoted(child.kind)), implied=$(quoted(child.implied)), made=$(named(site, &handle(child.row)))))),
     ];

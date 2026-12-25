@@ -140,7 +140,7 @@ class MachineConnection(TypedDict):
     private: NotRequired[bool]
     """Use a private address reachable from the engine. Defaults to the kind of address the server has."""
     sessions: NotRequired[int]
-    """Maximum concurrent commands and streams on the connection. Defaults to workload demand, subject to the server's session limit."""
+    """Maximum concurrent commands on the connection. Defaults to 10, the limit of an OpenSSH server that states none."""
     timeout: NotRequired[zirbana.Duration]
     """Timeout for connecting and authenticating. Defaults to 30 seconds."""
     unanswered: NotRequired[int]
