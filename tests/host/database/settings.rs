@@ -9,8 +9,6 @@ use std::net::TcpListener;
 
 use futures::future::join3;
 use secrecy::SecretString;
-use serde::Deserialize;
-use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection};
 use tokio::time::timeout;
@@ -173,12 +171,6 @@ async fn a_new_value_reaches_pooled_clients_between_transactions(own: &Own) -> R
 }
 
 async fn each_role_gets_its_share_and_samples_name_who_waits(own: &Own) -> Result<(), Box<dyn Error>> {
-    #[derive(Deserialize)]
-    struct Pool {
-        database: String,
-        user: String,
-        clients: [u64; 2],
-    }
     let ([direct, pooled], server) = (own.ports, own.server());
     let (shop, blog, bounded) = (RoleNames::derived("shop"), RoleNames::derived("blog"), stated(&[("temp_file_limit", "1GB")]));
     let databases = [requested(&shop, &bounded, 2), requested(&blog, &bounded, 0)];
@@ -217,8 +209,8 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &Own) -> Resul
         until(&administrator, "EXISTS (SELECT FROM pg_locks WHERE NOT granted)").await?;
         let queued = loop {
             let observed = server.endpoints.with_pooler(async |console| PoolerSample::observe(console).await).await?;
-            let pools = serde_json::to_value(observed.ok_or("no pooler answered")?)?.get_mut("pools").map(Value::take).ok_or("a sample without pools")?;
-            let waiting = Vec::<Pool>::deserialize(pools)?.into_iter().filter(|pool| pool.clients[1] > 0).map(|pool| (pool.database, pool.user, pool.clients[1])).collect::<Vec<_>>();
+            let pools = observed.ok_or("no pooler answered")?.pools.into_iter();
+            let waiting = pools.filter(|pool| pool.waiting_clients > 0).map(|pool| (pool.database, pool.user, pool.waiting_clients)).collect::<Vec<_>>();
             if !waiting.is_empty() {
                 break waiting;
             }
