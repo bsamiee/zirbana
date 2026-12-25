@@ -8,6 +8,7 @@ use std::io;
 use std::sync::{Arc, OnceLock, Weak};
 
 use russh::client::{self, ChannelOpenHandle, DisconnectReason, Handle, Msg, RekeyServerKey, Session};
+use russh::kex::{EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT, EXTENSION_SUPPORT_AS_CLIENT};
 use russh::keys::{PublicKey, PublicKeyOrCertificate};
 use russh::{Channel, Disconnect, Preferred};
 use rustix::net::sockopt;
@@ -110,7 +111,7 @@ impl Client {
         let state = Arc::new(SessionState::new(options.host.clone(), options.jump.as_ref().map(|jump| jump.0.state.clone())));
         let remote = Handler { host_keys: options.host_keys.clone(), state: state.clone(), _lifetime: state.ended.clone().drop_guard() };
         let mut config = client::Config::default();
-        config.preferred = options.host_keys.preferred(options.preferred.clone());
+        config.preferred = with_extensions(options.host_keys.preferred(options.preferred.clone()));
         let mut stream = TimeoutStream::new(stream);
         if let Some((interval, unanswered)) = options.keepalive {
             config.keepalive_interval = Some(interval);
@@ -296,6 +297,11 @@ impl<S: AsyncWrite> AsyncWrite for CancellableStream<S> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn with_extensions(preferred: Preferred) -> Preferred {
+    let extensions = [EXTENSION_SUPPORT_AS_CLIENT, EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT].into_iter().filter(|name| !preferred.kex.contains(name));
+    Preferred { kex: preferred.kex.iter().copied().chain(extensions).collect(), ..preferred }
+}
 
 pub(crate) async fn complete_or_release<T, F>(operation: impl Future<Output = T> + Send + 'static, abandoned: impl FnOnce(T) -> F + Send + 'static) -> T
 where
