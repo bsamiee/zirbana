@@ -41,4 +41,4 @@ await transaction.CommitAsync();
 - With Entity Framework Core, pass `context.Database.GetDbConnection()` inside `BeginTransactionAsync`
 - `SendOptions` takes a `Key` that suppresses duplicates of an unfinished job, a `Delay` and `Headers`
 - Pass `JsonSerializerOptions`, or a source-generated `JsonTypeInfo<T>` in an app that is trimmed or compiled ahead of time
-- The current `Activity` goes along as `traceparent`, so the handler continues its trace in any language
+- `SendAsync` passes the trace of `Activity.Current` on, so a handler in any language continues it

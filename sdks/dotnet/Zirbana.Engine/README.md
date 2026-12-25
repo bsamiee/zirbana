@@ -23,11 +23,12 @@ internal sealed class Receipts(Engine engine, Mailer mailer) : BackgroundService
 }
 ```
 
-- A handler that returns completes its job. An exception requests a retry with backoff
+- Handlers that return complete their job. An exception requests a retry with backoff
 - Return `Outcome.Retry(delay)` to choose the delay, or `Outcome.Failed` to keep a job as a dead letter without another attempt
 - Token `cancelled` ends an attempt past its `Timeout`, at the end of a drain or after its lease is lost
 - `WorkerOptions` also takes `Retry` limits, the `GracePeriod` of a drain, 8 seconds unless stated, and a worker `Version`
-- `Failed` receives the exception of each attempt. It writes to standard error unless set, for example to an `ILogger`. If it throws, the worker ends with both exceptions
+- `Failed` receives the exception of each attempt. Set it to call your logger in place of writing to standard error
+- An exception `Failed` throws itself ends the worker
 - Add the `ActivitySource` named `Zirbana` to OpenTelemetry to record a span per attempt, in the trace of the sender
 - `EngineException` reports an engine that ended early, with its status or signal
 
@@ -58,7 +59,8 @@ if (plan.ExitStatus.ExitCode != 0) throw new InvalidOperationException(plan.Stan
 using JsonDocument document = JsonDocument.Parse(plan.StandardOutput);
 ```
 
-- `RunAsync` returns both output streams and the exit status. Cancelling its token asks the command to stop, waits for it and throws with its standard error
+- `RunAsync` returns both output streams and the exit status
+- Cancelling its token asks the command to stop, waits until it has and throws with its standard error
 - `Command` returns the `ProcessStartInfo` of a command. Start it with `Process.Start` for a terminal, or redirect it to follow `logs`
 - `Environment` adds variables to this process's own, and `Executable` selects another engine
 - In an image whose `USER` does not own the app, copy it with `COPY --chmod=a+rX`, as NuGet makes the engine executable for its owner alone
