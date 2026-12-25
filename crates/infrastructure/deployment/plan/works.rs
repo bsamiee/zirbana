@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use futures::future::{OptionFuture, join_all};
 use oci_spec::distribution::Reference;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use zirbana::app::process::Trigger;
 use zirbana::app::source::{ImageDigest, Source};
