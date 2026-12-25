@@ -34,7 +34,7 @@ aws-sdk-s3.workspace = true
 aws-smithy-http-client.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 object_store.workspace = true
-proptest.workspace = true
+proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 zirbana-accounts.workspace = true
