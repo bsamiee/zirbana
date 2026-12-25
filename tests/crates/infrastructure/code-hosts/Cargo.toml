@@ -15,7 +15,7 @@ bench   = false
 async-trait.workspace = true
 fs-err.workspace = true
 http.workspace = true
-percent-encoding.workspace = true
+percent-encoding = { workspace = true, features = ["alloc"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "process"] }
 zirbana-accounts-tests.workspace = true

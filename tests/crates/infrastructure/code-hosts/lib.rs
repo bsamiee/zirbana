@@ -1,7 +1,10 @@
+#![feature(nonpoison_mutex, sync_nonpoison)]
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+use std::sync::nonpoison::{Mutex, MutexGuard};
 use std::{env, io};
 
 use async_trait::async_trait;
@@ -39,7 +42,7 @@ impl CodeHosts {
     #[must_use]
     pub fn new(folder: &Path, state: State) -> Self { Self { folder: folder.to_owned(), state: Arc::new(Mutex::new(state)) } }
 
-    pub fn state(&self) -> MutexGuard<'_, State> { self.state.lock().unwrap_or_else(PoisonError::into_inner) }
+    pub fn state(&self) -> MutexGuard<'_, State> { self.state.lock() }
 
     #[must_use]
     pub fn repository(&self, name: &str) -> PathBuf { self.folder.join(format!("github.com/{name}.git")) }

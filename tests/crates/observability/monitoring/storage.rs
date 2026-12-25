@@ -3,7 +3,8 @@ use core::net::Ipv4Addr;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::nonpoison::{Mutex, MutexGuard};
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -67,7 +68,7 @@ struct Arrived {
 struct Receiver(Arc<Mutex<Arrived>>);
 
 impl Receiver {
-    fn held(&self) -> MutexGuard<'_, Arrived> { self.0.lock().unwrap_or_else(PoisonError::into_inner) }
+    fn held(&self) -> MutexGuard<'_, Arrived> { self.0.lock() }
 
     fn answers(&self, answer: StatusCode) { self.held().answer = answer; }
 
