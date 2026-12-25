@@ -26,6 +26,7 @@ sha1.workspace = true
 shlex.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-io-timeout.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 zirbana-terminal.workspace = true

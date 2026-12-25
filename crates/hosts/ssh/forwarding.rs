@@ -1,7 +1,8 @@
 use core::fmt;
+use core::mem::DropGuard;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
-use core::pin::Pin;
+use core::pin::{Pin, pin};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::io;
@@ -9,15 +10,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use russh::client::{ChannelOpenHandle, Config, Msg};
-use russh::{Channel, ChannelOpenFailure, ChannelStream};
-use tokio::io::copy_bidirectional_with_sizes;
+use russh::{Channel, ChannelMsg, ChannelOpenFailure};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, copy_buf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::client::{Client, complete_or_release};
+use crate::client::{CancellableStream, Client, complete_or_release};
 use crate::errors::SshError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -131,7 +132,10 @@ impl Routes {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Client {
-    pub async fn direct(&self, target: Target) -> Result<ChannelStream<Msg>, SshError> { self.dial(target, (Ipv4Addr::LOCALHOST, 0).into()).await.map(Channel::into_stream) }
+    pub async fn direct(&self, target: Target) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + use<>, SshError> {
+        let channel = self.dial(target, (Ipv4Addr::LOCALHOST, 0).into()).await?;
+        Ok(CancellableStream::new(channel.into_stream(), self.0.state.ended.clone()))
+    }
 
     async fn dial(&self, target: Target, peer: SocketAddr) -> Result<Channel<Msg>, SshError> {
         let opened = match &target {
@@ -252,9 +256,37 @@ fn tcp_host(address: SocketAddr) -> String {
 
 async fn relay(channel: Channel<Msg>, mut socket: TcpStream) -> io::Result<()> {
     socket.set_nodelay(true)?;
-    let mut stream = channel.into_stream();
-    let packet = Config::default().maximum_packet_size as usize;
-    copy_bidirectional_with_sizes(&mut stream, &mut socket, packet, packet).await.map(drop)
+    let (mut read, write) = channel.split();
+    let (mut from, mut to) = socket.split();
+    let writer = write.make_writer();
+    let runtime = Handle::current();
+    let _closing = DropGuard::new(write, |write| drop(runtime.spawn(async move { write.close().await })));
+    let answered = CancellationToken::new();
+    let receiving = async {
+        loop {
+            match read.wait().await {
+                Some(ChannelMsg::Data { data }) => to.write_all(&data).await?,
+                Some(ChannelMsg::Eof) => {
+                    to.shutdown().await?;
+                    answered.cancel();
+                }
+                Some(ChannelMsg::Close) | None => break Ok(()),
+                Some(_) => (),
+            }
+        }
+    };
+    let sending = async {
+        let mut writer = pin!(writer);
+        copy_buf(&mut BufReader::with_capacity(Config::default().maximum_packet_size as usize, &mut from), &mut writer).await?;
+        writer.shutdown().await?;
+        answered.cancelled().await;
+        Ok(())
+    };
+    tokio::select! {
+        biased;
+        received = receiving => received,
+        sent = sending => sent,
+    }
 }
 
 fn report(result: Result<(), SshError>) {

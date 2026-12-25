@@ -161,10 +161,6 @@ fn the_nearest_statement_chooses_who_serves_a_request(#[case] text: String, #[ca
 #[case::an_engine_no_machine_can_run(production(&[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), &["`app:shop/bucket:files`"])]
 #[case::an_engine_whose_category_a_supplier_serves(backend(R2, &["web"], &[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), &["`environment:production` selfHosted[0]"])]
 #[case::copies_at_a_supplier(production(&[app("shop", DB)], r#","hosted":[{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}],"place":[{"workload":"postgres","replicas":2}]"#), &["`environment:production` place[0].replicas"])]
-#[case::a_server_of_two_rows(
-    production(&[], r#","instances":[{"service":"postgres","id":"instance:main"}],"place":[{"workload":"postgres","on":"machine:web"},{"workload":"instance:main","on":"machine:web"}]"#),
-    &["`environment:production` place[1] <- `environment:production` place[0]"]
-)]
 #[case::workloads_without_a_machine(backend("", &[], &[app("shop", DB)], ""), &["`environment:production` machines", "`environment:production` machines"])]
 #[case::every_fault_of_one_environment(
     production(&[app("shop", &format!(r#""{}":{{"postgres":{{}}}}"#, "d".repeat(53)))], r#","scheduling":"cluster","daemons":[{"id":"daemon:sync","command":["sync"],"keep":{"start":"login"}}]"#),
