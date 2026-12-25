@@ -83,7 +83,7 @@ pub(crate) async fn docker(home: EngineHome<'_>) -> Result<(Docker, Daemon), Dep
     Ok(match (endpoint(home)?, SYSTEM) {
         (Some(_), _) => reach().await?,
         (None, Os::Macos) => reach.retry(waits()).when(is_booting).await?,
-        (None, Os::Linux) => observed(installed(home).await?).await?,
+        (None, Os::Linux) => observed(Box::pin(installed(home)).await?).await?,
     })
 }
 
@@ -98,7 +98,7 @@ async fn installed(home: EngineHome<'_>) -> Result<Docker, DeploymentError> {
         }
     };
     let lock = EngineHome::System.path(Location::InstallLock);
-    connected(home, Machine::Local.while_locked(&lock, Privilege::Root, connected(home, installing), DeploymentError::from)).await
+    connected(home, Machine::Local.while_locked(&lock, Privilege::Root, Box::pin(connected(home, installing)), DeploymentError::from)).await
 }
 
 async fn connected(home: EngineHome<'_>, otherwise: impl Future<Output = Result<Docker, DeploymentError>>) -> Result<Docker, DeploymentError> {

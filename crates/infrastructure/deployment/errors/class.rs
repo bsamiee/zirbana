@@ -116,7 +116,7 @@ pub(super) fn service(error: &ServiceError) -> FailureClass {
     }
 }
 
-pub(super) fn route(error: &RouteError) -> FailureClass {
+pub(super) const fn route(error: &RouteError) -> FailureClass {
     match error {
         RouteError::Path { .. } | RouteError::Duplicate { .. } | RouteError::Upstream(_) => FailureClass::Refused,
         RouteError::Encode(_) => FailureClass::Defect,

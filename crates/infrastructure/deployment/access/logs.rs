@@ -72,19 +72,17 @@ impl Logs {
 impl Container {
     fn lines<'read>(&'read self, options: &'read LogsOptions, is_named: bool) -> impl Stream<Item = Result<LogOutput, DeploymentError>> + 'read {
         let source = if is_named { format!("{} ", self.address) } else { String::new() };
-        let read = move |options: LogsOptions| self.docker.api().logs(&self.id, Some(LogsOptions { timestamps: true, ..options })).boxed_local();
-        let lines = stream::try_unfold((read(options.clone()), Timestamp::MIN, Timestamp::MIN), move |(mut lines, seen, latest)| async move {
-            match lines.try_next().await? {
-                Some(line) => {
-                    let at = stamped(line.as_ref()).map(|(at, _)| at);
-                    Ok::<_, DeploymentError>(Some((Some(line).filter(|_| at.is_none_or(|at| at > seen)), (lines, seen, at.map_or(latest, |at| at.max(latest))))))
-                }
-                None => Ok(self.restarted(options).await?.map(|ended| {
-                    let seen = ended.max(latest);
-                    let since = i32::try_from(seen.as_second()).unwrap_or(options.since);
-                    (None, (read(LogsOptions { since, tail: LogsOptions::default().tail, ..options.clone() }), seen, seen))
-                })),
+        let read = move |asked: LogsOptions| self.docker.api().logs(&self.id, Some(LogsOptions { timestamps: true, ..asked })).boxed_local();
+        let lines = stream::try_unfold((read(options.clone()), Timestamp::MIN, Timestamp::MIN), async move |(mut lines, seen, latest)| match lines.try_next().await? {
+            Some(line) => {
+                let at = stamped(line.as_ref()).map(|(at, _)| at);
+                Ok::<_, DeploymentError>(Some((at.is_none_or(|at| at > seen).then_some(line), (lines, seen, at.map_or(latest, |at| at.max(latest))))))
             }
+            None => Ok(self.restarted(options).await?.map(|ended| {
+                let printed = ended.max(latest);
+                let since = i32::try_from(printed.as_second()).unwrap_or(options.since);
+                (None, (read(LogsOptions { since, tail: LogsOptions::default().tail, ..options.clone() }), printed, printed))
+            })),
         });
         lines.try_filter_map(move |line| ready(Ok(line.map(|line| attributed(&source, options.timestamps, &line))))).map_err(move |error| error.at(self.address.clone()))
     }

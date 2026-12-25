@@ -86,7 +86,7 @@ impl Checkout {
         let Self { folder, disk, .. } = self.clone();
         let judging = task::spawn_blocking(move || {
             let is_absent = existing(fs_err::metadata(folder))?.is_none();
-            let is_mounted = |disk: OsString| existing(mounted_at(disk.as_ref())).map(|found| found.flatten() == Some(disk));
+            let is_mounted = |recorded: OsString| existing(mounted_at(recorded.as_ref())).map(|found| found.flatten() == Some(recorded));
             Ok::<_, io::Error>(is_absent && disk.map_or(Ok(true), is_mounted)?)
         });
         judging.await?
@@ -189,10 +189,10 @@ async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, recor
         return Ok(None);
     }
     manager(Machine::Local, folder).reconcile(&service_prefix(project), &[], bound).await?;
-    if let Some((docker, observed)) = observed? {
+    if let Some((reached, observed)) = observed? {
         let removing = async {
-            docker.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
-            docker.prune_images(Some(&built(project)), |_, image| built_app(project, image).is_none(), bound).await?;
+            reached.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
+            reached.prune_images(Some(&built(project)), |_, image| built_app(project, image).is_none(), bound).await?;
             Ok::<_, DeploymentError>(())
         };
         removing.await.map_err(incomplete)?;

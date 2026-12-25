@@ -278,7 +278,7 @@ impl Plan {
         let exec = document.apps.iter().map(|app| (app.id.name().clone(), needed(app))).collect();
         let scope = Scope::Local { exec, observed: seen.map(observed), failures: Vec::new() };
         let placed = |&engine: &_| InstancePlacement { hosting: Hosting::Machine { engine, on: None }, major: None };
-        Ok(Self { changes: Some(changes.clone().into()), graph: Some(Kept(changes)), ..Self::new((document, None), resources, runs, |()| None, placed, scope) })
+        Ok(Self { graph: Some(Kept(changes.clone())), changes: Some(changes.into()), ..Self::new((document, None), resources, runs, |()| None, placed, scope) })
     }
 
     #[must_use]
@@ -349,8 +349,8 @@ impl Plan {
         Self {
             backend: document.backend.clone(),
             executable: None,
-            graph: None,
             environment: environment.map_or_else(|| zirbana::literal!(Name, zirbana::reference::LOCAL), |environment| environment.id.name().clone()),
+            graph: None,
             changes: None,
             applications,
             instances: instances.collect(),

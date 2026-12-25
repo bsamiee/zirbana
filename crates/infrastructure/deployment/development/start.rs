@@ -88,11 +88,11 @@ impl<'run> Starting<'run> {
         let (inputs, uncaptured) = environment.schemas().await;
         let (services, unresolved) = environment.resolved(&inputs);
         let continuous = apps.iter().flat_map(|app| app.processes().filter(|(_, process)| !process.run.is_task()).map(move |(name, _)| (app.id.name(), name)));
+        let processes = continuous.map(|(app, name)| process_name(&project, app, name, None)).collect();
         Ok(Self {
             environment,
             claim,
             reached,
-            processes: continuous.map(|(app, name)| process_name(&project, app, name, None)).collect(),
             project,
             inputs,
             services,
@@ -100,6 +100,7 @@ impl<'run> Starting<'run> {
             engine: OnceCell::new(),
             sources: OnceCell::new(),
             apps: apps.iter().map(|app| (app.id.name(), LocalApp { app, .. })).collect(),
+            processes,
             proxies: tokio::sync::Mutex::default(),
             session: Mutex::new(Session { home: environment.host.home.clone(), ..Session::default() }),
         })
@@ -118,11 +119,11 @@ impl<'run> Starting<'run> {
             [Segment::App(name), Segment::Artifacts] => step.bounded(Box::pin(self.acquire(name))).await?,
             [Segment::App(name), Segment::Process(process)] => {
                 let held = self.app(name)?;
-                let (name, process) = held.app.processes().find(|(declared, _)| *declared == process).ok_or_else(|| missing(process))?;
-                if process.run.is_task() {
-                    return Box::pin(self.run(step, held, name, process)).await;
+                let (process, declared) = held.app.processes().find(|(declared, _)| *declared == process).ok_or_else(|| missing(process))?;
+                if declared.run.is_task() {
+                    return Box::pin(self.run(step, held, process, declared)).await;
                 }
-                step.bounded(Box::pin(self.launch(held, name, process))).await?
+                step.bounded(Box::pin(self.launch(held, process, declared))).await?
             }
             [Segment::App(name), Segment::Release] => {
                 let LocalApp { app, .. } = self.app(name)?;
@@ -165,7 +166,7 @@ impl<'run> Starting<'run> {
             Some(reached) => Some(reached.clone()),
             None => {
                 guest::converge(document, host, needs, *bound).await?;
-                if needs { Some(guest::docker(home).await?) } else { guest::observe(home).await? }
+                if needs { Some(Box::pin(guest::docker(home)).await?) } else { guest::observe(home).await? }
             }
         };
         let Some((docker, daemon)) = reached else { return Ok(()) };

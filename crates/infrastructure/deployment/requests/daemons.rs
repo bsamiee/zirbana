@@ -146,8 +146,8 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
                 [] => Ok(None),
                 [path] => Ok(Some(Unit { machine: machine.cloned(), services: services.clone(), id, path: path.clone() })),
                 several => {
-                    let files = several.iter().map(|path| path.display()).join(", ");
-                    Err(DeploymentError::Destination { name: id.to_string(), reason: format!("it has several files, at {files}") })
+                    let places = several.iter().map(|path| path.display()).join(", ");
+                    Err(DeploymentError::Destination { name: id.to_string(), reason: format!("it has several files, at {places}") })
                 }
             }
         };

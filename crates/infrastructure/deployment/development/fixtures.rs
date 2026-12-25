@@ -108,8 +108,8 @@ async fn source_root(home: &Path) -> Result<PathBuf, DeploymentError> {
         projects.clone().filter(move |project| project.ends_with(&digest)).map(move |project| (ancestor, project))
     });
     let folders = stream::iter(candidates).filter_map(async |(ancestor, project)| {
-        let checkout = registered(home, project).await;
-        checkout.map(|held| held.map(|checkout| checkout.folder).filter(|folder| *folder == *ancestor)).transpose()
+        let found = registered(home, project).await;
+        found.map(|held| held.map(|checkout| checkout.folder).filter(|folder| *folder == *ancestor)).transpose()
     });
     let folder = pin!(folders).next().await.transpose()?;
     Ok(folder.map_or(working, PathBuf::from))

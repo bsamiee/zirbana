@@ -202,7 +202,7 @@ impl<'run> LocalEnvironment<'run> {
                 Ok::<_, DeploymentError>(())
             });
             forgetting.await?;
-            Ok(Applied { plan, outcome: self.converge(run, claim, graph, None).await?.outcome })
+            Ok(Applied { plan, outcome: Box::pin(self.converge(run, claim, graph, None)).await?.outcome })
         })
         .await
     }
@@ -211,15 +211,15 @@ impl<'run> LocalEnvironment<'run> {
         if self.lifetime == Lifetime::Command && !self.needs_docker() {
             return Ok(Session { home: self.host.home.clone(), ..Session::default() });
         }
-        let lease = OptionFuture::from(self.needs_docker().then(|| run.bounded(async || self.lease().await.map_err(|source| source.at(here(Some(Segment::Runtime))))))).await.transpose()?;
-        self.claimed(run, async |claim| self.converge(run, claim, self.graph(&claim.state(), self.needs_docker(), Reading::default())?, lease).await).await
+        let lease = OptionFuture::from(self.needs_docker().then(|| run.bounded(async || Box::pin(self.lease()).await.map_err(|source| source.at(here(Some(Segment::Runtime))))))).await.transpose()?;
+        self.claimed(run, async |claim| Box::pin(self.converge(run, claim, self.graph(&claim.state(), self.needs_docker(), Reading::default())?, lease)).await).await
     }
 
     async fn lease(&self) -> Result<(Client<UnixStream>, (Docker, Daemon)), DeploymentError> {
         let Self { document, host, recorded, project, bound, .. } = self;
         tracing::info!(project = project.name, "waiting for the session");
         guest::converge(document, host, true, *bound).await?;
-        let (docker, daemon) = guest::docker(EngineHome::User(&host.home)).await?;
+        let (docker, daemon) = Box::pin(guest::docker(EngineHome::User(&host.home))).await?;
         recorded.checkout.as_ref().map_or(Ok(()), |checkout| checkout.require(daemon.info.id.as_deref()))?;
         #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
         let key = LeaseKey::try_new(&project.name).expect("a project's text");
