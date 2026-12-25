@@ -19,11 +19,13 @@ use zirbana_accounts::digitalocean::{self, Answer, Team, marked, owner_tag};
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Scope, Submission, Supplier};
 
-use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Software, Source, State};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Software, Source, States};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const PROVIDER: Provider = Provider::Digitalocean;
+
+const STATES: States = States { ready: &["online"], ended: &["decommissioned", "poweroff", "unhealthy"], deleting: &[] };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -105,12 +107,13 @@ impl Kind<Team> for Server {
             (&cluster.standby_private_connection, Role::Replica, true),
         ];
         let endpoints = connections.into_iter().filter_map(|(access, role, private)| access.as_ref()?.endpoint(role, private)).collect();
+        let (state, ready, failure) = STATES.read(cluster.status.as_deref());
         let storage_bytes = cluster.storage_size_mib.and_then(|mib| mib.checked_mul(MIB)).and_then(NonZero::new);
         let observed = Self {
             engine: engine(&cluster.engine),
             version: cluster.version,
             capacity: cluster.size.map(|size| Capacity { size, nodes: cluster.num_nodes, storage_bytes }),
-            state: cluster.status.clone().map(State::Native),
+            state,
             role: Role::Primary,
             network: cluster.private_network_uuid.filter(|network| !network.is_empty()),
             sources,
@@ -118,7 +121,7 @@ impl Kind<Team> for Server {
             ..
         };
         let (owner, location) = (marked(cluster.tags.iter().flatten()), Location { region: Some(cluster.region), zone: None });
-        Ok(Observation { name: Some(cluster.name), location, ..Observation::new(&cluster.id, &cluster.id, owner, cluster.status.as_deref() == Some("online"), observed) })
+        Ok(Observation { name: Some(cluster.name), location, failure, ..Observation::new(&cluster.id, &cluster.id, owner, ready, observed) })
     }
 
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {

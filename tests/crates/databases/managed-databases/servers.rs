@@ -202,6 +202,24 @@ fn a_cluster_runs_the_engine_it_was_ordered_with() -> Outcome {
 }
 
 #[test]
+fn a_cluster_that_comes_to_nothing_says_why_and_one_at_work_does_not() -> Outcome {
+    const ENDED: &[&str] = &["decommissioned", "poweroff", "unhealthy"];
+    const AT_WORK: &[&str] = &["creating", "forking", "migrating", "online", "resizing"];
+    let stocked = |objects: &mut Objects| {
+        for status in ENDED.iter().chain(AT_WORK) {
+            objects.stock("databases", &format!("databases/{status}"), &json!({ "id": status, "name": status, "engine": "pg", "region": "fra1", "status": status, "rules": [] }));
+        }
+    };
+    online(Shelf::digitalocean(stocked), async |_| {
+        let found = census::<Server>(&team()?).await?;
+        let told = |is_failed: bool| found.iter().filter(|held| held.failure.is_some() == is_failed).filter_map(|held| held.name.as_deref()).sorted().collect::<Vec<_>>();
+        assert_eq!((told(true), told(false)), (ENDED.to_vec(), AT_WORK.to_vec()));
+        assert_eq!(found.iter().filter(|held| held.ready).filter_map(|held| held.name.as_deref()).collect::<Vec<_>>(), ["online"]);
+        Ok(())
+    })
+}
+
+#[test]
 fn a_team_without_clusters_lists_none() -> Outcome {
     online(Shelf::digitalocean(|_| ()), async |_| {
         assert_eq!(census::<Server>(&team()?).await?, []);
