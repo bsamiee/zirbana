@@ -15,7 +15,7 @@ use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, 
 
 use super::PROVIDER;
 use crate::networks::{named, named_owner};
-use crate::resources::{Firewall, INTERNET, IngressRule, Network, Perimeter, Ports, Protocol};
+use crate::resources::{Firewall, INTERNET, IngressRule, NativeRule, Network, Perimeter, Ports, Protocol};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -58,10 +58,12 @@ struct Rule {
 impl Rule {
     fn denies(&self) -> bool { self.action.as_deref().is_some_and(|action| action != "allow") }
 
-    fn admitted(&self) -> Option<Vec<IngressRule>> {
+    fn admitted(&self) -> Option<Vec<IngressRule>> { self.traffic().filter(|_| !self.denies()) }
+
+    fn traffic(&self) -> Option<Vec<IngressRule>> {
         let is_ranged = self.sources.iter().all(|(kind, named)| kind == "addresses" || named.as_array().is_none_or(Vec::is_empty));
         let sources = self.sources.get("addresses").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-        IngressRule::read(&self.protocol, self.ports.as_deref(), sources).filter(|_| is_ranged && !self.denies())
+        IngressRule::read(&self.protocol, self.ports.as_deref(), sources).filter(|_| is_ranged)
     }
 }
 
@@ -163,16 +165,18 @@ fn observe(network: &str, (firewalls, droplets): &(Vec<Native>, Vec<Droplet>), o
     let is_own = |firewall: &Native| own.is_some_and(|own| own.id == firewall.id);
     let stands = |firewall: &&Native| is_own(firewall) || firewall.is_tagged(&tag) || droplets.iter().any(|droplet| firewall.guards(droplet));
     let standing = firewalls.iter().filter(stands).collect_vec();
-    let is_cut = standing.iter().flat_map(|firewall| firewall.rules()).any(Rule::denies);
-    let rules = standing.iter().flat_map(|firewall| firewall.rules().map(move |rule| (*firewall, rule))).map(|(firewall, rule)| {
-        let mark = owner.filter(|_| is_own(firewall));
-        let admitted = rule.admitted().filter(|_| mark.is_some() || !is_cut && firewall.is_tagged(&tag));
-        (mark, admitted.ok_or_else(|| format!("{}: {rule}", firewall.name)))
+    let rules = standing.iter().flat_map(|firewall| firewall.rules().map(move |rule| (*firewall, rule))).map(|(firewall, rule)| NativeRule {
+        mark: owner.filter(|_| is_own(firewall) && !rule.denies()),
+        precedence: 0,
+        denies: rule.denies(),
+        traffic: rule.traffic().filter(|_| is_own(firewall) || firewall.is_tagged(&tag)),
+        text: format!("{}: {rule}", firewall.name),
     });
     let is_covered = own.is_some_and(|own| own.is_tagged(&tag)) && droplets.iter().all(|droplet| droplet.tags.contains(&tag));
     let held = Firewall::new(owner, (!is_covered).then(BTreeSet::new), rules);
     let firewall = Firewall { ingress: gathered(&held.ingress, wanted), unmanaged: gathered(&held.unmanaged, &BTreeSet::new()), ..held };
     let failure = own.filter(|own| own.status == "failed").map(|own| format!("{} {}", own.status, own.pending_changes.iter().flatten().format(", ")));
+    let failure = failure.or_else(|| firewall.obstacle(wanted));
     let is_applied = own.is_none_or(|own| own.status != "waiting");
     Observation { failure, ..Observation::new(network, network, owner.map(Owner::Request), is_applied, firewall) }
 }

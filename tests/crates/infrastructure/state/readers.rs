@@ -2,6 +2,7 @@ use core::assert_matches;
 use core::error::Error;
 use std::sync::Arc;
 
+use futures::future::join_all;
 use object_store::path::Path;
 use rstest::rstest;
 use secrecy::ExposeSecret;
@@ -17,6 +18,12 @@ use crate::{Claim, LEASE, held, objects};
 fn key() -> Result<Arc<StateKey>, StateFailure> { StateKey::generate().expose_secret().parse().map(Arc::new) }
 
 fn both(ann: &StateKey, bob: &StateKey) -> Result<Readers, StateFailure> { format!("{}{}", ann.readers(), bob.readers()).parse() }
+
+async fn legible(memory: &Memory) -> Result<Vec<Path>, StateFailure> {
+    let objects = memory.list(&Path::default()).await?;
+    let read = join_all(objects.iter().map(async |object| Ok::<_, StateFailure>(memory.read(object).await?.map_or_default(|stored| stored.bytes)))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+    Ok(objects.into_iter().zip(read).filter(|(_, bytes)| bytes.windows(13).any(|window| window == b"correct horse")).map(|(object, _)| object).collect())
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -43,10 +50,7 @@ async fn a_share_cut_at_any_effect_ends_when_the_reader_who_stays_repeats_it(
         seen_by(&ann, &memory).share::<String, String>(&both(&ann, &bob)?, &holder("ann")).await?;
         let claim: Claim = seen_by(&bob, &memory).claim(Scope::everything(), &holder("bob")).await?;
         claim.set("database".into(), Some("correct horse".into())).await?;
-        for object in memory.list(&Path::default()).await? {
-            let bytes = memory.read(&object).await?.map_or_default(|stored| stored.bytes);
-            assert!(!bytes.windows(13).any(|window| window == b"correct horse"), "{object} holds the value in the clear");
-        }
+        assert_eq!(legible(&memory).await?, [], "no object holds the value in the clear");
         claim.release().await?;
         line.until_killed(seen_by(&ann, &memory.behind(line)).share::<String, String>(ann.readers(), &holder("ann"))).await;
         sleep(LEASE * 2).await;
@@ -54,6 +58,35 @@ async fn a_share_cut_at_any_effect_ends_when_the_reader_who_stays_repeats_it(
         assert_eq!(held(&seen_by(&ann, &memory).inspect().await?.state), [("database", "correct horse")], "{line}");
         assert_matches!(seen_by(&bob, &memory).inspect::<String, String>().await, Err(StateFailure::Key { .. }), "{line}");
         assert_eq!(objects(&over(memory)).await?, 2, "{line}: nothing sealed for the former readers stays");
+        Ok::<_, StateFailure>(())
+    })
+    .await?;
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn the_first_claim_with_a_key_seals_an_environment_that_began_without_one(
+    #[values(Fault::Unsent, Fault::Unanswered, Fault::Dropped, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
+) -> Result<(), Box<dyn Error>> {
+    let ann = key()?;
+    sweep(fault, 1, async |line| {
+        let memory = Memory::default();
+        let sealing = |store: &Memory| Environment { key: Some(Arc::clone(&ann)), ..over(store.clone()) };
+        let plain: Claim = over(memory.clone()).claim(Scope::write(["database"]), &holder("bob")).await?;
+        plain.set("database".into(), Some("correct horse".into())).await?;
+        let beside = sealing(&memory).claim::<String, String>(Scope::write(["app"]), &holder("ann")).await;
+        assert_matches!(beside, Err(StateFailure::Held { address, .. }) if address == "database", "{line}: a claim that writes in the clear is waited for");
+        plain.release().await?;
+
+        line.until_killed(sealing(&memory.behind(line)).claim::<String, String>(Scope::write(["app"]), &holder("ann"))).await;
+        sleep(LEASE * 2).await;
+        let claim: Claim = sealing(&memory).claim(Scope::write(["app"]), &holder("ann")).await?;
+        claim.set("app".into(), Some("correct horse".into())).await?;
+        claim.release().await?;
+        assert_eq!(legible(&memory).await?, [], "{line}: nothing stays in the clear");
+        assert_eq!(held(&sealing(&memory).inspect().await?.state), [("app", "correct horse"), ("database", "correct horse")], "{line}");
+        assert_matches!(over(memory).inspect::<String, String>().await, Err(StateFailure::Key { .. }), "{line}");
         Ok::<_, StateFailure>(())
     })
     .await?;

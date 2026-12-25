@@ -1,6 +1,6 @@
 # [SHAPE]
 
-Teams write one definition, `backend.ts` or `backend.py`. It lists the apps with what each one needs, and the environments with the machines and services that supply it. From the same declarations the engine generates the code through which an app reads its connections, and the databases its tests start.
+Teams write one definition, `backend.ts` or `backend.py`. It lists the apps with what each one needs, and the environments with the machines and services that supply it.
 
 ## [01]-[DEFINITION]
 
@@ -112,26 +112,24 @@ Definitions accept these choices, and a deployment does not carry them out. `pla
 |  [03]   | `existing`, `adopt` of a container or daemon                 | Neither can be taken over. `up` refuses it too         | Environment      |
 |  [04]   | `existing`, `adopt` of an instance on a machine              | Runs in a container. Works for a hosted server         | Environment      |
 |  [05]   | `existing` of a Cloudflare tunnel                            | Engine writes its routes. Use `adopt`                  | Environment      |
-|  [06]   | `scheduling: 'cluster'`                                      | Workloads run on Docker Engine alone                   | Environment      |
-|  [07]   | `selfHosted: ['rustfs']` with a bucket                       | Machines run SeaweedFS                                 | Environment      |
-|  [08]   | `major` of an instance on a machine                          | One version is pinned, 19 for PostgreSQL               | Environment      |
-|  [09]   | Route without `ingress`, stated or from `zone`               | No machine is chosen to answer                         | Environment      |
-|  [10]   | `logs` of a daemon, `after` between scopes                   | `systemd` has neither                                  | Environment      |
-|  [11]   | `aws.rds`, `azure.flexibleServer`, `google.cloudSql`         | Prices only                                            | Apps that use it |
-|  [12]   | `objectStorage` of AWS and Cloudflare, `digitalocean.spaces` | No bucket is created                                   | Apps that use it |
-|  [13]   | `digitalocean.postgres` with `structure`, queue or stream    | Plain databases only                                   | Apps that use it |
-|  [14]   | New `digitalocean.postgres` server with extensions           | Its extensions are unknown before the order            | Apps that use it |
-|  [15]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                            | What runs there  |
-|  [16]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                                  | That network     |
-|  [17]   | Private route, ingress machine in no `vpc` subnet            | Nothing listens, and the plan does not say so          | Nothing          |
-|  [18]   | Backups of buckets, `kv` and hosted databases                | Left out, and the plan lists them                      | Nothing          |
-|  [19]   | `retireMachine` of a Hostinger server                        | Cancel it at Hostinger                                 | Its removal      |
+|  [06]   | `selfHosted: ['rustfs']` with a bucket                       | Machines run SeaweedFS                                 | Environment      |
+|  [07]   | `major` of an instance on a machine                          | One version is pinned, 19 for PostgreSQL               | Environment      |
+|  [08]   | `logs` of a daemon                                           | `systemd` has no such limit                            | Environment      |
+|  [09]   | `aws.rds`, `azure.flexibleServer`, `google.cloudSql`         | Prices only                                            | Apps that use it |
+|  [10]   | `objectStorage` of AWS and Cloudflare, `digitalocean.spaces` | No bucket is created                                   | Apps that use it |
+|  [11]   | `digitalocean.postgres` with `structure`, queue or stream    | Plain databases only                                   | Apps that use it |
+|  [12]   | New `digitalocean.postgres` server with extensions           | Its extensions are unknown before the order            | Apps that use it |
+|  [13]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                            | What runs there  |
+|  [14]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                                  | That network     |
+|  [15]   | Private route, ingress machine in no `vpc` subnet            | Nothing listens, and the plan does not say so          | Nothing          |
+|  [16]   | Backups of buckets, `kv` and hosted databases                | Left out, and the plan lists them                      | Nothing          |
+|  [17]   | `retireMachine` of a Hostinger server                        | Cancel it at Hostinger                                 | Its removal      |
 
 On a Mac, `up` refuses the daemon settings `launchd` lacks: `attempts`, `ready: 'notify'`, a stop signal other than `TERM`, `after`, and limits of `memory` and `cpus`.
 
 ## [03]-[APP_ACCESS]
 
-`zirbana generate` writes a file into each app with a reader for each resource and setting, and `up` and `exec` do so before they start the app. Importing it opens no connection and reads no variable. [Definition](design/definition.md) lists the file of each language.
+`zirbana generate` writes a file into each app with a reader for each resource and setting. [Definition](design/definition.md#06-app_access) lists the file of each language.
 
 ```ts
 import postgres from 'postgres';
@@ -157,11 +155,10 @@ Node and Python apps can keep SQL in files. `queries: './queries'` turns each `<
 
 - Start each Redis key and channel with the generated `prefix`. The login cannot use any other
 - Pass `forcePathStyle` and `requestChecksumCalculation` of a bucket to the S3 client beside its endpoint and credentials, as suppliers differ
-- Send jobs inside a transaction of the app and receive them in a process, with [`send` and `work`](design/jobs-and-streams.md)
 
 ## [04]-[TESTS]
 
-`fixture` gives a test a real PostgreSQL database with the tables, settings and extensions the app declares. The database is deleted when the scope ends, also after a failed test.
+`fixture` gives a test a real PostgreSQL database with the tables, settings and extensions the app declares. The database is deleted when the scope ends. [Development](design/development.md#05-fixtures) says what it holds and what it cannot test.
 
 ```ts
 import { fixture } from 'zirbana/testing';
@@ -180,7 +177,4 @@ with fixture(fixtures.db) as db, psycopg.connect(db.pool_url) as conn, psycopg.R
 ```
 
 - C# takes the resource itself, as in `await engine.FixtureAsync(Resources.Db)` of [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/README.md)
-- Fixtures share one server, each with its own database. Ask for a server with `instance: 'own'` to count connections or change logins
-- Pass `postgres({ extensions: ['pg_trgm'] })` in place of a generated fixture for a database without an app
-- Tests run from any folder of a project where `zirbana generate` ran. Elsewhere, pass an `Engine` with its `directory`
 - Only PostgreSQL has fixtures. For the other services, run the tests under `zirbana exec app:shop -- <command>`

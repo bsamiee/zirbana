@@ -19,7 +19,9 @@ use oci_spec::image::{ConfigBuilder, Platform};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::runtime::Runtime;
 use tokio::time::timeout;
+use tokio_util::context::RuntimeExt;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
@@ -85,6 +87,13 @@ fn cut(folder: &Path, line: &Arc<Line>) -> Outcome<(Docker, AbortOnDropHandle<io
     let socket = folder.join(Uuid::new_v4().simple().to_string());
     let wire = wire::http(&socket, Path::new(SYSTEM_SOCKET), line, |method, _| !matches!(*method, Method::GET | Method::HEAD))?;
     Ok((Docker::connect(Host::socket(&socket))?, wire))
+}
+
+async fn until_killed<T>(line: &Line, work: impl Future<Output = T>) -> Outcome<Option<T>> {
+    let process = Runtime::new()?;
+    let ended = if line.lives() { line.until_killed(work).await } else { process.wrap(line.until_killed(work)).await };
+    process.shutdown_background();
+    Ok(ended)
 }
 
 async fn at_each_write(fault: Fault, trial: impl AsyncFn(&Arc<Line>) -> Outcome<()>) -> Outcome<()> {

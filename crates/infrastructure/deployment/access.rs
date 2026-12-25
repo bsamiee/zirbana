@@ -1,4 +1,4 @@
-use core::fmt;
+
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
@@ -6,18 +6,17 @@ use std::ffi::OsString;
 
 use async_trait::async_trait;
 use bollard::models::{ContainerSummary, ContainerSummaryStateEnum, ExecConfig};
-use bollard::query_parameters::LogsOptions;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, stream};
 use itertools::{ExactlyOneError, Itertools};
-use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
+use zirbana::machine::Machine;
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::resource::Request;
 use zirbana_docker::containers::names;
-use zirbana_docker::{Docker, Label, Project};
+use zirbana_docker::{Docker, Label};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement};
@@ -32,45 +31,169 @@ use crate::operator::Operator;
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::plan::{Target, local_resources, placement};
 use crate::record::Record;
-use crate::requests::access::{Connect, Logs};
-use crate::requests::{Command, Moment, Streams, defined};
+use crate::requests::access::Connect;
+use crate::requests::{Command, Streams, defined};
 use crate::state::Snapshot;
 use crate::{Cancel, DeploymentError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod command;
+mod logs;
 mod terminal;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Intent {
-    Connect,
-    Logs,
+struct Lookup<'run> {
+    address: &'run Address,
+    subject: &'run [Segment],
+    document: &'run Document,
+    operator: Operator<'run>,
+    state: Snapshot,
+    machines: Vec<(Name, Option<&'run Machine>)>,
 }
 
-#[derive(Debug)]
-enum Destination {
-    Machine { machine: Name, connection: zirbana_ssh::Client },
-    Container(Box<Container>),
-}
-
-#[derive(Debug)]
 struct Container {
-    machine: Name,
-    target: Address,
+    address: Address,
     docker: Docker,
     id: String,
+    is_running: bool,
     service: Option<Service>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Service {
     instance: Name,
     engine: ServiceEngine,
     account: Option<(String, String)>,
 }
+
+enum Destination {
+    Machine(zirbana_ssh::Client),
+    Container { docker: Docker, id: String, execution: Box<ExecConfig> },
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [LOOKUP]
+
+impl<'run> Lookup<'run> {
+    async fn open(run: &Run, address: &'run Address, document: &'run Document, target: &Target, host: &'run Host) -> Result<Self, DeploymentError> {
+        let environment = target.environment(document)?;
+        let (selected, subject) = match address.segments() {
+            [Segment::Machine(machine), subject @ ..] => (Some(machine), subject),
+            subject => (None, subject),
+        };
+        let operator = Operator::open(run, document, environment, host, Scope::Access).await?;
+        let declared = environment.map_or_else(|| vec![(operator.name(), None)], |named| named.machines.iter().map(|machine| (machine.id.name().clone(), Some(machine))).collect());
+        let machines = declared.into_iter().filter(|(name, _)| selected.is_none_or(|stated| stated == name)).collect::<Vec<_>>();
+        selected.filter(|_| machines.is_empty()).map_or(Ok(()), |name| Err(unavailable(address, format!("the environment holds no machine `{name}`"))))?;
+        let state = match (environment, operator.state().await) {
+            (None, Err(error)) => {
+                tracing::warn!(error = %Report::new(error), "could not read the records of local services, so clients open without their credentials");
+                Snapshot::default()
+            }
+            (_, state) => state?,
+        };
+        Ok(Self { address, subject, document, operator, state, machines })
+    }
+
+    async fn containers(&self, run: &Run) -> Result<(Vec<Container>, Vec<DeploymentError>), DeploymentError> {
+        let Self { address, subject, document, operator, state, machines } = self;
+        let services = match (subject, operator.environment) {
+            ([Segment::App(_) | Segment::Container(_)] | [Segment::App(_), Segment::Process(_), ..], _) => BTreeMap::new(),
+            (_, Some(named)) => self.services(&placement(document, named, &state.native())?.resources.instances)?,
+            (_, None) => self.services(&local_resources(document, &state.native())?.instances)?,
+        };
+        let connections = operator.environment.map(|named| operator.connections(named));
+        let listed = stream::iter(machines)
+            .map(async |(name, machine)| {
+                let listing = async {
+                    let docker = match connections.as_ref().zip(*machine) {
+                        Some((connections, machine)) => connections.docker(machine, state).await?,
+                        None => operator.docker(None, state).await?,
+                    };
+                    let task = self.task(name);
+                    let held = docker.project_containers(&operator.project).await?;
+                    Ok::<_, DeploymentError>(held.iter().filter_map(|held| self.found(held, name, &docker, &services, task.as_deref())).collect::<Vec<_>>())
+                };
+                listing.await.map_err(|error| error.at(Segment::Machine(name.clone())))
+            })
+            .buffered(run.parallel.get())
+            .collect::<Vec<_>>()
+            .await;
+        let (found, unread): (Vec<_>, Vec<_>) = listed.into_iter().partition_result();
+        match found.into_iter().flatten().collect::<Vec<_>>() {
+            none if none.is_empty() => DeploymentError::all(unread).and_then(|()| Err(unavailable(address, format!("no matching deployed resource in {}", operator.project)))),
+            found => Ok((found, unread)),
+        }
+    }
+
+    fn services<P: ServicePlacement>(&self, instances: &[Instance<P>]) -> Result<BTreeMap<Name, Service>, DeploymentError> {
+        let Self { address, subject, document, .. } = self;
+        let matches = match subject {
+            [Segment::App(app), resource] => {
+                let absent = || unavailable(address, "the app declares no resource of this kind with this key");
+                let app = document.app(app).ok_or_else(absent)?;
+                let named = |key: &Key, request: &Request| request.address(&app.id, key).kind() == Kind::from(resource) && resource.name().is_some_and(|name| name.to_string() == key.as_ref());
+                let (key, _) = app.resources.iter().find(|(key, request)| named(key, request)).ok_or_else(absent)?;
+                match Bindings::new(instances).get(app, key)? {
+                    Some(Binding::Service(binding)) => vec![(binding.instance, Some((binding.credential_name().to_owned(), binding.share.object().to_owned())))],
+                    Some(Binding::Process(_)) | None => Vec::new(),
+                }
+            }
+            [Segment::Instance(_)] => instances.iter().filter(|instance| instance.address().segments() == *subject).map(|instance| (instance, None)).collect(),
+            _ => {
+                let shared = |instance: &Instance<P>| instance.shares.iter().find(|share| share.owner.segments() == *subject).map(|share| (share.native_name.clone(), share.object().to_owned()));
+                instances.iter().filter_map(|instance| Some((instance, Some(shared(instance)?)))).collect()
+            }
+        };
+        let described = matches.into_iter().map(|(instance, account)| {
+            let hosted = || DeploymentError::Unsupported { target: instance.name().clone(), reason: "the service runs at its provider".to_owned() };
+            Ok((instance.name().clone(), Service { instance: instance.name().clone(), engine: instance.placed.engine().ok_or_else(hosted)?, account }))
+        });
+        described.collect()
+    }
+
+    fn task(&self, machine: &Name) -> Option<String> {
+        let [Segment::App(_), Segment::Process(_), ..] = self.subject else { return None };
+        let attempts = self.state.records.iter().filter(|(address, _)| address.segments().starts_with(self.subject)).filter_map(|(_, record)| {
+            let at = record.latest.as_ref().or(record.standing.as_ref())?.at;
+            let run = TaskRun::latest(record).filter(|run| run.machine.as_ref().is_some_and(|owner| owner.name() == machine))?;
+            Some((at, run.container))
+        });
+        attempts.max().map(|(_, container)| container)
+    }
+
+    fn found(&self, held: &ContainerSummary, machine: &Name, docker: &Docker, services: &BTreeMap<Name, Service>, task: Option<&str>) -> Option<Container> {
+        let (project, labels, id) = (&self.operator.project, held.labels.as_ref(), held.id.clone()?);
+        let (actual, stored) = (names(held).next()?, labelled(labels, Label::Name)?);
+        let (address, service) = match labelled(labels, WorkloadLabel::Application) {
+            Some(label) => {
+                let process = ProcessReference::from_hostname(label).ok()?;
+                let replica = match actual.strip_prefix(&process_name(project, process.app.name(), &process.process, None))? {
+                    "" => None,
+                    _ if stored == actual && task == Some(id.as_str()) => None,
+                    suffix => Some(suffix.strip_prefix('.').and_then(|text| text.parse::<NonZero<u32>>().ok().filter(|index| index.to_string() == text))?),
+                };
+                let is_session = labelled(labels, Label::Session).is_some() && stored.parse::<Id<{ Kind::Container }>>().is_ok_and(|identity| *identity.name() == process.process);
+                let address = replica.map(Segment::Replica).into_iter().fold(Address::from(&process), |address, segment| address.child(segment));
+                (address.segments().starts_with(self.subject) && (stored == actual || is_session)).then_some((address.segments().to_vec(), None))?
+            }
+            None => {
+                let identity = stored.parse::<Id<{ Kind::Container }>>().ok().filter(|identity| actual == project.container_name(identity.name()))?;
+                let service = services.get(identity.name()).cloned();
+                (service.is_some() || Address::from(&identity).segments() == self.subject).then_some((self.subject.to_vec(), service))?
+            }
+        };
+        let address = address.into_iter().fold(Address::from(Segment::Machine(machine.clone())), |address, segment| address.child(segment));
+        Some(Container { address, docker: docker.clone(), id, is_running: held.state == Some(ContainerSummaryStateEnum::RUNNING), service })
+    }
+}
+
+fn unavailable(address: &Address, reason: impl Into<String>) -> DeploymentError { DeploymentError::Destination { name: address.to_string(), reason: reason.into() } }
+
+// --- [CONNECTION]
 
 impl Service {
     fn client(&self, record: &Record) -> Result<ExecConfig, DeploymentError> {
@@ -91,202 +214,48 @@ impl Service {
     }
 }
 
-impl fmt::Display for Destination {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Machine { machine, .. } => write!(out, "{}:{machine}", Kind::Machine),
-            Self::Container(container) => write!(out, "{}:{}/{}", Kind::Machine, container.machine, container.target),
-        }
-    }
-}
-
-async fn resolve(run: &Run, address: &Address, document: &Document, target: &Target, host: &Host, intent: Intent) -> Result<(NEVec<Destination>, Record), DeploymentError> {
-    let environment = target.environment(document)?;
-    let (selected, subject) = match address.segments() {
-        [Segment::Machine(machine), subject @ ..] => (Some(machine), subject),
-        subject => (None, subject),
-    };
-    if subject.is_empty() && intent == Intent::Logs {
-        return Err(unavailable(address, "choose a workload on the machine"));
-    }
-    let operator = Operator::open(run, document, environment, host, Scope::Access).await?;
-    let here = operator.name();
-    let machines = environment.map_or_default(|named| named.machines.iter().filter(|node| selected.is_none_or(|name| node.id.name() == name)).collect::<Vec<_>>());
-    let unknown = selected.filter(|&name| machines.is_empty() && (environment.is_some() || subject.is_empty() || name != &here));
-    unknown.map_or(Ok(()), |name| Err(unavailable(address, format!("the environment holds no machine `{name}`"))))?;
-    let state = match (environment, operator.state().await) {
-        (None, Err(error)) => {
-            tracing::warn!(error = %Report::new(error), "could not read the records of local services, so clients open without their credentials");
-            Snapshot::default()
-        }
-        (_, state) => state?,
-    };
-    let engines = match environment {
-        None => vec![(here, operator.docker(None, &state).await)],
-        Some(named) => {
-            let connections = operator.connections(named);
-            if let ([machine], []) = (machines.as_slice(), subject) {
-                let connection = connections.client(machine, &state).await?;
-                return Ok((NEVec::new(Destination::Machine { machine: machine.id.name().clone(), connection }), state.services));
+impl Connect {
+    async fn destination(&self, run: &Run, document: &Document, host: &Host) -> Result<Destination, DeploymentError> {
+        run.bounded(async || {
+            let lookup = Lookup::open(run, &self.name, document, &self.environment, host).await?;
+            match (lookup.subject, lookup.operator.environment, lookup.machines.as_slice()) {
+                ([], Some(named), [(_, Some(machine))]) => Ok(Destination::Machine(lookup.operator.connections(named).client(machine, &lookup.state).await?)),
+                ([], ..) => Err(unavailable(&self.name, "it is this computer, where a shell is open already")),
+                _ => self.execution(&lookup, lookup.containers(run).await?),
             }
-            stream::iter(machines).map(async |machine| (machine.id.name().clone(), connections.docker(machine, &state).await)).buffered(run.parallel.get()).collect().await
-        }
-    };
-    let project = &operator.project;
-    let services = match (subject, environment) {
-        ([Segment::App(_) | Segment::Container(_)] | [Segment::App(_), Segment::Process(_), ..], _) => Ok(BTreeMap::new()),
-        (_, Some(named)) => placement(document, named, &state.native()).and_then(|placement| services(address, subject, document, &placement.resources.instances)),
-        (_, None) => local_resources(document, &state.native()).and_then(|resources| services(address, subject, document, &resources.instances)),
-    };
-    let empty = BTreeMap::new();
-    let service_matches = services.as_ref().unwrap_or(&empty);
-    let listed = stream::iter(engines)
-        .map(async |(machine, docker)| {
-            let targets = async {
-                let docker = docker?;
-                let containers = docker.project_containers(project).await?;
-                let task = (intent == Intent::Logs).then(|| task_log(subject, &state, &machine)).flatten();
-                Ok::<_, DeploymentError>(
-                    containers
-                        .into_iter()
-                        .filter(|container| intent == Intent::Logs || container.state == Some(ContainerSummaryStateEnum::RUNNING))
-                        .filter_map(|container| candidate(address, subject, project, &container, service_matches, task.as_deref()))
-                        .map(|(found, id, service)| Destination::Container(Box::new(Container { machine: machine.clone(), target: found, docker: docker.clone(), id, service })))
-                        .collect::<Vec<_>>(),
-                )
-            };
-            targets.await.map_err(|error| (machine, error))
         })
-        .buffered(run.parallel.get())
-        .collect::<Vec<_>>()
-        .await;
-    let (found, unread): (Vec<_>, Vec<_>) = listed.into_iter().partition_result();
-    match NEVec::try_from_vec(found.into_iter().flatten().collect()) {
-        Some(destinations) => {
-            unread.into_iter().for_each(|(machine, error)| {
-                tracing::warn!(%machine, error = %Report::new(error), "could not inspect the requested resource on this machine");
-            });
-            Ok((destinations, state.services))
-        }
-        None => services.and_then(|_| DeploymentError::each(Segment::Machine, unread)).and_then(|()| Err(unavailable(address, format!("no matching deployed resource in {project}")))),
+        .await
     }
-}
 
-fn services<P: ServicePlacement>(address: &Address, subject: &[Segment], document: &Document, instances: &[Instance<P>]) -> Result<BTreeMap<Name, Service>, DeploymentError> {
-    let matches = match subject {
-        [Segment::App(app), resource] => {
-            let absent = || unavailable(address, "the app declares no resource of this kind with this key");
-            let app = document.apps.iter().find(|declared| declared.id.name() == app).ok_or_else(absent)?;
-            let named = |key: &Key, request: &Request| request.address(&app.id, key).kind() == Kind::from(resource) && resource.name().is_some_and(|name| name.to_string() == key.as_ref());
-            let (key, _) = app.resources.iter().find(|(key, request)| named(key, request)).ok_or_else(absent)?;
-            Bindings::new(instances).get(app, key)?
-        }
-        _ => None,
-    };
-    let owned = |instance: &Instance<P>| match subject {
-        [Segment::Instance(_)] => (instance.address().segments() == subject).then_some(None),
-        _ => instance.shares.iter().find(|share| share.owner.segments() == subject).map(|share| Some((share.native_name.clone(), share.object().to_owned()))),
-    };
-    let matches = match matches {
-        Some(Binding::Service(binding)) => vec![(binding.instance, Some((binding.credential_name().to_owned(), binding.share.object().to_owned())))],
-        Some(Binding::Process(_)) => Vec::new(),
-        None => instances.iter().filter_map(|instance| Some((instance, owned(instance)?))).collect(),
-    };
-    let described = matches.into_iter().map(|(instance, account)| {
-        let hosted = || DeploymentError::Unsupported { target: instance.name().clone(), reason: "the service runs at its provider".to_owned() };
-        Ok((instance.name().clone(), Service { instance: instance.name().clone(), engine: instance.placed.engine().ok_or_else(hosted)?, account }))
-    });
-    described.collect()
-}
-
-fn workload(app: &Id<{ Kind::App }>, process: &Name, replica: Option<NonZero<usize>>) -> Address {
-    let process = Address::from(app).child(Segment::Process(process.clone()));
-    replica.and_then(|index| index.try_into().ok()).map_or_else(|| process.clone(), |index| process.child(Segment::Replica(index)))
-}
-
-fn task_log(subject: &[Segment], state: &Snapshot, machine: &Name) -> Option<String> {
-    let [Segment::App(_), Segment::Process(_), ..] = subject else { return None };
-    let attempts = state.records.iter().filter(|(address, _)| address.segments().starts_with(subject)).filter_map(|(_, record)| {
-        let at = record.latest.as_ref().or(record.standing.as_ref())?.at;
-        let run = TaskRun::latest(record).filter(|run| run.machine.as_ref().is_some_and(|owner| owner.name() == machine))?;
-        Some((at, run.container))
-    });
-    attempts.max().map(|(_, container)| container)
-}
-
-fn candidate(
-    address: &Address,
-    subject: &[Segment],
-    project: &Project,
-    container: &ContainerSummary,
-    services: &BTreeMap<Name, Service>,
-    task: Option<&str>,
-) -> Option<(Address, String, Option<Service>)> {
-    let labels = container.labels.as_ref();
-    let actual = names(container).next()?;
-    let stored = labelled(labels, Label::Name)?;
-    let id = container.id.clone()?;
-    match labelled(labels, WorkloadLabel::Application) {
-        Some(label) => {
-            let ProcessReference { app, process } = ProcessReference::from_hostname(label).ok()?;
-            let prefix = process_name(project, app.name(), &process, None);
-            let index = match (actual.strip_prefix(&prefix)?, task) {
-                ("", _) => None,
-                (_, Some(task)) if task == id.as_str() && stored == actual => None,
-                (suffix, _) => Some(replica(suffix.strip_prefix('.')?)?),
-            };
-            let session = labelled(labels, Label::Session).is_some() && stored.parse::<Id<{ Kind::Container }>>().is_ok_and(|candidate| candidate.name() == &process);
-            let actual_address = workload(&app, &process, index);
-            (actual_address.segments().starts_with(subject) && (stored == actual || session)).then_some((actual_address, id, None))
-        }
-        None => {
-            let identity = stored.parse::<Id<{ Kind::Container }>>().ok()?;
-            (actual == project.container_name(identity.name())).then_some(())?;
-            match services.get(identity.name()) {
-                Some(service) => Some((address.clone(), id, Some(service.clone()))),
-                None => Some((Address::from(&identity), id, None)).filter(|(declared, ..)| declared.segments() == subject),
+    fn execution(&self, lookup: &Lookup<'_>, (found, unread): (Vec<Container>, Vec<DeploymentError>)) -> Result<Destination, DeploymentError> {
+        let chosen = found.into_iter().filter(|container| container.is_running).exactly_one().inspect(|_| {
+            unread.iter().for_each(|error| tracing::warn!(error = %Report::new(error), "could not look for other matches"));
+        });
+        let Container { docker, id, service, .. } = chosen.map_err(|others: ExactlyOneError<_>| match others.map(|container: Container| container.address.to_string()).sorted().join(", ") {
+            none if none.is_empty() => DeploymentError::all(unread).err().unwrap_or_else(|| unavailable(&self.name, "none of its containers runs. `logs` reads what they printed")),
+            several => unavailable(&self.name, format!("choose one of {several}")),
+        })?;
+        let execution = match (self.command.as_slice(), service) {
+            ([], Some(service)) => service.client(&lookup.state.services)?,
+            ([], None) => ExecConfig { cmd: Some(vec!["sh".to_owned()]), ..ExecConfig::default() },
+            (words, _) => {
+                let words = words.iter().map(|word| word.to_str().map(str::to_owned).ok_or_else(|| unavailable(&self.name, "Docker commands require UTF-8 arguments")));
+                ExecConfig { cmd: Some(words.collect::<Result<_, _>>()?), ..ExecConfig::default() }
             }
-        }
+        };
+        Ok(Destination::Container { docker, id, execution: Box::new(execution) })
     }
 }
 
 impl Destination {
-    async fn attach(
-        self,
-        record: &Record,
-        address: &Address,
-        command: &[OsString],
-        console: Console<impl AsyncRead, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
-    ) -> Result<ExitStatus, DeploymentError> {
-        match (self, command) {
-            (Self::Machine { connection, .. }, command) => {
+    async fn attach(self, command: &[OsString], console: Console<impl AsyncRead, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>) -> Result<ExitStatus, DeploymentError> {
+        match self {
+            Self::Machine(connection) => {
                 let terminal = std::env::var("TERM").unwrap_or_else(|_| "dumb".to_owned());
                 Ok(connection.attach((!command.is_empty()).then_some(command), console, &terminal).await?)
             }
-            (Self::Container(container), []) => {
-                let shell = || Ok(ExecConfig { cmd: Some(vec!["sh".to_owned()]), ..ExecConfig::default() });
-                let client = container.service.as_ref().map_or_else(shell, |service| service.client(record))?;
-                terminal::attached(&container.docker, &container.id, client, console).await
-            }
-            (Self::Container(container), words) => {
-                let words = words.iter().map(|word| word.to_str().map(str::to_owned).ok_or_else(|| unavailable(address, "Docker commands require UTF-8 arguments")));
-                let execution = ExecConfig { cmd: Some(words.collect::<Result<_, _>>()?), ..ExecConfig::default() };
-                terminal::attached(&container.docker, &container.id, execution, console).await
-            }
+            Self::Container { docker, id, execution } => terminal::attached(&docker, &id, *execution, console).await,
         }
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Connect {
-    async fn destination(&self, run: &Run, document: &Document, host: &Host) -> Result<(Destination, Record), DeploymentError> {
-        run.bounded(async || {
-            let (destinations, record) = resolve(run, &self.name, document, &self.environment, host, Intent::Connect).await?;
-            let choose = |choices: ExactlyOneError<_>| unavailable(&self.name, format!("choose one of {}", choices.map(|choice: Destination| choice.to_string()).sorted().format(", ")));
-            Ok((destinations.into_iter().exactly_one().map_err(choose)?, record))
-        })
-        .await
     }
 }
 
@@ -294,71 +263,21 @@ impl Connect {
 impl Command for Connect {
     async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
-            let (destination, record) = self.destination(run, definition.document(), host).await?;
-            lifetime.unlimited().bounded(async || destination.attach(&record, &self.name, &self.command, Console::stdio()?).await).await
+            let destination = self.destination(run, definition.document(), host).await?;
+            lifetime.unlimited().bounded(async || destination.attach(&self.command, Console::stdio()?).await).await
         })
         .await
     }
 
     async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
-        let input = self.stdin.as_deref().unwrap_or_default().as_bytes();
-        let result = defined(lifetime, host, async |run, definition| {
-            let (destination, record) = self.destination(run, definition.document(), host).await?;
-            run.bounded(async || destination.attach(&record, &self.name, &self.command, Console::new(input, stdout, stderr, None)).await).await
-        });
-        match result.await {
-            Ok(status) => Ok(Ok(status)),
-            Err(DeploymentError::Ended { cancel, .. }) => Ok(Err(cancel)),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-#[async_trait(?Send)]
-impl Command for Logs {
-    async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
-        self.read(lifetime, host, Streams { stdout: &mut tokio::io::stdout(), stderr: &mut tokio::io::stderr() }).await.map(|()| ExitStatus::Exited(0))
-    }
-
-    async fn capture(self, lifetime: &Run, host: &Host, streams: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
-        const LINES: usize = 100;
-        Self { tail: self.tail.or(Some(LINES)), ..self }.read(lifetime, host, streams).await.map(|()| Ok(ExitStatus::Exited(0)))
-    }
-}
-
-impl Logs {
-    async fn read(&self, lifetime: &Run, host: &Host, streams: Streams<'_>) -> Result<(), DeploymentError> {
-        let Self { name, environment, follow, tail, timestamps, since, until } = self;
-        let seconds = |time: &Option<Moment>| time.map_or(Ok(0), |Moment(at)| i32::try_from(at.as_second()).map_err(|_| unavailable(name, format!("{at} is outside Docker's log timestamp range"))));
-        let options = LogsOptions {
-            stdout: true,
-            stderr: true,
-            follow: *follow,
-            timestamps: *timestamps,
-            since: seconds(since)?,
-            until: seconds(until)?,
-            tail: tail.map_or_else(|| LogsOptions::default().tail, |lines| lines.to_string()),
-        };
         defined(lifetime, host, async |run, definition| {
-            let (destinations, _) = run.bounded(async || resolve(run, name, definition.document(), environment, host, Intent::Logs).await).await?;
-            let several = destinations.len() > NonZero::<usize>::MIN;
-            let messages = destinations.iter().filter_map(|destination| {
-                let Destination::Container(container) = destination else { return None };
-                let source = several.then(|| destination.to_string());
-                Some(container.docker.api().logs(&container.id, Some(options.clone())).map_ok(move |line| terminal::attributed(source.as_deref(), line)).boxed_local())
-            });
-            let print = async || terminal::print(stream::select_all(messages), streams).await;
-            if *follow { run.held(print).await } else { run.bounded(print).await }
+            let destination = self.destination(run, definition.document(), host).await?;
+            let console = Console::new(self.stdin.as_deref().unwrap_or_default().as_bytes(), stdout, stderr, None);
+            match run.bounded(async || destination.attach(&self.command, console).await).await {
+                Err(DeploymentError::Ended { cancel, .. }) => Ok(Err(cancel)),
+                ended => ended.map(Ok),
+            }
         })
         .await
     }
 }
-
-fn replica(text: &str) -> Option<NonZero<usize>> {
-    match text.as_bytes() {
-        [b'1'..=b'9', digits @ ..] if digits.iter().all(u8::is_ascii_digit) => text.parse().ok(),
-        _ => None,
-    }
-}
-
-fn unavailable(address: &Address, reason: impl Into<String>) -> DeploymentError { DeploymentError::Destination { name: address.to_string(), reason: reason.into() } }

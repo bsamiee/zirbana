@@ -13,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::errors::Site;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
@@ -105,7 +105,7 @@ impl Coverage {
             let reason = match (&share.kind, instance.category) {
                 (ShareKind::Database { .. }, _) if instance.placed.provider().is_some() => ExclusionReason::HostedPostgres,
                 (ShareKind::Bucket(_), _) => ExclusionReason::ObjectStorage,
-                (ShareKind::Prefix, ServiceKind::KeyValue) => ExclusionReason::KeyValue,
+                (ShareKind::Prefix, ServiceKind::Resource(ResourceKind::Kv)) => ExclusionReason::KeyValue,
                 _ => return None,
             };
             Some(Exclusion { resource: share.owner.clone(), instance: instance.name().clone(), reason })
@@ -394,7 +394,7 @@ async fn restore(docker: &Docker, snapshot: &Snapshot, file: &NamedTempFile, cre
     let (reference, platform) = (portable(snapshot)?, docker.daemon().await?.platform);
     let image = match docker.image(&snapshot.image, Some(&platform)).await? {
         Some(found) => found,
-        None => docker.acquire(&Client::new(credentials).inspect(&reference).await?.image, Some(&platform)).await?,
+        None => docker.acquire(&Client::new(credentials).resolve(&reference).await?.0, Some(&platform)).await?,
     };
     Ok(Box::pin(rehearse(docker, &NAMESPACE, image.id.as_ref(), snapshot, tokio::fs::File::from_std(file.reopen()?))).await?)
 }

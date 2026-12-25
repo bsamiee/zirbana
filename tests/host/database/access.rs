@@ -10,7 +10,7 @@ use serde::Deserialize;
 use sqlx::postgres::{PgConnectOptions, PgListener};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
 use tokio::time::timeout;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::reference::Kind;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::plan::Target;
@@ -92,7 +92,7 @@ impl Backend {
             fs_err::write(root.join(app).join("package.json"), format!(r#"{{"name":"{app}","version":"1.0.0","type":"module"}}"#))?;
         }
         let apps = APPS.iter().format_with(", ", |(app, resources), out| out(&format_args!("app('{app}', node('./{app}'), {{ resources: {{ {resources} }} }})")));
-        let (backend, postgres) = (&services.backend, instance(ServiceKind::RelationalDatabase));
+        let (backend, postgres) = (&services.backend, instance(ServiceKind::Resource(ResourceKind::Postgres)));
         let source = format!(
             "import {{ app, backend, instance, local, node, postgres, queue, receive }} from 'zirbana';
 export default backend('{backend}', {apps}, local(instance('postgres', '{postgres}')));"
@@ -196,7 +196,7 @@ async fn each_connection_of_an_app_serves_its_own_requests_and_nothing_else() ->
     let backend = Backend::deployed().await?;
     let databases = LOGINS.iter().map(|&(_, _, database)| database).collect::<BTreeSet<_>>();
 
-    let held = backend.services.stored(ServiceKind::RelationalDatabase).await?;
+    let held = backend.services.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let address = endpoints(&held)?;
     let mut administrator = login(address.server, "postgres", address.password, "postgres").await?;
 
@@ -218,7 +218,7 @@ async fn each_connection_of_an_app_serves_its_own_requests_and_nothing_else() ->
         for (sender, queue, neighbor, receiver) in [("notify.outgoing", "uploads", "refunds", "media.inbox"), ("shop.refunds", "refunds", "uploads", "media.returns")] {
             let from = format!("{sender} over {route}");
             let statements = [GRANTS.to_owned(), sent(queue, &from), signaled(queue, &from), sent(neighbor, &from), signaled(neighbor, &from), sent("invoices", &from), JOBS.to_owned()];
-            let expected = [done("send,signal"), done("1"), done("1"), refused("42501"), refused("42501"), refused("JB002"), refused("42501")];
+            let expected = [done("send,send_batch,signal"), done("1"), done("1"), refused("42501"), refused("42501"), refused("JB002"), refused("42501")];
             assert_eq!(backend.run(route, sender, &statements).await?, expected, "{from}, which owns no database");
             assert_eq!(backend.run(route, receiver, &[consumed(queue)]).await?, [done(&from)], "{receiver} over {route}");
         }

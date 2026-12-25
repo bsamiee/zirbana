@@ -245,7 +245,7 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
     };
     let entry = |parameter: &&Parameter<'description>| -> python::Tokens {
         let name = python_identifier(parameter.argument());
-        let given: python::Tokens = match (&parameter.node.role, read.conversion(&parameter.node, &built.parameters)) {
+        let given: python::Tokens = match (&parameter.node.role, read.conversion(&parameter.node)) {
             (Some(Annotation::Kind { word, .. }), _) => address(word, &name),
             (_, Some(Conversion::Sole(_))) => quote!($(helper("sole"))($name)),
             (_, Some(Conversion::Linked { tag, child, .. })) => quote!($(helper("linked"))($name, $(quoted(tag)), $(named(site, &child.handle)))),

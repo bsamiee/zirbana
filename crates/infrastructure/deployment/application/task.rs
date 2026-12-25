@@ -4,18 +4,21 @@ use std::collections::BTreeSet;
 use std::error::Report;
 
 use bollard::errors::Error;
-use bollard::models::{ContainerStateStatusEnum, DeviceRequest};
+use bollard::models::{ContainerState, ContainerStateStatusEnum, DeviceRequest};
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Ready, Trigger};
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana::quantities;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana_docker::containers::exec::{Exit, Limits};
+use zirbana_docker::containers::exec::{Exit, ExitCause, Limits};
 use zirbana_docker::containers::name_of;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::dependencies::{Dependencies, Relation};
@@ -54,7 +57,9 @@ pub(crate) struct TaskRun {
     pub(crate) purpose: Purpose,
     pub(crate) machine: Option<Id<{ Kind::Machine }>>,
     pub(crate) container: String,
+    pub(crate) timeout: Option<quantities::Duration>,
     pub(crate) exit: Option<i64>,
+    pub(crate) cause: Option<String>,
 }
 
 impl TaskRun {
@@ -63,7 +68,9 @@ impl TaskRun {
         if let Attempt::Started(run) = Attempt::read(request).ok()?? { Some(run) } else { None }
     }
 
-    pub(crate) fn has_finished(&self, contents: Fingerprint) -> bool { self.exit == Some(0) && matches!(self.purpose, Purpose::Release { contents: held, .. } if held == contents) }
+    const fn has_succeeded(&self) -> bool { matches!(self, Self { exit: Some(0), cause: None, .. }) }
+
+    pub(crate) fn has_finished(&self, contents: Fingerprint) -> bool { self.has_succeeded() && matches!(self.purpose, Purpose::Release { contents: held, .. } if held == contents) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,7 +146,7 @@ impl Task<'_> {
         };
         let sent = if let Some(Attempt::Started(run)) = sent { Some(run) } else { None };
         let is_wanted = |run: &TaskRun| wanted.as_ref() == Some(&run.purpose);
-        if let Some(finished) = sent.iter().chain(&self.last).find(|run| run.exit == Some(0) && is_wanted(run)) {
+        if let Some(finished) = sent.iter().chain(&self.last).find(|run| run.has_succeeded() && is_wanted(run)) {
             return Ok(Outputs::default().with(ATTEMPT, finished)?);
         }
         match sent {
@@ -165,11 +172,12 @@ impl Task<'_> {
         spec.name = format!("{}.{}", spec.name, Uuid::new_v4().simple());
         spec.identity.clone_from(&spec.name);
         step.remaining()?;
-        let run = TaskRun { purpose, machine: self.machine, container: docker.create(&spec).await?, exit: None };
+        let run = TaskRun { purpose, machine: self.machine, container: docker.create(&spec).await?, timeout: self.process.timeout, exit: None, cause: None };
         step.submit(&Attempt::Started(run.clone())).await?;
         docker.launch(&run.container).await?;
-        let (run, exit) = awaited(docker, run, step).await?;
-        ended(docker, &step.change.address, &run, exit).await
+        let limit = run.timeout.map(Duration::from);
+        let run = awaited(docker, run, limit, step).await?;
+        ended(docker, &step.change.address, &run).await
     }
 }
 
@@ -198,57 +206,89 @@ pub(crate) async fn intend_seeds(document: &Document, created: &BTreeSet<&Addres
 
 pub(crate) async fn resume(docker: &Docker, run: TaskRun, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
     let address = &step.change.address;
-    if let Some(status) = run.exit {
-        return ended(docker, address, &run, Exit { status, cause: None }).await;
+    if run.exit.is_some() {
+        return ended(docker, address, &run).await;
     }
-    let status = status(docker, address, &run).await?;
-    if status != Some(ContainerStateStatusEnum::EXITED) {
+    let state = state(docker, address, &run).await?;
+    if state.status != Some(ContainerStateStatusEnum::EXITED) {
         step.remaining()?;
     }
-    if status == Some(ContainerStateStatusEnum::CREATED) {
+    if state.status == Some(ContainerStateStatusEnum::CREATED) {
         docker.launch(&run.container).await?;
     }
-    let (run, exit) = awaited(docker, run, step).await?;
-    ended(docker, address, &run, exit).await
+    let limit = left(&run, &state);
+    let run = awaited(docker, run, limit, step).await?;
+    ended(docker, address, &run).await
 }
 
 async fn finish_earlier(docker: &Docker, earlier: TaskRun, step: &mut Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
     let address = &step.change.address;
-    if status(docker, address, &earlier).await? == Some(ContainerStateStatusEnum::CREATED) {
+    let state = state(docker, address, &earlier).await?;
+    if state.status == Some(ContainerStateStatusEnum::CREATED) {
         return Ok(());
     }
-    let (earlier, exit) = awaited(docker, earlier, step).await?;
-    match ended(docker, address, &earlier, exit).await {
+    let limit = left(&earlier, &state);
+    let earlier = awaited(docker, earlier, limit, step).await?;
+    match ended(docker, address, &earlier).await {
         Err(error) => tracing::warn!(%address, error = %Report::new(error), "the task of the earlier release failed"),
         Ok(_) => tracing::info!(%address, "the task of the earlier release finished"),
     }
     Ok(())
 }
 
-async fn status(docker: &Docker, address: &Address, run: &TaskRun) -> Result<Option<ContainerStateStatusEnum>, DeploymentError> {
+async fn state(docker: &Docker, address: &Address, run: &TaskRun) -> Result<ContainerState, DeploymentError> {
     let held = docker.container(&run.container).await?.ok_or_else(|| refused(address, "was started, and its container is gone. Its effects are unknown"))?;
-    Ok(held.state.and_then(|state| state.status))
+    Ok(held.state.unwrap_or_default())
 }
 
-async fn awaited(docker: &Docker, run: TaskRun, step: &mut Step<'_, Address, DeploymentError>) -> Result<(TaskRun, Exit), DeploymentError> {
-    let exit = docker.wait_exit(&run.container, None).await?;
-    let run = TaskRun { exit: Some(exit.status), ..run };
+fn left(run: &TaskRun, state: &ContainerState) -> Option<Duration> {
+    let limit = Duration::from(run.timeout?);
+    match state.status {
+        Some(ContainerStateStatusEnum::EXITED) => None,
+        Some(ContainerStateStatusEnum::RUNNING) => {
+            let began = state.started_at.as_deref().and_then(|began| began.parse::<Timestamp>().ok());
+            Some(limit.saturating_sub(began.map_or_default(|began| Timestamp::now().duration_since(began).unsigned_abs())))
+        }
+        _ => Some(limit),
+    }
+}
+
+async fn awaited(docker: &Docker, run: TaskRun, limit: Option<Duration>, step: &mut Step<'_, Address, DeploymentError>) -> Result<TaskRun, DeploymentError> {
+    let ending = docker.wait_exit(&run.container, None);
+    let ended = match limit {
+        Some(limit) => timeout(limit, ending).await.ok(),
+        None => Some(ending.await),
+    };
+    let Exit { status, cause } = match ended {
+        Some(exit) => exit?,
+        None => {
+            kill(docker, &run.container).await?;
+            let Exit { status, .. } = docker.wait_exit(&run.container, None).await?;
+            Exit { status, cause: (status != 0).then(|| ExitCause::Engine("it passed its `timeout`".to_owned())) }
+        }
+    };
+    let run = TaskRun { exit: Some(status), cause: cause.map(|cause| cause.to_string()), ..run };
     step.submit(&Attempt::Started(run.clone())).await?;
-    Ok((run, exit))
+    Ok(run)
 }
 
-async fn ended(docker: &Docker, address: &Address, run: &TaskRun, Exit { status, cause }: Exit) -> Result<Outputs, DeploymentError> {
+async fn kill(docker: &Docker, id: &str) -> Result<(), Error> {
+    match docker.api().kill_container(id, None).await {
+        Err(Error::DockerResponseServerError { status_code: 404 | 409, .. }) => Ok(()),
+        killed => killed,
+    }
+}
+
+async fn ended(docker: &Docker, address: &Address, run: &TaskRun) -> Result<Outputs, DeploymentError> {
     let id = run.container.as_str();
-    if status == 0 {
+    if run.has_succeeded() {
         docker.stop_and_remove(id).await?;
         return Ok(Outputs::default().with(ATTEMPT, run)?);
     }
-    let held = docker.container(id).await?;
-    let container = held.as_ref().and_then(name_of).unwrap_or(id).to_owned();
-    let cause = cause.or_else(|| Exit::from(held?.state.as_ref()?).cause);
+    let container = docker.container(id).await?.as_ref().and_then(name_of).unwrap_or(id).to_owned();
     let logs = docker.tail_logs(id, 10, Limits { within: Duration::from(Ready::within()) / 16, bytes: 8192 }).await.unwrap_or_default();
-    let stderr = cause.map(|cause| cause.to_string()).into_iter().chain([logs]).filter(|line| !line.is_empty()).join("\n");
-    Err(DockerError::Exited { container, command: address.to_string(), status, stderr }.into())
+    let stderr = run.cause.iter().chain([&logs]).filter(|line| !line.is_empty()).join("\n");
+    Err(DockerError::Exited { container, command: address.to_string(), status: run.exit.unwrap_or_default(), stderr }.into())
 }
 
 // --- [REPETITION]
@@ -260,17 +300,14 @@ pub(crate) async fn settle_interrupted(docker: &Docker, claim: &Claim, apps: Opt
     for (address, request) in tasks.filter_map(|(address, record)| Some((address, record.open()?))) {
         let attempt = Attempt::read(request)?;
         if let Some(Attempt::Started(run)) = &attempt {
-            if run.exit == Some(0) {
+            if run.has_succeeded() {
                 continue;
             }
-            match OptionFuture::from(is_over.then(|| docker.api().kill_container(&run.container, None))).await {
-                None | Some(Ok(()) | Err(Error::DockerResponseServerError { status_code: 404 | 409, .. })) => (),
-                Some(Err(refused)) => return Err(refused.into()),
-            }
+            OptionFuture::from(is_over.then(|| kill(docker, &run.container))).await.transpose()?;
             let held = docker.container(&run.container).await?.and_then(|held| held.state);
             match held.map(|held| (held.status, held.exit_code)) {
                 Some((Some(ContainerStateStatusEnum::EXITED), Some(0))) => {
-                    keep(claim, address, request, Some(Attempt::Started(TaskRun { exit: Some(0), ..run.clone() }))).await?;
+                    keep(claim, address, request, Some(Attempt::Started(TaskRun { exit: Some(0), cause: None, ..run.clone() }))).await?;
                     continue;
                 }
                 Some((status, _)) if !is_over && status != Some(ContainerStateStatusEnum::EXITED) => continue,

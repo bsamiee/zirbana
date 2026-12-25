@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, TryStreamExt, stream};
+use http::StatusCode;
 use itertools::{Either, Itertools};
 use nonempty_collections::{NEVec, NonEmptyIterator, nev};
 use oci_spec::distribution::Reference;
@@ -20,12 +21,12 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, Segment};
 use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
-use zirbana_build::{Application, Artifact, Build, Builder, Capture, Content, Destination, Ecosystem, WorkingTree};
+use zirbana_build::{Application, Artifact, Build, Builder, Capture, Content, Destination, Ecosystem, EcosystemError, WorkingTree};
 use zirbana_configuration::{GeneratedFile, ProjectError, SourceTree};
 use zirbana_docker::images::Image;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_filesystem::Cache;
-use zirbana_registry::{Client, PinnedImage, RegistryError, platforms};
+use zirbana_registry::{Client, PinnedImage, platforms};
 
 use crate::DeploymentError;
 use crate::containers::resolve_images;
@@ -53,12 +54,12 @@ impl Sources {
 
     pub(crate) async fn open(host: &Host, declared: &[App], apps: &[&App], bound: NonZero<usize>) -> Result<Self, DeploymentError> {
         let readings = EngineHome::User(&host.home).path(Location::Directory(Directory::Readings));
-        let evaluator = Evaluator::new(Cache::new(readings, host.root.clone()), NAMESPACE, Client::new(host.registries(None)));
+        let evaluator = Evaluator { cache: Cache::new(readings, host.root.clone()), namespace: NAMESPACE };
         let working = WorkingTree::read(&host.root).await?;
         let view = working.checkout(apps.iter().filter_map(|app| app.source.base()).map(ecosystem).collect()).await?;
         let [view_root, canonical_root] = &[fs_err::tokio::canonicalize(view.path()).await?, fs_err::tokio::canonicalize(&host.root).await?];
         let packages = apps.iter().filter_map(|app| match app.source.base() {
-            Some(Base::Node(package)) => Some(package.path.as_path()),
+            Some(Base::Node(package)) => Some(&*package.path),
             _ => None,
         });
         let linking = packages.flat_map(Path::ancestors).unique().map(async |directory| {
@@ -70,15 +71,17 @@ impl Sources {
                 linked => linked.map(drop),
             }
         });
+        let (evaluated, served): (Vec<&App>, Vec<&App>) = apps.iter().copied().partition(|app| app.source.base().is_some());
         let locating = async {
             join_all(linking).await.into_iter().collect::<io::Result<()>>()?;
-            Ok::<_, DeploymentError>(crate::configuration::source_tree(host, view_root, bound).locate(apps.iter().copied()).await?)
+            Ok::<_, DeploymentError>(crate::configuration::source_tree(host, view_root, bound).locate(evaluated).await?)
         };
+        let finding = async { Ok::<_, DeploymentError>(crate::configuration::source_tree(host, canonical_root, bound).locate(served).await?) };
         let applications = declared.iter().filter_map(|app| app.source.base()).map(|base| Application { project: String::new(), ecosystem: ecosystem(base), .. });
         let retaining = async { Ok::<_, DeploymentError>(evaluator.retain(&working, applications).await?) };
-        let (located, retained) = tokio::join!(locating, retaining);
-        let (located, ()) = both(located, retained)?;
-        let located = located.into_iter().map(|(app, file)| (app.id.name().clone(), (file, OnceCell::new()))).collect();
+        let (located, found, retained) = tokio::join!(locating, finding, retaining);
+        let (located, (found, ())) = both(located, both(found, retained))?;
+        let located = located.into_iter().chain(found).map(|(app, file)| (app.id.name().clone(), (file, OnceCell::new()))).collect();
         Ok(Self { host: host.clone(), bound, working, evaluator, local: OnceCell::new(), view, located })
     }
 
@@ -100,11 +103,11 @@ impl Sources {
         Ok(SourceTree { root: &self.host.root, .. }.write(files).await?)
     }
 
-    pub(crate) async fn capture(&self, project: &Project, app: &App, platforms: NEVec<Platform>, engine: Option<(&Docker, &Platform)>) -> Result<Capture, DeploymentError> {
+    pub(crate) async fn capture(&self, backend: &Name, app: &App, platforms: NEVec<Platform>, engine: Option<(&Docker, &Platform)>) -> Result<Capture, DeploymentError> {
         let content = match &app.source {
-            Source::Image(source) => return Err(missing(source.reference()).into()),
-            Source::Base(base) => Content::Application(application(project, base)),
-            Source::Files(Files { folder, from }) => Content::Files { folder: folder.to_path_buf(), from: from.as_ref().map(|base| application(project, base)) },
+            Source::Image(source) => return Err(missing(&source.reference).into()),
+            Source::Base(base) => Content::Application(application(backend, base)?),
+            Source::Files(Files { folder, from }) => Content::Files { folder: folder.to_path_buf(), from: from.as_ref().map(|base| application(backend, base)).transpose()? },
         };
         let request = zirbana_build::Image { content, platforms, generated: self.generated(app).await?.cloned().into_iter().collect(), .. };
         let evaluate = async |evaluation: Evaluation<'_>| {
@@ -204,19 +207,19 @@ impl Builds<'_> {
 
     async fn captured(&self, app: &App, platforms: Option<NEVec<Platform>>, engine: Option<(&Docker, &Platform)>, saves: bool) -> Result<Option<Planned>, DeploymentError> {
         let sources = self.sources.as_ref().ok_or_else(|| missing(&app.id))?;
-        let source = match OptionFuture::from(platforms.map(|platforms| sources.capture(&self.project, app, platforms, engine))).await.transpose() {
+        let source = match OptionFuture::from(platforms.map(|platforms| sources.capture(&self.document.backend, app, platforms, engine))).await.transpose() {
             Ok(Some(source)) => source,
             Ok(None) => return sources.generated(app).await.map(|_| None),
             Err(DeploymentError::Foreign(failure)) if failure.downcast_ref().is_some_and(DockerError::is_stopped) => return Ok(None),
             Err(error) => return Err(error),
         };
         let capture = source.definition().digest();
-        let Some(repository) = self.repository else { return Ok(Some(Planned { capture, artifact: Artifact::Capture(source) })) };
+        let Some(repository) = self.repository else { return Ok(Some(Planned { capture, artifact: Artifact::Capture(Box::new(source)) })) };
         let artifact = match self.registry.find(&source.definition().published_in(repository)).await? {
             Some(image) => Artifact::Image(image),
             None => {
                 OptionFuture::from(saves.then(|| source.publish(&self.registry, repository))).await.transpose()?;
-                Artifact::Capture(source)
+                Artifact::Capture(Box::new(source))
             }
         };
         Ok(Some(Planned { capture, artifact }))
@@ -255,9 +258,9 @@ impl Builds<'_> {
         let pulled = |machine: &Name, platform: Option<Platform>, digests: Vec<&Digest>| {
             let (kept, failed): (Vec<_>, Vec<_>) = digests.iter().filter_map(|digest| published.get(digest)).map(Result::as_ref).partition_result();
             let runs = |variant: &Platform| platform.as_ref().is_none_or(|running| platforms::compare(running, variant).is_some_and(Ordering::is_ge));
-            match (kept.iter().find(|(_, variants)| variants.iter().any(runs)), failed.into_iter().find(|error| !error.is_missing()), repository) {
+            match (kept.iter().find(|(_, variants)| variants.iter().any(runs)), failed.into_iter().find(|error| error.status() != Some(StatusCode::NOT_FOUND)), repository) {
                 (Some((image, _)), ..) => Ok(image.clone()),
-                (None, Some(unread), _) => Err(DeploymentError::from(RegistryError::from(Arc::clone(unread))).at(Segment::Machine(machine.clone()))),
+                (None, Some(unread), _) => Err(DeploymentError::from(Arc::clone(unread)).at(Segment::Machine(machine.clone()))),
                 (None, None, repository) => {
                     let variants = kept.iter().flat_map(|(_, variants)| variants).map(|variant| platforms::display(variant).to_string()).unique().join(", ");
                     let reason = match repository {
@@ -299,7 +302,7 @@ impl Builds<'_> {
         let capture = match self.planned.get(app.id.name()).and_then(Option::as_ref).map(|planned| &planned.artifact) {
             Some(Artifact::Image(image)) => return Ok(image.clone()),
             Some(Artifact::Capture(capture)) => capture.on(platforms),
-            None => self.sources.as_ref().ok_or_else(|| missing(&app.id))?.capture(&self.project, app, platforms, Some((first.docker, first.platform))).await?,
+            None => self.sources.as_ref().ok_or_else(|| missing(&app.id))?.capture(&self.document.backend, app, platforms, Some((first.docker, first.platform))).await?,
         };
         let builders = engines.iter().unique_by(|engine| platforms::display(engine.platform).to_string());
         let _building = stream::iter(builders.clone()).then(|engine| engine.builds.acquire()).try_collect::<Vec<_>>().await.map_err(io::Error::other)?;
@@ -331,21 +334,21 @@ fn ecosystem(base: &Base) -> Ecosystem {
     match base {
         Base::Node(Package { path, .. }) => Ecosystem::Node { folder: path.to_path_buf() },
         Base::Python(Package { path, .. }) => Ecosystem::Python { folder: path.to_path_buf() },
-        Base::Rust(Crate { package: Package { path, .. }, bin }) => Ecosystem::Rust { folder: path.to_path_buf(), binary: bin.clone() },
+        Base::Rust(Crate { package: Package { path, .. }, bin }) => Ecosystem::Rust { folder: path.to_path_buf(), binary: bin.as_ref().map(ToString::to_string) },
         Base::Dotnet(Package { path, .. }) => Ecosystem::Dotnet { project: path.to_path_buf() },
     }
 }
 
-fn application(project: &Project, base: &Base) -> Application {
+fn application(backend: &Name, base: &Base) -> Result<Application, EcosystemError> {
     let Package { build, cache, env, .. } = base.package();
-    Application {
-        project: project.name.clone(),
+    Ok(Application {
+        project: backend.to_string(),
         ecosystem: ecosystem(base),
         command: build.clone(),
         cache: cache.iter().map(|folder| folder.to_path_buf()).collect(),
-        arguments: env.iter().map(|(variable, value)| (variable.to_string(), value.clone())).collect(),
+        arguments: env.iter().map(|(variable, value)| Ok((variable.as_ref().parse()?, value.clone()))).collect::<Result<_, EcosystemError>>()?,
         ..
-    }
+    })
 }
 
 pub(crate) async fn image((docker, daemon): (&Docker, &Daemon), host: &Host, (project, app): (&Project, &App), capture: Option<Capture>, bound: NonZero<usize>) -> Result<Runnable, DeploymentError> {
@@ -353,7 +356,7 @@ pub(crate) async fn image((docker, daemon): (&Docker, &Daemon), host: &Host, (pr
     let image = match (&app.source, capture) {
         (_, Some(capture)) => loaded(&capture, &Client::new(host.registries(None)), (project, app), &nev![docker]).await?,
         (Source::Image(source), None) => {
-            let reference = source.reference();
+            let reference = &source.reference.reference;
             resolve_images((docker, platform), [reference], host, bound).await?.remove(reference).ok_or_else(|| missing(reference))??
         }
         (_, None) => return Err(missing(&app.id).into()),

@@ -29,7 +29,7 @@ Code in `web` then imports `getDb` from `zirbana/resources.ts`. [App access](../
 
 ## [01]-[LOCATING]
 
-`SourceTree::locate` answers for each app on its own, so one fault hides no other file. It leaves out an app that is an image, and one without a folder or project file at its path. Compare the answer with your apps to notice a wrong path.
+`SourceTree::locate` answers for each app on its own, so one fault hides no other file. It leaves out an app that is an image. An app without a folder or project file at its path gets an error that names the path.
 
 | [INDEX] | [SOURCE]           | [DECIDES]                                                        | [NEEDS]                          |
 | :-----: | :----------------- | :--------------------------------------------------------------- | :------------------------------- |
@@ -41,18 +41,11 @@ Code in `web` then imports `getDb` from `zirbana/resources.ts`. [App access](../
 
 `Toolchain::path` replaces `PATH` for these programs. `compiler_root` names a folder with TypeScript for apps that have none, by default the root. `bound` limits how many programs run at once, by default to the number of processors.
 
-`ProjectError` says who has to act:
-- `Refused` -> Change the project it names. It holds the message of the tool, such as the TypeScript diagnostic
-- `Unavailable` -> Install the tool it names
-- `Taken` -> Move the code, dependency or app that uses the name
-- `Inaccessible` -> Repair the path that cannot be read or written
-
 ## [02]-[WRITING]
 
 `SourceTree::write` looks at every folder before it writes. When one holds code of the app, it returns `Taken` and has written nothing. It then replaces each file whole, so no program reads half of one. When a later file fails, earlier ones are already new. Correct the cause and repeat the call.
 
 - Files that would not change are left alone, and so is their modification time
-- Changes made by hand in a generated file are lost
 - `.gitignore` beside the file keeps it out of the repository. Delete it to check the file in. It returns only when the file is gone too
 
 ## [03]-[GENERATED_CODE]
@@ -72,10 +65,8 @@ Node and Python apps call `getDb()` and `get_db()`. Rust apps declare `mod resou
 
 ## [04]-[SQL_QUERIES]
 
-With the `postgres` feature, `Target::render_with_queries` adds a typed function for each SQL statement of a Node or Python app. A `Query` holds the key of the database, the statement and its [description](../../databases/postgres/README.md#06-statement_description), which a real PostgreSQL server supplies.
+With the `postgres` feature, `Target::render_with_queries` adds a typed function for each SQL statement of a Node or Python app. A `Query` holds the key of the database, the statement and its [description](../../databases/postgres/README.md#06-statement_description), which a real PostgreSQL server supplies. The functions work with [Postgres.js and Psycopg](../../../docs/SHAPE.md#03-app_access).
 
-- Node functions take a Postgres.js client or transaction. Python functions return the statement and its arguments for a Psycopg raw cursor
 - Node reads `int8`, `numeric` and `money` as text, since a `number` cannot hold them all
 - Every argument accepts `null`, as PostgreSQL does not say which ones can be
 - Pass the queries of one database one after another, and name each one as an identifier
-- Refused are queries of a Rust or C# app, repeated column names in Node, and names that become the same in Python, as `x1` and `x_1`
