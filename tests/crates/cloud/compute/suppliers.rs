@@ -3,10 +3,10 @@
 use core::num::NonZero;
 
 use reqwest::Url;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{Declaration, Location, Lookup, Progress, Provider, Records, Resource, Standing, Supplier, azure, digitalocean, google, hostinger, incus};
-use zirbana_accounts_tests::{Internet, Outcome, Shelf, bought, google_key, keeps_the_contract, online};
+use zirbana_accounts_tests::{Answers, Internet, Outcome, Shelf, bought, google_key, keeps_the_contract, online};
 use zirbana_compute::addresses::{self, Address, AddressFamily};
 use zirbana_compute::disks::{self, Disk, Snapshot};
 use zirbana_compute::images::Image;
@@ -60,7 +60,7 @@ fn digitalocean_keeps_the_contract() -> Outcome {
     });
     online(shelf, async |internet| {
         let team = digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()));
-        let launch = machines::digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false };
+        let launch = machines::digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() };
         keep_the_contract(internet, &team, &Server::new("s-1vcpu-1gb", launch)).await
     })
 }
@@ -167,6 +167,24 @@ fn a_hibernated_machine_is_suspended_and_resumes() -> Outcome {
         let machines: &dyn Supplier<Machine> = subscription;
         let found = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
         assert_eq!((found.observed.power, Machine::compare(&found, &Change::Power(Power::On), Provider::Azure)), (PowerState::Suspended, Standing::Differs));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_droplet_boots_with_the_login_its_launch_states() -> Outcome {
+    const BOOTED: Answers = Answers(|request| {
+        let order = str::from_utf8(request.body()).ok()?.parse::<Value>().ok()?;
+        let (_, settings) = order.get("user_data")?.as_str()?.split_once('\n')?;
+        let settings = settings.parse::<Value>().ok()?;
+        let boots = (settings.pointer("/users/0/name")?.as_str()?, settings.get("disable_root")?.as_bool()?);
+        (boots == ("deploy", true)).then(|| json!({ "droplet": { "id": 7 } }))
+    });
+    online(BOOTED, async |_| {
+        let team = &digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()));
+        let server = Server::new("s-1vcpu-1gb", machines::digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() });
+        let machines: &dyn Supplier<Machine> = team;
+        assert_eq!(machines.create(server.request(), Uuid::new_v4()).await?.id.as_deref(), Some("7"));
         Ok(())
     })
 }

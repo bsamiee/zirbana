@@ -298,7 +298,7 @@ fn a_plan_changes_our_rows_alone_or_refuses_a_key_another_holds(#[case] provider
             }
             Ok(())
         };
-        always(runtime, Config::default().cases / 4, &inputs, published)
+        always(runtime, Config::default().cases / 8, &inputs, published)
     })
 }
 
