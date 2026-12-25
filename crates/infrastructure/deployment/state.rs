@@ -180,7 +180,7 @@ impl Snapshot {
     }
 
     pub(crate) fn guard(&mut self, protected: &BTreeSet<Address>, is_written: impl Fn(&Address) -> bool) {
-        let guarded = self.records.iter_mut().filter(|(address, _)| is_written(address) && protected.iter().any(|held| held.contains(address)));
+        let guarded = self.records.iter_mut().filter(|(address, _)| address.kind() != Kind::Backup && is_written(address) && protected.iter().any(|held| held.contains(address)));
         guarded.for_each(|(_, record)| record.protect(true));
     }
 
