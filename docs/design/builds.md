@@ -93,11 +93,11 @@ Images that the repository holds are not built again. Environments with one repo
 
 Zirbana deletes nothing from a registry. Cleanup rules there must keep the images of the releases you want to go back to.
 
-Without `registry`, the image stays in the Docker of the machine that built it. For other machines of that platform it passes through a temporary file of the runner, and each one fetches the layers it lacks over SSH. Machines that refuse port forwarding receive the whole image each time.
+Without `registry`, the image stays in the Docker of the machine that built it. For other machines of that platform it passes through a temporary file of the runner, and each one fetches the layers it lacks over SSH. On Linux this file lies in `/var/tmp`, as `/tmp` is memory on some distributions. Set `TMPDIR` for another folder. Machines that refuse port forwarding receive the whole image each time.
 
 Machines keep an image while [a release needs it](releases.md#05-rollback). To go back more than one release, declare a `registry`.
 
-Each `up` removes the earlier images of the apps it built, and `zirbana prune` those of checkouts that are gone.
+Each `up` removes the earlier images of the apps it built and those of apps that left the definition, and `zirbana prune` those of checkouts that are gone.
 
 ## [05]-[FAILURES]
 

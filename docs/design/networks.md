@@ -26,7 +26,7 @@ After an `apply`, these programs listen on a machine:
 | [INDEX] | [PROGRAM]                       | [ADDRESS]                                               |
 | :-----: | :------------------------------ | :------------------------------------------------------ |
 |  [01]   | Proxy, port 80                  | Every address, once a public route has no tunnel        |
-|  [02]   | Proxy, port 443                 | The same, with `acme`                                   |
+|  [02]   | Proxy, port 443                 | Same, with `acme`                                       |
 |  [03]   | Proxy, port 8081                | Private addresses in subnets of a `vpc`                 |
 |  [04]   | Process                         | `127.0.0.1`                                             |
 |  [05]   | Database or other service       | `127.0.0.1`                                             |

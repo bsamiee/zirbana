@@ -66,7 +66,7 @@ Rights depend on what you do with the account, and each package lists them for i
 
 ## [03]-[OPERATIONS]
 
-These are methods of `dyn Supplier<T>`, so they hold for every kind and provider.
+Every kind has these operations at every provider.
 
 | [INDEX] | [OPERATION] | [GUARANTEE]                                                                                  |
 | :-----: | :---------- | :------------------------------------------------------------------------------------------- |
@@ -83,6 +83,7 @@ These are methods of `dyn Supplier<T>`, so they hold for every kind and provider
 `create`, `adopt`, `change` and `remove` return a `Submission`. Store it as JSON. When it holds an operation, ask `status` until that is `Finished`, and wait between questions as long as `Looks::after` says. Then `read` until the object is `ready`.
 
 - `ready` means that the provider has finished working on the object. A machine that is off is ready too
+- `change` and `remove` send nothing while the provider still works on it, and return no error. Repeat them until `read` shows the result
 - `failure` states why an object will never be ready. Remove it yourself
 - `Progress::Awaiting` needs a person, as for an unpaid order. `Expired` means that you have to read the object
 - Failed regions are errors within the stream of `discover`. `try_next` ends at the first one, `survey` keeps the rest

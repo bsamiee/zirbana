@@ -83,7 +83,9 @@ Paused processes keep their connection and their leases.
 
 ## [03]-[FAILED_CLEANUP]
 
-By default, a failed cleanup is not repeated. `status` shows the key with the reason, and the next `hold` of the key tries the cleanup again and is refused if it fails again. Set `cleanup_retries` for more attempts, after `retry_delay` that doubles each time, and `cleanup_timeout` for one that can hang. A key that failed does not keep an idle server alive. When the server ends, `Outcome::remaining` lists the keys that were not cleaned.
+A failed cleanup is not repeated by itself. `status` shows the key with the reason, and the next `hold` of the key tries the cleanup again and is refused if it fails again. Put retries and a time limit into the cleanup function: one cleanup runs at a time unless you raise `cleanup_concurrency`, so one that hangs holds back all others.
+
+A key that failed does not keep an idle server alive. When the server ends, `Outcome::failed_cleanups` returns the keys that were never cleaned, with their errors.
 
 ## [04]-[SERVER]
 
@@ -99,7 +101,7 @@ After a kill, `Client::closed` returns to each holder. The next caller starts a 
 
 `connect` reaches a running server without starting one, for `status`. A connection that asks for no hold is closed after `connection_timeout`, which is `idle` if you state none. Without `idle`, the server runs until its shutdown. `try_reclaim` returns the locks of an endpoint whose server is gone.
 
-Unix limits the path of a socket to about 100 bytes, and `claim` refuses a longer one.
+When the server has no file descriptor left, it runs on and new callers wait. Raise its limit, as every connection takes one. Unix limits the path of a socket to about 100 bytes, and `claim` refuses a longer one.
 
 ## [05]-[EXCLUSIVE_LEASES]
 
@@ -108,11 +110,11 @@ Unix limits the path of a socket to about 100 bytes, and `claim` refuses a longe
 - Users get the error of a failed `release` and can return the lease again. The end of the connection tries it once more
 - `ExclusiveOutcome::unreleased` holds each resource that could not be released, with its error
 - Acquisitions the user cancelled are released as soon as they complete
-- `concurrency` bounds acquisitions, and releases beside them. Further requests wait
+- `concurrency` bounds acquisitions, and releases beside them. Further requests wait, and can be cancelled meanwhile
 
 If this process is killed, nothing is released. Let it hold a shared lease whose cleanup removes all its resources, and pass `Client::closed` of that lease as `lost`. When the other server goes, `serve` then releases everything and ends with `LeaseError::LeaseLost`.
 
-In Rust, `Client::attach` reads the key the server announces, `acquire` asks for any number of leases together and answers in their order, and `return_lease` gives one back.
+In Rust, `Client::attach` reads the key the server announces, `acquire` asks for any number of leases together and returns a lease or a refusal for each in their order, and `return_lease` gives one back. `acquire` fails as a whole if one request cannot be encoded, before any is sent, or if the connection breaks.
 
 ## [06]-[PROTOCOL]
 
@@ -128,4 +130,4 @@ Clients in other languages exchange JSON-RPC 2.0, one message for each line of a
 |  [06]   | `fixture` | Exclusive | `request`, optional `instance`: `shared`, `own`, `ttl_ms` | `handle`, `values`      |
 |  [07]   | `release` | Exclusive | `handle`                                                  | `null`                  |
 
-Exclusive servers start with an unasked answer to request 0, whose result is their key. Notification `$/cancel` with an `id` cancels a waiting request, which is answered with code -32800. A shared server handles 16 requests of a connection at a time, an exclusive one 16 beyond its `concurrency`, and it reads nothing further until one is answered, cancellations included.
+Exclusive servers start with an unasked answer to request 0, whose result is their key. Notification `$/cancel` with an `id` cancels a waiting request, which is answered with code -32800. Unanswered requests of a connection can take `max_pending` times `frame_limit`, 16 MiB by default. Beyond that, the server reads nothing until one is answered, cancellations and releases included.

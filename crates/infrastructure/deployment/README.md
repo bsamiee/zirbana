@@ -44,6 +44,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 - `Host::started` dates the release, and `timeout` counts from it. In a program that keeps running, set it again for each operation
 - `Host::path` has to hold `node` or `python3`, whichever the definition needs
 - Credentials come from the [environment variables](../../../cli/README.md#02-options) of your process, or from Doppler
+- Images, dumps and clones are staged in the temporary folder of your process. Where `/tmp` is memory, as on Debian 13, set `TMPDIR` to a disk
 - `Run::with_signals` takes over `SIGINT` and `SIGTERM`, which from then on stop the run and not your program
 
 Linux and macOS are supported, with a nightly Rust toolchain.
@@ -78,7 +79,7 @@ To review now and apply elsewhere, call `inspect` with `true` and serialize `Pla
 
 Stop a run through its `Run`: with a signal, `within`, or the token of `with_cancellation`. It then [ends in order](../../../docs/design/releases.md#03-interruption). If you drop its future, it leaves what a killed process leaves.
 
-`requests` has these operations as commands with arguments, description and printable answer. The command line and the [MCP server](../mcp/README.md) read them from `requests::each`. Implement `Visitor` and `Reply` to offer them in another way. `tokio::spawn` cannot take the future of `Request::answer`, as it stays on its thread.
+`requests` has these operations as commands with arguments, description and printable answer. The command line and the [MCP server](../mcp/README.md) read them from `requests::each`. Implement `Visitor` and `Reply` to offer them in another way. `up` answers once its apps run, and its future ends with the session. `tokio::spawn` cannot take the future of `Request::answer`, as it stays on its thread.
 
 ## [02]-[LOCAL_APPLY]
 
@@ -92,7 +93,7 @@ Stop a run through its `Run`: with a signal, `within`, or the token of `with_can
 Sessions run a `release` task again when one of these differs from its last successful run:
 - Image of the app, or declaration of the task
 - Settings and secrets of the app
-- Identity of a database or volume the app requests, which changes when it is deleted and created again
+- Identity of a database, bucket or key-value store the app requests, which changes when it is deleted and created again
 
 Tasks that failed or were cut off run again in any case.
 

@@ -109,7 +109,7 @@ Containers, daemons and self-hosted servers take neither option, as the engine c
 
 ### [03.1]-[DATABASES_AND_BUCKETS]
 
-In an `override`, the native ID is the name of a database or bucket on the server that serves the app:
+In an `override`, the native ID is the name of a database or bucket on the server that serves the app. Database names with `/`, `?`, `#` or a line break are refused, as clients read them in a URL in different ways.
 
 ```ts
 import { app, backend, environment, instance, machine, node, override, postgres } from 'zirbana';

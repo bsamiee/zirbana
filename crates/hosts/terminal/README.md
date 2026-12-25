@@ -26,7 +26,7 @@ async fn test() -> Result<ExitStatus, Box<dyn std::error::Error>> {
 
 | [INDEX] | [CALL]                    | [PROGRAM_GETS]                           | [WHEN_STOPPED]                                    |
 | :-----: | :------------------------ | :--------------------------------------- | :------------------------------------------------ |
-|  [01]   | `pty::run`                | Terminal for its output, caller's input  | Killed at once with all processes below it        |
+|  [01]   | `pty::run`                | Caller's streams, terminals as terminals | Killed at once with all processes below it        |
 |  [02]   | `process::Process`        | Pipes, which the caller reads and writes | Killed at once with its process group             |
 |  [03]   | `process::Group::capture` | Pipes, copied to writers of the caller   | `TERM` to its process group, `KILL` after `grace` |
 |  [04]   | `console::Console`        | User's terminal, for a remote program    | Decided by the transport                          |
@@ -35,7 +35,7 @@ When a program ends by itself, the processes it left behind run on. If your own 
 
 ## [02]-[RUN_ON_A_TERMINAL]
 
-`pty::run` puts standard output and standard error on a pseudoterminal each. They stay apart, and the program behaves as in a terminal, also when your own output goes to a file. Both follow the size of the user's window. Children with a process group of their own are not told of a new size.
+`pty::run` hands your standard streams to the program. An output that is a terminal becomes a pseudoterminal of its own, which follows the size of the user's window. A file or a pipe is handed on and gets its bytes unchanged. Settings of the `Command` for both outputs are replaced. Children with a process group of their own are not told of a new size.
 
 | [INDEX] | [EVENT]                                    | [PROGRAM]                                                                      |
 | :-----: | :----------------------------------------- | :----------------------------------------------------------------------------- |
@@ -46,7 +46,7 @@ When a program ends by itself, the processes it left behind run on. If your own 
 |  [05]   | Terminal is closed, started with `nohup`   | Runs on, as it still ignores `HUP`                                             |
 |  [06]   | Your future completes, or `run` is dropped | Killed with every process below it, without a chance to clean up               |
 
-Processes whose parent ended are no longer found below the program and survive the kill. If the program needs time to end, use `Group::capture`.
+Processes whose parent ended are no longer found and survive the kill. So do processes of another user, such as those `sudo` starts, and an error is logged for them. If the program needs time to end, use `Group::capture`.
 
 After the first `run`, these signals no longer end your own process, as Tokio keeps its handlers. Wait for them with `process::wait_for_signal`, which starts to listen when it is called.
 
@@ -63,23 +63,22 @@ use tokio::process::Command;
 use zirbana_terminal::process::Process;
 
 async fn revision() -> io::Result<Vec<u8>> {
-    let mut command = Command::new("git");
-    command.args(["rev-parse", "HEAD"]);
-    let process = Process::spawn(&mut command, "git rev-parse HEAD".to_owned(), |failed| failed, io::Error::other)?;
+    let process = Process::spawn(Command::new("git").args(["rev-parse", "HEAD"]))?;
     process.success(tokio::io::empty()).await
 }
 ```
 
-`success` requires exit status 0, and its error holds the command, its status and its standard error. `output` returns any status. The closures given to `spawn` turn a failed start and a failed exit into your error type. [`zirbana-ssh`](../ssh/README.md) returns the same `Process` for a command on another host.
+`success` requires exit status 0. Its error holds a `CommandError` with the command, its status and what it wrote to standard error, or to standard output if that was empty. `io::Error::downcast` takes it out, and `Process::map_err` changes to an error type of yours. `output` returns any status. [`zirbana-ssh`](../ssh/README.md) returns the same `Process` for a command on another host.
 
 To talk to a program while it runs, read and write the `Process` as a stream, also from separate tasks through `tokio::io::split`. After `fail_on_exit_status`, the reader gets a failed exit as an error in place of the end of the stream. Standard error is kept with its first and last 512 KiB.
 
 - Programs get a process group of their own, so Ctrl+C does not reach them. Drop the `Process` to stop one
 - Commands that start with `sudo` are killed through `sudo -n`, which cannot ask for a password
 - Input that the program did not read is no error, as its exit status decides
-- When a process left behind holds the output open, it is read for one more second
+- When your own input cannot be read to its end, the call fails and the program is killed
+- What a process left behind writes after the program ended is not read
 
-`Group::capture` hands standard output and standard error to writers of yours, such as `capture::Capture`, which keeps the beginning and the end of a long output. After an interruption, `Output::interruption` holds its reason beside the status. A program whose reason was there before the start is not started.
+`Group::capture` hands standard output and standard error to writers of yours, such as `capture::Capture`, which keeps the beginning and the end of a long output. Like `pty::run`, it returns the status or the reason of the interruption. If that reason is there before the start, the program is not started.
 
 ## [04]-[INTERACTIVE_SESSIONS]
 
@@ -93,7 +92,7 @@ While a session runs, the terminal is in raw mode. It gets its settings back whe
 
 `standard_streams::Reader` and `Writer` make standard streams cancellable: a dropped read of a terminal, pipe or socket takes no input. A started read of a file runs to its end on the blocking pool, and on macOS so does one of a named pipe.
 
-Other programs that share a stream keep their blocking mode. Where a stream cannot be opened a second time, such as a socket, the mode is changed until the last adapter drops, and `SIGKILL` leaves it changed.
+Other programs that share a terminal, a socket you read or, on Linux, any pipe or socket keep their blocking mode. On macOS, a shared pipe or a socket you write is non-blocking for all of them until the last adapter drops, and `SIGKILL` leaves it so.
 
 ## [06]-[TOOLS_AND_DAEMONS]
 

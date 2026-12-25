@@ -58,18 +58,22 @@ Empty `Evidence` means that nothing runs yet. List what does. Otherwise its memo
 
 | [INDEX] | [FIELD]                                   | [STATES]                                  | [LEFT_OUT]                                     |
 | :-----: | :---------------------------------------- | :---------------------------------------- | :--------------------------------------------- |
-|  [01]   | `machines`                                | Hardware, price and zone of each machine  | Machine gets no workload                       |
+|  [01]   | `machines`                                | Hardware, price, failure domain           | Machine gets no workload                       |
 |  [02]   | `running`                                 | Copies of each workload on each machine   | Workload is new                                |
 |  [03]   | `present`                                 | Databases, buckets and hosted servers     | They are new, unless a process of the app runs |
 |  [04]   | `retained`                                | Machine that stores the data of a server  | Server can go to any machine                   |
-|  [05]   | `compute`                                 | What a running workload really reserves   | Its declaration counts                         |
+|  [05]   | `compute`                                 | Limits of a running container             | What the definition states counts              |
 |  [06]   | `installed`                               | PostgreSQL extensions of a running server | No restart is predicted                        |
 |  [07]   | `addresses`, `overlay_addresses`          | Private addresses of each machine         | Servers serve their own machine alone          |
 |  [08]   | `allocating`, `quotas`, `pending_network` | Machines to order, limits of the account  | Machine exists, order has no limit             |
 
 `placed` lists the machines that `place` allows for each workload, so you know which ones to observe.
 
-Leave an amount of `Limits` at `None` when you could not read it. Workloads that state a value for that amount, as in `memory: '2GiB'`, are then refused there. `Limits::disk_bytes` is the space left to write.
+Leave an amount of `Limits` at `None` when you could not read it. Workloads that state a value for that amount, as in `memory: '2GiB'`, are then refused there.
+
+- Running workloads hold the larger of `compute` and what the definition states
+- `Limits::disk_bytes` is the space left to write. New copies reserve room for their logs there, running ones have written theirs
+- Releases count one set of copies, although old and new ones run side by side. Leave memory free for the second set
 
 ## [02]-[CHANGES]
 
@@ -102,6 +106,8 @@ What the change needs and `Evidence` does not list becomes part of the change. A
 
 [Machines](../../../docs/design/machines.md#06-placement) lists the rules that rank machines. `Placement::choices` states the outcome for each workload: the machines with their copies, and for each other machine the reason, such as a shortage, a missing path, fewer copies kept running or a higher price.
 
+Copies spread over the machines whose `Limits::failure_domain` you state, and one without it adds no domain. Prices decide only among machines on which nothing else runs, and not at all while one of these has no price or another currency.
+
 `solve` places the whole change or explains what is in the way:
 
 | [INDEX] | [RESULT]                         | [MEANING]                                                              |
@@ -132,7 +138,7 @@ Pass the names that servers and databases already have as `NativeNames`. The lib
 
 `connection::Bindings` finds the server or process behind each request. `Bindings::connect` turns the requests of an app into its environment variables, once you pass the published ports or endpoint of each server and its passwords. `Bindings::authorities` returns the certificate files that the URLs of managed databases refer to.
 
-Self-hosted servers run the images pinned in [`images.toml`](images.toml). A definition that states another `major` for one of them is refused. `postgres::image` and `postgres::parameters` give the image and settings for the extensions its databases request.
+Self-hosted servers run the images pinned in [`images.toml`](images.toml). A definition that states another `major` for one of them is refused. So is a database name with `/`, `?`, `#` or a line break, as clients read such a connection URL in different ways. `postgres::image` and `postgres::parameters` give the image and settings for the extensions its databases request.
 
 ## [06]-[THIS_COMPUTER]
 

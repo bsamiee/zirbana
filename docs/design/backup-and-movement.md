@@ -39,11 +39,11 @@ With `schedule`, `apply` installs a systemd timer on each machine that hosts a c
 - Slots missed while the machine was off run once after it starts
 - Any other interval, such as `36h`, counts from the last run, and a run also follows 15 minutes after each start of the machine
 - Databases of a machine follow one another. Runs end after `every`, and a database they did not reach gets no archive
-- Each archive needs free disk for a compressed copy in Docker's storage and another in the temporary folder
+- Each archive needs free disk for a compressed copy in Docker's storage and another in `/var/tmp`, or the folder in `TMPDIR`
 
 `apply` copies the credential variables of the store to the machine. Use a credential that does not expire. If none of them is set, the machine signs in to AWS, Google or Azure as itself, and not as your computer.
 
-`backup create` takes an archive now, with or without a schedule. The copy in the temporary folder is then on the computer that runs the command. If the command was interrupted after its upload, the next one finishes that archive and captures nothing new. Read the time it prints, and run it again if that time is old.
+`backup create` takes an archive now, with or without a schedule. That second copy is then on the computer that runs the command. If the command was interrupted after its upload, the next one finishes that archive and captures nothing new. Read the time it prints, and run it again if that time is old.
 
 ## [03]-[FAILURE_AND_RETENTION]
 

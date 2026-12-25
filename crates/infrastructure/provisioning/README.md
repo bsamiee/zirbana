@@ -128,14 +128,14 @@ total cost: unknown
 
 What the next run does depends on where the first one ended:
 
-| [INDEX] | [CUT_OFF]                      | [RECORDED]                  | [NEXT_RUN]                                         |
-| :-----: | :----------------------------- | :-------------------------- | :------------------------------------------------- |
-|  [01]   | Before the order               | Nothing                     | Orders the disk                                    |
-|  [02]   | Order sent, no reply           | Open request, with its ID   | Finds the disk by that ID and continues            |
-|  [03]   | No reply, and no disk to find  | Open request, with its ID   | Reports `Unresolved` and [asks you](#05-decisions) |
-|  [04]   | Reply received, disk not ready | Open request, with the disk | Waits for that disk                                |
-|  [05]   | Disk ready, file not written   | Disk and its output         | Keeps the disk and writes the file                 |
-|  [06]   | After the end                  | Both                        | Prints `nothing to change`                         |
+| [INDEX] | [CUT_OFF]                      | [RECORDED]                  | [NEXT_RUN]                                        |
+| :-----: | :----------------------------- | :-------------------------- | :------------------------------------------------ |
+|  [01]   | Before the order               | Nothing                     | Orders the disk                                   |
+|  [02]   | Order sent, no reply           | Open request, with its ID   | Finds the disk by that ID and continues           |
+|  [03]   | No reply, and no disk to find  | Open request, with its ID   | Sends it again, as DigitalOcean takes a name once |
+|  [04]   | Reply received, disk not ready | Open request, with the disk | Waits for that disk                               |
+|  [05]   | Disk ready, file not written   | Disk and its output         | Keeps the disk and writes the file                |
+|  [06]   | After the end                  | Both                        | Prints `nothing to change`                        |
 
 While an order is open, a plan with another size fails with `Open` and buys nothing.
 

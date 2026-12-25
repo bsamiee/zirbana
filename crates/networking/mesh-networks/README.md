@@ -86,8 +86,7 @@ Every call can be repeated after a lost reply or a stopped program:
 - `create_enrollment_key` with the same request deletes the key nobody received and issues another
 - `delete_enrollment_keys` deletes what is left. Call it on the network that issued the keys, as another one finds none and reports no error
 - `remove` succeeds when the peer is gone
-- `change` reads the routes again and writes the difference
-If your program stopped after the machine joined, look for its address with `discover` before you issue another key.
+- `change` reads the routes again and writes the difference If your program stopped after the machine joined, look for its address with `discover` before you issue another key
 
 ## [06]-[CREDENTIALS]
 

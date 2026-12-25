@@ -61,7 +61,7 @@ Draw `owner` once for each order and store it before you call. Servers are tagge
 
 Each supplier is a feature, and none is on by default. They differ in what a team can lose or leave open:
 
-| [INDEX] | [SUBJECT]       | []`aws`[]                | []`azure`[]              | []`google`[]       | []`digitalocean`[]       |
+| [INDEX] | [SUBJECT]       | [AWS]                    | [AZURE]                  | [GOOGLE]           | [DIGITALOCEAN]           |
 | :-----: | :-------------- | :----------------------- | :----------------------- | :----------------- | :----------------------- |
 |  [01]   | Account         | `aws::Account`           | `azure::Subscription`    | `google::Project`  | `digitalocean::Team`     |
 |  [02]   | Service         | RDS                      | Flexible Server          | Cloud SQL          | Managed Databases        |
@@ -83,7 +83,7 @@ Each supplier is a feature, and none is on by default. They differ in what a tea
 
 ## [03]-[CHANGES]
 
-`Supplier::change` reads the server, compares it, and sends the change only if it differs. Pass what you recorded, the identity and the owner. The [accounts package](../../cloud/accounts/README.md#03-resources) explains how to record, adopt and list servers, which works here as for a machine.
+`Supplier::change` reads the server, compares it, and sends the change only if it differs. Pass what you recorded, the identity and the owner. The [accounts package](../../cloud/accounts/README.md#03-operations) explains how to record, adopt and list servers, which works here as for a machine.
 
 - `Change::Resize` starts at once and not in a maintenance window. Expect sessions to end while the server restarts
 - It never shrinks storage. A smaller number is left out, and a standby stays when `nodes` is `None`

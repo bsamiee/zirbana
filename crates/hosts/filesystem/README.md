@@ -26,9 +26,9 @@ None is on by default.
 
 ## [01]-[ONE_FILE]
 
-`replace` writes to a hidden file beside the destination, sets the mode, syncs the file, renames it and syncs the folder. Failed writes leave the old version in place. After a kill or a power loss the path holds the old or the new version, never a part of one. A hidden `.<file>.<random>` can stay beside it, and nothing deletes that file.
+After a failed write, a kill or a power loss, the path of `replace` holds the old or the new version with its mode, never a part of one. A hidden `.<file>.<random>` can stay beside it, and nothing deletes that file.
 
-On Linux the new version is on the disk once the call returns. On a Mac, a power loss shortly after can bring the old version back, as `replace` does not flush the cache of the disk after the rename. `place` does.
+On Linux the new version is on the disk once the call returns. On a Mac, a power loss shortly after can bring the old version back. Use `place` where that matters.
 
 - `replace` keeps the owner of the former file where the process may set it. `replacement::create` gives the file to the process
 - `replacement::stage` returns the open file, to write in steps. Its mode is reduced by the umask. Dropped before `commit`, it changes nothing
@@ -37,7 +37,7 @@ On Linux the new version is on the disk once the call returns. On a Mac, a power
 
 ## [02]-[MORE_PATHS]
 
-`replacement::place` takes a batch of files, links, copies and removals. It prepares all of them beside their destinations before it renames the first, so a full disk, a missing right or a file stated where a folder stands changes nothing. Copies read what was there before the batch.
+`replacement::place` takes a batch of files, links, copies and removals. It prepares all of them before it changes the first path, so a full disk, a missing right or a file stated where a folder stands changes nothing. Copies read what was there before the batch.
 
 Renames follow in the order of the batch. After a kill, a power loss or a failed rename among them, the first paths are new and the others old, and hidden `.<random>.<number>` entries can stay. Place the same batch again to complete it, unless a copy reads a path that the batch also changes.
 

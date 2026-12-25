@@ -21,7 +21,7 @@ async fn start(root: &Path) -> Result<(), LimaError> {
 }
 ```
 
-Run it again after a changed configuration or an interruption. It does what is left, or nothing.
+Run it again after a changed configuration or an interruption. It does what is left, or nothing. While the machine starts or stops, it returns `LimaError::Busy`.
 
 ## [01]-[ON_THE_MAC]
 
@@ -39,28 +39,30 @@ Without sizes, a machine gets up to 4 processors, up to 4 GiB of memory and a di
 
 ## [02]-[CHANGES]
 
-`Configuration::change` compares the configuration with the machine and changes nothing. Show its answer before you call `apply`, because an edit of a running machine shuts it down with everything in it. `Change::restarts` is true for that case, whatever the setting.
+`Configuration::change` compares the configuration with the machine and changes nothing. Show its answer before you call `apply`, because `Change::Restart` shuts the machine down with everything in it, whatever the setting. It also stands for a `lima.yaml` that was written after the machine started, by hand or by an interrupted `apply`.
 
 - Processors or memory you leave out return to Lima's default. A disk you leave out keeps its size
-- Larger disks grow at the next start. Smaller ones are refused, and the machine starts again as it was
-- Another image counts only while the machine has no disk, which repairs a failed download. Later, create another machine
+- Lima checks the settings before it stops the machine. When it refuses them, the machine runs on as it was
+- When the machine does not start with new settings, it keeps them. Correct the configuration and apply again
+- Larger disks grow at the next start, and smaller ones are refused
+- Another image counts only until the first one is copied, which repairs a failed download. Later, create another machine
 - `Provision` scripts run at every start, so write them to run more than once. Lima reports the machine as started also when a script failed
 - Settings that are no field of `Configuration` stay as they are in the machine's `lima.yaml`
 
 `stop` and `restart` act on the machine by name. `remove` deletes it with its disk, also while it runs, and nothing brings the data back.
 
-`apply` takes no lock. When more than one process can change the machine, hold a [lock](../filesystem/README.md#03-locks) from `instance` to the end of `apply`.
+Neither Lima nor `apply` takes a lock, and concurrent first starts can replace the disk of a machine that has booted. When more than one process manages the machine, hold a [lock](../filesystem/README.md#03-locks) from `instance` to the end of `apply`.
 
 ## [03]-[INTERRUPTIONS]
 
-Lima waits 10 minutes for a machine to start and 6 for it to stop. Downloads of images have no limit. Drop the future to stop waiting. The machine is a process of its own and goes on with its start or stop.
+Lima waits 10 minutes for a machine to start and 6 for it to stop. Downloads of images have no limit. Drop the future to stop waiting. The machine is a process of its own and goes on with its start or stop, and a restart can end after the stop. Call `instance`, `change` and `apply` again for the rest.
 
-When an edit is dropped after the stop, the machine stays stopped until the next `apply`. When Lima refuses an edit, the machine that ran is started again and the error returned. If that start fails too, `LimaError::Restart` holds both errors. When the edited machine does not start, it keeps the edit.
-
-| [INDEX] | [OBSERVED]                | [CAUSE]                                        | [NEXT_STEP]                                       |
-| :-----: | :------------------------ | :--------------------------------------------- | :------------------------------------------------ |
-|  [01]   | `LimaError::Installing`   | Lima's process runs and its machine does not   | Observe again after some seconds                  |
-|  [02]   | `LimaError::NotInstalled` | Machine exists and the program of Lima is gone | Call `Lima::install`                              |
-|  [03]   | `LimaError::Broken`       | Reasons from Lima, such as a damaged template  | Correct the cause. `remove` also deletes the data |
-|  [04]   | `Status::Uninitialized`   | Creation stopped before the machine had a disk | Call `apply`                                      |
-|  [05]   | `Change::Start`           | Machine is stopped, or its process has crashed | Call `apply`                                      |
+| [INDEX] | [OBSERVED]                | [CAUSE]                                          | [NEXT_STEP]                                       |
+| :-----: | :------------------------ | :----------------------------------------------- | :------------------------------------------------ |
+|  [01]   | `LimaError::Busy`         | Machine starts, stops or does not answer         | Observe again. `limactl stop --force` if it hangs |
+|  [02]   | `LimaError::Command`      | Reason from Lima, such as a refused setting      | Correct the cause and call `apply`                |
+|  [03]   | `LimaError::Decode`       | Damaged `lima.yaml`                              | Correct the file. `remove` also deletes the data  |
+|  [04]   | `LimaError::NotInstalled` | Program of Lima is gone                          | Call `Lima::install`                              |
+|  [05]   | `Status::Outdated`        | Settings changed after the start                 | Call `apply`, which restarts the machine          |
+|  [06]   | `Status::Stopped`         | Machine is off, or its process was killed        | Call `apply`                                      |
+|  [07]   | `Status::Uninitialized`   | Creation stopped before the machine had an image | Call `apply`                                      |

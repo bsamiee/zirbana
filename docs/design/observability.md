@@ -168,7 +168,7 @@ With dates, `cost` also reads the charges of the provider accounts behind these 
 |  [04]   | Google Cloud | Whether billing is enabled. No charges, as a definition cannot name the billing export |
 |  [05]   | Hostinger    | Subscriptions with their price and next charge, without charges of the period          |
 
-When a price or catalog cannot be read or a statement is incomplete, the command prints the rest and exits with status 69. With dates, that is always the case for Google Cloud and Hostinger. AWS [bills each page](../../crates/cloud/costs/README.md#01-read_charges) it returns.
+When a price or catalog cannot be read or a statement is incomplete, the command prints the rest and exits with status 69. With dates, that is always the case for Google Cloud and Hostinger. AWS [bills each page](../../crates/cloud/costs/README.md#02-charges) it returns.
 
 ## [06]-[NOT_BUILT]
 

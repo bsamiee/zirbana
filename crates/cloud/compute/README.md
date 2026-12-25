@@ -46,7 +46,7 @@ pub async fn builder(token: &str, public_key: &str, owner: Uuid) -> Result<Optio
 
 Save `owner` before the call, and use a new one for each server. The Droplet has the tag `owning-request:<owner>`, so after a crash `made` finds it. Do not order again while it finds nothing: DigitalOcean would sell a second server. After `None`, look for the tag in the console.
 
-On DigitalOcean and Hostinger, `public_key` is for `root`, and elsewhere for the `user` of the launch settings. SSH answers some time after the machine runs.
+On DigitalOcean and Hostinger, `public_key` is for `root`, and elsewhere for the `user` of the launch settings. SSH answers some time after the machine runs. When a machine will never start, `failure` states why.
 
 ## [02]-[PROVIDERS]
 
@@ -68,7 +68,7 @@ Credentials need these rights to do everything here:
 | [INDEX] | [PROVIDER]   | [RIGHTS]                                                                                                          |
 | :-----: | :----------- | :---------------------------------------------------------------------------------------------------------------- |
 |  [01]   | AWS          | `ec2:Describe*`, `ec2:CreateTags` and the EC2 actions of the changes you use                                      |
-|  [02]   | AWS          | For offers and quotas `pricing:GetProducts`, `servicequotas:ListServiceQuotas`, `cloudwatch:GetMetricStatistics`  |
+|  [02]   | AWS          | For offers `pricing:GetProducts`, for quotas `servicequotas:GetServiceQuota` and `GetAWSDefaultServiceQuota`      |
 |  [03]   | Azure        | `Contributor` on the resource group, `Reader` on the subscription                                                 |
 |  [04]   | Google Cloud | `roles/compute.instanceAdmin.v1`, for addresses also `roles/compute.publicIpAdmin`                                |
 |  [05]   | Google Cloud | For quotas of newer machine families `roles/monitoring.viewer`                                                    |
@@ -85,7 +85,7 @@ Every `create` can cost money, except on Incus. So can `Resize` and `Grow`, and 
 - `Machine` takes a size, a boot disk, a network and the `Launch` settings of its provider
 - `Disk` takes a size, and if you want a kind and a snapshot to copy. Empty ones are raw devices without a filesystem
 - `Snapshot` copies one disk as it is at that moment. What the guest has not written yet is missing
-- `Image` copies the boot disk of a machine. Stop it first, as DigitalOcean copies a running one without a warning
+- `Image` copies the boot disk of a stopped machine, and is refused for any other
 - `Address` takes a family. DigitalOcean assigns a new IPv4 address to `Request::machine`, and no other provider reads that field
 
 Boot disks take a size and kind on AWS, Azure and Google Cloud, and a size on Incus. DigitalOcean and Hostinger refuse both, as the plan fixes the disk. Sizes are names from the catalog. Incus takes `Size::Limits` with processors and memory.
@@ -94,24 +94,27 @@ Boot disks take a size and kind on AWS, Azure and Google Cloud, and a size on In
 
 | [INDEX] | [RESOURCE]          | [CHANGE]           | [NEEDS]                                            | [NOT_OFFERED_BY]               |
 | :-----: | :------------------ | :----------------- | :------------------------------------------------- | :----------------------------- |
-|  [01]   | `Machine`           | `Power::On`, `Off` | No other change under way                          |                                |
-|  [02]   | `Machine`           | `Power::Cut`       |                                                    | Azure, Hostinger               |
+|  [01]   | `Machine`           | `Power::On`, `Off` |                                                    |                                |
+|  [02]   | `Machine`           | `Power::Cut`       |                                                    | Hostinger                      |
 |  [03]   | `Machine`           | `Resize`           | Stopped machine                                    | Hostinger, which has `upgrade` |
-|  [04]   | `Machine`           | `Retain`           | Disks nobody else owns. Incus: stopped             | DigitalOcean, Hostinger        |
+|  [04]   | `Machine`           | `Retain`           | Disks nobody else owns                             | DigitalOcean, Hostinger        |
 |  [05]   | `Disk`              | `Grow`             | Larger size than now                               | Hostinger                      |
 |  [06]   | `Disk`              | `Attach`, `Detach` | Disk that no other machine holds                   | Hostinger                      |
 |  [07]   | `Address`           | `Assign`, `Move`   | Unassigned address, except on AWS and DigitalOcean | Hostinger, Incus               |
 |  [08]   | `Snapshot`, `Image` | None               |                                                    |                                |
 
-`Power::Off` asks the guest to stop, and `Power::Cut` does not wait for it. A cut can lose what the guest has not written. `Detach` does not look into the guest either, so unmount the disk there first. After `Grow`, extend the partition and filesystem in the guest.
+`Power::Off` asks the guest to stop, and `Power::Cut` does not wait for it. A cut can lose what the guest has not written. On AWS and Google Cloud, any stop erases the local SSDs of the machine. `Detach` does not look into the guest either, so unmount the disk there first. After `Grow`, extend the partition and filesystem in the guest.
 
-To retire a machine, send `Power::Off`, wait until it is `Stopped`, choose what happens to its disks, and call `remove`. Machines that run are refused, and so are disks and addresses still in use.
+To retire a machine, send `Power::Off` until it is `Stopped`, choose what happens to its disks, and call `remove`. Machines that run are refused, and so are disks and addresses still in use. One that failed to start is removed as it is.
 
-`Change::Retain` makes that choice. Without it, the boot disk stays on AWS, Azure and Google Cloud and costs money until you remove it. On DigitalOcean, Hostinger and Incus it is deleted with the machine. Disks you attached stay everywhere. `Retain` refuses to delete a disk with another owner or on another machine, and to keep the boot disk on Incus. Google Cloud changes one disk with each call, so repeat it until `compare` answers `Settled`.
+`Change::Retain` makes that choice. Without it, the boot disk stays on AWS, Azure and Google Cloud and costs money until you remove it. On DigitalOcean, Hostinger and Incus it is deleted with the machine. Disks you attached stay everywhere. `Retain` refuses to delete a disk with another owner or on another machine, and to keep the boot disk on Incus. Google Cloud changes one disk with each call. Repeat it until `compare` answers `Settled`.
 
-- `PowerState::Halted` is an Azure machine that the guest switched off. It is still billed until you send `Power::Off`
+- `PowerState::Halted` on Azure is off and still billed. The first `Power::Off` ends there, and a second one releases the machine
+- `PowerState::Halted` on Incus means that the machine does not answer. Only `Power::Cut` ends it
+- `Power::On` resumes a suspended machine
 - DigitalOcean bills a stopped Droplet like a running one. Only removal ends that
 - Where `Address::moves_directly` is false, unassign an address before you assign it. It answers nowhere in between
+- Except on DigitalOcean, an assigned address replaces the one the machine was launched with. Connections to that one end
 
 ## [05]-[OFFERS_AND_QUOTAS]
 
@@ -136,10 +139,10 @@ pub async fn can_order(account: &dyn Catalog, size: &Size) -> Result<bool, Provi
 - `warnings` and `price_warnings` name each fact the provider left out. No price and a warning is not free of charge
 - `Availability::Offered` says that the size is sold there, and not that a server is free at this moment
 - Quotas that the provider reports in part are errors within the list. Hostinger reports none and refuses the call
-- AWS samples its quota usage, and `Quota::observed` says when. Machines started since then are missing
+- Google Cloud samples the use of newer machine families, and `Quota::observed` says when. Later machines are missing
 - `reservations` reads free capacity reservations on AWS and Google Cloud. From others, an empty list says nothing
-- Hostinger prices are prepaid terms, with the price of the first term in `first_amount`
-- Google Cloud needs a zone, and prices a type only when every part of it has one public rate
+- Hostinger prices are prepaid terms without VAT, with the price of the first term in `first_amount`
+- Google Cloud needs a zone. Sizes without a public price on demand are listed there without one, as are some on Azure
 
 ## [06]-[SURVEY]
 
@@ -156,31 +159,41 @@ pub async fn review(account: &dyn Compute, records: &Records, machine: &str, siz
 }
 ```
 
-`Records` holds the objects and orders you know. `Inventory` prints one line for each object with its holder, and for the machine you named also whether the new size changes it or conflicts. Kinds the provider does not have are `None`. `failures` lists what could not be read, and `absent` the IDs that do not exist.
+`Records` holds the objects and orders you know. `Inventory` prints one line for each object with its holder, and what your declaration changes on it. `failures` lists what could not be read, and `absent` the IDs that do not exist.
 
 ## [07]-[PROVIDER_DETAILS]
 
 AWS:
 - New boot disks and volumes are encrypted, and new instances accept version 2 of the metadata service alone
+- Without `Launch::public_ip`, the subnet decides whether an instance gets a public address
 - Removed images leave their snapshots, which are billed until you remove them too
 
 Azure:
 - `Subscription::group` is needed to create. Reads and changes work in any group of the subscription
 - Machines on a `NetworkAttachment` get a public address unless `Launch::private` is true. It is deleted with them
-- Images need a machine that you generalized in the guest. Such a machine never starts again
+- Images need an x64 machine that you generalized in the guest, which never starts again, and launched with `Security::Standard`
+- Without `Launch::security`, Azure chooses Trusted Launch where image and size allow it. No image can be taken of such a machine
 - To assign an address to one of many IP configurations, name the full ID of that configuration as the interface
 
 Google Cloud:
-- Launch with `external_ip: false` when the machine will get a reserved address, as an interface holds one public address
+- Machines take their SSH key from metadata. Organizations that enforce OS Login refuse the order
+- Machines with GPUs, TPUs or much local SSD, bare metal and H4D stop for host maintenance. Others are moved while they run
+
+DigitalOcean:
+- Reserved addresses record no owner. Keep the IP that `create` returns, as nothing finds it again
 
 Hostinger:
 - Orders buy a subscription that renews. Without `Launch::payment_method`, they charge the default one of the account
+- `Account::quote` reads the amount and term of a price before you order it
 - `status` does more than read: once an order is paid, it sends the setup. Ask it until it is `Finished`
-- While an order is unpaid, `status` is `Progress::Awaiting`, and `made` finds nothing, as the server has no name yet
+- `Progress::Awaiting` means that the order is unpaid, or that its setup failed and has to be finished in hPanel. Do not order again
+- After a lost reply, `awaiting_setup` lists the servers bought since a time. `set_up` completes the one you choose
 - `remove` turns off the renewal. The server runs until its paid term ends
-- `rebuild`, `restore_snapshot` and `restore_backup` overwrite the server. A new `snapshot` replaces the last one
+- `rebuild`, `restore_snapshot` and `restore_backup` overwrite the server. It keeps one snapshot, which `take_snapshot` replaces if you name it
 
 Incus:
 - IDs of volumes are `<pool>/<name>`. State a pool in `Project::new` to create one
 - Volumes of kind `filesystem` are attached with `disks::incus::mount`, which takes the path in the guest
 - Volumes with snapshots are not removed. Remove the snapshots first
+- Regions are cluster members. New machines and volumes start on the one you select
+- Snapshots from before you adopted a machine restore with `Restore::Disk` alone, which needs Incus 6.0.6

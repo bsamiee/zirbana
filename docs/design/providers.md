@@ -53,7 +53,7 @@ export const web = machine('web', digitalocean.droplet({ region: 'fra1', size: '
 
 This machine reads `CLIENT_A_DIGITALOCEAN_TOKEN`, then `CLIENT_A_DIGITALOCEAN_ACCESS_TOKEN`, and nothing else. Names without the prefix and logins are never used for it. Disks and addresses take the prefix of their machine, and can attach only to a machine with the same one. Renaming the prefix of an ordered machine counts as [another account](machines.md#04-changes) and is refused.
 
-Orders wait until the engine has read your quotas. On AWS, the credential also needs read access to Service Quotas, CloudWatch and capacity reservations. On Google Cloud, newer machine families need Cloud Monitoring.
+Orders wait until the engine has read your quotas. On AWS, the credential needs read access to Service Quotas for that, and to all instances and capacity reservations of the region. On Google Cloud, newer machine families need Cloud Monitoring.
 
 ## [02]-[SUPPORT]
 
@@ -73,11 +73,11 @@ Definitions also accept RDS, Azure Flexible Server, Cloud SQL and hosted buckets
 
 ## [03]-[OWNERSHIP]
 
-Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. Hostinger has no tags, and the server gets the host name `vm-<id>`.
+Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. Hostinger has no tags, and the server gets the host name `vm-<id>.internal`. Renaming it there takes the mark away.
 
 Before a change or removal, the engine reads the object. It refuses when the native ID now belongs to another object, or when the mark is missing or names another order. Leave the mark in place, or the engine can no longer change its own object.
 
-Some objects take no mark, such as reserved addresses of DigitalOcean and networks of Google Cloud. Their recorded ID alone identifies them. When you adopt an address or snapshot of that kind, `destroy` never deletes it.
+Some objects take no mark, such as reserved addresses of DigitalOcean and networks of Google Cloud. Their recorded ID alone identifies them. When you adopt such an address, `destroy` never deletes it.
 
 `state inspect` lists what an environment owns. Before the first `existing` or `adopt` in an account, `plan` lists [what that account holds](definition.md#03-existing_objects).
 
@@ -100,9 +100,11 @@ Suppliers can accept an order and lose the reply. The engine saves the ID of an 
 |  [11]   | Cloudflare          | Tunnel                                 | Name         | Sent again                                  |
 |  [12]   | All                 | Network, subnet, peering, NAT gateway  | Mark or name | Waits for you                               |
 
-Orders are sent again only where that cannot make a second object. AWS answers the same token with the first server, and the others refuse a name that exists.
+Orders are sent again only where that cannot make a second object. AWS answers the same token with the first server or disk. Every other supplier refuses a second object of the same name.
 
 Where `apply` waits, it prints the ID of the order. Look for that ID in the supplier's console, where names spell it without dashes. For a reserved address, compare creation times. Then record the result with [`state settle`](../../cli/README.md#043-order_without_answer).
+
+At Hostinger, a server whose order lost its reply can wait for setup in hPanel. Set it up there with the host name `vm-<id>.internal`, and the next `apply` continues with it.
 
 `--absent` is the one way to pay twice. It lets `apply` order again. If the first order did succeed, you own both objects, and the engine knows only the second.
 
