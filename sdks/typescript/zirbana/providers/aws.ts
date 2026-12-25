@@ -2,7 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#/values";
+import { build } from "#values";
 
 /** An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing. */
 export type Ec2 = {
@@ -53,7 +53,7 @@ export type Zone = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<import("#/definition").Address>;
+    readonly aliases?: ReadonlyArray<import("#definition").Address>;
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
@@ -82,8 +82,8 @@ function rds(...stated: unknown[]): unknown {
 }
 
 /** Amazon S3 for app object storage. Provisioning is unavailable. */
-function objectStorage(options: import("#/definition").ObjectStorage): {
-    readonly "aws.objectStorage": import("#/definition").ObjectStorage;
+function objectStorage(options: import("#definition").ObjectStorage): {
+    readonly "aws.objectStorage": import("#definition").ObjectStorage;
 };
 function objectStorage(...stated: unknown[]): unknown {
     return build({"builder":"aws.objectStorage","kind":"HostedService","tag":"aws.objectStorage"}, stated);

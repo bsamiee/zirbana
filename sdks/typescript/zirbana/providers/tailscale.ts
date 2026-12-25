@@ -2,7 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#/values";
+import { build } from "#values";
 
 /** Tailscale network that already connects the machines. */
 function tailnet(tailnet: string, options?: {

@@ -1,0 +1,37 @@
+[package]
+name = "zirbana-state-tests"
+version.workspace = true
+edition.workspace = true
+description = "What an environment answers over any store, and a store in memory that fails and tells the time"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[[test]]
+name = "state"
+path = "main.rs"
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+derive_more = { workspace = true, features = ["display", "error", "from"] }
+jiff.workspace = true
+object_store.workspace = true
+tokio = { workspace = true, features = ["macros", "time"] }
+zirbana-faults.workspace = true
+zirbana-state.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+proptest.workspace = true
+rstest.workspace = true
+secrecy.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[lints]
+workspace = true

@@ -2,7 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#/values";
+import { build } from "#values";
 
 /** Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable. */
 export type CloudSql = {
@@ -45,7 +45,7 @@ export type Zone = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<import("#/definition").Address>;
+    readonly aliases?: ReadonlyArray<import("#definition").Address>;
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
@@ -90,8 +90,8 @@ function vpc(...stated: unknown[]): unknown {
  *
  * @param bucket Provider-assigned bucket name.
  */
-function storage(bucket: string, options?: Pick<import("#/definition").AccountBucket, "credential">): {
-    readonly "google.storage": import("#/definition").AccountBucket;
+function storage(bucket: string, options?: Pick<import("#definition").AccountBucket, "credential">): {
+    readonly "google.storage": import("#definition").AccountBucket;
 };
 function storage(...stated: unknown[]): unknown {
     return build({"builder":"google.storage","kind":"Store","tag":"google.storage","arguments":["bucket"]}, stated);

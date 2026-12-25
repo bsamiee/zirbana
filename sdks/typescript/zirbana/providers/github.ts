@@ -2,7 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#/values";
+import { build } from "#values";
 
 /** Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`. */
 export type Cron = string;
@@ -16,7 +16,7 @@ export type Delivery = {
     /** Preview deployments for open pull requests and their expiration policy. */
     readonly preview?: PreviewPolicy;
     /** Environment deployed when a revision reaches the production branch. */
-    readonly production: import("#/definition").Environment;
+    readonly production: import("#definition").Environment;
     /** Repository owned by the named GitHub user or organization. */
     readonly repository?: Repository;
     /** GitHub Actions runner label for the workflow. */
@@ -25,9 +25,9 @@ export type Delivery = {
 
 export type PreviewPolicy = {
     /** Named environment to use as the preview template. */
-    readonly environment: import("#/definition").Environment;
+    readonly environment: import("#definition").Environment;
     /** Maximum lifetime from pull request creation. */
-    readonly lifetime: import("#/definition").Duration;
+    readonly lifetime: import("#definition").Duration;
 };
 
 /** GitHub repository as `<owner>/<name>`. */
@@ -38,7 +38,7 @@ export type Repository = string;
  *
  * @param production Environment deployed when a revision reaches the production branch.
  */
-function delivery(production: import("#/definition").Environment, options?: Pick<Delivery,
+function delivery(production: import("#definition").Environment, options?: Pick<Delivery,
     | "branch"
     | "drift"
     | "preview"

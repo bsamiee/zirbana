@@ -4,5 +4,5 @@
 
 mod endpoint;
 mod exclusive;
-mod fixtures;
 mod shared;
+mod wire;

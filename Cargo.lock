@@ -9703,6 +9703,7 @@ dependencies = [
 name = "zirbana-cli"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "aws-sdk-iam",
  "aws-sdk-s3",
  "aws-smithy-http-client",
@@ -9787,6 +9788,7 @@ dependencies = [
  "zirbana-ssh",
  "zirbana-ssh-tests",
  "zirbana-state",
+ "zirbana-state-tests",
  "zirbana-telemetry",
  "zirbana-terminal",
  "zirbana-valkey",
@@ -10147,10 +10149,12 @@ dependencies = [
  "backon",
  "flate2",
  "fs-err",
+ "futures",
  "hex",
  "itertools 0.16.0",
  "proptest",
  "reqwest",
+ "rstest",
  "rustix",
  "sha2",
  "tar",
@@ -10224,6 +10228,7 @@ dependencies = [
  "futures",
  "jiff 1.1.1",
  "jsonrpsee-types",
+ "proptest",
  "rstest",
  "rustix",
  "serde",
@@ -10239,6 +10244,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tracing",
+ "zirbana-faults",
  "zirbana-filesystem",
 ]
 
@@ -10249,6 +10255,7 @@ dependencies = [
  "base64 0.23.1",
  "fs-err",
  "hex-literal",
+ "proptest",
  "rstest",
  "serde",
  "serde-saphyr",
@@ -10281,6 +10288,7 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
  "procfs-core",
+ "proptest",
  "rstest",
  "rustix",
  "semver",
@@ -10296,6 +10304,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "uuid",
+ "zirbana-faults",
  "zirbana-filesystem",
  "zirbana-ssh",
  "zirbana-ssh-tests",
@@ -10369,7 +10378,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "tokio",
  "uuid",
  "zirbana-accounts",
  "zirbana-accounts-tests",
@@ -10557,6 +10565,32 @@ dependencies = [
  "uuid",
  "zirbana-accounts",
  "zirbana-state",
+]
+
+[[package]]
+name = "zirbana-provisioning-tests"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "derive_more",
+ "futures",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "proptest",
+ "rstest",
+ "rust_decimal",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "zirbana-accounts",
+ "zirbana-faults",
+ "zirbana-provisioning",
+ "zirbana-state",
+ "zirbana-state-tests",
 ]
 
 [[package]]
@@ -10749,12 +10783,30 @@ dependencies = [
  "sqlx",
  "sqlx-core",
  "sqlx-postgres",
- "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "uuid",
  "walkdir 3.1.1",
  "zirbana-filesystem",
+]
+
+[[package]]
+name = "zirbana-state-tests"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "derive_more",
+ "futures",
+ "jiff 1.1.1",
+ "object_store",
+ "proptest",
+ "rstest",
+ "secrecy",
+ "tempfile",
+ "tokio",
+ "zirbana-faults",
+ "zirbana-state",
 ]
 
 [[package]]
@@ -10865,16 +10917,20 @@ dependencies = [
  "google-cloud-compute-v1",
  "ipnet",
  "itertools 0.16.0",
+ "jiff 1.1.1",
  "reqwest",
  "serde",
  "serde_json",
  "serde_with",
  "strum 0.28.0",
  "tokio",
+ "tokio-util",
  "uuid",
  "zirbana-accounts",
  "zirbana-accounts-tests",
  "zirbana-docker-tests",
+ "zirbana-faults",
+ "zirbana-provisioning",
 ]
 
 [[package]]
