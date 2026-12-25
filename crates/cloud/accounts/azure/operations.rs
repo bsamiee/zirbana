@@ -5,8 +5,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Client, PROVIDER};
-use crate::errors::ProviderError;
-use crate::http::{Response, parse, present};
+use crate::errors::{ProviderError, present};
+use crate::http::{Response, parse};
 use crate::provider::{Operation, Progress};
 
 // --- [TYPES] ---------------------------------------------------------------------------
