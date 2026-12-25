@@ -54,7 +54,7 @@ Plans list the statements PostgreSQL would run against each database, the hazard
 |  [03]   | `service`      | Table is rewritten or read through under a lock that stops reads       |
 |  [04]   | `unknown`      | Database cannot be read, or the script of an updated extension decides |
 
-New databases list the files of their first schema. A difference that nobody declared, such as an index added by hand, is a change too. Its reason says that it changed outside the recorded requests.
+Plans leave databases on managed servers unread, so a change to one keeps its interruption `unknown`. New databases list the files of their first schema. A difference that nobody declared, such as an index added by hand, is a change too. Its reason says that it changed outside the recorded requests.
 
 | [INDEX] | [CHANGE]             | [PLAN]                                                 |
 | :-----: | :------------------- | :----------------------------------------------------- |
