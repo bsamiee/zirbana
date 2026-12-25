@@ -112,7 +112,7 @@ impl Holder {
     }
 
     async fn acquire(&mut self, instance: Isolation) -> Result<Lease<HashMap<String, String>>, LeaseError> {
-        self.client.acquire([LeaseRequest::new(json!({"postgres": {}}), instance)]).await.pop().unwrap_or(Err(LeaseError::Closed))
+        self.client.acquire([LeaseRequest::new(json!({"postgres": {}}), instance)]).await?.pop().unwrap_or(Err(LeaseError::Closed))
     }
 
     async fn leave(mut self) -> Result<(), Box<dyn Error>> {
@@ -163,7 +163,7 @@ async fn borrowers_share_a_server_and_no_row_and_the_last_one_killed_leaves_noth
 
     let (mut observer, mut open) = (PgConnection::connect(&kept.url).await?, PgConnection::connect(&scoped.url).await?);
     sqlx::raw_sql("BEGIN; UPDATE note SET body = 'open'").execute(&mut open).await?;
-    assert_eq!(scoped.objects(&mut observer).await?, (1, 3), "database and roles of {} while it is borrowed", scoped.name);
+    assert_eq!(scoped.objects(&mut observer).await?, (1, 2), "database and roles of {} while it is borrowed", scoped.name);
     for borrower in [&mut first, &mut second] {
         borrower.leave().await?;
         assert_eq!(borrower.answer::<String>().await?, "left");

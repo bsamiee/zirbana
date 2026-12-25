@@ -8,7 +8,7 @@ use russh::client::RemoteDisconnectInfo;
 use russh::keys::ssh_key::Fingerprint;
 use russh::{ChannelOpenFailure, Disconnect};
 use zirbana_terminal::TerminalError;
-use zirbana_terminal::process::CommandError;
+use zirbana_terminal::process::{CommandError, is_closed};
 
 use crate::forwarding::Target;
 
@@ -33,7 +33,14 @@ pub enum SshError {
     #[error("`{host}` presented no identity its host key policy accepts")]
     HostIdentity { host: String, source: Option<Box<russh::keys::ssh_key::Error>> },
     #[error("`{host}` refused login as `{user}`")]
-    Login { host: String, user: String, remaining: russh::MethodSet, partial: bool },
+    Login {
+        host: String,
+        user: String,
+        remaining: russh::MethodSet,
+        partial: bool,
+        #[source]
+        source: Option<Arc<Self>>,
+    },
     #[error("the SSH agent could not sign in to `{host}` as `{user}`")]
     Agent { host: String, user: String, source: Box<russh::AgentAuthError> },
     #[error("could not reach SSH on `{host}` port {port}")]
@@ -65,6 +72,8 @@ pub enum SshError {
     Argument { found: String },
     #[error("could not read known hosts from `{}`", path.display())]
     KnownHosts { path: PathBuf, source: io::Error },
+    #[error("line {line} of `{}` can speak of this host and cannot be read. Correct or remove it", path.display())]
+    KnownHostsLine { path: PathBuf, line: usize, source: Box<russh::keys::ssh_key::Error> },
     #[error("terminal I/O with SSH on `{host}` failed")]
     ShellIo { host: String, source: TerminalError },
     #[error("SSH on `{host}` could not {operation}")]
@@ -89,9 +98,8 @@ impl SshError {
     #[must_use]
     pub fn is_transport_loss(&self) -> bool {
         match self {
-            Self::Unreached { source, .. } => source.kind() == io::ErrorKind::TimedOut,
+            Self::Disconnected { .. } | Self::NoExitStatus { source: Some(_), .. } => true,
             Self::PeerDisconnect(info) => matches!(info.reason_code, Disconnect::ConnectionLost | Disconnect::ByApplication | Disconnect::TooManyConnections),
-            Self::Disconnected { source, .. } | Self::NoExitStatus { source: Some(source), .. } => source.is_transport_loss(),
             Self::Transport { source, .. } | Self::Ssh(source) => transport_loss(source),
             _ => false,
         }
@@ -100,14 +108,15 @@ impl SshError {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         self.is_transport_loss()
-            || matches!(self, Self::Unreached { .. } | Self::ChannelOpen { reason: ChannelOpenFailure::ConnectFailed, .. } | Self::NoExitStatus { reason: NoExitStatus::Missing, source: None, .. })
+            || self.is_resource_shortage()
+            || matches!(self, Self::Unreached { .. } | Self::ChannelOpen { reason: ChannelOpenFailure::ConnectFailed, .. } | Self::NoExitStatus { reason: NoExitStatus::Missing, .. })
     }
 
     #[must_use]
     pub fn is_resource_shortage(&self) -> bool {
         match self {
             Self::ChannelOpen { reason, .. } => matches!(reason, ChannelOpenFailure::ResourceShortage),
-            Self::Transport { source, .. } | Self::Ssh(source) => matches!(source.as_ref(), russh::Error::ChannelOpenFailure(ChannelOpenFailure::ResourceShortage)),
+            Self::Transport { source, .. } => matches!(source.as_ref(), russh::Error::ChannelOpenFailure(ChannelOpenFailure::ResourceShortage | ChannelOpenFailure::ConnectFailed)),
             _ => false,
         }
     }
@@ -118,20 +127,9 @@ impl SshError {
 pub(crate) fn transport_loss(source: &russh::Error) -> bool {
     use io::ErrorKind;
     match source {
-        russh::Error::Disconnect | russh::Error::SendError | russh::Error::HUP | russh::Error::KeepaliveTimeout | russh::Error::InactivityTimeout | russh::Error::ConnectionTimeout => true,
-        russh::Error::IO(source) => matches!(
-            source.kind(),
-            ErrorKind::ConnectionReset
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::ConnectionRefused
-                | ErrorKind::NetworkDown
-                | ErrorKind::HostUnreachable
-                | ErrorKind::NetworkUnreachable
-                | ErrorKind::NotConnected
-                | ErrorKind::BrokenPipe
-                | ErrorKind::TimedOut
-                | ErrorKind::UnexpectedEof
-        ),
+        russh::Error::Disconnect | russh::Error::SendError | russh::Error::KeepaliveTimeout | russh::Error::Elapsed(_) => true,
+        russh::Error::IO(source) =>
+            is_closed(source) || matches!(source.kind(), ErrorKind::HostUnreachable | ErrorKind::NetworkDown | ErrorKind::NetworkUnreachable | ErrorKind::TimedOut | ErrorKind::UnexpectedEof),
         _ => false,
     }
 }

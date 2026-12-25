@@ -51,7 +51,7 @@ impl Manager {
             (self, scope, field),
             (_, Scope::User, Field::User)
                 | (Self::Systemd, _, Field::Logs)
-                | (Self::Launchd, _, Field::Memory | Field::Cpus | Field::After | Field::Attempts | Field::StopSignal | Field::TimeZone)
+                | (Self::Launchd, _, Field::Memory | Field::Cpus | Field::After | Field::Attempts | Field::Notify | Field::StopSignal | Field::TimeZone)
                 | (Self::Launchd, Scope::System, Field::OpenFiles)
         )
     }
@@ -70,11 +70,39 @@ pub enum Field {
     After,
     Attempts,
     Readiness,
+    #[display("readiness")]
+    Notify,
     StopSignal,
     Restart,
     Schedule,
     TimeZone,
     Logs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Period {
+    minutes: u16,
+}
+
+impl Period {
+    pub(crate) const HOUR: u16 = 60;
+    pub(crate) const DAY: u16 = 24 * Self::HOUR;
+    pub(crate) const WEEK: u16 = 7 * Self::DAY;
+
+    #[must_use]
+    pub const fn from_mins(minutes: u16) -> Option<Self> {
+        match minutes {
+            step if Self::DAY.is_multiple_of(step) || (step.is_multiple_of(Self::HOUR) && Self::WEEK.is_multiple_of(step)) => Some(Self { minutes }),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn minutes(self) -> u16 { self.minutes }
+}
+
+impl From<Period> for Duration {
+    fn from(Period { minutes }: Period) -> Self { Self::from_mins(minutes.into()) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]

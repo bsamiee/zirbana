@@ -23,7 +23,7 @@ use zirbana_placement::services::Instance;
 use zirbana_postgres::pgbouncer;
 use zirbana_postgres::server::PORT;
 use zirbana_service_manager::supervision::{Scope, Stop};
-use zirbana_service_manager::{Schedule, Service, ServiceId};
+use zirbana_service_manager::{Schedule, Service, ServiceId, Timing};
 
 use super::{Backups, Coverage, Database, capture, repository, saved};
 use crate::DeploymentError;
@@ -93,7 +93,7 @@ pub(crate) fn service(
             program: engine_path(EngineHome::System).display().to_string(),
             arguments: Duty::command(),
             environment: [(VARIABLE.to_owned(), serde_json::to_string(&Duty::Archive(Box::new(scheduled)))?)].into(),
-            schedule: Some(Schedule::Interval(schedule.every.into())),
+            schedule: Some(Schedule { timing: Timing::Interval(schedule.every.0), within: schedule.limit().into() }),
             stop: Stop { signal: None, within: Duration::from_secs(90) },
             ..
         })
@@ -133,5 +133,5 @@ pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store,
         };
         Box::pin(saved(Coverage { databases, ..Coverage::default() }, &storage, Some(schedule), NonZero::<usize>::MIN, save)).await
     };
-    lifetime.within(Some(schedule.every)).bounded(archiving).await
+    lifetime.bounded(archiving).await
 }

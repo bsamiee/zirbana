@@ -15,9 +15,9 @@ doctest = false
 bench = false
 
 [[test]]
-name = "contents"
-path = "../../../tests/crates/networking/dns/contents.rs"
-required-features = ["azure", "cloudflare", "digitalocean", "google"]
+name = "route53"
+path = "../../../tests/crates/networking/dns/route53.rs"
+required-features = ["aws"]
 
 [[test]]
 name = "host"
@@ -66,8 +66,11 @@ zirbana-accounts.workspace = true
 
 [dev-dependencies]
 zirbana-accounts-tests.workspace = true
+fs-err.workspace = true
+proptest.workspace = true
 rstest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt"] }
 uuid = { workspace = true, features = ["v4"] }
 zirbana-docker-tests.workspace = true
 

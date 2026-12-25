@@ -11,11 +11,10 @@ use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ResourceOptions, Segment};
 use zirbana::resource::queue::Role;
 use zirbana_provisioning::graph::Graph;
-use zirbana_provisioning::record::{Record, Request};
+use zirbana_provisioning::record::Request;
 use zirbana_state::records::{Fingerprint, Revision};
 
 use crate::accounts::requirements::Scope;
-use crate::application::task::{Attempt, Purpose};
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::plan::{Apps, Proposal};
@@ -167,18 +166,13 @@ fn requests(state: &Snapshot) -> impl Iterator<Item = (&Name, &Request<Address>)
 
 fn declared(document: &Document, environment: &Name, state: &Snapshot, (chosen, selected): (&BTreeMap<Name, Uuid>, &Apps)) -> Result<(Document, BTreeMap<Name, (Contents, Running)>), DeploymentError> {
     let is_held = |address: &Address| state.record(address).is_some_and(|record| record.standing.is_some());
-    let is_moving = |app: &Name| selected.is_empty() || selected.iter().any(|moved| moved.name() == app);
+    let is_covered = |app: &Name| selected.is_empty() || selected.iter().any(|moved| moved.name() == app);
     let held = chosen.iter().map(|(app, id)| {
         let (_, request) = requests(state).find(|(held, request)| *held == app && request.id == *id).ok_or(RestoreError::Unknown(*id))?;
         let (contents, running) = (Contents::read(request)?, Running::read(request)?.ok_or(RestoreError::Unknown(*id))?);
-        let ran_since = |(address, record): (&Address, &Record<Address>)| {
-            let attempt = Attempt::latest(record).filter(|attempt| attempt.container.is_some())?;
-            let ran = record.latest.as_ref().or(record.standing.as_ref())?;
-            let is_later = matches!(address.segments(), [Segment::App(held), Segment::Process(_)] if held == app) && ran.at > request.at;
-            (is_later && matches!(attempt.purpose, Purpose::Release(identity) if identity != contents.identity)).then(|| address.clone())
-        };
-        state.records.iter().find_map(ran_since).map_or(Ok(()), |address| Err(RestoreError::UnresolvedEffects(Box::new(address))))?;
-        let databases = contents.app.resources.keys().filter(|_| is_moving(app)).filter_map(|key| contents.app.address(key));
+        let ran_since = state.runs_of(app).into_iter().find(|(task, run)| is_covered(app) && running.last_runs.get(task) != Some(run));
+        ran_since.map_or(Ok(()), |(task, _)| Err(RestoreError::UnresolvedEffects(Box::new(task))))?;
+        let databases = contents.app.resources.keys().filter(|_| is_covered(app)).filter_map(|key| contents.app.address(key));
         let earlier = |owner: &Address| contents.schemas.iter().find(|schema| schema.owner == *owner).map(|schema| schema.digest.as_str());
         let changed = databases.filter(|address| address.kind() == Kind::Database && is_held(address)).find(|owner| earlier(owner) != applied(state, owner));
         changed.map_or(Ok(()), |owner| Err(RestoreError::Schema(Box::new(owner))))?;

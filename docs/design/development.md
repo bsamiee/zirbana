@@ -1,79 +1,130 @@
 # [DEVELOPMENT]
 
-Local development uses deployment's app graph and native service interfaces. Durable local apply, development sessions, fixtures and timed sandboxes have distinct lifetimes.
+`zirbana up` runs the whole backend on this computer until you stop it. `zirbana apply` without an environment starts the services alone and leaves them running. `zirbana exec` runs one command with the connections of an app. Fixtures give a test its own database.
 
-[CLI usage](../../cli/README.md), and the fixtures of [TypeScript](../../sdks/typescript/zirbana/README.md), [Python](../../sdks/python/zirbana/README.md) and [.NET](../../sdks/dotnet/Zirbana.Engine/README.md) cover available operations. Selecting apps for a session, source synchronization, checkout cloning, timed sandboxes and fixtures for other services are [planned](../ROADMAP.md).
+Every folder with a definition is a checkout with its own containers, service ports, passwords and data. Its record is in `~/.zirbana/checkouts`.
 
-## [01]-[LOCAL_ENVIRONMENT]
+## [01]-[SESSIONS]
 
-`zirbana up` starts all apps and their dependencies. Pass `local(...)` to `backend(...)` for local instances, containers, daemons, Docker settings and PostgreSQL defaults. The engine reserves the name `local`. Omit `local(...)` to use pinned local services.
+`up` starts a server for each database, cache, key-value store and bucket the apps request, then builds the apps and starts their processes in containers. Containers and daemons of `local(...)` start too. [Local instances](../SHAPE.md#01-definition) put more than one database on a server. Once everything runs, `up` prints the addresses and waits:
 
-Local deployments reuse a digest-pinned image when the selected Docker daemon holds it for its platform. References with only a tag and digests missing on that platform resolve at the registry.
+```text
+part main-app-api-db: 127.0.0.1:49731 for port 5432, 127.0.0.1:49732 for port 6432
+app:api/process:web ready at 127.0.0.1:8080 (sha256:…)
+```
 
-Future [local development work](../ROADMAP.md) adds selecting individual apps (`zirbana up [app]`), hosted services and captures for mail, SMS, push and payment effects. Captures let developers inspect receipts and redeliver events without contacting customers.
+- Ports are open to this computer alone. A process gets the `port` it declares, and services get free ones
+- Service ports stay the same in later sessions. If another program took one, `up` chooses a new port and prints the move
+- Checkouts that declare the same process `port` cannot serve at once. `up` reports the taken port and starts the other processes
+- Each `secret()` comes from the shell that runs `up`, `stripeKey` of `app:shop` from `ZIRBANA_APP_SHOP__STRIPE_KEY`
+- Containers reach a program on this computer as `host.docker.internal`
+- Agents call the `up` tool of `zirbana mcp`, which answers with the addresses and holds the session until its server ends
+- `up` shows no logs, which `zirbana logs app:api --follow` does, and gives processes no `OTEL_` variables
 
-| [INDEX] | [OPERATION] | [LIFETIME]                                          |
-| :-----: | :---------- | :-------------------------------------------------- |
-|  [01]   | Local apply | Owned services and volumes persist across commands  |
-|  [02]   | `up`        | Processes and transient services follow the session |
-|  [03]   | `exec`      | One command with the app's environment              |
-|  [04]   | Fixture     | Allocation follows a disposable handle              |
-|  [05]   | Sandbox     | Planned allocation with an expiry and no project    |
+`up` does not watch files. After an edit, run it again in a second terminal. It builds what changed, brings the databases to the declared schema and replaces the processes that differ. When the build fails, the old processes keep running as long as the first terminal does. `up` refuses a schema change that loses data unless [`structure.allow`](postgresql.md#03-declarative_schema) permits it, as in a deployment.
 
-[Changes](../../crates/infrastructure/deployment/README.md#02-local_apply) of a session or local apply proceed together and wait for what they use alone.
+When one part fails, `up` holds back what needs it, names both and stays while a process of an app serves. When nothing serves, it ends with the failures.
 
-Sessions can reuse compatible durable resources while holding their dependencies. Ending a session leaves durable services available. Durable apply can replace conflicting allocations only after their session releases them. Port reservations use the checkout or lease identity and actual listener address family and can recover after restart.
+Another `up` in the same checkout waits until the first has started, then shares its containers. Both terminals get the definition that was read last. The session ends with the last `up` or `exec` of the checkout.
 
-- Host programs receive a forwarded loopback endpoint. Containers receive a reachable name and internal port
-- Managed Mac guests forward endpoints to laptop loopback. The guest's Docker address is distinct
-- Routes use checkout-specific local names and include the allocated listener port in their output
-- Each app receives local connection values and telemetry endpoints. The planned dashboard identifies checkout, session, app, process and release
+## [02]-[WHAT_STAYS]
 
-## [02]-[EDITING_AND_COMMANDS]
+| [INDEX] | [EVENT]                                    | [RESULT]                                                             |
+| :-----: | :----------------------------------------- | :------------------------------------------------------------------- |
+|  [01]   | Ctrl+C, a closed terminal or a killed `up` | Containers are stopped 10 seconds later. `up` before that keeps them |
+|  [02]   | Sleep                                      | Session continues after waking                                       |
+|  [03]   | Restart of Docker                          | `up` ends with a failure. Run it again                               |
+|  [04]   | Power loss                                 | Next `up` removes what is left of the old session and starts new     |
 
-Planned source synchronization starts with a development image containing the app's dependencies. A source edit reloads or restarts the processes that read it. A dependency or build input change produces a new image. A failed rebuild preserves the prior runnable process where possible and prints the build result. Changes to the definition use the same resolution and dependency relationships as apply.
+Databases, key-value stores and buckets keep their data in Docker volumes. No end of a session deletes them, and the next `up` opens them with the same passwords. Cache entries go with the session, and so do files an app wrote in its container. Services of `apply`, daemons and containers with the default lifetime `stable` keep running. Finished `release` tasks do not run again until [something they use changes](../../crates/infrastructure/deployment/README.md#02-local_apply), also after a killed `up`.
 
-`zirbana exec app:<name> -- <command>` runs on the laptop with the app's connection values and holds missing dependencies for the command's lifetime. Stdout and stderr retain their separate streams. The exit status comes from the command, and completion closes its session even when descendants keep a descriptor open.
+`up` uses the services `apply` started and leaves them running. In the other order, `apply` is refused while a session runs the same services. End the session, wait 10 seconds and repeat `apply`. An updated engine is refused in the same way until the session of the old one has ended.
+
+### [02.1]-[DELETE_DATA]
+
+Removing a database from the definition keeps its data. To start over with one database, drop it from a second terminal while `up` runs, as `connect` needs its server. Then run `up` there, which creates the database again, empty, and runs its seeds.
+
+```sh
+zirbana connect instance:main-app-api-db -- psql -U postgres -c 'DROP DATABASE api_db WITH (FORCE)'
+zirbana up
+```
+
+Deleting only the volume does not work. The record remembers it, and `up` refuses to put an empty server in place of missing data.
+
+To remove a whole checkout, end its sessions, delete the folder and run `zirbana prune` elsewhere. That removes its containers, daemons and images. It prints the names of the volumes and leaves them. Delete them with `docker volume rm`, and the next `prune` forgets the checkout. Every `up` prunes as well, so deleting a folder ends its services at the next `up` anywhere.
+
+To empty a checkout and keep the folder, end its sessions and delete containers, volumes and record together. The record holds the passwords, without which a volume left behind cannot be opened.
+
+```sh
+docker ps --all --quiet --filter "label=zirbana.folder=$(pwd -P)" | xargs -r docker rm --force
+docker volume ls --quiet --filter "label=zirbana.folder=$(pwd -P)" | xargs -r docker volume rm
+rm -r ~/.zirbana/checkouts/<backend>.local-<folder>-<digest>
+```
 
 ## [03]-[CHECKOUTS]
 
-Each checkout has independent ports, containers, service names, volumes and credentials. A checkout can seed compatible services from the primary local checkout. Use a consistent snapshot or reflink where the filesystem and service support it. Copy durable application data and regenerate credentials and listener state. Active leases and queued external effects belong to the source checkout.
+Checkouts are told apart by the path of their folder. Clones and Git worktrees start with empty databases. So does a folder you moved or renamed, and `prune` stops what ran for the old path. Move the folder back to get its data again.
 
-- Ending a session releases transient workloads. Explicitly durable services and volumes remain available
-- Use the service move contract for local supplier changes or explicitly request a separate empty service
-- Use the checkout's recorded Docker daemon for apply, development sessions and removal. Set `DOCKER_HOST` if its socket changes
-- Retire checkout workloads and list retained volumes on removal. Prune keeps records when volume listings are incomplete
-- Recover a moved checkout's local ownership by moving its recorded identity
+Each record names the Docker engine that holds the data. When another engine is selected, commands stop and print the recorded socket. Set `DOCKER_HOST` to that socket. If the engine lost its data, delete the record.
 
-## [04]-[FIXTURES]
+## [04]-[COMMANDS]
 
-One fixture call yields the app's generated interface and releases its allocation at scope exit. Each fixture gets isolation appropriate to its contract. A shared server lowers startup cost. A dedicated server gives fault and restart tests control over the whole service. Both use the pinned implementation and schema selected for the fixture.
+```sh
+zirbana exec app:api -- pnpm test
+```
 
-| [INDEX] | [RESOURCE]     | [ISOLATED_ALLOCATION]                              |
-| :-----: | :------------- | :------------------------------------------------- |
-|  [01]   | PostgreSQL     | Database from schema template with fresh roles     |
-|  [02]   | Object storage | Bucket and scoped access identity                  |
-|  [03]   | Cache          | Key and channel prefix with a scoped login         |
-|  [04]   | Queue, stream  | Store or database with independent work state      |
-|  [05]   | Identity       | Directory client or authorization store            |
-|  [06]   | Communications | Captured events and independently replayable sends |
+`exec` runs a program of this computer in the project folder. The program finds the connections and settings of the app under the names the app reads, with addresses that work outside the containers.
 
-Templates key by service version and effective schema, extensions and settings. Copying a PostgreSQL database also applies settings and grants outside its template contents. Tests receive runtime roles. A fixture can use the hosted service when the definition explicitly supplies one. Durability changes are an explicit fixture choice because they affect observed behavior.
+- `exec` starts the servers the app needs, brings its databases to the declared schema and holds them until the command ends
+- It starts no app. A command that calls another app needs `up` beside it, and a declared `port` on the called process
+- Variables of your shell stay. Secrets change to the names the app reads, and `OTEL_EXPORTER_OTLP_` variables come from the definition
+- Signals and output streams pass through. `exec` ends with the status of the command, or 128 plus the number of its signal
+- Missing secrets and databases that are not ready end `exec` before the command starts
 
-## [05]-[LEASING_AND_HOSTS]
+## [05]-[FIXTURES]
 
-Local lease processes track holders by connection and allocations by handle. Exit or disconnection releases that holder's references. Transient cleanup begins after the last release. Allocations that finish after cancellation return to their owner for release. Retain identity for failed releases. Delete transient allocations only after observing release or expiry.
+Each fixture is a PostgreSQL database for one scope of a test. [TypeScript](../../sdks/typescript/zirbana/README.md#03-test), [Python](../../sdks/python/zirbana/README.md#04-test) and [.NET](../../sdks/dotnet/Zirbana.Engine/README.md#02-test) take the generated fixture of an app or a request of your own. The engine refuses fixtures of other services.
 
-One lease process serves each home and engine version. It removes a session's containers, networks and session volumes 10 seconds after the last holder leaves, however that holder ended. Before it removes them it records which tasks had finished, so the next `up` does not run those again. A starting lease process first removes what earlier sessions left, those of other engine versions included.
+| [INDEX] | [PART]                | [CONTENT]                                                        |
+| :-----: | :-------------------- | :--------------------------------------------------------------- |
+|  [01]   | Schema                | SQL files as they are on disk when the test asks                 |
+|  [02]   | Extensions, settings  | From the generated file. Run `zirbana generate` after a change   |
+|  [03]   | Server settings       | Defaults, without `postgres` of `local(...)`                     |
+|  [04]   | Logins                | New app and reader logins, with the privileges they have in `up` |
+|  [05]   | Rows, queues, streams | None. Seeds and release tasks do not run                         |
 
-Each lease process starts one reaper container, which removes the same objects once Docker closes the connection to its lease process. A killed process closes it at once. A laptop that sleeps with its own engine or guest keeps it, so its sessions continue after it wakes. An engine on another machine keeps it until the network connection expires. Sessions do not wait for the reaper to start.
+Schema folders are looked up from the nearest folder above the tests where `zirbana generate` or `up` ran.
 
-Each reaper holds the Docker socket as root, has no network, and stops and removes only objects labeled with its home, its engine version and a session. Sessions end with their lease process and with its reaper, a session that is still starting included. Volumes that `up` keeps, applied services and expiring containers carry no session label.
+In each test process, the first fixture starts a server with its connection pooler and builds a template from the schema. Each further fixture copies the template. Runners with worker processes have one server for each worker. Requests with `pg_cron` or `pg_net` always get a server of their own, as these extensions serve one database of a server.
 
-Set `ZIRBANA_REAPER=false` to run without the reaper. When Docker cannot run it, the lease process logs the cause and continues. Without a reaper, a killed lease process leaves its objects until the next session of that home or `zirbana prune`.
+Ask for a server of its own (`instance: 'own'`) in tests that count connections or change logins. Both kinds hold data in memory with `fsync` off and are deleted when they stop. A fixture cannot test a restart or recovery after a crash.
 
-Each reaper mounts the socket its lease process uses, and `/var/run/docker.sock` where the engine has no such socket. It starts once the engine behind the mounted socket lists the reaper itself. This covers Docker Engine, rootless Docker, Docker Desktop and the managed guest. Local environments run on this computer. When `DOCKER_HOST` or the Docker context names an engine on another machine over `tcp://` or `ssh://`, they use this computer's own engine, or the managed guest on macOS.
+Leaving the scope drops the database, also after a failed test or with a connection open. When a test process is killed, its servers go 10 seconds later.
 
-Helper containers of readiness probes, file changes, connection counts, dependency readings and PostgreSQL programs end when the command that started them does, also when it is killed. A command killed while Docker creates a helper leaves a container that never ran, which the next cleanup removes.
+## [06]-[DOCKER]
 
-Linux uses Docker Engine through a configured or local socket. macOS uses the selected Docker Engine or an engine-managed Lima guest. A managed guest owns its socket, ports and storage, and keeps existing user-managed guests separate. Changes to its CPU, memory, engine version or scripts report workloads that stop for a restart. Readiness on a Mac includes reachability through the guest's forwarded endpoint.
+Local environments run on this computer. If `DOCKER_HOST` or the Docker context names an engine over `tcp://` or `ssh://`, the engine of this computer is used in its place.
+
+- Linux uses the selected socket, then rootless Docker, then `/var/run/docker.sock`. If none answers, Zirbana installs or starts Docker with `sudo`
+- Macs use the selected socket, then Docker Desktop. If neither exists, Zirbana creates a Linux virtual machine in `~/.zirbana/lima`
+- Once that virtual machine exists, it is used before Docker Desktop. Its ports are forwarded to the Mac
+- It needs macOS 13, or 15.5 on an Intel Mac
+- It starts on first use and keeps running. `local({ docker: { start: 'login' } })` starts it at sign-in
+- Set its size with `cpus` and `memory` in the same place. A change restarts it and stops the containers in it, which `plan` names first
+- Sizes that Lima refuses change nothing, and the machine keeps running
+- Commands can fail while it starts or stops. Repeat them
+
+If the virtual machine hangs, end it as a power loss would. Its disk stays, and the next command starts it again:
+
+```sh
+LIMA_HOME=~/.zirbana/lima ~/.zirbana/tools/lima/bin/limactl stop --force zirbana
+```
+
+One background process for each user and engine version removes ended sessions and writes to `~/.zirbana/logs/session.log`. If it is killed, a container called the reaper removes them at once, and each `up` ends with a failure. The reaper holds the Docker socket as root, has no network and removes only objects with a session label of this user. Set `ZIRBANA_REAPER=false` before the first session to run without it. Objects of a killed process then stay until the next session or `zirbana prune`. [Leases](../../crates/hosts/leases/README.md) is the library behind it.
+
+## [07]-[NOT_BUILT]
+
+- Copy of data into a new checkout: create new passwords and ports, and leave out unsent messages, which both checkouts would deliver
+- Reload of edited files: restart only the processes that read the file, and build an image only when a dependency changes
+- Mail, SMS and payments: deliver to a local capture unless the definition names a supplier here, so that no test reaches a customer
+- Fixtures of other services: share one server and isolate each test in it, by bucket and key or by prefix and login

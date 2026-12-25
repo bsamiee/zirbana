@@ -72,7 +72,7 @@ pub async fn connect(home: EngineHome<'_>) -> Result<Docker, DockerError> { host
 
 pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DockerError> {
     match connect(home).await {
-        Err(DockerError::Stopped { .. }) => Ok(None),
+        Err(failure) if failure.is_stopped() => Ok(None),
         reached => observed(reached?).await.map(Some),
     }
 }
@@ -103,8 +103,7 @@ pub(crate) async fn docker(home: EngineHome<'_>) -> Result<(Docker, Daemon), Dep
 
 async fn is_answered(home: EngineHome<'_>) -> Result<bool, DockerError> {
     match connect(home).await {
-        Err(DockerError::Stopped { .. }) => Ok(false),
-        Err(refused) if is_denied(&refused) => Ok(false),
+        Err(refused) if refused.is_stopped() || is_denied(&refused) => Ok(false),
         answered => answered.map(|_| true),
     }
 }
@@ -188,7 +187,7 @@ pub(crate) async fn needed(document: &Document, client: &crate::host::Host, need
         }),
     };
     let needs_tools = needs && !fs_err::tokio::try_exists(home.path(Location::Limactl)).await?;
-    let change = change.filter(|change| needs || change.keeps_running());
+    let change = change.filter(|change| needs || matches!(change, Change::Unchanged | Change::Restart(_)));
     (needs_tools || change.is_some()).then(|| lima.require_socket_room(LIMA_INSTANCE)).transpose()?;
     Ok(Needed { needs_tools, change })
 }
@@ -218,7 +217,7 @@ pub(crate) async fn converge(document: &Document, client: &crate::host::Host, ne
 }
 
 pub(crate) async fn restarted(home: EngineHome<'_>, change: Option<&Change>) -> Result<Vec<String>, DockerError> {
-    let Some((docker, _)) = OptionFuture::from(change.filter(|change| change.restarts()).map(|_| observe(home))).await.transpose()?.flatten() else { return Ok(Vec::new()) };
+    let Some((docker, _)) = OptionFuture::from(change.filter(|change| matches!(change, Change::Restart(_))).map(|_| observe(home))).await.transpose()?.flatten() else { return Ok(Vec::new()) };
     let listed = docker.api().list_containers(None::<ListContainersOptions>).await?;
     Ok(listed.iter().flat_map(names).map(str::to_owned).collect())
 }

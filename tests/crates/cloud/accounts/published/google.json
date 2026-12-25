@@ -1,5 +1,5 @@
 {
-    "instances": {"status": "TERMINATED"},
+    "instances": {"status": "TERMINATED", "machineType": "zones/europe-west1-b/machineTypes/e2-small"},
     "disks": {"status": "READY"},
     "snapshots": {"status": "READY"},
     "images": {"status": "READY", "diskSizeGb": "10"},

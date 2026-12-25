@@ -14,8 +14,8 @@ use serde_with::{BytesOrString, DefaultOnError, DisplayFromStr, OneOrMany};
 use tokio::task::spawn_blocking;
 use validated::Validated;
 use zirbana_filesystem::existing;
+use zirbana_machine::MachineError;
 use zirbana_machine::files::Entry;
-use zirbana_machine::{Machine, MachineError};
 
 use crate::errors::ServiceError;
 use crate::manager::ServiceManager;
@@ -24,13 +24,10 @@ use crate::supervision::{Field, Logs, Manager, Scope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogStart {
-    #[display("the last {_0} entries")]
     Last(usize),
-    #[display("entries since {_0}")]
     Since(Timestamp),
-    #[display("entries after {_0}")]
     After(String),
 }
 
@@ -76,21 +73,7 @@ struct Journaled {
     cursor: String,
 }
 
-impl From<Journaled> for LogEntry {
-    fn from(Journaled { message, microsecond, priority, pid, cursor }: Journaled) -> Self {
-        Self {
-            message: String::from_utf8_lossy_owned(message.join(&b'\n')),
-            at: Timestamp::from_microsecond(microsecond).ok(),
-            severity: priority.and_then(Severity::from_repr),
-            pid,
-            cursor: Some(cursor),
-        }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [READING]
 
 impl ServiceManager {
     pub async fn logs(&self, service: &ServiceId, start: &LogStart, follow: bool) -> Result<BoxStream<'static, Result<LogEntry, MachineError>>, ServiceError> {
@@ -102,7 +85,7 @@ impl ServiceManager {
                 let written = machine.lines(words, privilege).await?;
                 written.map(|line| line.map(|line| LogEntry { message: String::from_utf8_lossy_owned(line), at: None, severity: None, pid: None, cursor: None })).boxed()
             }
-            (Manager::Launchd, LogStart::Since(_) | LogStart::After(_)) => return Err(self.unsupported(&service.name, Field::Logs, start.to_string())),
+            (Manager::Launchd, LogStart::Since(_) | LogStart::After(_)) => return Err(self.unsupported(&service.name, Field::Logs, format!("{start:?}"))),
             (Manager::Systemd, _) => {
                 let from = match start {
                     LogStart::Last(count) => format!("--lines={count}"),
@@ -114,45 +97,40 @@ impl ServiceManager {
                 let whole = (!matches!(start, LogStart::Last(_))).then_some("--no-tail");
                 let words = words.into_iter().chain(whole).chain(follow.then_some("--follow")).chain((service.scope == Scope::User).then_some("--user"));
                 let entries = machine.lines(words, privilege).await?;
-                entries.map(move |line| machine.decode::<Journaled>("journal entry", &line?).map(LogEntry::from)).boxed()
+                let entry = move |line: Result<Vec<u8>, MachineError>| {
+                    let Journaled { message, microsecond, priority, pid, cursor } = machine.decode("journal entry", &line?)?;
+                    let (at, severity) = (Timestamp::from_microsecond(microsecond).ok(), priority.and_then(Severity::from_repr));
+                    Ok(LogEntry { message: String::from_utf8_lossy_owned(message.join(&b'\n')), at, severity, pid, cursor: Some(cursor) })
+                };
+                entries.map(entry).boxed()
             }
         })
     }
-}
 
-// --- [ROTATION]
-
-impl ServiceManager {
     pub async fn rotate_logs(&self, prefix: &str, scope: Scope) -> Result<(), NEVec<ServiceError>> {
-        match (self.manager, &self.machine) {
-            (Manager::Systemd, _) => return Ok(()),
-            (Manager::Launchd, Machine::Local) => (),
-            (Manager::Launchd, Machine::Ssh(_)) => return Err(self.unsupported(prefix, Field::Logs, self.machine.host().into_owned()).into()),
-        }
-        let folder = self.folders(scope).logs.clone();
-        let written = spawn_blocking(move || written(&folder)).await.map_err(io::Error::from).flatten().map_err(ServiceError::from)?;
-        let units = self.read_units(scope, prefix).await?;
-        let installed = units.keys().filter(|path| matches!(FileKind::of(path), Some(FileKind::Plist | FileKind::Journal))).filter_map(|path| path.file_stem()).collect::<BTreeSet<_>>();
-        let limited = written.into_iter().filter_map(|(log, archives)| {
-            let name = log.file_name()?.to_str()?.strip_suffix(".log").filter(|name| name.starts_with(prefix))?;
-            let limits = match units.get(&self.state_path(&ServiceId::new(name.to_owned(), scope), "logs")) {
-                _ if !installed.contains(OsStr::new(name)) => Ok(None),
-                Some(Entry::File(bytes)) => self.machine.decode::<Logs>(&format!("log limits of `{name}`"), bytes).map(Some),
-                _ => Ok(Some(Logs::default())),
+        let units = match self.manager {
+            Manager::Systemd => return Ok(()),
+            Manager::Launchd => self.read_units(scope, prefix).await?,
+        };
+        let installed = units.keys().filter(|path| matches!(FileKind::of(path), Some(FileKind::Plist | FileKind::Journal))).filter_map(|path| path.file_stem()?.to_str());
+        let limits = installed.map(|name| {
+            let id = ServiceId::new(name.to_owned(), scope);
+            let stated = match units.get(&self.state_path(&id, "logs")) {
+                Some(Entry::File(bytes)) => self.machine.decode(&format!("log limits of {id}"), bytes)?,
+                _ => Logs::default(),
             };
-            Some(limits.map(|limits| (log, archives, limits)))
+            Ok((self.log_path(&id), stated))
         });
-        let limited = limited.collect::<Vec<_>>();
+        let limits = limits.collect::<Result<BTreeMap<_, _>, ServiceError>>()?;
+        let (folder, prefix) = (self.folders(scope).logs.clone(), prefix.to_owned());
         let rotating = spawn_blocking(move || {
-            let settled = limited.into_iter().map(|limited| {
-                let (log, archives, limits) = limited.map_err(ServiceError::from)?;
-                let settled = match limits {
-                    Some(limits) => limits.settle(&log, &archives),
-                    None => archives.iter().map(|&generation| archive(&log, generation)).chain([log.clone()]).try_for_each(remove),
-                };
-                settled.map_err(ServiceError::from)
+            let is_owned = |log: &Path| log.extension() == Some(OsStr::new("log")) && log.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with(&prefix));
+            let owned = written(&folder).map_err(ServiceError::from)?.into_iter().filter(|(log, _)| is_owned(log));
+            let settled = owned.map(|(log, archives)| match limits.get(&log) {
+                Some(limits) => limits.settle(&log, &archives),
+                None => archives.iter().map(|&generation| archive(&log, generation)).chain([log.clone()]).try_for_each(remove),
             });
-            settled.collect::<Validated<(), _>>().ok()
+            settled.map(|settled| settled.map_err(ServiceError::from)).collect::<Validated<(), _>>().ok()
         });
         rotating.await.map_err(io::Error::from).map_err(ServiceError::from)?
     }
@@ -161,8 +139,7 @@ impl ServiceManager {
 impl Logs {
     pub fn rotate(&self, log: &Path) -> io::Result<()> {
         let log = path::absolute(log)?;
-        let folder = log.parent().ok_or(ErrorKind::InvalidFilename)?;
-        written(folder)?.get(&log).map_or(Ok(()), |archives| self.settle(&log, archives))
+        written(log.parent().ok_or(ErrorKind::InvalidFilename)?)?.get(&log).map_or(Ok(()), |archives| self.settle(&log, archives))
     }
 
     fn settle(&self, log: &Path, archives: &BTreeSet<u32>) -> io::Result<()> {
@@ -172,20 +149,17 @@ impl Logs {
             return Ok(());
         }
         let mut live = fs_err::OpenOptions::new().read(true).write(true).open(log)?;
-        match kept {
-            1 => live.set_len(0),
-            _ => {
-                fs_err::copy(log, archive(log, 0))?;
-                let mut copy = fs_err::OpenOptions::new().append(true).open(archive(log, 0))?;
-                copy.sync_all()?;
-                let shifted = (1..kept - 1).take_while(|generation| archives.contains(generation)).last().unwrap_or(0);
-                (0..=shifted).rev().try_for_each(|generation| fs_err::rename(archive(log, generation), archive(log, generation + 1)))?;
-                live.seek(SeekFrom::Start(copy.metadata()?.len()))?;
-                io::copy(&mut live, &mut copy)?;
-                live.set_len(0)?;
-                copy.sync_all()
-            }
+        if kept > 1 {
+            let staged = archive(log, 0);
+            fs_err::copy(log, &staged).inspect_err(|_| drop(remove(staged.clone())))?;
+            let mut copy = fs_err::OpenOptions::new().append(true).open(staged)?;
+            copy.sync_all()?;
+            let shifted = (1..kept - 1).take_while(|generation| archives.contains(generation)).last().unwrap_or(0);
+            (0..=shifted).rev().try_for_each(|generation| fs_err::rename(archive(log, generation), archive(log, generation + 1)))?;
+            live.seek(SeekFrom::Start(copy.metadata()?.len()))?;
+            io::copy(&mut live, &mut copy)?;
         }
+        live.set_len(0)
     }
 }
 

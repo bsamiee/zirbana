@@ -1,4 +1,3 @@
-use core::future::ready;
 use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
@@ -32,12 +31,13 @@ use crate::application::configuration::{self, Configuration};
 use crate::application::container::{Mode, Workload, process_name};
 use crate::application::image::{Engine, Runnable};
 use crate::application::process::Launch;
-use crate::application::task::{Attempt, Task};
+use crate::application::task::{Attempt, Purpose, Task, data_identity, data_shares};
 use crate::application::{AppHost, Runtime};
 use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, origin, publications, routed};
 use crate::release::{Contents, Replica, Running, is_resumed};
 use crate::state::{Claim, Snapshot};
 use crate::storage::refused;
+use crate::suppliers::Identities;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -100,7 +100,7 @@ impl<'run> AppRelease<'run> {
 
     fn declared(&self) -> Result<&'run App, DeploymentError> { self.app.ok_or_else(|| DeploymentError::Unplaced { environment: self.name.clone() }) }
 
-    fn images(&self) -> BTreeMap<Name, Digest> { self.runnable.get().into_iter().flatten().map(|(machine, (_, digest))| (machine.clone(), digest.clone())).collect() }
+    pub(super) fn images(&self) -> BTreeMap<Name, Digest> { self.runnable.get().into_iter().flatten().map(|(machine, (_, digest))| (machine.clone(), digest.clone())).collect() }
 
     fn runnable(&self, on: &Name) -> Result<&Runnable, DeploymentError> {
         self.runnable.get().and_then(|held| held.get(on)).map(|(runnable, _)| runnable).ok_or_else(|| DockerError::Missing { subject: self.name.to_string() }.into())
@@ -135,7 +135,7 @@ impl<'run> AppRelease<'run> {
     async fn complete(&self, claim: &Claim, containers: BTreeMap<String, Replica>) -> Result<Outputs, DeploymentError> {
         let running = self.running.lock().await;
         let receipt = serde_json::to_value(&*running)?;
-        let outputs = Running { images: self.images(), containers, routes: running.routes.clone().filter(|held| !held.is_empty()) }.outputs()?;
+        let outputs = Running { images: self.images(), containers, routes: running.routes.clone().filter(|held| !held.is_empty()), last_runs: claim.state().runs_of(&self.name) }.outputs()?;
         let settling = claim.record(&self.address, |held| {
             let is_recorded = held.open().is_none() && held.outputs() == Some(&outputs) && held.standing.as_ref().is_some_and(|standing| standing.work == self.work);
             if !is_recorded {
@@ -254,10 +254,18 @@ impl<'run> Deploying<'run> {
         let sent = step.receipt::<Attempt>()?.filter(|sent| sent.container.is_some());
         sent.is_none_or(|sent| sent.machine.as_ref() == Some(on)).ok_or_else(|| refused(&step.change.address, "was started on a different machine"))?;
         let device = runtime.devices.get(&(ProcessReference { app: app.id.clone(), process: name.clone() }, NonZero::<usize>::MIN)).cloned();
-        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process, machine: Some(on.clone()), device };
+        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process, machine: Some(on.clone()), device, last: self.claim.state().last_runs.get(&step.change.address).cloned() };
         let prepare = async { Ok((held.runnable(on.name())?, self.configured(held, host).await?)) };
-        let identity = held.identity.ok_or_else(|| DeploymentError::Unplaced { environment: held.name.clone() });
-        Box::pin(task.run(ready(identity), prepare, step)).await
+        let purpose = async {
+            let (contents, state) = (held.identity.ok_or_else(|| DeploymentError::Unplaced { environment: held.name.clone() })?, self.claim.state());
+            let shares = data_shares(&self.placement.dependencies, &self.placement.resources.instances, &app.id);
+            let data = data_identity(&state.services, &self.operator.project, shares, |instance| {
+                let serving = instance.placed.machine().map(|server| self.host(server.name())?.ready()).transpose()?;
+                Ok(serving.map(|serving| &serving.docker))
+            });
+            Ok(Purpose::Release { contents, data: data.await? })
+        };
+        Box::pin(task.run(purpose, prepare, step)).await
     }
 
     pub(super) fn wanted(&self) -> impl Iterator<Item = (&'run ProcessReference, &'run Id<{ Kind::Machine }>, String)> {
@@ -298,10 +306,10 @@ impl<'run> Deploying<'run> {
         self.ingress.get().ok_or_else(|| DeploymentError::Unsupported { target: self.named.id.name().clone(), reason: "the ingress proxy is not running".to_owned() })
     }
 
-    pub(super) async fn connect_tunnel(&self, address: &Address, within: Duration) -> Result<(), DeploymentError> {
+    pub(super) async fn connect_tunnel(&self, address: &Address, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
         let tunnel = address.parent().unwrap_or_else(|| address.clone());
-        let held = self.claim.state().held(&tunnel)?.ok_or_else(|| refused(&tunnel, "has no recorded native identity"))?;
-        self.entrance()?.connect(&tunnel, &held, &self.operator.accounts, within).await
+        let held = Identities::of(self.state, step).held(&tunnel)?.ok_or_else(|| refused(&tunnel, "has no recorded native identity"))?;
+        self.entrance()?.connect(&tunnel, &held, &self.operator.accounts, step.remaining()?).await
     }
 
     pub(super) async fn publish_app(&self, name: &Name) -> Result<(), DeploymentError> {
@@ -340,7 +348,7 @@ impl<'run> Deploying<'run> {
     pub(super) async fn announce(&self, host: &Domain, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let ingress = self.entrance()?;
         let connected = self.host(ingress.gateway.owner.name())?.ready()?.connection.host();
-        ingress.announce(host, connected, &self.operator.accounts, step, &self.claim.state()).await
+        ingress.announce(host, connected, &self.operator.accounts, step, self.state).await
     }
 
     // --- [COMMITS]

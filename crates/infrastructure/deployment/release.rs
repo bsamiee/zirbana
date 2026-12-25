@@ -63,6 +63,7 @@ pub(crate) struct Running {
     pub images: BTreeMap<Name, Digest>,
     pub containers: BTreeMap<String, Replica>,
     pub routes: Option<Publication>,
+    pub last_runs: BTreeMap<Address, String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

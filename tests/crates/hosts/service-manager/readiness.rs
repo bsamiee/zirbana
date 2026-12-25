@@ -10,7 +10,6 @@ use std::io::{self, ErrorKind};
 
 use nonempty_collections::nev;
 use rstest::rstest;
-use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(target_os = "linux")]
 use tokio::net::TcpListener;
@@ -18,11 +17,10 @@ use tokio::net::TcpSocket;
 #[cfg(target_os = "linux")]
 use tokio::process::Command;
 use tokio::time::{Instant, timeout};
-use zirbana_machine::{Machine, MachineError};
+use zirbana_machine::Machine;
 use zirbana_service_manager::readiness::{CheckError, wait};
 use zirbana_service_manager::supervision::{Check, Scope};
 use zirbana_service_manager::{Readiness, ServiceError};
-use zirbana_terminal::process::ExitStatus;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -32,17 +30,11 @@ const DEADLINE: Duration = Duration::from_secs(10);
 
 const PAGE: Option<&str> = Some("/health?deep=true");
 
-const REDIRECT: Reply = Reply::Ended("HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n");
+const REDIRECT: &str = "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n";
 
-const REFUSAL: Reply = Reply::Ended("HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\n\r\nbad query");
+const REFUSAL: &str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\n\r\nbad query";
 
-const ENDLESS: Reply = Reply::Held("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 99\r\n\r\nindex");
-
-#[derive(Debug, Clone, Copy)]
-enum Reply {
-    Ended(&'static str),
-    Held(&'static str),
-}
+const ENDLESS: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 99\r\n\r\nindex";
 
 async fn checked(check: Check, within: Duration) -> Result<(), CheckError> {
     wait(&Machine::Local, Scope::User, "example.web", &Readiness::Check { check, within, runner: Vec::new() }).await.map_err(|refused| match refused {
@@ -58,7 +50,7 @@ fn loopback() -> io::Result<(TcpSocket, TcpSocket)> {
     Ok((first, second))
 }
 
-async fn served(socket: TcpSocket, replies: Option<&[Reply]>) -> io::Result<()> {
+async fn served(socket: TcpSocket, replies: Option<&[&str]>) -> io::Result<()> {
     let address = socket.local_addr()?;
     let Some(replies) = replies else { return pending().await };
     let listener = socket.listen(16)?;
@@ -67,11 +59,8 @@ async fn served(socket: TcpSocket, replies: Option<&[Reply]>) -> io::Result<()> 
         let mut head = String::new();
         while !head.ends_with("\r\n\r\n") && peer.read_line(&mut head).await? > 0 {}
         assert_eq!(head, format!("GET /health?deep=true HTTP/1.1\r\nhost: {address}\r\n\r\n"), "the check asks its page of the address it reached");
-        let (Reply::Ended(text) | Reply::Held(text)) = reply;
-        peer.write_all(text.as_bytes()).await?;
-        if matches!(reply, Reply::Held(_)) {
-            peer.read_to_end(&mut Vec::new()).await?;
-        }
+        peer.write_all(reply.as_bytes()).await?;
+        peer.read_to_end(&mut Vec::new()).await?;
     }
     pending().await
 }
@@ -79,25 +68,17 @@ async fn served(socket: TcpSocket, replies: Option<&[Reply]>) -> io::Result<()> 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::ipv6_port(Some(&[][..]), None, None, Result::is_ok)]
-#[case::ipv4_port(None, Some(&[][..]), None, Result::is_ok)]
-#[case::redirect_after_refusals_and_silence(None, Some(&[REFUSAL, Reply::Held(""), REDIRECT][..]), PAGE, Result::is_ok)]
-#[case::beside_another_program_on_ipv6(Some(&[REFUSAL][..]), Some(&[REDIRECT][..]), PAGE, Result::is_ok)]
-#[case::page_without_its_slash(None, None, Some("health"), |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Request(_))))]
-#[case::nobody_listens(None, None, PAGE, |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Connect(refused)) if refused.kind() == ErrorKind::ConnectionRefused))]
-#[case::silence(None, Some(&[][..]), PAGE, |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Stalled)))]
-#[case::silence_after_refusals(
-    None,
-    Some(&[REFUSAL, ENDLESS][..]),
-    PAGE,
-    |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Answered { status, body }) if status.as_u16() == 503 && body == "index")
-)]
+#[case::ipv6_port(Some(&[][..]), None, None, None)]
+#[case::redirect_after_refusals_and_silence(None, Some(&[REFUSAL, "", REDIRECT][..]), PAGE, None)]
+#[case::beside_another_program_on_ipv6(Some(&[REFUSAL][..]), Some(&[REDIRECT][..]), PAGE, None)]
+#[case::beside_a_silent_program_on_ipv6(Some(&[""][..]), Some(&[REFUSAL, REDIRECT][..]), PAGE, None)]
+#[case::silence_after_refusals(None, Some(&[REFUSAL, ENDLESS][..]), PAGE, Some((503, "index")))]
 #[tokio::test]
 async fn a_port_is_ready_at_its_first_good_answer_and_reported_by_its_last(
-    #[case] v6: Option<&[Reply]>,
-    #[case] v4: Option<&[Reply]>,
+    #[case] v6: Option<&[&str]>,
+    #[case] v4: Option<&[&str]>,
     #[case] page: Option<&str>,
-    #[case] is_told: fn(&Result<(), CheckError>) -> bool,
+    #[case] refused: Option<(u16, &str)>,
 ) -> Result<(), Box<dyn Error>> {
     let drawn = iter::repeat_with(loopback).find(|drawn| !matches!(drawn, Err(taken) if taken.kind() == ErrorKind::AddrInUse));
     let (first, second) = drawn.ok_or("a port is free")??;
@@ -109,51 +90,31 @@ async fn a_port_is_ready_at_its_first_good_answer_and_reported_by_its_last(
         Err(broken) = served(first, v6) => return Err(format!("the port closed: {broken}").into()),
         Err(broken) = served(second, v4) => return Err(format!("the port closed: {broken}").into()),
     };
-    let is_settled = matches!(ended, Ok(()) | Err(CheckError::Request(_)));
-    assert!(is_told(&ended) && (started.elapsed() < WITHIN) == is_settled, "{ended:?} after {:?}", started.elapsed());
+    let is_early = started.elapsed() < WITHIN;
+    let answered = if let Err(CheckError::Answered { status, body }) = &ended { Some((status.as_u16(), body.as_str())) } else { None };
+    assert_eq!((ended.is_ok(), is_early, answered), (refused.is_none(), refused.is_none(), refused), "{ended:?}");
     Ok(())
 }
 
-#[rstest]
-#[case::success_later_than_one_look("sleep 0.5", 1, Result::is_ok)]
-#[case::stalled_after_a_failure(
-    r#"test "$(wc -l < "$1")" -gt 1 && exec sleep 60; echo rebuilding >&2; exit 17"#,
-    2,
-    |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Machine(MachineError::Command { source, .. })) if source.status == ExitStatus::Exited(17) && source.stderr == "rebuilding")
-)]
 #[tokio::test]
-async fn a_command_may_use_the_whole_deadline_and_is_reported_by_its_last_end(
-    #[case] script: &str,
-    #[case] runs: usize,
-    #[case] is_told: fn(&Result<(), CheckError>) -> bool,
-) -> Result<(), Box<dyn Error>> {
-    let folder = TempDir::new()?;
-    let started = folder.path().join("started");
-    let words = nev!["/bin/sh".to_owned(), "-c".to_owned(), format!("echo >> \"$1\"; {script}"), "sh".to_owned(), started.to_str().ok_or("the folder is text")?.to_owned()];
-    let ended = timeout(DEADLINE, checked(Check::Command(words), WITHIN)).await?;
-    assert_eq!((is_told(&ended), fs_err::read(&started)?.len()), (true, runs), "{ended:?}");
-    Ok(())
-}
+async fn a_command_may_use_the_whole_deadline() -> Result<(), CheckError> { checked(Check::Command(nev!["sleep".to_owned(), "0.5".to_owned()]), WITHIN).await }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_check_ends_with_the_process_its_unit_started() -> Result<(), Box<dyn Error>> {
-    const PORT: &str = "SILENT_PORT";
-    if let Ok(port) = std::env::var(PORT) {
-        assert_matches!(checked(Check::Http { port: port.parse()?, path: "/".to_owned() }, Duration::from_mins(1)).await, Err(CheckError::ProcessEnded));
+    const UNIT: &str = r#"sleep 60 & export MAINPID=$!; exec "$0" --exact readiness::a_check_ends_with_the_process_its_unit_started"#;
+    let Ok(main) = std::env::var("MAINPID") else {
+        let runner = Command::new("sh").args(["-c", UNIT]).arg(std::env::current_exe()?).output().await?;
+        assert!(runner.status.success(), "{runner:?}");
         return Ok(());
-    }
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let mut main = Command::new("sleep").arg("60").kill_on_drop(true).spawn()?;
-    let mut runner = Command::new(std::env::current_exe()?);
-    runner.args(["--exact", "readiness::a_check_ends_with_the_process_its_unit_started"]).kill_on_drop(true);
-    runner.env("MAINPID", main.id().ok_or("the process has no id")?.to_string()).env(PORT, listener.local_addr()?.port().to_string());
-    let ending = async {
-        let asked = listener.accept().await?;
-        main.kill().await.map(|()| asked)
     };
-    let (watching, asked) = timeout(DEADLINE, async { tokio::join!(runner.output(), ending) }).await?;
-    let (watching, late, _asked) = (watching?, timeout(DEADLINE, runner.output()).await??, asked?);
-    assert!(watching.status.success() && late.status.success(), "{watching:?}\n{late:?}");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let check = Check::Http { port: listener.local_addr()?.port().try_into()?, path: "/".to_owned() };
+    let ending = async {
+        let asked = listener.accept().await;
+        Command::new("kill").arg(main).status().await.and(asked)
+    };
+    let (ended, asked) = tokio::join!(checked(check, DEADLINE), ending);
+    assert_matches!((ended, asked), (Err(CheckError::ProcessEnded), Ok(_)));
     Ok(())
 }

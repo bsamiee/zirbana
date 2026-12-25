@@ -319,7 +319,7 @@ impl<'definition> Services<'definition> {
             restarts.map_err(|error| Box::new((entry.plan.source.address(), DeploymentError::from(error))))
         });
         let (restarts, unanswered): (Vec<_>, Vec<_>) = pending.buffered(self.bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
-        let retained = host.ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned();
+        let retained = host.ingress.into_iter().flat_map(|routed| routed.serving).cloned();
         let observed = Observation {
             pending_restart: observed.pending_restart.into_iter().chain(restarts.into_iter().flatten()).collect(),
             serving: observed.serving.into_iter().chain(retained).collect(),
@@ -372,7 +372,7 @@ impl<'definition> Services<'definition> {
                 let is_exchanging = exchanges(plan.source, record);
                 let consulted = self.instances.iter().filter(|instance| instance.name() == name || is_exchanging && exchanges(*instance, record));
                 let draining = draining_receivers((docker, self.project), consulted, record, self.bound).await?;
-                let databases = plan.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>();
+                let databases = plan.requests.iter().filter_map(ShareRequest::database).map(|request| request.beside(&state)).collect::<Vec<_>>();
                 let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
                 postgres::reconcile(&store.postgres()?, store.stored, &databases, draining.get(name), created, async |_, _| Ok(()), settled).await
             }
