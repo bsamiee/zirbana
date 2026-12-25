@@ -338,7 +338,7 @@ impl Delivery<'_> {
 
     async fn retire(&self, trusted: &Prepared, state: &State, active: &Active, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         match Box::pin(state.retire(&trusted.run, trusted.definition.document(), &self.environment, &trusted.host, active)).await? {
-            Some(applied) => reply.send_partial(applied, Applied::unresolved),
+            Some(applied) => reply.send_partial(applied, crate::retirement::Applied::unresolved),
             None => Ok(()),
         }
     }
