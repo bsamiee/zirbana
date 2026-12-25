@@ -306,12 +306,11 @@ impl<'run> Deploying<'run> {
 
     pub(super) async fn release_shares(&self, address: &Address) -> Result<(), DeploymentError> {
         let instance = self.placement.instance(address).ok_or_else(|| refused(address, "is no longer declared"))?;
-        let unclaimed = unclaimed(instance, &self.claim.state());
         match (&instance.placed.hosting, self.inventory.managed.get(instance.name())) {
             (Hosting::Machine { on, .. }, _) => self.contents(on.name(), instance.name(), true, |_, _| ()).await,
-            (Hosting::Provider(_), Some(change)) if change.held.is_some() && !unclaimed.is_empty() => {
+            (Hosting::Provider(_), Some(change)) if change.held.is_some() => {
                 let Shared { failures, .. } = Box::pin(share((change, None), instance, &self.operator, self.claim, &|owner| self.includes(owner), true, self.bound)).await?;
-                let released = release_pools(change, &unclaimed, &self.operator.accounts).await;
+                let released = release_pools(change, &unclaimed(instance, &self.claim.state()), &self.operator.accounts).await;
                 crate::errors::both(DeploymentError::all(failures), released).map(drop)
             }
             (Hosting::Provider(_), _) => Ok(()),
