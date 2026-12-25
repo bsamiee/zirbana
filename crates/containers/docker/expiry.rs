@@ -67,6 +67,8 @@ impl Lifetime {
 pub struct Deadline {
     pub at: Timestamp,
     pub accepted: u64,
+    #[serde(default)]
+    pub engine: Option<String> = None,
 }
 
 impl Deadline {
@@ -84,10 +86,13 @@ impl Deadline {
         let time = namespace.value(labels, Label::Time).map(|time| Lifetime::new(time.parse()?, true).map(|lifetime| lifetime.time)).transpose()?;
         match (time.zip(accepted), held) {
             (None, _) => Ok(None),
-            (Some((_, accepted)), None) => Ok(due(namespace, None, labels).map(|at| Self { at, accepted })),
-            (Some((_, accepted)), Some(held)) if accepted < held.accepted => Ok(Some(Self { at: held.at, accepted })),
+            (Some((time, accepted)), None) => {
+                let first = due(namespace, None, labels).map(|at| if at < now { now.checked_add(time) } else { Ok(at) }).transpose()?;
+                Ok(first.map(|at| Self { at, accepted, .. }))
+            }
+            (Some((_, accepted)), Some(held)) if accepted < held.accepted => Ok(Some(Self { accepted, ..held.clone() })),
             (Some((_, accepted)), Some(held)) if accepted == held.accepted => Ok(None),
-            (Some((time, accepted)), Some(held)) => Ok(Some(Self { at: now.checked_add(time)?.max(held.at), accepted })),
+            (Some((time, accepted)), Some(held)) => Ok(Some(Self { at: now.checked_add(time)?.max(held.at), accepted, ..held.clone() })),
         }
     }
 }
@@ -114,8 +119,14 @@ impl Docker {
             holding.extend(id.filter(|_| !matches!(expired, Ok(true))));
             failures.extend(expired.err().into_iter().flatten());
         }
+        let engine = self.identity().await?;
         let ended = records.into_iter().filter(|id| !holding.contains(id)).map(|id| sweep.deadlines.join(id));
-        let cleared = each(ended.map(async |file| Ok(existing(fs_err::tokio::remove_file(file).await)?)).collect(), sweep.bound).await;
+        let clear = async |file: PathBuf| match Deadline::read(&file).await {
+            Ok(Some(Deadline { engine: Some(held), .. })) if Some(&held) != engine.as_ref() => Ok(None),
+            Ok(_) | Err(DockerError::Decode { .. }) => Ok(existing(fs_err::tokio::remove_file(file).await)?),
+            Err(unread) => Err(unread),
+        };
+        let cleared = each(ended.map(clear).collect(), sweep.bound).await;
         failures.extend(cleared.err().into_iter().flatten());
         all(failures)
     }
@@ -143,7 +154,7 @@ impl Docker {
         let held = Deadline::read(&deadlines.join(id)).await?;
         let Some(at) = due(namespace, held.as_ref(), labels).filter(|&at| at < now) else { return Ok(false) };
         if let Some(lifetime) = namespace.value(labels, Label::Expiry) {
-            Deadline { at, accepted: 0 }.write(record(deadlines, lifetime)).await?;
+            Deadline { at, accepted: 0, .. }.write(record(deadlines, lifetime)).await?;
         }
         self.stop_and_remove(id).await.map(|()| true).map_err(NEVec::from)
     }
@@ -154,7 +165,10 @@ impl Docker {
         let sampling = (container.state == Some(ContainerSummaryStateEnum::RUNNING)).then(|| self.accepted_connections(namespace, id));
         let (sampled, held) = future::join(OptionFuture::from(sampling), Deadline::read(&file)).await;
         let (accepted, held) = Validated::from(sampled.transpose().map(Option::flatten)).map2(Validated::from(held), |accepted, held| (accepted, held)).ok()?;
-        let next = Deadline::renewed(held.as_ref(), namespace, container, accepted, now)?;
+        let next = match Deadline::renewed(held.as_ref(), namespace, container, accepted, now)? {
+            Some(next) => Some(Deadline { engine: self.identity().await?, ..next }),
+            None => None,
+        };
         if let Some(next) = &next {
             next.write(file).await?;
         }

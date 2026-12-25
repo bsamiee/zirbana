@@ -8030,6 +8030,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "temp-env"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96374855068f47402c3121c6eed88d29cb1de8f3ab27090e273e420bdabcf050"
+dependencies = [
+ "parking_lot 0.12.5",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9577,6 +9586,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "zirbana-accounts-tests"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "derive_more",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "itertools 0.16.0",
+ "rcgen",
+ "reqwest",
+ "serde_json",
+ "temp-env",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "uuid",
+ "zirbana-accounts",
+ "zirbana-faults",
+]
+
+[[package]]
 name = "zirbana-backup"
 version = "0.0.0"
 dependencies = [
@@ -9691,6 +9725,7 @@ dependencies = [
  "clap",
  "clap-verbosity-flag",
  "derive_more",
+ "flate2",
  "fs-err",
  "futures",
  "hex",
@@ -9719,6 +9754,7 @@ dependencies = [
  "serde_path_to_error",
  "sqlx",
  "sysexits",
+ "tar",
  "tempfile",
  "thiserror 2.0.24",
  "tiny_http",
@@ -9737,6 +9773,7 @@ dependencies = [
  "zirbana-deployment",
  "zirbana-docker",
  "zirbana-docker-tests",
+ "zirbana-faults",
  "zirbana-filesystem",
  "zirbana-jobs",
  "zirbana-jobs-tests",
@@ -9815,6 +9852,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
  "zirbana-costs",
  "zirbana-docker-tests",
 ]
@@ -9867,6 +9905,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
 ]
 
 [[package]]
@@ -9983,6 +10022,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
  "zirbana-docker-tests",
 ]
 
@@ -9990,8 +10030,8 @@ dependencies = [
 name = "zirbana-docker"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "backon",
- "base64 0.23.1",
  "bollard",
  "derive_more",
  "fs-err",
@@ -10021,9 +10061,9 @@ dependencies = [
  "serde_path_to_error",
  "smol-tar",
  "strum 0.28.0",
+ "tar",
  "tempfile",
  "thiserror 2.0.24",
- "tiny_http",
  "tokio",
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
@@ -10033,6 +10073,7 @@ dependencies = [
  "uuid",
  "validated",
  "zirbana-docker-tests",
+ "zirbana-faults",
  "zirbana-filesystem",
  "zirbana-machine",
  "zirbana-registry",
@@ -10056,6 +10097,7 @@ dependencies = [
  "backon",
  "futures",
  "itertools 0.16.0",
+ "proptest",
  "reqwest",
  "secrecy",
  "serde",
@@ -10063,6 +10105,7 @@ dependencies = [
  "url",
  "uuid",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
 ]
 
 [[package]]
@@ -10310,6 +10353,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
 ]
 
 [[package]]
@@ -10500,6 +10544,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac-sha256",
+ "hyper",
  "itertools 0.16.0",
  "oci-client",
  "oci-spec",
@@ -10514,6 +10559,9 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
+ "uuid",
+ "zirbana-docker-tests",
+ "zirbana-faults",
 ]
 
 [[package]]
@@ -10601,10 +10649,12 @@ version = "0.0.0"
 dependencies = [
  "derive_more",
  "fs-err",
+ "hmac",
  "nix 0.32.0",
  "russh",
  "rustix",
  "secrecy",
+ "sha1 0.11.0",
  "shlex",
  "thiserror 2.0.24",
  "tokio",
@@ -10617,12 +10667,18 @@ dependencies = [
 name = "zirbana-ssh-tests"
 version = "0.0.0"
 dependencies = [
+ "fs-err",
+ "futures",
+ "jiff 1.1.1",
+ "proptest",
  "rand 0.10.5",
  "rstest",
  "russh",
  "rustix",
+ "tempfile",
  "tokio",
  "zirbana-docker-tests",
+ "zirbana-faults",
  "zirbana-ssh",
  "zirbana-terminal",
 ]
@@ -10714,6 +10770,8 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "derive_more",
+ "futures",
+ "proptest",
  "rlimit",
  "rstest",
  "rustix",
@@ -10772,6 +10830,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
  "zirbana-docker-tests",
 ]
 

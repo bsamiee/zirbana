@@ -56,6 +56,7 @@ aws-types.workspace = true
 bollard.workspace = true
 bollard-stubs.workspace = true
 derive_more.workspace = true
+flate2.workspace = true
 hex.workspace = true
 http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
@@ -77,6 +78,7 @@ rustix.workspace = true
 serde.workspace = true
 serde_path_to_error.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
+tar.workspace = true
 tempfile.workspace = true
 tiny_http.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
@@ -90,6 +92,7 @@ zirbana-build.workspace = true
 zirbana-configuration.workspace = true
 zirbana-docker.workspace = true
 zirbana-docker-tests.workspace = true
+zirbana-faults.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache"] }
 zirbana-jobs-tests.workspace = true
 zirbana-lima.workspace = true

@@ -25,6 +25,11 @@ path = "../../../tests/crates/cloud/compute/inventory.rs"
 required-features = ["digitalocean"]
 
 [[test]]
+name = "suppliers"
+path = "../../../tests/crates/cloud/compute/suppliers.rs"
+required-features = ["azure", "digitalocean", "google", "hostinger", "incus"]
+
+[[test]]
 name = "host"
 path = "../../../tests/crates/cloud/compute/host/main.rs"
 test = false
@@ -77,6 +82,7 @@ rstest.workspace = true
 serde_path_to_error.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 uuid = { workspace = true, features = ["v4"] }
+zirbana-accounts-tests.workspace = true
 zirbana-docker-tests.workspace = true
 
 [lints]
