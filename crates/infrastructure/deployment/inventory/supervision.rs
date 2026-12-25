@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use oci_spec::image::Arch;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
@@ -114,7 +114,7 @@ impl Host<'_> {
     async fn daemons(&self, services: &ServiceManager, duties: [(Name, Result<Option<Service>, DeploymentError>); 2]) -> Result<Supervised, DeploymentError> {
         let Self { planner: Planner { operator, named, bound, .. }, placement, id, .. } = self;
         let (prefix, target) = (service_prefix(&operator.project), Some(named.id.name()));
-        let (duties, unread): (Vec<_>, Vec<_>) = duties.into_iter().map(|(name, duty)| duty.map_err(|error| (name, error))).partition_result();
+        let (duties, unread): (Vec<_>, Vec<_>) = duties.into_iter().partition_map(|(name, duty)| duty.map_or_else(|error| Either::Right((name, error)), Either::Left));
         let here = placement.resources.daemons.iter().filter(|daemon| daemon.on == **id).cloned().map(|daemon| Daemon { on: (), ..daemon });
         let here = located(&services.machine, Manager::Systemd.default_path().as_ref(), here.collect(), target, *bound).await?;
         let wanted = here.iter().map(|daemon| service(&prefix, daemon, &services.home, &operator.host.root)).chain(duties.into_iter().flatten()).collect::<Vec<_>>();
