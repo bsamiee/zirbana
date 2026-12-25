@@ -8,7 +8,6 @@ use axum::body::Body;
 use axum::http::header::{ACCEPT, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use itertools::Itertools;
-use negotiator::preferred_media_types;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
@@ -18,6 +17,7 @@ use proptest::array::uniform2;
 use proptest::collection::btree_map;
 use proptest::prelude::*;
 use proptest::property_test;
+use proptest::sample::select;
 use prost::Message;
 use reqwest::Client;
 use rstest::rstest;
@@ -75,7 +75,15 @@ const OPENMETRICS: Option<&str> = Some("application/openmetrics-text; version=1.
 
 const PROTOBUF: Option<&str> = Some("application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited");
 
-fn answering(media: Option<&'static str>, exposition: Vec<u8>) -> Router { Router::new().fallback(async move || (media.map(|media| [(CONTENT_TYPE, media)]), Body::from(exposition))) }
+fn offers(headers: &HeaderMap) -> impl Iterator<Item = &str> { headers.get(ACCEPT).and_then(|held| held.to_str().ok()).into_iter().flat_map(|held| held.split(',')) }
+
+fn answering(media: Option<&'static str>, exposition: Vec<u8>) -> Router {
+    let is_known = |offer: &str, format: &str| format.split("; ").filter(|part| !part.starts_with("charset")).all(|part| offer.split(';').contains(&part));
+    Router::new().fallback(async move |headers: HeaderMap| {
+        let is_offered = media.is_none_or(|media| offers(&headers).any(|offer| is_known(offer, media)));
+        is_offered.then(|| (media.map(|media| [(CONTENT_TYPE, media)]), Body::from(exposition))).ok_or(StatusCode::NOT_ACCEPTABLE)
+    })
+}
 
 async fn asked(answer: Router, described: &[(&'static str, &str)], limit: u64) -> Result<(String, Result<Scrape, ScrapeError>), Failure> {
     let (endpoint, _serving) = served(answer).await?;
@@ -144,6 +152,7 @@ fn a_native_histogram_keeps_each_bucket_a_double_reaches(
     is_split: bool,
     #[strategy = 0..3_u64] zeros: u64,
     #[strategy = 0..3_u64] not_numbers: u64,
+    #[strategy = select(vec![0.0, 1.0e-6])] zero_threshold: f64,
 ) {
     let sum = if not_numbers == 0 { 2.5 } else { f64::NAN };
     let [(positive_span, positive_delta), (negative_span, negative_delta)] = sides.each_ref().map(|side| sparse(side, filled, is_split));
@@ -151,7 +160,7 @@ fn a_native_histogram_keeps_each_bucket_a_double_reaches(
         count: sides.iter().flat_map(BTreeMap::values).sum::<u64>() + zeros + not_numbers,
         sum: Some(sum),
         schema: Some(schema),
-        zero_threshold: 1.0e-6,
+        zero_threshold,
         zero_count: zeros,
         negative_span,
         negative_delta,
@@ -165,26 +174,56 @@ fn a_native_histogram_keeps_each_bucket_a_double_reaches(
     let finite = sides.map(|side| side.into_iter().filter(|(index, _)| *index <= most).collect::<BTreeMap<_, _>>());
     let count = finite.iter().flat_map(BTreeMap::values).sum::<u64>() + zeros;
     prop_assert_eq!(held, finite, "OTLP names a bucket by its lower bound, one below the index of Prometheus");
-    prop_assert_eq!((point.count, point.scale, point.zero_count, point.zero_threshold, point.sum.map(f64::to_bits)), (count, schema, zeros, 1.0e-6, Some(sum.to_bits())));
+    prop_assert_eq!((point.count, point.scale, point.zero_count, point.zero_threshold, point.sum.map(f64::to_bits)), (count, schema, zeros, zero_threshold, Some(sum.to_bits())));
 }
 
+fn both() -> Native { Native { count: 2, sum: Some(3.5), bucket: vec![Bucket(2, 4.0)], ..Native::default() } }
+
+fn counted(count: u64, schema: i32, positive_span: Vec<Span>, positive_delta: Vec<i64>) -> Native { Native { count, schema: Some(schema), positive_span, positive_delta, ..Native::default() } }
+
 #[rstest]
-#[case::native_buckets(Native { schema: Some(0), positive_span: vec![Span(0, 1)], positive_delta: vec![2], ..Native::default() }, true)]
-#[case::schema_without_native_buckets(Native { schema: Some(0), ..Native::default() }, false)]
-#[case::schema_otlp_lacks(Native { schema: Some(9), positive_span: vec![Span(0, 1)], positive_delta: vec![2], ..Native::default() }, false)]
+#[case::native_buckets(Native { sum: Some(3.5), bucket: both().bucket, ..counted(2, 0, vec![Span(0, 1)], vec![2]) }, Ok(true))]
+#[case::schema_without_native_buckets(Native { schema: Some(0), ..both() }, Ok(false))]
+#[case::schema_otlp_lacks(Native { sum: Some(3.5), bucket: both().bucket, ..counted(2, 9, vec![Span(0, 1)], vec![2]) }, Ok(false))]
+#[case::float_counts(Native { count_float: 2.5, ..counted(0, 0, vec![], vec![]) }, Err(SeriesFault::Fraction))]
+#[case::custom_buckets(counted(2, -53, vec![Span(0, 1)], vec![2]), Err(SeriesFault::Schema(-53)))]
+#[case::buckets_over_the_count(counted(1, 0, vec![Span(0, 1)], vec![2]), Err(SeriesFault::Distribution))]
+#[case::buckets_under_the_count(counted(3, 0, vec![Span(0, 1)], vec![2]), Err(SeriesFault::Distribution))]
+#[case::bucket_below_zero(counted(1, 0, vec![Span(0, 2)], vec![1, -2]), Err(SeriesFault::Distribution))]
+#[case::spans_that_overlap(counted(2, 0, vec![Span(0, 1), Span(-1, 1)], vec![1, 0]), Err(SeriesFault::Distribution))]
+#[case::span_without_its_buckets(counted(1, 0, vec![Span(0, 2)], vec![1]), Err(SeriesFault::Distribution))]
+#[case::bucket_no_double_reaches(counted(2, 0, vec![Span(0, 1), Span(i32::MAX, 1)], vec![1, 0]), Err(SeriesFault::Distribution))]
 #[tokio::test]
-async fn a_histogram_in_both_forms_reads_as_the_finest_otlp_can_hold(#[case] native: Native, #[case] is_native: bool) -> Result<(), Failure> {
-    let read = scraped(PROTOBUF, family(Native { count: 2, sum: Some(3.5), bucket: vec![Bucket(2, 4.0)], ..native })).await?;
-    assert_eq!((read_as(&read).join(", ").as_str(), exponential(&read).is_some()), ("wait_seconds_count{} Counter 2, wait_seconds_sum{} Counter 3.5", is_native));
+async fn a_histogram_reads_in_the_finest_form_otlp_can_hold_or_is_named(#[case] native: Native, #[case] expected: Result<bool, SeriesFault>) -> Result<(), Failure> {
+    let read = scraped(PROTOBUF, family(native)).await?;
+    let held = match &*read.refused {
+        [] => Ok(exponential(&read).is_some()),
+        [FamilyError::Series { metric, source, .. }] if metric == "wait_seconds" => Err(*source),
+        refused => return Err(format!("{refused:?}").into()),
+    };
+    let readings = expected.map_or("", |_| "wait_seconds_count{} Counter 2, wait_seconds_sum{} Counter 3.5");
+    assert_eq!((held, read_as(&read).join(", ").as_str()), (expected, readings));
     Ok(())
 }
 
 #[tokio::test]
-async fn a_classic_histogram_keeps_its_scope_labels_and_the_count_of_each_bucket() -> Result<(), Failure> {
+async fn an_endpoint_that_knows_every_format_answers_in_the_one_with_native_histograms() -> Result<(), Failure> {
+    let answer = async |headers: HeaderMap| {
+        let weight = |offer: &&str| offer.split(";q=").nth(1).and_then(|weight| weight.parse::<f64>().ok()).unwrap_or(1.0);
+        let preferred = offers(&headers).max_by(|one, other| weight(one).total_cmp(&weight(other))).unwrap_or_default();
+        ([(CONTENT_TYPE, preferred.to_owned())], family(counted(2, 0, vec![Span(0, 1)], vec![2])))
+    };
+    let (_, read) = asked(Router::new().fallback(answer), &[], u64::MAX).await?;
+    assert_eq!(exponential(&read?).map(|point| point.count), Some(2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_classic_histogram_keeps_its_scope_labels_exemplars_and_the_count_of_each_bucket() -> Result<(), Failure> {
     let exposition = r#"# TYPE wait_seconds histogram
 # UNIT wait_seconds seconds
-wait_seconds_bucket{route="/cart",otel_scope_name="checkout",otel_scope_version="2",le="0.25"} 2 25.5
-wait_seconds_bucket{route="/cart",otel_scope_name="checkout",otel_scope_version="2",le="1.0"} 7 25.5
+wait_seconds_bucket{route="/cart",otel_scope_name="checkout",otel_scope_version="2",le="0.25"} 2 25.5 # {trace_id="0af7651916cd43dd8448eb211c80319c",user="7"} 0.2 9.5
+wait_seconds_bucket{route="/cart",otel_scope_name="checkout",otel_scope_version="2",le="1.0"} 7 25.5 # {trace_id="abcd"} 0.7
 wait_seconds_count{route="/cart",otel_scope_name="checkout",otel_scope_version="2"} 11 25.5
 wait_seconds_sum{route="/cart",otel_scope_name="checkout",otel_scope_version="2"} 17.5 25.5
 wait_seconds_created{route="/cart",otel_scope_name="checkout",otel_scope_version="2"} 20 25.5
@@ -200,6 +239,9 @@ wait_seconds_created{route="/cart",otel_scope_name="checkout",otel_scope_version
     let [point] = &*held.data_points else { return Err(format!("{held:?} is no single point").into()) };
     assert_eq!((metric.unit.as_str(), text(&metric.metadata, "prometheus.type"), point.start_time_unix_nano, point.time_unix_nano), ("s", Some("histogram"), 20_000_000_000, 25_500_000_000));
     assert_eq!((&*point.explicit_bounds, &*point.bucket_counts), (&[0.25, 1.0][..], &[2, 5, 4][..]));
+    let exemplars = point.exemplars.iter().map(|exemplar| format!("{} {} {}", hex::encode(&exemplar.trace_id), labels(&exemplar.filtered_attributes).join(","), exemplar.time_unix_nano));
+    let traced = "0af7651916cd43dd8448eb211c80319c user=7 9500000000";
+    assert_eq!(exemplars.collect::<Vec<_>>(), [traced, " trace_id=abcd 25500000000"], "an identifier that is none stays a label");
     Ok(())
 }
 
@@ -288,53 +330,6 @@ up{job="shop"} 2
     let own = format!("service.instance.id={address},service.name=shop,tier=gold,zone=a: up{{route=/cart}} Gauge 1, up{{}} Gauge 2");
     let other = "service.instance.id=b:1,service.name=batch,tier=iron,zone=a: up{} Gauge 0";
     assert_eq!(read?.batch.metrics().map(|(resource, metric)| format!("{}: {}", labels(resource).join(","), readings(metric).join(", "))).collect::<Vec<_>>(), [own.as_str(), other]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_exemplar_names_its_trace_where_the_identifier_is_one() -> Result<(), Failure> {
-    let trace = "0af7651916cd43dd8448eb211c80319c";
-    let text =
-        format!("# TYPE wait histogram\nwait_bucket{{le=\"1\"}} 1 # {{trace_id=\"{trace}\",user=\"7\"}} 0.5 9.5\nwait_bucket{{le=\"+Inf\"}} 2 # {{trace_id=\"abc\"}} 3\nwait_count 2 20\n# EOF\n");
-    let read = scraped(OPENMETRICS, text).await?;
-    let exemplars = read.batch.metrics().flat_map(|(_, metric)| points(metric)).flat_map(|point| point.exemplars);
-    let held = exemplars.map(|held| format!("{} {}", hex::encode(&held.trace_id), labels(&held.filtered_attributes).join(",")));
-    assert_eq!(held.collect::<Vec<_>>(), [format!("{trace} user=7"), " trace_id=abc".to_owned()]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_endpoint_with_every_format_ranks_them_as_prometheus_does() -> Result<(), Failure> {
-    const RANKED: [&str; 5] = [
-        "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited",
-        "application/openmetrics-text;version=1.0.0;escaping=allow-utf-8",
-        "application/openmetrics-text;version=0.0.1",
-        "text/plain;version=1.0.0;escaping=allow-utf-8",
-        "text/plain;version=0.0.4",
-    ];
-    let answer = async |headers: HeaderMap| {
-        let [first, second, third, fourth, fifth] = RANKED;
-        let asked = preferred_media_types(headers.get(ACCEPT).and_then(|held| held.to_str().ok()), Some(&[fifth, fourth, third, second, first]));
-        format!("# TYPE asked gauge\n{}\n", asked.iter().format_with("\n", |format, out| out(&format_args!("asked{{format=\"{format}\"}} 1"))))
-    };
-    let (_, read) = asked(Router::new().fallback(answer), &[], u64::MAX).await?;
-    assert_eq!(read_as(&read?), RANKED.map(|format| format!("asked{{format={format}}} Gauge 1")));
-    Ok(())
-}
-
-#[rstest]
-#[case::float_counts(Native { count_float: 2.5, ..Native::default() }, SeriesFault::Fraction)]
-#[case::custom_buckets(Native { count: 2, schema: Some(-53), positive_span: vec![Span(0, 1)], positive_delta: vec![2], ..Native::default() }, SeriesFault::Schema(-53))]
-#[case::buckets_over_the_count(Native { count: 1, positive_span: vec![Span(0, 1)], positive_delta: vec![2], ..Native::default() }, SeriesFault::Distribution)]
-#[case::buckets_under_the_count(Native { count: 3, positive_span: vec![Span(0, 1)], positive_delta: vec![2], ..Native::default() }, SeriesFault::Distribution)]
-#[case::bucket_below_zero(Native { count: 1, positive_span: vec![Span(0, 2)], positive_delta: vec![1, -2], ..Native::default() }, SeriesFault::Distribution)]
-#[case::spans_that_overlap(Native { count: 2, positive_span: vec![Span(0, 1), Span(-1, 1)], positive_delta: vec![1, 0], ..Native::default() }, SeriesFault::Distribution)]
-#[case::span_without_its_buckets(Native { count: 1, positive_span: vec![Span(0, 2)], positive_delta: vec![1], ..Native::default() }, SeriesFault::Distribution)]
-#[case::bucket_no_double_reaches(Native { count: 2, positive_span: vec![Span(0, 1), Span(i32::MAX, 1)], positive_delta: vec![1, 0], ..Native::default() }, SeriesFault::Distribution)]
-#[tokio::test]
-async fn a_native_histogram_otlp_cannot_hold_is_named(#[case] native: Native, #[case] fault: SeriesFault) -> Result<(), Failure> {
-    let read = scraped(PROTOBUF, family(Native { schema: native.schema.or(Some(0)), ..native })).await?;
-    core::assert_matches!(&*read.refused, [FamilyError::Series { metric, source, .. }] if metric == "wait_seconds" && *source == fault, "{read:?}");
     Ok(())
 }
 

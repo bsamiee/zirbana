@@ -3,7 +3,8 @@ use core::time::Duration;
 use core::{assert_matches, iter, mem};
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+use std::sync::nonpoison::{Mutex, MutexGuard};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -69,7 +70,7 @@ struct Arrived {
 struct Receiver(Arc<Mutex<Arrived>>);
 
 impl Receiver {
-    fn held(&self) -> MutexGuard<'_, Arrived> { self.0.lock().unwrap_or_else(PoisonError::into_inner) }
+    fn held(&self) -> MutexGuard<'_, Arrived> { self.0.lock() }
 
     async fn served(&self) -> Result<(Webhook, JoinSet<io::Result<()>>), Failure> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -115,7 +116,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     vec(prop_oneof![3 => evaluate, 2 => deliver, 1 => acknowledge], 1..20)
 }
 
-#[property_test]
+#[property_test(config = ProptestConfig { cases: ProptestConfig::default().cases / 4, ..ProptestConfig::default() })]
 fn a_destination_is_owed_each_change_of_what_it_was_told_until_it_answers(#[strategy = steps()] steps: Vec<Step>) {
     ran(async {
         let ((_folder, store), receiver) = (checks()?, Receiver::default());

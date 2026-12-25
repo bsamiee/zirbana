@@ -279,7 +279,9 @@ impl TelemetryStore {
         let words = query.contains.is_some().then(|| SqliteConnectOptions::new().in_memory(true));
         let mut words = OptionFuture::from(words.as_ref().map(ConnectOptions::connect)).await.transpose()?;
         let mut rows = sqlx::query(AssertSqlSafe(sql)).bind(Json(stated)).bind(UnixNanos::from(now)).fetch(&reader);
-        while left > 0 && let Some(row) = rows.try_next().await? {
+        while left > 0
+            && let Some(row) = rows.try_next().await?
+        {
             if let Some(stored) = query.held(words.as_mut(), &row).await? {
                 each(stored);
                 left -= 1;

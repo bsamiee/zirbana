@@ -15,6 +15,7 @@ use sysexits::ExitCode;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::timeout;
+use zirbana_jobs::bindings::protocol;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::{DeadLetterCause, NewJob, WorkerConfig};
 
@@ -116,7 +117,7 @@ impl<'pool> Job<'pool> {
     async fn send(pool: &'pool PgPool, options: &'pool Value, number: u32) -> Result<Self, Failed> {
         let payload = json!({ "n": number });
         let message = NewJob::new(&payload)?.with_header("tenant".to_owned(), "acme".to_owned());
-        Ok(Self { pool, options, id: Schema::default().send(pool, QUEUE, &message).await?, headers: message.headers, payload })
+        Ok(Self { pool, options, id: Schema::default().send(pool, QUEUE, &message).await?.to_string(), headers: message.headers, payload })
     }
 
     async fn state(&self) -> Result<(String, i32, Option<String>), sqlx::Error> {
@@ -177,7 +178,7 @@ async fn queued(case: &str, attempts: u32, grace: &str, run: impl AsyncFnOnce(&J
         stored(server, case, async |pool| {
             let mut url = pool.connect_options().to_url_lossy();
             url.query_pairs_mut().append_pair("application_name", PROCESS);
-            let options = json!({ "source": { "url": url.as_str(), "name": QUEUE }, "worker": { "retry": { "attempts": attempts }, "grace_period": grace } });
+            let options = json!({ "protocol": protocol(), "source": { "url": url.as_str(), "name": QUEUE }, "worker": { "retry": { "attempts": attempts }, "grace_period": grace } });
             let job = Job::send(pool, &options, 17).await?;
             run(&job, job.worker(1).await?).await
         })
@@ -208,8 +209,9 @@ async fn parent_loss_exhausts_the_job_and_the_queue_advances() -> Result<(), Fai
         assert_ne!(first.lease.delivery, second.lease.delivery, "each attempt needs a fresh delivery");
         assert_eq!(job.state().await?, ("attempts".to_owned(), 2, None), "second disconnect exhausts both attempts");
         let letters = Schema::default().dead_letters(job.pool, QUEUE, NonZero::<u16>::MAX).await?;
-        let observed = letters.iter().map(|letter| Ok((&letter.id, letter.attempt.get(), letter.cause, &letter.headers, decoded(letter.payload.get())?))).collect::<Result<Vec<_>, Failed>>()?;
-        assert_eq!(observed, [(&job.id, 2, DeadLetterCause::Attempts, &job.headers, job.payload.clone())], "only the exhausted job is dead");
+        let observed =
+            letters.iter().map(|letter| Ok((letter.id.to_string(), letter.attempt.get(), letter.cause, &letter.headers, decoded(letter.payload.get())?))).collect::<Result<Vec<_>, Failed>>()?;
+        assert_eq!(observed, [(job.id.clone(), 2, DeadLetterCause::Attempts, &job.headers, job.payload.clone())], "only the exhausted job is dead");
         let done = Job::send(job.pool, job.options, 29).await?.finish(1).await?;
         assert_eq!(settlements(job.pool).await?, BTreeSet::from([second.lease.receipt("attempts"), done.receipt("done")]), "each job keeps the delivery that ended it");
         Ok(())

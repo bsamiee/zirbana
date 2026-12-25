@@ -5,7 +5,7 @@ use core::ops::ControlFlow;
 use core::pin::pin;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use futures::StreamExt;
 use futures::future::{BoxFuture, OptionFuture, join, join_all, select};
@@ -372,7 +372,7 @@ impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
         let Some((whole, part, ended)) = change.part_of.as_ref().and_then(|whole| Some((whole, self.parts.get(&change.address)?, self.finished.get(whole)?))) else { return Ok(None) };
         _ = select(pin!(part.wait()), pin!(ended.wait())).await;
         match (part.get(), ended.get()) {
-            (Some(settled), _) => Ok(settled.lock().unwrap_or_else(PoisonError::into_inner).take()),
+            (Some(settled), _) => Ok(settled.lock().take()),
             (None, Some(Some(_))) => Ok(None),
             (None, _) => Err(BTreeSet::from([whole.clone()])),
         }

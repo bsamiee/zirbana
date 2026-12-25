@@ -176,7 +176,8 @@ impl OtlpExporter {
         let has_base = destinations.base.is_some();
         let is_replaced = |name: &OsStr| has_base && name.to_str().is_some_and(|text| text.ends_with("_ENDPOINT") || text.ends_with("_PROTOCOL"));
         let laid_over = destinations.variables().filter(|(name, _)| has_base || *name != "OTEL_EXPORTER_OTLP_PROTOCOL");
-        let variables = variables.into_iter().filter(|(name, value)| !value.is_empty() && !is_replaced(name)).chain(laid_over.map(|(name, value)| (name.into(), value.into()))).collect::<HashMap<_, _>>();
+        let variables =
+            variables.into_iter().filter(|(name, value)| !value.is_empty() && !is_replaced(name)).chain(laid_over.map(|(name, value)| (name.into(), value.into()))).collect::<HashMap<_, _>>();
         let mut clients = HashMap::<_, Client>::new();
         let mut route = |signal| -> Result<Route, DeliveryError> {
             let settings = Settings { signal, variables: &variables };

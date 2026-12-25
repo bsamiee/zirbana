@@ -9,6 +9,7 @@ from zirbana._values import Declaration, build
 __all__ = ["B2", "b2"]
 
 
+
 class B2(Declaration):
     """Existing Backblaze B2 bucket for backups. The bucket region comes from the account credentials."""
 

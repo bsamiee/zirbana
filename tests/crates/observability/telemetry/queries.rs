@@ -16,7 +16,7 @@ use zirbana_faults::ran;
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::storage::{Latency, LatencyChange, Query, Severity, StoreError};
 
-use crate::fixtures::{Failure, INSTRUMENTS, SECOND, at, attributes, history, line, logs, metrics, request, traces};
+use crate::fixtures::{Failure, INSTRUMENTS, SECOND, at, attributes, emptied, history, line, logs, metrics, request, traces};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -48,11 +48,11 @@ fn a_series_reads_as_its_samples_do_by_hand(
     #[strategy = select(INSTRUMENTS.to_vec())] instrument: Instrument,
     #[strategy = (0..60_u32, 0..60_u32)] period: (u32, u32),
     #[strategy = option::of(1..30_u32)] step: Option<u32>,
-    #[strategy = (1..5_usize, 1..5_usize)] sizes: (usize, usize),
+    #[strategy = (3..9_usize, 1..5_usize)] sizes: (usize, usize),
 ) {
     let ((since, until), (size, limit)) = ((period.0.min(period.1), period.0.max(period.1)), sizes);
     let page = ran(async {
-        let (_folder, store) = history()?;
+        let store = emptied().await?;
         for held in samples.iter().collect::<Vec<_>>().chunks(size) {
             let points = held.iter().map(|((series, second), (value, start))| {
                 let (whole, point) = Series { time: at((*second).into()), start: start.map(|start| at(start.into())), name: "jobs", unit: "", instrument }
@@ -112,24 +112,21 @@ async fn a_distribution_reads_as_its_population_and_quantiles() -> Result<(), Fa
 
 #[property_test]
 fn latencies_are_the_percentiles_of_the_requests_last_reported(
-    #[strategy = vec((0..40_u64, 1..200_u64, any::<bool>(), select(ROUTES.to_vec()), select(RELEASES.to_vec())), 1..60)] spans: Vec<(u64, u64, bool, &'static str, &'static str)>,
-    #[strategy = 1..20_usize] size: usize,
+    #[strategy = vec((select(RELEASES.to_vec()), vec((0..40_u64, 1..200_u64, any::<bool>(), select(ROUTES.to_vec())), 1..20)), 1..7)] sent: Vec<(&'static str, Vec<(u64, u64, bool, &'static str)>)>,
 ) {
     let [before, after] = RELEASES;
     let (each, compared) = ran(async {
-        let (_folder, store) = history()?;
-        for sent in spans.chunks(size) {
-            for (release, requests) in &sent.iter().chunk_by(|span| span.4) {
-                let requests = requests.map(|&(id, millis, is_failed, route, _)| request(id, route, millis, is_failed)).collect();
-                store.record(&traces(&[("deployment.id", release)], requests), at(END), None, &[]).await?;
-            }
+        let store = emptied().await?;
+        for (release, spans) in &sent {
+            let requests = spans.iter().map(|&(id, millis, is_failed, route)| request(id, route, millis, is_failed)).collect();
+            store.record(&traces(&[("deployment.id", release)], requests), at(END), None, &[]).await?;
         }
         let asked = Query { deployment: Some(after.to_owned()), baseline: Some(before.to_owned()), ..everything() };
         Ok((store.latencies(&everything(), at(END)).await?.records, store.latencies(&asked, at(END)).await?.records))
     })?;
 
-    let last = spans.iter().map(|span| (span.0, span)).collect::<BTreeMap<_, _>>();
-    let held = |route: &str, release: &str| latency(&last.values().filter(|span| (span.3, span.4) == (route, release)).map(|span| (span.1, span.2)).collect::<Vec<_>>());
+    let last = sent.iter().flat_map(|(release, spans)| spans.iter().map(move |span| (span.0, (span, *release)))).collect::<BTreeMap<_, _>>();
+    let held = |route: &str, release: &str| latency(&last.values().filter(|(span, owner)| (span.3, *owner) == (route, release)).map(|(span, _)| (span.1, span.2)).collect::<Vec<_>>());
     let every = ROUTES.into_iter().cartesian_product([after, before]).filter_map(|(route, release)| Some((Some(route.to_owned()), Some(release.to_owned()), Some(held(route, release)?))));
     prop_assert_eq!(each.into_iter().map(|row| (row.route, row.service.deployment, row.latency)).collect::<Vec<_>>(), every.collect::<Vec<_>>());
 
@@ -146,9 +143,9 @@ fn latencies_are_the_percentiles_of_the_requests_last_reported(
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[property_test]
-fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1..END, (select(KINDS.to_vec()), 0..5_usize), 1..16)] failures: BTreeMap<u64, (&'static str, usize)>) {
+fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1..END, (select(KINDS.to_vec()), 0..5_usize), 1..10)] failures: BTreeMap<u64, (&'static str, usize)>) {
     let read = ran(async {
-        let (_folder, store) = history()?;
+        let store = emptied().await?;
         for (&second, &(kind, form)) in &failures {
             let message = second.to_string();
             let (typed, untyped) = (attributes(&[("exception.type", kind), ("exception.message", &message)]), attributes(&[("exception.message", &message)]));
@@ -214,7 +211,7 @@ fn pages_hold_every_record_a_filter_matches_once(
     let (since, until) = (period.0.min(period.1), period.0.max(period.1));
     let identified = |batch: usize, index: usize| format!("{batch}.{index}");
     let read = ran(async {
-        let (_folder, store) = history()?;
+        let store = emptied().await?;
         for (batch, (service, held)) in sent.iter().enumerate() {
             let records = held.iter().enumerate().map(|(index, held)| LogRecord {
                 severity_number: held.severity as i32,

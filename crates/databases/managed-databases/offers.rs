@@ -1,6 +1,6 @@
 use core::fmt;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
@@ -69,8 +69,6 @@ pub struct Offer {
     pub replicas: Option<bool> = None,
     pub memory_bytes: Option<u64> = None,
     pub vcpus: Option<u32> = None,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub parameters: BTreeMap<String, Parameter> = BTreeMap::new(),
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<BTreeSet<String>> = None,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -98,18 +96,6 @@ impl fmt::Display for Offer {
         self.prices.iter().try_for_each(|price| write!(formatter, ", {price}"))?;
         self.warnings.iter().try_for_each(|warning| write!(formatter, "\n  warning: {warning}"))
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Parameter {
-    pub kind: Option<String>,
-    pub versions: BTreeSet<String>,
-    pub allowed_strings: BTreeSet<String>,
-    pub allowed_integers: BTreeSet<i64>,
-    pub minimum: Option<i64>,
-    pub maximum: Option<i64>,
-    pub restart_required: Option<bool>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

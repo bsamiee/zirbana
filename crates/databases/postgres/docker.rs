@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use bollard::models::{ContainerInspectResponse, ExecConfig};
 use nonempty_collections::NEVec;
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::{id_of, is_running, labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::Plan;
@@ -27,10 +28,6 @@ mod helpers;
 pub use self::backup::rehearse;
 pub use self::containers::readiness;
 pub use self::fixtures::{Fixture, FixtureDatabase, Isolation};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const FILE_LIMIT: usize = 16 << 20;
 
 const KEPT: [&str; 11] = [
     SETTINGS_FILE.revision_setting,
@@ -152,7 +149,7 @@ impl Server<'_> {
 
     pub async fn needs_restart(&self, spec: &ContainerSpec, configuration: &Configuration<'_>, observed: &Observation) -> Result<Option<String>, PostgresError> {
         let live = |held: &&ContainerInspectResponse| name_of(held) == Some(&spec.name) && is_running(held) && spec.project.owns(labels(held));
-        let held = observed.containers.iter().find(live).filter(|held| self.system.is_some() || spec.differences(held).is_ok_and(|differences| differences.is_empty()));
+        let held = observed.containers.iter().find(live).filter(|held| self.system.is_some() || spec.compare(held).is_ok_and(|compared| compared.differences.is_empty()));
         let Some(held) = held else { return Ok(None) };
         let id = id_of(held)?.to_owned();
         Ok((!self.setting_changes(configuration).await?.restart.is_empty()).then_some(id))
@@ -165,7 +162,7 @@ impl Server<'_> {
             return Ok(());
         }
         let (docker, unit, wanted) = (container.docker, container.unit(), SETTINGS_FILE.render(containers::INHERITED, &configuration.parameters()));
-        let previous = docker.read_file(&unit, CONFIG, FILE_LIMIT).await?.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?;
+        let previous = docker.read_file(&unit, CONFIG, Limits { .. }).await?.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?;
         let load = async |content: &[u8]| {
             docker.replace_file(&container.project.namespace, &unit, upload(CONFIG, content)).await?;
             self.endpoints.with_session(self.endpoints.database, async |connection| SETTINGS_FILE.reload(connection, READY).await).await

@@ -17,9 +17,9 @@ bench   = false
 [dependencies]
 bytesize.workspace = true
 validated.workspace = true
-derive_more = { workspace = true, features = ["display", "from"] }
+derive_more = { workspace = true, features = ["display"] }
 ipnet = { workspace = true, features = ["serde"] }
-itertools = { workspace = true, features = ["use_alloc"] }
+itertools = { workspace = true, features = ["use_std"] }
 microlp.workspace = true
 nonempty-collections.workspace = true
 rust_decimal.workspace = true
@@ -27,6 +27,7 @@ secrecy.workspace = true
 serde.workspace = true
 strum.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
 toml.workspace = true
 url.workspace = true
 zirbana.workspace = true

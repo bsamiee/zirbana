@@ -4,7 +4,7 @@ use core::time::Duration;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
-use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
+use bollard::models::RestartPolicyNameEnum;
 use itertools::{Itertools, izip};
 use jiff::Timestamp;
 use redis::aio::MultiplexedConnection;
@@ -16,7 +16,7 @@ use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::{ContainerSpec, Project};
-use zirbana_valkey::container::{Engine, PORT, SNAPSHOT, ServerConfig, Storage};
+use zirbana_valkey::container::{Engine, SNAPSHOT, ServerConfig, Storage};
 use zirbana_valkey::{Server, ValkeyError, copy_dataset};
 
 use crate::support::endpoint::local_docker;
@@ -45,6 +45,17 @@ async fn answers<T: FromRedisValue>(session: &MultiplexedConnection, lines: impl
     batch.ignore_errors();
     lines.into_iter().for_each(|line| _ = batch.add_command(Cmd::new().arg(line.as_ref().split(' ').collect::<Vec<_>>()).clone()));
     batch.query_async(&mut session.clone()).await
+}
+
+async fn counted(session: &MultiplexedConnection, work: impl Future<Output = Result<(), String>>) -> Result<u64, Box<dyn Error>> {
+    let total = async || {
+        let described = answer::<String>(session, "CLIENT INFO").await?;
+        let count = described.split_whitespace().find_map(|field| field.strip_prefix("tot-cmds=")?.parse::<u64>().ok());
+        count.ok_or_else(|| Box::<dyn Error>::from(format!("no count of commands in {described}")))
+    };
+    let before = total().await?;
+    work.await?;
+    Ok(total().await? - before)
 }
 
 // --- [USERS]
@@ -122,10 +133,9 @@ async fn a_user_reaches_its_own_keys_and_channels_and_nothing_of_another(#[value
     assert_eq!(dataset(&administrator, &base).await?, before, "keys after every attempt of {user}");
 
     let category = async |name: &str| answer::<BTreeSet<String>>(&administrator, &format!("COMMAND LIST FILTERBY ACLCAT {name}")).await;
-    let (dangerous, read, write, channels) = (category("dangerous").await?, category("read").await?, category("write").await?, category("pubsub").await?);
-    let is_ordinary = |command: &str| !dangerous.contains(command) && [&read, &write, &channels].into_iter().any(|commands| commands.contains(command));
+    let (dangerous, read, write) = (category("dangerous").await?, category("read").await?, category("write").await?);
     let usable = judged(&administrator, &other, &aimed, true).await?;
-    let withheld = scoped.iter().copied().filter(|command| is_ordinary(command) && !usable.contains(command));
+    let withheld = scoped.iter().copied().filter(|command| !dangerous.contains(*command) && !usable.contains(command));
     assert_eq!(withheld.collect::<Vec<_>>(), Vec::<&str>::new(), "commands refused to {other} on {key}");
 
     let is_container = |command: &str| listed.iter().any(|nested| nested.split_once('|').is_some_and(|(container, _)| container == command));
@@ -169,7 +179,7 @@ async fn clearing_a_user_removes_every_key_of_its_own_and_no_other(#[values(Engi
 
 #[rstest]
 #[tokio::test]
-async fn a_dropped_password_ends_the_sessions_of_its_user_and_an_unchanged_user_keeps_them(#[values(Engine::Valkey, Engine::Redis)] engine: Engine) -> Result<(), Box<dyn Error>> {
+async fn a_dropped_password_ends_the_sessions_of_its_user_and_an_unchanged_user_costs_nothing(#[values(Engine::Valkey, Engine::Redis)] engine: Engine) -> Result<(), Box<dyn Error>> {
     let server = shared::cache(engine).await?;
     let administrator = login(server.port, "default", &SecretString::from(shared::PASSWORD)).await?;
     let [former, next] = ["former", "next"].map(|password| SecretString::from(unique(password)));
@@ -178,9 +188,9 @@ async fn a_dropped_password_ends_the_sessions_of_its_user_and_an_unchanged_user_
     let rotated = async |passwords: &[&SecretString]| reconciled(&administrator, &[(&user, passwords), (&neighbor, &[&former])]).await;
     rotated(&[&former]).await?;
     let (opened, beside) = (login(server.port, &user, &former).await?, login(server.port, &neighbor, &former).await?);
-    rotated(&[&former]).await?;
-    assert_eq!(answer::<String>(&opened, "PING").await?, "PONG", "a session outlives a reconcile that changes nothing");
-    rotated(&[&former, &next]).await?;
+    let idle = counted(&administrator, reconciled(&administrator, &[])).await?;
+    assert_eq!(counted(&administrator, rotated(&[&former])).await?, idle, "commands sent for users that stand as asked");
+    assert!(counted(&administrator, rotated(&[&former, &next])).await? > idle, "an added password sends a command");
     assert_eq!(answer::<String>(&opened, "PING").await?, "PONG", "a session outlives an added password");
     let renewed = login(server.port, &user, &next).await?;
 
@@ -271,11 +281,10 @@ async fn a_durable_server_starts_from_a_copy_once_and_rotates_its_administrator(
     own_project(&docker, &project.name)?;
     let config = ServerConfig { engine, storage: Storage::Durable, max_memory: None, administrator: &password };
     let snapshot = || Upload { path: SNAPSHOT.to_owned(), bytes: copy.clone().into(), .. };
-    let planned = config.container(&project, "restored", shared::cache_image(engine), PORT);
-    let loopback = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
-    let host_config = planned.body.host_config.map(|host| HostConfig { port_bindings: Some([(format!("{PORT}/tcp"), Some(vec![loopback]))].into()), ..host });
-    let spec = ContainerSpec { body: ContainerCreateBody { host_config, ..planned.body }, uploads: vec![config.users(), snapshot()], ..planned };
+    let spec = ContainerSpec { uploads: vec![config.users(), snapshot()], ..config.container(&project, "restored", shared::cache_image(engine), None) };
     let id = Box::pin(docker.converge(&spec)).await.map_err(|failures| format!("{failures:?}"))?;
+    let policy = docker.container(&id).await?.and_then(|server| server.host_config?.restart_policy?.name);
+    assert_eq!(policy, Some(RestartPolicyNameEnum::UNLESS_STOPPED), "a server comes back with its engine");
     let port = async || published(docker.container(&id).await?.as_slice()).into_iter().next().ok_or_else(|| Box::<dyn Error>::from("Docker published no port of the restored server"));
 
     let restored = login(port().await?, "default", &password).await?;

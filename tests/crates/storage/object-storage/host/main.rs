@@ -33,9 +33,13 @@ fn config(endpoint: &str, id: &str, secret: &str, line: &Arc<Line>) -> Builder {
 
 fn s3(config: &SdkConfig) -> aws_sdk_s3::config::Builder { aws_sdk_s3::config::Builder::from(config).force_path_style(true) }
 
+async fn swept(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Line>) -> Result<(), Failure>) -> Result<(), Failure> {
+    sweep(fault, width, run).await.map(drop).map_err(|broken| format!("{}: {:?}", broken.line, broken.source).into())
+}
+
 async fn every_fault(width: usize, run: impl AsyncFn(&Arc<Line>) -> Result<(), Failure>) -> Result<(), Failure> {
     for fault in [Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter] {
-        sweep(fault, width, &run).await.map_err(|broken| format!("{}: {:?}", broken.line, broken.source))?;
+        swept(fault, width, &run).await?;
     }
     Ok(())
 }

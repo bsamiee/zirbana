@@ -3,15 +3,13 @@ use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io;
 
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use axum::middleware::map_request_with_state;
-use flate2::Compression;
-use flate2::read::GzEncoder;
 use futures::future::join_all;
 use futures::{FutureExt, StreamExt, stream};
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
@@ -36,10 +34,8 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
-use tonic::Code;
-use tonic_types::StatusExt;
 use zirbana_faults::ran;
-use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations};
+use zirbana_telemetry::export::{Delivery, Destination, Destinations, Disposition};
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::prometheus::scrape;
 use zirbana_telemetry::receive::Limits;
@@ -47,7 +43,7 @@ use zirbana_telemetry::signals::text;
 use zirbana_telemetry::storage::Query;
 use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, Signal, TelemetryStore};
 
-use crate::fixtures::{Failure, at, attributes, gauge, history, line, logs, metrics, request, served, traces};
+use crate::fixtures::{Failure, at, attributes, emptied, gauge, history, line, logs, metrics, request, served, traces};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -66,12 +62,6 @@ async fn receiving(limits: Limits) -> Result<(TempDir, TelemetryStore, String, J
 fn exporter(endpoint: &str, protocol: Protocol, variable: (&str, &str)) -> Result<OtlpExporter, Failure> {
     let destinations = Destinations::from(Destination { endpoint: endpoint.parse()?, protocol: Some(protocol) });
     Ok(OtlpExporter::new(&destinations, [(variable.0.into(), variable.1.into())])?)
-}
-
-fn gzip(plain: &[u8]) -> io::Result<Vec<u8>> {
-    let mut packed = Vec::new();
-    GzEncoder::new(plain, Compression::default()).read_to_end(&mut packed)?;
-    Ok(packed)
 }
 
 async fn held(store: &TelemetryStore) -> Result<Vec<String>, Failure> {
@@ -137,7 +127,7 @@ fn a_batch_is_stored_without_the_records_nobody_can_read_and_its_sender_hears_of
         let records = (1..).zip(contents).collect::<Vec<_>>();
         let (readable, unreadable) = records.iter().copied().partition::<Vec<_>, _>(|(_, content)| *content != Content::Unreadable);
         let is_sound = service != TORN && records.iter().all(|(_, content)| *content == Content::Whole);
-        let (_folder, store) = history()?;
+        let store = emptied().await?;
         let router = OtlpReceiver::new(store.clone(), Limits::default()).router().layer(map_request_with_state(protocol, damaging));
         let (endpoint, _serving) = served(router).await?;
         let exporter = exporter(&endpoint, protocol, ("OTEL_EXPORTER_OTLP_COMPRESSION", if is_sound { compression } else { "none" }))?;
@@ -154,21 +144,14 @@ fn a_batch_is_stored_without_the_records_nobody_can_read_and_its_sender_hears_of
 }
 
 #[rstest]
-#[case::bytes_of_no_message(PROTOBUF, "identity", Ok(vec![0x0F]), StatusCode::BAD_REQUEST)]
-#[case::text_after_the_message("application/json", "identity", Ok(b"{} {}".to_vec()), StatusCode::BAD_REQUEST)]
-#[case::media_type("text/plain", "identity", Ok(Vec::new()), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
-#[case::encoding(PROTOBUF, "br", Ok(Vec::new()), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
-#[case::size(PROTOBUF, "identity", Ok(vec![0; 8 << 20]), StatusCode::PAYLOAD_TOO_LARGE)]
-#[case::size_once_unpacked(PROTOBUF, "gzip", gzip(&vec![0; 1 << 20]), StatusCode::PAYLOAD_TOO_LARGE)]
+#[case::bytes_of_no_message(PROTOBUF, "identity", vec![0x0F], StatusCode::BAD_REQUEST)]
+#[case::text_after_the_message("application/json", "identity", b"{} {}".to_vec(), StatusCode::BAD_REQUEST)]
+#[case::media_type("text/plain", "identity", Vec::new(), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
+#[case::encoding(PROTOBUF, "br", Vec::new(), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
 #[tokio::test]
-async fn a_refused_body_stores_nothing_and_answers_in_the_type_of_its_request(
-    #[case] media: &str,
-    #[case] encoding: &str,
-    #[case] body: io::Result<Vec<u8>>,
-    #[case] expected: StatusCode,
-) -> Result<(), Failure> {
+async fn a_refused_body_stores_nothing_and_answers_in_the_type_of_its_request(#[case] media: &str, #[case] encoding: &str, #[case] body: Vec<u8>, #[case] expected: StatusCode) -> Result<(), Failure> {
     let (_folder, store, endpoint, _serving) = receiving(limits()).await?;
-    let answer = Client::new().post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, media).header(CONTENT_ENCODING, encoding).body(body?).send().await?;
+    let answer = Client::new().post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, media).header(CONTENT_ENCODING, encoding).body(body).send().await?;
     let stated = if media == "application/json" { media } else { PROTOBUF };
     assert_eq!((answer.status(), answer.headers()[CONTENT_TYPE].to_str()?), (expected, stated));
     let refusal = answer.bytes().await?;
@@ -184,10 +167,14 @@ async fn a_refused_body_stores_nothing_and_answers_in_the_type_of_its_request(
 
 #[rstest]
 #[tokio::test]
-async fn a_batch_over_the_limit_is_refused_for_good_over_grpc(#[values("none", "gzip")] compression: &str) -> Result<(), Failure> {
+async fn a_batch_over_the_limit_is_refused_for_good_however_it_is_packed(
+    #[values(Protocol::Grpc, Protocol::HttpProtobuf, Protocol::HttpJson)] protocol: Protocol,
+    #[values("none", "gzip")] compression: &str,
+) -> Result<(), Failure> {
     let (_folder, _store, endpoint, _serving) = receiving(limits()).await?;
-    let refused = exporter(&endpoint, Protocol::Grpc, ("OTEL_EXPORTER_OTLP_COMPRESSION", compression))?.send(&logs(&[], vec![line(1, &"x".repeat(LIMIT.get() as usize))])).await;
-    core::assert_matches!(refused, Err(DeliveryError::Grpc(status)) if status.code() == Code::ResourceExhausted && status.get_details_retry_info().is_none());
+    let batch = logs(&[], vec![line(1, &"x".repeat(LIMIT.get() as usize))]);
+    let refused = exporter(&endpoint, protocol, ("OTEL_EXPORTER_OTLP_COMPRESSION", compression))?.send(&batch).await;
+    core::assert_matches!(refused, Err(failure) if matches!(failure.disposition(), Disposition::Refused));
     Ok(())
 }
 

@@ -8,23 +8,25 @@ mod prune;
 mod secrets;
 mod session;
 
+use core::error::Error;
 use core::mem;
-use std::env;
+use core::net::SocketAddr;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::{env, thread};
 
 use jiff::Timestamp;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 use zirbana::literal;
-use zirbana::names::Name;
 use zirbana::reference::LOCAL;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::checkout;
-use zirbana_deployment::state::ClaimStore;
+use zirbana_deployment::state::{Claim, ClaimStore, Snapshot};
 use zirbana_state::{Files, Holder, Scope};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -68,14 +70,23 @@ impl Project {
         command
     }
 
-    fn claim(&self, environment: &str) -> io::Result<()> {
-        let (backend, environment) = (literal!(Name, "tools"), Name::try_new(environment).map_err(io::Error::other)?);
+    async fn opened(&self, environment: &str) -> Result<Claim, Box<dyn Error>> {
+        let backend = literal!(Name, "tools");
         let checkout = checkout(&backend, &fs_err::canonicalize(&self.folder)?).name;
-        let home = EngineHome::User(self.home.path());
-        let folder = home.path(if environment.as_ref() == LOCAL { Location::Checkout { project: &checkout } } else { Location::Directory(Directory::Store) });
+        let location = if environment == LOCAL { Location::Checkout { project: &checkout } } else { Location::Directory(Directory::Store) };
+        let store = ClaimStore::new(Files::new(EngineHome::User(self.home.path()).path(location)), &backend, None);
         let holder = Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana".to_owned(), command: "up".to_owned(), started: Timestamp::now() };
-        let claiming = async { ClaimStore::new(Files::new(folder), &backend, None).open(&environment, Scope::everything(), &holder).await.map(mem::forget) };
-        Builder::new_current_thread().enable_all().build()?.block_on(claiming).map_err(io::Error::other)
+        Ok(store.open(&environment.parse()?, Scope::everything(), &holder).await?)
+    }
+
+    fn claim(&self, environment: &str) -> Result<(), Box<dyn Error>> { Builder::new_current_thread().enable_all().build()?.block_on(self.opened(environment)).map(mem::forget) }
+
+    fn record(&self, environment: &str, change: impl FnOnce(&mut Snapshot) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+        Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let claim = self.opened(environment).await?;
+            claim.update(change).await?;
+            Ok(claim.release().await?)
+        })
     }
 }
 
@@ -101,6 +112,22 @@ fn parsed(text: &str) -> io::Result<Value> {
     let value = serde_path_to_error::deserialize(&mut document).map_err(io::Error::other)?;
     document.end().map_err(|error| io::Error::other(format!("{error}: {text}")))?;
     Ok(value)
+}
+
+// --- [PEERS]
+
+fn answering(status: &'static str) -> io::Result<SocketAddr> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let address = listener.local_addr()?;
+    thread::spawn(move || {
+        listener.incoming().flatten().for_each(|mut asked| {
+            thread::spawn(move || {
+                let head = BufReader::new(&asked).lines().take_while(|line| line.as_ref().is_ok_and(|line| !line.is_empty())).collect::<io::Result<Vec<_>>>()?.join("\n");
+                write!(asked, "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}", head.len())
+            });
+        });
+    });
+    Ok(address)
 }
 
 // --- [LIFETIMES]

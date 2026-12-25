@@ -1,6 +1,7 @@
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::nonpoison::Mutex;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -20,7 +21,7 @@ use zirbana_telemetry::export::Destination;
 use zirbana_telemetry::storage::Query;
 use zirbana_telemetry::{Batch, OtlpExporter, Protocol, Signal, TelemetryStore};
 
-use crate::fixtures::{Failure, at, attributes, history, line, logs, served};
+use crate::fixtures::{Failure, at, attributes, emptied, history, line, logs, served};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -69,11 +70,11 @@ fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps(
     ran(async {
         let arrived = Arc::<Mutex<Vec<Batch>>>::default();
         let answer = async |State(taken): State<Arc<Mutex<Vec<Batch>>>>, body: Bytes| {
-            Batch::decode(Signal::Logs, Protocol::HttpProtobuf, &body).map(|batch| taken.lock().unwrap_or_else(PoisonError::into_inner).push(batch)).map_err(|failure| failure.to_string())
+            Batch::decode(Signal::Logs, Protocol::HttpProtobuf, &body).map(|batch| taken.lock().push(batch)).map_err(|failure| failure.to_string())
         };
         let (endpoint, _serving) = served(Router::new().route("/v1/logs", post(answer)).with_state(Arc::clone(&arrived))).await?;
         let exporter = OtlpExporter::new(&Destination { endpoint: endpoint.parse()?, protocol: None }.into(), [])?;
-        let (_folder, store) = history()?;
+        let store = emptied().await?;
         store.retain(Signal::Logs, Duration::from_secs(AGE), at(0)).await?;
         let (mut now, mut held, mut named) = (NOW, Vec::<Held>::new(), BTreeMap::new());
         for (turn, step) in steps.iter().enumerate() {
@@ -102,7 +103,7 @@ fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps(
                 Step::Deliver(receiver) => {
                     let export = store.deliver(&exporter, receiver).await?;
                     let owed = held.iter_mut().filter_map(|batch| Some((batch.owed.remove(receiver)?, texts(&note(batch.text))))).collect::<BTreeMap<_, _>>().into_values().collect::<Vec<_>>();
-                    let sent = arrived.lock().unwrap_or_else(PoisonError::into_inner).drain(..).map(|batch| texts(&batch)).collect::<Vec<_>>();
+                    let sent = arrived.lock().drain(..).map(|batch| texts(&batch)).collect::<Vec<_>>();
                     assert_eq!((export.accepted, sent), (owed.len() as u64, owed), "{receiver} is sent what it is owed, oldest first");
                 }
             }
