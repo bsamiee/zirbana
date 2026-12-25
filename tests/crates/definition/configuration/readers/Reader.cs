@@ -36,7 +36,7 @@ static void Report(string app, string form, string entry, Func<object> read)
     }
     catch (TargetInvocationException refusal) when (refusal.InnerException is InvalidOperationException error)
     {
-        Print(app, $"{form} refused", entry, error.Message);
+        Print(app, $"{form} refused", entry, error.Message.Split(": start it")[0]);
     }
 }
 

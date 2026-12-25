@@ -127,7 +127,7 @@ import sys
 
 import psycopg
 from psycopg.rows import dict_row
-from shop.app_resources import get_db, queries
+from app_resources import get_db, queries
 
 with psycopg.connect(get_db().url, cursor_factory=psycopg.RawCursor, row_factory=dict_row) as connection:
     connection.execute(sys.argv[1])
@@ -194,7 +194,7 @@ console.log(JSON.stringify([readUrl, unsold, declined, await sell(sql, 'John', 2
 import sys
 
 import psycopg
-from shop.app_resources import get_db, queries
+from app_resources import get_db, queries
 
 with psycopg.connect(get_db().url, autocommit=True, cursor_factory=psycopg.RawCursor) as connection:
     connection.execute(sys.argv[1])

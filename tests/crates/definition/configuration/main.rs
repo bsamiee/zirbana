@@ -41,6 +41,9 @@ enum Failure {
     Placed(#[from] ProjectError),
     #[error(transparent)]
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[cfg(feature = "postgres")]
+    #[error(transparent)]
+    Queried(#[from] zirbana_configuration::queries::QueryError),
     #[error("`{}` takes no app file", project.display())]
     Unplaced { project: PathBuf },
 }

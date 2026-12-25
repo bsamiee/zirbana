@@ -190,7 +190,7 @@ fn wanted(target: &Target, apps: &[App], held: &[(&Variable<'_>, Given)]) -> BTr
             let values = held.iter().filter_map(|(variable, given)| Some(row(app, form, &format!("{}{}", variable.entry, variable.property), given.clone().ok()?)));
             values.chain(is_printed.then(|| row(app, "printed", entry, String::new()))).collect()
         } else {
-            let advice = (app == "server").then(|| "start it with `zirbana exec app".to_owned());
+            let advice = (app == "server" && !matches!(target, Target::CSharp { .. })).then(|| "start it with `zirbana exec app".to_owned());
             vec![row(app, &format!("{form} refused"), entry, faults.into_iter().chain(advice).join(", "))]
         }
     });
