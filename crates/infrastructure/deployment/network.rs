@@ -331,6 +331,14 @@ impl<'deployment> Topology<'deployment> {
         Ok(found.map(|found| found.identity.id))
     }
 
+    pub(crate) async fn occupants(&self, state: &Snapshot, address: &Address, name: &Name) -> Result<BTreeSet<String>, DeploymentError> {
+        let Some((network, subnet)) = state.held(&Segment::Network(name.clone()).into())?.zip(state.held(address)?) else { return Ok(BTreeSet::new()) };
+        let known = state.records.keys().map(|held| Ok(state.held(held)?.map(|held| held.identity.id))).filter_map(Result::transpose).collect::<Result<Vec<_>, DeploymentError>>()?;
+        let client = self.clients(Some(state)).await.into_iter().find(|(declared, _)| declared.id.name() == name).ok_or_else(|| refused(address, "has no recorded declaration"))?.1?;
+        let is_known = |found: &String| known.iter().any(|id| found.eq_ignore_ascii_case(id) || found.rsplit([':', '/']).next() == Some(id));
+        Ok(client.occupants(&network.identity.id, &subnet.identity.id).await?.into_iter().filter(|found| !is_known(found)).collect())
+    }
+
     pub(crate) async fn others(&self, state: &Snapshot, address: &Address, name: &Name) -> Result<BTreeSet<String>, DeploymentError> {
         let Some(network) = state.held(address)? else { return Ok(BTreeSet::new()) };
         let known = state.records.keys().filter(|held| matches!(held.segments(), [Segment::Network(_), ..]));

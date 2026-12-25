@@ -18,7 +18,6 @@ use zirbana_accounts::Recorded;
 use zirbana_code_hosts::Commit;
 use zirbana_docker::Project;
 use zirbana_placement::services::{NativeNames, reverse_proxy};
-use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::execution::{Exposed, Outputs, Step};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
@@ -28,7 +27,7 @@ use crate::application::task::TaskRun;
 use crate::changes::{Protections, machine};
 use crate::development::checkouts::Checkout;
 use crate::disclosure::Disclose;
-use crate::ownership::unit;
+use crate::ownership::units;
 use crate::storage::refused;
 use crate::{DeploymentError, record};
 
@@ -234,7 +233,7 @@ impl Snapshot {
         let containers = self.records.keys().filter(|address| is_kept(address)).filter_map(|address| if let [Segment::Container(name)] = address.segments() { Some(name.clone()) } else { None });
         let proxies = self.proxies(is_kept).into_iter().filter(|proxy| !is_declared(&Segment::Instance(proxy.clone()).into()));
         let instances = self.services.instances.keys().filter(|name| is_kept(&self.services.address(name)));
-        let units = instances.flat_map(|name| [None, Some(pgbouncer::NAME)].into_iter().filter_map(|part| unit(project, name, part).ok()));
+        let units = instances.flat_map(|name| units(project, name));
         containers.chain(proxies).map(|name| project.container_name(name)).chain(units).collect()
     }
 
@@ -256,10 +255,15 @@ impl Snapshot {
     }
 
     pub(crate) fn forget(&mut self, is_declared: impl Fn(&Address) -> bool) {
+        let is_protected = |address: &Address| self.protection(address).is_some();
+        let proxies = self.proxies(is_protected);
+        let is_kept = |(name, held): &(&Name, &record::Instance)| held.keeps_data() || proxies.contains(*name) || [&is_declared as &dyn Fn(&Address) -> bool, &is_protected].iter().any(|keeps| keeps(&held.address(name)));
+        let kept = self.services.instances.iter().filter(is_kept).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
+        self.services.instances.retain(|name, _| kept.contains(name));
         let is_workload =
             |address: &Address| matches!(address.segments(), [Segment::App(_) | Segment::Bucket(_) | Segment::Container(_) | Segment::Daemon(_) | Segment::Queue(_) | Segment::Stream(_), ..]);
         let services = &self.services;
-        self.records.retain(|address, record| record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.home(address).is_some());
+        self.records.retain(|address, record| record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.stored_in(address).is_some());
     }
 
     pub(crate) fn departed(&self, named: &Environment) -> impl Iterator<Item = Address> {

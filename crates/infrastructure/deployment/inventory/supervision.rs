@@ -32,6 +32,7 @@ pub(crate) struct Supervised {
     pub(crate) live: BTreeMap<Address, Live>,
     pub(crate) leaving: BTreeSet<Address>,
     pub(crate) failures: Vec<DeploymentError>,
+    awaited: BTreeSet<Name>,
 }
 
 struct Host<'plan> {
@@ -83,6 +84,7 @@ impl Supervised {
         self.live.extend(other.live);
         self.leaving.extend(other.leaving);
         self.failures.extend(other.failures);
+        self.awaited.extend(other.awaited);
         self
     }
 }
@@ -98,18 +100,18 @@ impl Host<'_> {
             _ => None,
         });
         let instances = here.collect::<Vec<_>>();
-        let relay = self.relay(&services, &architecture, &instances).await;
+        let (relay, awaited) = self.relay(&services, &architecture, &instances).await.map_or_else(|error| (Err(error), BTreeSet::new()), |(relay, awaited)| (Ok(relay), awaited));
         let archive = schedule::service(&self.planner.operator, self.planner.named, &instances, &self.state.services);
-        self.daemons(&services, [(literal!(Name, OUTBOX_RELAY), relay), (literal!(Name, BACKUP), archive)]).await
+        Ok(Supervised { awaited, ..self.daemons(&services, [(literal!(Name, OUTBOX_RELAY), relay), (literal!(Name, BACKUP), archive)]).await? })
     }
 
-    async fn relay(&self, services: &ServiceManager, architecture: &Arch, instances: &[Instance]) -> Result<Option<Service>, DeploymentError> {
+    async fn relay(&self, services: &ServiceManager, architecture: &Arch, instances: &[Instance]) -> Result<(Option<Service>, BTreeSet<Name>), DeploymentError> {
         let Self { planner: Planner { operator, bound, .. }, state, id, reached, checksums, .. } = self;
         let (mut relays, record) = (worker::routes(instances, id.name())?, &state.services);
-        let Some((docker, ..)) = reached.engine.as_ref().filter(|_| instances.iter().any(|instance| worker::exchanges(instance, record))) else { return Ok(None) };
-        relays.retain((docker, &operator.project), record, *bound).await?;
+        let Some((docker, ..)) = reached.engine.as_ref().filter(|_| instances.iter().any(|instance| worker::exchanges(instance, record))) else { return Ok((None, BTreeSet::new())) };
+        let awaited = relays.retain((docker, &operator.project), record, *bound).await?;
         let version = released(&services.machine, id.name(), architecture, &operator.host.engine, checksums).await?.version;
-        Ok(relays.daemon(record, &version)?.map(|daemon| service(&service_prefix(&operator.project), &daemon, &services.home, &operator.host.root)))
+        Ok((relays.daemon(record, &version)?.map(|daemon| service(&service_prefix(&operator.project), &daemon, &services.home, &operator.host.root)), awaited))
     }
 
     async fn daemons(&self, services: &ServiceManager, duties: [(Name, Result<Option<Service>, DeploymentError>); 2]) -> Result<Supervised, DeploymentError> {
@@ -157,9 +159,10 @@ pub(crate) async fn supervised(planner: &Planner<'_>, placement: &Placement, mac
 impl Inventory {
     pub(crate) fn supervise(&mut self, read: Vec<(Name, Result<Supervised, DeploymentError>)>) {
         for (name, supervised) in read {
-            let Some(Supervised { live, leaving, failures }) = self.settle(machine(&name, Some(Segment::Daemons)), supervised) else { continue };
+            let Some(Supervised { live, leaving, failures, awaited }) = self.settle(machine(&name, Some(Segment::Daemons)), supervised) else { continue };
             self.live.extend(live);
             self.failures.extend(failures);
+            self.awaited.extend(awaited);
             self.leaving.extend(leaving.into_iter().map(|address| (address, name.clone())));
         }
     }

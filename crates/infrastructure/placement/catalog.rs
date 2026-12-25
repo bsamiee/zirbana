@@ -57,7 +57,7 @@ impl ServiceEngine {
             Self::Postgres => Offering {
                 serves: const { &[(ServiceKind::Resource(ResourceKind::Postgres), Some(Size(NonZero::new(512 << 20).unwrap())))] },
                 ports: &[PORT, pgbouncer::PORT],
-                requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/var/lib/postgresql") }),
+                requirements: Some(Requirements { secrets: &[Generated::Password] }),
             },
             Self::Valkey | Self::Redis => Offering {
                 serves: const {
@@ -66,13 +66,13 @@ impl ServiceEngine {
                         (ServiceKind::Resource(ResourceKind::Kv), Some(Size(NonZero::new(1024 << 20).unwrap()))),
                     ]
                 },
-                ports: const { &[NonZero::new(6379).unwrap()] },
-                requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/data") }),
+                ports: &[zirbana_valkey::PORT],
+                requirements: Some(Requirements { secrets: &[Generated::Password] }),
             },
             Self::Seaweedfs => Offering {
                 serves: const { &[(ServiceKind::Resource(ResourceKind::Bucket), Some(Size(NonZero::new(256 << 20).unwrap())))] },
                 ports: const { &[NonZero::new(8333).unwrap()] },
-                requirements: Some(Requirements { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], volume: Some("/data") }),
+                requirements: Some(Requirements { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey] }),
             },
             Self::Traefik => Offering { serves: const { &[(ServiceKind::ReverseProxy, Some(Size(NonZero::new(64 << 20).unwrap())))] }, requirements: Some(Requirements { .. }), .. },
             Self::Rustfs => Offering { serves: &[(ServiceKind::Resource(ResourceKind::Bucket), None)], .. },
@@ -104,12 +104,12 @@ pub struct Interface {
     pub lengths: RangeInclusive<usize> = 1..=usize::MAX,
     pub separator: char = '_',
     pub routing: Routing = Routing::Direct,
+    pub keeps_data: bool = true,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Requirements {
     pub secrets: &'static [Generated] = &[],
-    pub volume: Option<&'static str> = None,
 }
 
 struct Offering {
@@ -132,11 +132,12 @@ pub fn engines(selected: SelfHostedService) -> impl Iterator<Item = (ServiceKind
 pub fn interface(category: ServiceKind) -> Interface {
     match category {
         ServiceKind::Resource(ResourceKind::Postgres | ResourceKind::Stream) | ServiceKind::Queue => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=longest_name(), .. },
-        ServiceKind::Resource(ResourceKind::Bucket) => Interface { engine: Some(ServiceEngine::Seaweedfs), lengths: 3..=63, separator: '-', routing: Routing::Proxied },
-        ServiceKind::Resource(ResourceKind::Cache | ResourceKind::Kv) => Interface { engine: Some(ServiceEngine::Valkey), .. },
+        ServiceKind::Resource(ResourceKind::Bucket) => Interface { engine: Some(ServiceEngine::Seaweedfs), lengths: 3..=63, separator: '-', routing: Routing::Proxied, .. },
+        ServiceKind::Resource(ResourceKind::Cache) => Interface { engine: Some(ServiceEngine::Valkey), keeps_data: false, .. },
+        ServiceKind::Resource(ResourceKind::Kv) => Interface { engine: Some(ServiceEngine::Valkey), .. },
         ServiceKind::Resource(ResourceKind::Identity) => Interface { engine: Some(ServiceEngine::Zitadel), .. },
-        ServiceKind::ReverseProxy => Interface { engine: Some(ServiceEngine::Traefik), .. },
-        ServiceKind::Process | ServiceKind::SecretStore => Interface { .. },
+        ServiceKind::ReverseProxy => Interface { engine: Some(ServiceEngine::Traefik), keeps_data: false, .. },
+        ServiceKind::Process | ServiceKind::SecretStore => Interface { keeps_data: false, .. },
     }
 }
 

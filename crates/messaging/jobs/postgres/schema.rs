@@ -92,7 +92,12 @@ pub struct QueueWork {
     pub destination: Option<RemoteQueue>,
     pub retired: bool,
     pub retained: bool,
-    pub publishing: bool,
+    pub undelivered: bool,
+}
+
+impl QueueWork {
+    #[must_use]
+    pub const fn is_publishing(&self) -> bool { self.destination.is_some() && (!self.retired || self.undelivered) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,8 +213,7 @@ impl Schema {
                  'queues', coalesce(json_object_agg(q.name, json_build_object(
                      'destination', CASE WHEN q.remote_app IS NOT NULL THEN json_build_object('app', q.remote_app, 'database', q.remote_database) END,
                      'retired', q.retired, 'retained', jobs.holds_records(q),
-                     'publishing', q.remote_app IS NOT NULL AND (NOT q.retired OR EXISTS (
-                         SELECT FROM jobs.outbox o WHERE o.queue = q.name AND o.acknowledged_at IS NULL AND o.conflicted_at IS NULL)))), '{}'))
+                     'undelivered', EXISTS (SELECT FROM jobs.outbox o WHERE o.queue = q.name AND o.acknowledged_at IS NULL AND o.conflicted_at IS NULL))), '{}'))
              FROM jobs.queue q",
         ))
         .fetch_one(executor)

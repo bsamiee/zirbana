@@ -122,7 +122,7 @@ impl ServiceTarget<'_> {
             }
             None => (pinned(engine.image()), Definition::Described(Box::new(container(engine, category, None, &instance.secrets).ok_or_else(unsupported)?))),
         };
-        let recorded = ServiceInstance { name: name.clone(), image, category, engine, volume: requirements.volume, containers, ports: &instance.ports };
+        let recorded = ServiceInstance { name: name.clone(), image, category, engine, containers, ports: &instance.ports };
         let server = specs(project, vec![recorded], &[], gateway, ServiceLifetime::Durable)?.into_iter().flatten().next().ok_or_else(unsupported)?;
         let published = publish(instance.ports.keys().map(|&port| PublishedPort::tcp(port, Ipv4Addr::LOCALHOST.into(), None)));
         let body = ContainerCreateBody {

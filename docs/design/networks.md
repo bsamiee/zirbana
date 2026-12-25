@@ -84,6 +84,7 @@ Apps reach databases and other services on another machine, and the proxy reache
 - Subnets with another range are new subnets. The former one stays with its machines
 - Dropped `peers` and `staticRoute` entries are removed by the next `apply` for the whole environment
 - Networks, subnets and NAT gateways that leave the definition stay, and cost money, until `zirbana destroy production --apply`
+- `destroy` keeps a subnet and its routes while something in it that the engine did not make still runs, and names it. At Google Cloud it sees machines alone
 
 ## [06]-[NOT_BUILT]
 

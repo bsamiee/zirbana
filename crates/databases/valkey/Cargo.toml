@@ -17,28 +17,31 @@ bench = false
 [[test]]
 name = "valkey"
 path = "../../../tests/crates/databases/valkey/main.rs"
+required-features = ["client"]
 
 [features]
-docker = ["dep:bollard", "dep:zirbana-docker", "dep:zirbana-registry"]
-opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
+default = ["client"]
+client = ["dep:derive_more", "dep:futures", "dep:hex", "dep:jiff", "dep:nonempty-collections", "dep:redis", "dep:secrecy", "dep:serde", "dep:sha2", "dep:thiserror", "dep:tokio"]
+docker = ["client", "dep:bollard", "dep:zirbana-docker", "dep:zirbana-registry"]
+opentelemetry = ["client", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
 [dependencies]
 bollard = { workspace = true, optional = true }
-derive_more = { workspace = true, features = ["display", "from"] }
-futures = { workspace = true, features = ["alloc"] }
-hex.workspace = true
-jiff = { workspace = true, features = ["serde", "std"] }
-nonempty-collections.workspace = true
+derive_more = { workspace = true, features = ["display", "from"], optional = true }
+futures = { workspace = true, features = ["alloc"], optional = true }
+hex = { workspace = true, optional = true }
+jiff = { workspace = true, features = ["serde", "std"], optional = true }
+nonempty-collections = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
+redis = { workspace = true, features = ["acl"], optional = true }
+secrecy = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["io-util"], optional = true }
 percent-encoding.workspace = true
-redis = { workspace = true, features = ["acl"] }
-secrecy.workspace = true
-serde.workspace = true
-sha2.workspace = true
-thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
 zirbana-docker = { workspace = true, optional = true }
 zirbana-registry = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }

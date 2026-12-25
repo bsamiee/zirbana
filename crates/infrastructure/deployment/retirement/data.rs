@@ -45,11 +45,11 @@ pub(crate) fn holds_data(state: &Snapshot, address: &Address) -> bool {
     match address.segments() {
         [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Image(_)] => true,
         [Segment::Instance(_), Segment::Runtime] if crate::hosted::is_managed(state, address) => true,
-        _ => state.services.home(address).is_some() || volume_of(state, address).is_some_and(is_emptied),
+        _ => state.services.stored_in(address).is_some() || volume_of(state, address).is_some_and(is_emptied),
     }
 }
 
-fn server_of<'state>(state: &'state Snapshot, owner: &Address) -> Option<&'state Name> { state.services.home(owner).map_or_else(|| volume_of(state, owner), |(name, _)| Some(name)) }
+fn server_of<'state>(state: &'state Snapshot, owner: &Address) -> Option<&'state Name> { state.services.stored_in(owner).or_else(|| volume_of(state, owner)) }
 
 fn volume_of<'state>(state: &'state Snapshot, address: &Address) -> Option<&'state Name> { state.volumes.keys().find(|name| state.services.address(name).child(Segment::Runtime) == *address) }
 
@@ -85,7 +85,8 @@ impl Server<'_> {
         let (volume, is_last) = (self.inputs.operator.project.container_name(self.name), self.shares().all(|(share, _)| data.contains(&share.to_string())));
         let leaving = self.runtime(machines)?.filter(|_| self.is_leaving);
         let is_missing = leaving.is_some_and(|runtime| runtime.view.lacks_volume(&volume));
-        let held = self.shares().find(|(share, _)| *share == owner).map(|(_, name)| format!("{name} of {}", self.address));
+        let is_bucket = matches!(owner.segments(), [.., Segment::Bucket(_)]);
+        let held = self.shares().find(|(share, _)| *share == owner).map(|(_, name)| format!("{name} of {}{}", self.address, if is_bucket { " with every object, locked ones too" } else { "" }));
         Ok(Effect::Object((!is_missing).then(|| match held {
             Some(held) if self.is_leaving && is_last => format!("{held}, and volume {volume} once nothing else is on it"),
             Some(held) => held,

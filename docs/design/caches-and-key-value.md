@@ -25,13 +25,13 @@ Caches are empty after a crash and after a restart of Docker or the machine. You
 From a `kv()`, a crash can take the last second of writes although the app got its replies, and more on a slow disk. Locks and markers for finished work can vanish that way. Where that matters, send `WAITAOF 1 0 <milliseconds>` after the write, which answers `1` first once the write is on disk. Or keep the marker in PostgreSQL, in the transaction it belongs to.
 
 - New engine releases can bring another server version. `apply` then replaces the server, which ends connections and empties a cache
-- Recorded servers cannot change between Valkey and Redis, or [move](backup-and-movement.md#06-moves) to another machine. `plan` refuses both
-
-Both refusals cover caches too, because their logins lie on a volume. Give the cache another key in the definition, without `aliases`. It then gets a server of its own on the engine and machine you want, and starts empty. `zirbana destroy production --apply --delete app:shop/cache:sessions` removes what is left of the former one.
+- The server of a `kv()` cannot change between Valkey and Redis, or [move](backup-and-movement.md#06-moves) to another machine. `plan` refuses both. A cache does either, and starts empty
 
 ## [04]-[REMOVAL]
 
-Once a declaration is gone, the next `apply` stops a server that nobody else uses and keeps its volume. Declare a `kv()` again, and it has its keys. On a shared server, the login goes and the keys stay, in a cache until they are evicted. `destroy --delete` with the address of the request deletes them.
+Once the declaration of a `kv()` is gone, the next `apply` stops a server that nobody else uses and keeps its volume. Declare it again, and it has its keys. On a shared server, the login goes and the keys stay. `destroy --delete` with the address of the request deletes them.
+
+A cache that nobody else uses goes with everything it kept, and leaves neither volume nor record. On a shared cache, the login goes and the keys stay until they are evicted.
 
 Copy a store before you delete it. The [Valkey package](../../crates/databases/valkey/README.md#03-copies) reads all keys of a live server into one file and starts a new server from it. A deployment does neither.
 
