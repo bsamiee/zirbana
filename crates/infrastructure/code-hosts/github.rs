@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
 use tempfile::TempDir;
 use url::Url;
-use zirbana_accounts::ProviderError;
-use zirbana_accounts::http::Client;
+use zirbana_accounts::http::{Client, parse};
+use zirbana_accounts::{Provider, ProviderError};
 use zirbana_terminal::process::ExitStatus;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -102,7 +102,17 @@ pub enum GitHubError {
 
 impl GitHub {
     pub async fn open(client: Client, owner: &str, name: &str) -> Result<Self, GitHubError> {
-        let repository = client.get(["repos", owner, name], &[]).await?;
+        #[derive(Deserialize)]
+        struct Moved {
+            url: Url,
+        }
+        let repository = match client.get(["repos", owner, name], &[]).await {
+            Err(ProviderError::Answered { status, body, .. }) if status.is_redirection() => {
+                let Moved { url } = parse(body.as_bytes()).map_err(ProviderError::sdk(Provider::Github, "read where the repository moved"))?;
+                client.get(["repositories", url.path_segments().and_then(|mut path| path.next_back()).unwrap_or_default()], &[]).await?
+            }
+            described => described?,
+        };
         Ok(Self { client, repository })
     }
 
@@ -161,6 +171,6 @@ pub fn origin(root: &Path) -> Result<(String, String), GitHubError> {
     };
     let url = origin.url(Direction::Fetch).filter(is_hosted).ok_or(GitHubError::Origin)?;
     let path = url.path_query_fragment().path.to_str().map_err(|_| GitHubError::Origin)?.trim_matches('/');
-    let (owner, name) = path.split_once('/').ok_or(GitHubError::Origin)?;
-    Ok((owner.to_owned(), name.trim_end_matches(".git").to_owned()))
+    let (owner, name) = path.split_once('/').filter(|(_, name)| !name.contains('/')).ok_or(GitHubError::Origin)?;
+    Ok((owner.to_owned(), name.strip_suffix(".git").unwrap_or(name).to_owned()))
 }

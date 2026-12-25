@@ -23,6 +23,7 @@ async fn an_answer_is_shared_by_callers_and_later_runs_until_an_input_changes() 
         files: BTreeMap::from([("seed", seed)]),
         folder: "/repo".to_owned(),
         command: ["sh", "-c", script].map(str::to_owned).into(),
+        ..
     };
     let folder = readings.path().join("readings");
     let first = evaluator(&docker, &folder, readings.path())?;

@@ -26,7 +26,7 @@ mod fixtures;
 mod helpers;
 
 pub use self::backup::rehearse;
-pub use self::containers::{POOLER_PORT, SERVER_PORT, readiness};
+pub use self::containers::readiness;
 pub use self::fixtures::{Fixture, FixtureDatabase, Isolation};
 
 // --- [TYPES] ---------------------------------------------------------------------------

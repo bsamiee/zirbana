@@ -6,10 +6,12 @@ use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
 use zirbana_docker::{ConnectionError, DockerError};
+use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_docker::devices::DeviceError;
 use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
 use zirbana_postgres::PostgresError;
+use zirbana_postgres::errors::Cause;
 use zirbana_registry::RegistryError;
 use zirbana_service_manager::ServiceError;
 use zirbana_ssh::SshError;
@@ -55,6 +57,30 @@ impl From<Option<StatusCode>> for FailureClass {
             Some(StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED | StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS) => Self::Retry,
             Some(status) if status.is_client_error() => Self::Refused,
             _ => Self::Unavailable,
+        }
+    }
+}
+
+impl From<Cause> for FailureClass {
+    fn from(cause: Cause) -> Self {
+        match cause {
+            Cause::Busy => Self::Retry,
+            Cause::Forbidden => Self::Forbidden,
+            Cause::Refused => Self::Refused,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl From<&JobsError> for FailureClass {
+    fn from(failure: &JobsError) -> Self {
+        match failure {
+            JobsError::Schema { source, .. } => postgres(source),
+            JobsError::Store { code: ErrorCode::Unavailable | ErrorCode::Refused, source } => Cause::from(source.as_ref()).into(),
+            JobsError::WorkerStopped { .. } | JobsError::UnexpectedReply => Self::Defect,
+            JobsError::CommitUnknown { .. } | JobsError::IncompleteShutdown { .. } => Self::Unavailable,
+            _ if failure.code() == Some(ErrorCode::LeaseExpired) => Self::Retry,
+            _ => Self::Refused,
         }
     }
 }
@@ -176,6 +202,7 @@ pub(super) const fn ssh(error: &SshError) -> FailureClass {
 pub(super) fn registry(error: &RegistryError) -> FailureClass {
     match error {
         RegistryError::Io(source) => source.into(),
+        RegistryError::Shared(shared) => registry(shared),
         _ if error.is_unauthorized() => FailureClass::Forbidden,
         _ if error.is_rate_limited() => FailureClass::Retry,
         _ if error.is_missing() => FailureClass::Refused,
@@ -209,6 +236,7 @@ pub(super) fn postgres(error: &PostgresError) -> FailureClass {
         PostgresError::Cleanup { failure: source, .. } | PostgresError::SchemaApply { source, .. } => postgres(source),
         PostgresError::Docker(source) => docker(source),
         PostgresError::Io(source) => source.into(),
+        PostgresError::Session { error, .. } | PostgresError::Query(error) => Cause::from(error.as_ref()).into(),
         PostgresError::Database(_)
         | PostgresError::Hazards { .. }
         | PostgresError::Refused { .. }
