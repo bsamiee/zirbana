@@ -65,14 +65,7 @@ const fn extension(target: &Target) -> &'static str {
 }
 
 fn write_apps(folder: &Path, target: &Target, apps: &[App]) -> io::Result<()> {
-    apps.iter().try_for_each(|app| {
-        let name = app.id.name().to_string();
-        let target = match target {
-            Target::CSharp { library, .. } => Target::CSharp { namespace: format!("3d.my-api.event.{name}"), library: *library },
-            target => target.clone(),
-        };
-        fs_err::write(folder.join(name).with_extension(extension(&target)), target.render(app))
-    })
+    apps.iter().try_for_each(|app| fs_err::write(folder.join(app.id.name().to_string()).with_extension(extension(target)), target.render(app)))
 }
 
 fn write_csproj(project: &Path, output: &str, configuration: &str) -> io::Result<()> {

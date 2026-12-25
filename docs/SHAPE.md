@@ -148,7 +148,7 @@ with psycopg.connect(get_db().pool_url) as db, psycopg.RawCursor(db) as cursor:
     messages = cursor.execute(*queries.db.search("hello")).fetchall()
 ```
 
-Rust reads the database with `resources::DB.read()?` and C# with `Resources.Db.Read()`. Readers fail when their variables are missing. `zirbana exec app:shop -- <command>` starts the services of the app and runs a program with those variables.
+Rust reads the database with `resources::DB.read()?` and C# with `Resources.Db.Read()` of the namespace `Zirbana.ShopApp`. Readers fail when their variables are missing. `zirbana exec app:shop -- <command>` starts the services of the app and runs a program with those variables.
 
 Databases come with a URL for each use. `poolUrl` goes through a transaction pool and suits request handlers and workers. `url` is a direct connection for `LISTEN`, advisory locks and other session state. `readUrl` signs in to the same server with a role that can only read.
 

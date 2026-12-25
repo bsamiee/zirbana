@@ -10,20 +10,6 @@ use crate::variables::{LIBRARY, Record, Typed, Variables, WHOLE, formatted, pass
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn namespace(root: &str) -> String {
-    let segments = root.trim().split('.').map(|segment| {
-        let named = segment.trim_start_matches('@').replace(|character: char| character != '_' && !character.is_alphanumeric(), "_");
-        let leading = match named.as_bytes() {
-            [] => "_",
-            _ if named.starts_with(char::is_numeric) => "_",
-            word if word.iter().all(u8::is_ascii_lowercase) => "@",
-            _ => "",
-        };
-        format!("{leading}{named}")
-    });
-    segments.format(".").to_string()
-}
-
 const fn scalar(encoding: Encoding) -> &'static str {
     match encoding {
         Encoding::Text => "string",
@@ -85,19 +71,28 @@ pub fn library() -> String {
     file(LIBRARY, body)
 }
 
-pub(crate) fn render(variables: &Variables<'_>, root: &str, library: Library) -> String {
-    let (root, app) = (&namespace(root), &quote!($(quoted(variables.app.as_ref()))));
+pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
+    let app = &quote!($(quoted(variables.app.as_ref())));
     let (_, records) = variables.shared_and_own(library);
+    let (imports, reading): (Vec<_>, Vec<_>) = match library {
+        Library::Referenced => (vec!["using System;"], Vec::new()),
+        Library::Embedded => include_str!("csharp/Reading.cs").lines().filter(|line| !line.starts_with("namespace ")).partition(|line| line.starts_with("using ")),
+    };
     let entries = variables.entries.iter().map(|entry| {
         let (typed, read) = match entry.typed {
-            Typed::Value(encoding) => (if encoding == Encoding::Secret { "Zirbana.Secret" } else { scalar(encoding) }.to_owned(), format!("static (variables, name) => variables.{encoding}(name)")),
+            Typed::Value(encoding) => (scalar(encoding).to_owned(), format!("static (variables, name) => variables.{encoding}(name)")),
             Typed::Record(Record { interface, .. }) => (format!("{interface}Connection"), format!("{interface}Connection.Read")),
         };
         let fixture = entry.fixture.as_ref().filter(|_| library == Library::Referenced).map(|request| format!("\"\"\"\n{request}\n\"\"\""));
         (AsUpperCamelCase(entry.key.as_ref()).to_string(), typed, entry.variable.as_ref(), read, fixture)
     });
     let entries = &entries.collect_vec();
-    let resources: csharp::Tokens = quote! {
+    let body: csharp::Tokens = quote! {
+        namespace Zirbana.$(AsUpperCamelCase(variables.app.as_ref()).to_string())App;
+        $['\n']
+        $(passage(imports))
+        $['\n']
+        $(for record in records => $(declaration(record))$['\n'])
         $(format!("/// <summary>{}</summary>", variables.description()))
         public sealed record ResourceValues(
             $(for (key, typed, ..) in entries join (,$['\r']) => $typed $key));
@@ -118,38 +113,8 @@ pub(crate) fn render(variables: &Variables<'_>, root: &str, library: Library) ->
                 return source is null ? values.Read() : values.Read(source);
             }
         }
-    };
-    let body = match library {
-        Library::Referenced => quote! {
-            using System;
-            using Zirbana;
-            $['\n']
-            namespace $root;
-            $['\n']
-            $(for record in records => $(declaration(record))$['\n'])
-            $resources
-        },
-        Library::Embedded => quote! {
-            $(if !records.is_empty() {
-                namespace $root.Zirbana
-                {
-                    $(for record in records join ($['\n']) => $(declaration(record)))
-                }
-                $['\n']
-            })
-            namespace $root
-            {
-                using System;
-                using Zirbana;
-                $['\n']
-                $resources
-            }
-            $['\n']
-            namespace $root.Zirbana
-            {
-                $(passage(include_str!("csharp/Reading.cs").lines().filter(|line| !line.starts_with("namespace "))))
-            }
-        },
+        $['\n']
+        $(passage(reading))
     };
     file(&variables.heading(), body)
 }
