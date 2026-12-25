@@ -65,7 +65,6 @@ Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/
 - Read such a bucket with `Lookup::Id`, decide whether it is yours, and call `change` with its identity
 - R2 and B2 have their object operations in the field `storage`
 - Every store but Amazon S3 opens with an `aws_sdk::AccessKey` of `zirbana-accounts`
-- `ObjectStorage::from` takes a finished SDK client, and `configured` changes timeouts, retries or checksums of any store
 
 ## [03]-[SETTINGS]
 
@@ -78,11 +77,11 @@ Settings are written one after another. If one fails, the earlier ones stay, and
 - Custom domains keep an R2 bucket public. Disable them first, as a private bucket is refused until then
 - `versioned: None` leaves versions as they are. `Some(false)` stops new ones, and is refused once Object Lock is on
 - `Bucket::unresolved` lists settings the login could not read. Only a change that needs one of them is refused
-- `remove` deletes an empty bucket. Stores refuse it while an object or a version is left
+- `remove` deletes an empty bucket alone. Versions count as content
 
 Everything else on the bucket stays. The package takes these names for its own and replaces what it finds under them: policy statement `PublicRead`, lifecycle rule `expiration` and R2 lock rule `retention`. Keep the tags `owning-request` and `object-lock-*`, which are bucket info on B2 beside `expiration-rule`. Without them the package no longer knows its bucket or its lock.
 
-S3 and R2 cannot refuse a write to a policy, a lifecycle or a lock that changed in the meantime. The package reads again after its write and repeats it once if its part is missing. Programs that change one bucket at the same moment can still lose a rule while both report success. B2 refuses the later write, and the package merges it again.
+S3 and R2 cannot refuse a write to a policy, a lifecycle or a lock that changed in the meantime. The package reads again after its write and repeats it once if its part is missing. Programs that change one bucket at the same moment can still lose a rule while both report success.
 
 ### [03.1]-[EXPIRY]
 
@@ -90,7 +89,6 @@ S3 and R2 cannot refuse a write to a policy, a lifecycle or a lock that changed 
 
 - In a bucket with versions, which every B2 bucket is, the object is hidden first and deleted after the same time again
 - Replaced versions go after that time as well, and uploads that stay unfinished go after seven days
-- When other rules cover the same objects, the shortest one applies
 
 ### [03.2]-[LOCK]
 
@@ -114,24 +112,18 @@ S3 and R2 cannot refuse a write to a policy, a lifecycle or a lock that changed 
 
 `upload` sends a file, in parts if it is large. Keep the file unchanged until it returns. With `create_only`, it never replaces an object, and one of many writers of a key succeeds.
 
-| [INDEX] | [RESULT]                | [MEANING]                                                         |
-| :-----: | :---------------------- | :---------------------------------------------------------------- |
-|  [01]   | `Stored`                | Object is complete, with its version if the bucket keeps versions |
-|  [02]   | `Held`                  | Key is taken, possibly by your own object after a lost reply      |
-|  [03]   | Error, `rejected()`     | Nothing was stored                                                |
-|  [04]   | Error, not `rejected()` | Object can exist                                                  |
+`Held` means that the key is taken, possibly by your own object after a lost reply. After an error that is not `rejected()`, the object can exist.
 
 To tell your own object from another, put a digest or an ID into `metadata` and read it with `head_object`. Without `create_only`, a repeated upload replaces the object or adds a version.
 
 - B2 has no conditional write. `create_only` looks for the key first, so uploads at the same moment are all stored, and the last one is visible
 - Failed uploads remove their parts. Killed processes and dropped futures leave them, and they cost money, but no partial object appears
 - `abort_uploads` removes parts by key and by the time the last one arrived. Select by age, as a younger upload can still be running
-- `download` returns `None` for a missing object. After an error, the file holds a mixture of old and new bytes
+- After a failed `download`, the file holds a mixture of old and new bytes
 - `download` compares a checksum on Amazon S3 alone. For other stores, compare a digest of your own
 - `Upload::lock` and `retain_until` hold one version until a time and need Object Lock on the bucket, which R2 and Spaces lack
 - `retain_until` never shortens a hold. In compliance mode, nobody can end a hold early, not even the owner of the account
 - `delete_object` without a version hides the object in a bucket with versions. Its content stays and costs money
-- Deleting an absent object succeeds. Under an R2 lock rule it gives `Refusal::State`, and for a held version at other stores status 403
 
 `s3` returns the SDK client for everything else. Presigned URLs come from there, by `presigned` of a request.
 
