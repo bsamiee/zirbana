@@ -67,7 +67,7 @@ Dropping the future or the `Process` ends the command with the processes it star
 
 ## [04]-[FILES]
 
-`write`, `link`, `remove` and `place` prepare everything beside the destinations and then rename, as [`replacement::place`](../filesystem/README.md#02-more_paths) does. A failure before the first rename changes nothing. Files or links in place of a folder are refused.
+`write`, `link`, `remove` and `place` prepare everything beside the destinations and then rename, as [`replacement::place`](../filesystem/README.md#02-more_paths) does. A failure before the first rename changes nothing. Files or links in place of a folder are refused, and nothing is written or removed through a link that a batch places.
 
 - New files belong to the login, or to root with `Privilege::Root`. The former owner is not kept
 - `place` holds its contents in memory. `upload` streams a local file
@@ -75,7 +75,7 @@ Dropping the future or the `Process` ends the command with the processes it star
 - `Content::Copy` shares content through hard links where it can, so replace such a file and do not write into it
 - Over SSH, a replaced folder is missing for a moment
 
-`read`, `read_all`, `read_folders` and `digests` take many paths in one round trip. Missing files are left out. A file that the login may not see is an error.
+`read`, `read_all`, `read_folders` and `digests` take many paths in one round trip, up to about 128 kB of them. Missing files are left out. A file that the login may not see is an error.
 
 ## [05]-[LOST_CONNECTION]
 
@@ -88,7 +88,7 @@ Dropping the future or the `Process` ends the command with the processes it star
 |  [03]   | `ensure_program`, `Change::Install` | Package manager can run on                              | Repeat                               |
 |  [04]   | `sysctl::reconcile`                 | Live values can be set without the file                 | Repeat                               |
 
-Package installations wait until another package manager has finished, for at most the time you give, and complete what an interrupted `dpkg` left. A host that loses power among the renames of `place` has the first paths new and the others old. Hidden `.<random>.<number>` folders can stay beside them.
+Package installations wait until another package manager has finished, for at most the time you give, and complete what an interrupted `dpkg` left. When a rename of `place` fails, or its host loses power among them, the first paths are new and the others old. After a power loss, hidden `.<random>.new`, `.old` and `.gone` folders can stay beside them.
 
 `while_locked` holds a file lock while your future runs, over SSH on a connection of its own. When that connection breaks, the lock is free, your future is dropped and the call fails. Commands that ignore `TERM` can then run beside the next holder.
 

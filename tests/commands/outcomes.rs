@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io;
 #[cfg(target_os = "linux")]
 use std::net::TcpListener;
@@ -8,6 +9,7 @@ use std::process::Stdio;
 use rstest::rstest;
 use rustix::io::Errno;
 use secrecy::ExposeSecret;
+use walkdir::WalkDir;
 use zirbana_state::StateKey;
 
 use super::{Answer, Project, answering, parsed};
@@ -83,9 +85,10 @@ fn a_request_with_a_wrong_argument_evaluates_no_definition() -> io::Result<()> {
 #[test]
 fn a_plan_leaves_the_project_and_the_home_as_they_were() -> io::Result<()> {
     let project = Project::declaring(HOSTS)?;
+    let held = || [&project.folder, &project.home].into_iter().flat_map(WalkDir::new).map(|entry| Ok(entry?.into_path())).collect::<io::Result<BTreeSet<_>>>();
+    let before = held()?;
     [&["plan"][..], &["plan", "production"], &["apply", "production"]].into_iter().try_for_each(|arguments| Answer::of(&mut project.engine(arguments)).map(drop))?;
-    let found = [&project.folder, &project.home].map(|folder| fs_err::read_dir(folder.path()).map(|entries| entries.flatten().map(|entry| entry.file_name()).collect::<Vec<_>>()));
-    assert_eq!(found.into_iter().collect::<io::Result<Vec<_>>>()?.concat(), ["backend.ts"]);
+    assert_eq!(held()?, before);
     Ok(())
 }
 

@@ -51,6 +51,7 @@ zirbana apply --plan release.json
 - With a [`registry`](../docs/design/builds.md#04-delivery), `plan --out` uploads the source of each app. Without one, both need the same files
 - Plans of chosen apps stay valid when other apps are released
 - After an interruption, the same file continues. After its completion, it changes nothing and prints the release
+- `--out` replaces a plan saved before, and refuses to write over any other file
 - `rollback --out`, `destroy --out` and `backup remove --out` save one too. Repeat a removal that was cut from its file, and plan a rollback again
 
 `delivery` chooses by the GitHub event it runs in. `delivery promote`, `delivery preview <number>` and `delivery drift` do one part by hand, and `delivery pipeline` prints the workflow. [Delivery](../docs/design/releases.md#06-delivery)

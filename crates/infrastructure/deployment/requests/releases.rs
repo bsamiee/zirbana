@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::ValueHint;
@@ -6,6 +7,7 @@ use futures::future::OptionFuture;
 use schemars::JsonSchema;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_with::base64::Base64;
 use serde_with::serde_as;
 use uuid::Uuid;
@@ -106,8 +108,9 @@ pub struct Delivery {
 }
 
 #[serde_as]
-#[derive(Serialize, Deserialize, derive_more::From)]
+#[derive(Serialize, Deserialize, derive_more::From, strum::EnumDiscriminants)]
 #[serde(rename_all = "lowercase")]
+#[strum_discriminants(name(SavedKind), derive(PartialOrd, Ord, Deserialize), serde(rename_all = "lowercase"))]
 pub(super) enum Saved {
     Deployment(Box<Executable>),
     Rollback(rollback::Rollback),
@@ -215,12 +218,16 @@ impl Review {
 
 impl Saved {
     async fn write(self, path: PathBuf, run: &Run, document: &Document, host: &Host) -> Result<(), DeploymentError> {
+        let file = host.root.join(&path);
+        let held = zirbana_filesystem::existing(fs_err::tokio::read(&file).await)?.unwrap_or_default();
+        let is_free = held.is_empty() || zirbana::decoding::read::<BTreeMap<SavedKind, Value>>(&held).is_ok_and(|kinds| kinds.len() == 1);
+        is_free.ok_or_else(|| DeploymentError::Destination { name: path.display().to_string(), reason: "it holds something other than a saved plan. Name another file".to_owned() })?;
         let plain = serde_json::to_vec_pretty(&self)?;
         let written = match inspection::readers(run, document, host, self.environment()).await? {
             Some(readers) => serde_json::to_vec_pretty(&Self::Sealed { environment: self.environment().clone(), contents: readers.seal(&plain)? })?,
             None => plain,
         };
-        Ok(zirbana_filesystem::replace(&host.root.join(path), 0o600, written.as_slice())?)
+        Ok(zirbana_filesystem::replace(&file, 0o600, written.as_slice())?)
     }
 
     async fn apply(self, run: &Run, document: &Document, host: &Host, parallel: Option<NonZero<usize>>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
@@ -252,6 +259,7 @@ impl Saved {
 pub(crate) fn deployed(result: Result<Applied, DeploymentError>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     match result {
         Err(DeploymentError::PartialPlan(plan)) => reply.send_partial(plan, |plan| [DeploymentError::PartialPlan(plan)]),
+        Ok(Applied { outcome, .. }) if outcome.failures.iter().any(DeploymentError::needs_group) => DeploymentError::all(outcome.failures),
         result => reply.send_partial(result?, |applied| applied.outcome.failures),
     }
 }

@@ -237,12 +237,16 @@ impl DeploymentError {
     pub fn is_unfinished(&self) -> bool { self.leaves().all(|leaf| matches!(leaf, Self::Change(ChangeError { fault: Fault::Unfinished(_), .. }))) }
 
     #[must_use]
+    pub fn needs_group(&self) -> bool { self.leaves().any(|leaf| matches!(leaf, Self::Regroup)) && !self.leaves().any(|leaf| matches!(leaf, Self::Ended { .. })) }
+
+    #[must_use]
     pub fn class(&self) -> FailureClass {
         match self {
             Self::Failed(errors) => errors.iter().map(Self::class).max().unwrap_or(FailureClass::Unavailable),
             Self::At { source, .. } | Self::During { source, .. } | Self::Cleanup { failure: source, .. } | Self::QueryFiles { source, .. } => source.class(),
             Self::Foreign(Foreign { class, .. }) => *class,
             Self::Terminal(TerminalError { source, .. }) => source.into(),
+            Self::Change(error) => class::change(&error.fault),
             Self::Store(error) => class::state(error),
             Self::Ssh(error) => class::ssh(error),
             Self::Account(error) => class::account(error),
