@@ -1,6 +1,5 @@
 use core::net::SocketAddr;
 use core::num::NonZero;
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -10,10 +9,9 @@ use clap_verbosity_flag::{Verbosity, WarnLevel};
 use jiff::{SignedDuration, Timestamp};
 use zirbana::app::process::Ready;
 use zirbana::quantities::{Duration, Size};
-use zirbana_deployment::host::STARTED;
 use zirbana_deployment::requests::telemetry::History;
 use zirbana_deployment::requests::{self, Request, Visitor, each};
-use zirbana_deployment::worker;
+use zirbana_deployment::{Language, worker};
 use zirbana_telemetry::receive::Limits;
 
 use crate::commands::serve;
@@ -39,30 +37,23 @@ pub(crate) struct Arguments {
 
 #[derive(Debug, Args)]
 pub(crate) struct Project {
-    #[arg(short = 'C', long, env = "ZIRBANA_DIR", global = true, value_hint = ValueHint::DirPath, help = "Project directory containing the backend definition")]
+    #[arg(short = 'C', long, env = "ZIRBANA_DIR", global = true, value_hint = ValueHint::DirPath)]
+    #[arg(help = format!("Folder of the project, which holds `{}` or `{}`. Defaults to the current one", Language::TypeScript.file(), Language::Python.file()))]
     pub(crate) directory: Option<PathBuf>,
     #[arg(long = "timeout", env = "ZIRBANA_TIMEOUT", global = true, help = "Maximum time for a project operation")]
     pub(crate) within: Option<Duration>,
-    #[arg(long, env = "HOME", global = true, hide = true)]
+    #[arg(long, global = true, hide = true)]
     pub(crate) home: Option<PathBuf>,
-    #[arg(long, env = "PATH", global = true, hide = true, default_value = "")]
-    pub(crate) path: OsString,
-    #[arg(long, env = STARTED, global = true, hide = true)]
-    pub(crate) started: Option<Timestamp>,
+    #[arg(long, global = true, hide = true, default_value_t = Timestamp::now())]
+    pub(crate) started: Timestamp,
 }
 
 // --- [COMMANDS]
 
 #[derive(Subcommand)]
-#[command(about = "Each command of the engine", long_about = None)]
 pub(crate) enum Command {
     #[command(flatten)]
     Request(Requested),
-    #[command(about = "Renew active lifetimes and remove expired resources and abandoned sessions")]
-    Prune {
-        #[arg(long, help = "Prune the engine's system folder instead of the user's")]
-        system: bool,
-    },
     #[command(about = "Serve the project's operations over the Model Context Protocol on standard input and output")]
     Mcp,
     #[command(subcommand, hide = true, about = "Commands a service or library starts")]
@@ -79,8 +70,9 @@ impl Subcommand for Requested {
             ("backup", "Archive PostgreSQL databases and test their recovery"),
             ("telemetry", "Collect, query and explore deployment telemetry"),
         ];
-        let groups = groups.map(|(name, about)| clap::Command::new(name).about(about).subcommand_required(true).arg_required_else_help(true));
-        Operation::all().into_iter().fold(command.subcommands(groups), |held, Operation { path, about, arguments, .. }| match path.split_once(' ') {
+        let operations = Operation::all();
+        let groups = groups.map(|(name, about)| clap::Command::new(name).about(about).display_order(operations.len()).subcommand_required(true).arg_required_else_help(true));
+        operations.into_iter().fold(command.subcommands(groups), |held, Operation { path, about, arguments, .. }| match path.split_once(' ') {
             Some((group, name)) => held.mut_subcommand(group, |group| group.subcommand(arguments(clap::Command::new(name).about(about)))),
             None => held.subcommand(arguments(clap::Command::new(path).about(about))),
         })

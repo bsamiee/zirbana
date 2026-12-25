@@ -15,7 +15,7 @@ use bollard::models::{
     RestartPolicy, RestartPolicyNameEnum,
 };
 use futures::FutureExt;
-use futures::future::{self, OptionFuture};
+use futures::future::{self, BoxFuture, OptionFuture};
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -128,7 +128,7 @@ impl Docker {
         let replacement = Replacement { project: project.clone(), transaction, retention, candidates };
         let (docker, abandoned) = (self.clone(), CancellationToken::new());
         let _caller = abandoned.clone().drop_guard();
-        self.finishing_for(&project, async move { docker.perform(&replacement, &abandoned).await }).await
+        self.finishing_for(&project, Box::pin(async move { docker.perform(&replacement, &abandoned).await })).await
     }
 
     async fn candidate(&self, Member { spec, predecessor, .. }: Member, is_alone: bool, receipt: String) -> Result<Candidate, DockerError> {
@@ -325,7 +325,7 @@ async fn awaited(abandoned: &CancellationToken, spec: &ContainerSpec, starting: 
 // --- [ORPHANS]
 
 impl Docker {
-    async fn finishing_for<T: Send + 'static>(&self, project: &Project, effect: impl Future<Output = Result<T, NEVec<DockerError>>> + Send + 'static) -> Result<T, NEVec<DockerError>> {
+    async fn finishing_for<T: Send + 'static>(&self, project: &Project, effect: BoxFuture<'static, Result<T, NEVec<DockerError>>>) -> Result<T, NEVec<DockerError>> {
         let (caller, gone) = oneshot::channel();
         let orphaning = DropGuard::new(caller, |caller| drop(caller.send(project.orphans().token())));
         let done = self.finishing(Box::pin(effect.inspect(move |_| drop(gone)))).await;
@@ -381,7 +381,7 @@ impl Docker {
             let settled = transactions.iter().map(|transaction| docker.settled(&concerned, transaction, handover));
             all(future::join_all(settled).await.into_iter().filter_map(Result::err).flatten().collect())
         };
-        self.finishing_for(project, settling).await
+        self.finishing_for(project, Box::pin(settling)).await
     }
 
     async fn settled(&self, project: &Project, transaction: &Transaction, handover: Handover) -> Result<(), NEVec<DockerError>> {

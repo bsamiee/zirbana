@@ -113,12 +113,15 @@ impl Trial {
     async fn settles(&self, line: &Line) -> Outcome<()> {
         self.converge(&self.engine, "second").await.map_err(|failure| format!("the next run: {failure}"))?;
         assert_eq!(self.held().await?, self.serving("second", &[]), "the next run after {line}");
-        let (refusing, _wire) = cut(self.home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
-        self.converge(&refusing, "second").await.map_err(|failure| format!("a run that has nothing to do writes: {failure}"))?;
         if self.names == IN_TURN {
             assert_eq!(self.engine.read_file(&self.project.container_name("store"), STORED, Limits { .. }).await?.as_deref(), Some(ORDERS), "the volume after {line}");
         }
         Ok(())
+    }
+
+    async fn stays(&self, line: &Line) -> Outcome<()> {
+        let (refusing, _wire) = cut(self.home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
+        self.converge(&refusing, "second").await.map_err(|failure| format!("a run that has nothing to do writes after {line}: {failure}").into())
     }
 
     async fn kept(&self) -> Outcome<[String; 2]> {
@@ -158,7 +161,8 @@ async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] name
             let is_whole = ["first", "second"].map(|version| trial.serving(version, &[])).contains(&recovered) || only_goes_forward && has_each_name;
             assert!(is_whole, "recovery after {line} turned {left:?} into {recovered:?}");
         }
-        trial.settles(line).await
+        trial.settles(line).await?;
+        if stops { Ok(()) } else { trial.stays(line).await }
     };
     at_each_write(fault, trial).await
 }
