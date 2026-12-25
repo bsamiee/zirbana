@@ -1,103 +1,203 @@
 # [PROVIDER_ACCOUNTS]
 
-`zirbana-accounts` opens authenticated clients of cloud and hosting providers, and states one contract for every resource they hold. A capability package supplies the native calls of a machine, a disk or a database server. A caller then discovers, reads, adopts, changes and removes each of them in the same way.
+`zirbana-accounts` signs in to cloud and hosting providers, and gives everything they hold one set of operations: find, take over, create, change, remove. Each operation can be repeated after a crash or a lost reply without buying twice.
 
-Each provider is a feature: `aws`, `azure`, `cloudflare`, `digitalocean`, `google`, `hostinger` and `incus`. `aws-pricing` reads the AWS price list, `aws-compute` supplies EC2 resources in every enabled region of an AWS account, `aws-dns` and `google-dns` follow DNS changes, `google-compute` supplies Compute Engine resources and follows their operations, and `google-sql` follows Cloud SQL operations. No feature is on by default.
+Other packages supply the kinds: machines and disks come from [`zirbana-compute`](../compute/README.md), database servers from [`zirbana-managed-databases`](../../databases/managed-databases/README.md). All need the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
 
-## [01]-[USE]
+- To use a kind that exists, read sections 01 to 04
+- To add a kind of your own, read [section 05](#05-add_a_kind) after them
+
+## [01]-[TAKE_OVER_A_DISK]
 
 ```toml
 [dependencies]
 futures = "0.3"
-uuid = { version = "1", features = ["v4"] }
+uuid = "1"
 zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
 zirbana-compute = { version = "0.0.0", features = ["digitalocean"] }
 ```
 
-List the disks of a team and take over one of them.
+This function finds a disk by its name and marks it as yours.
 
 ```rust
+use std::future::ready;
+
 use futures::TryStreamExt;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Client, Team};
-use zirbana_accounts::{ProviderError, Recorded, Submission, Supplier};
+use zirbana_accounts::{ProviderError, Recorded, Supplier};
 use zirbana_compute::disks::Disk;
 
-pub async fn adopt(token: &str, name: &str, owner: Uuid) -> Result<Option<Submission>, ProviderError> {
+pub async fn adopt(token: &str, name: &str, owner: Uuid) -> Result<Option<Recorded>, ProviderError> {
     let team = Team::new(Client::connect(token)?, None);
     let disks: &dyn Supplier<Disk> = &team;
-    let found = disks.discover().try_filter(|disk| std::future::ready(disk.name.as_deref() == Some(name))).try_next().await?;
-    match found {
-        Some(disk) => disks.adopt(&Recorded { identity: disk.identity, owner: Some(owner) }).await.map(Some),
-        None => Ok(None),
-    }
+    let named = disks.discover().try_filter(|disk| ready(disk.name.as_deref() == Some(name))).try_next().await?;
+    let Some(disk) = named else { return Ok(None) };
+    let held = Recorded { identity: disk.identity, owner: Some(owner) };
+    disks.adopt(&held).await?;
+    Ok(Some(held))
 }
 ```
 
-## [02]-[ACCOUNTS]
+Store the `Recorded` it returns. Every later change or removal takes it, and is refused when the disk is no longer the one you recorded.
 
-Each scope joins an account to the region and zone a caller selected. Without a region it covers the whole account.
+## [02]-[CREDENTIALS]
 
-| [INDEX] | [SCOPE]               | [CREDENTIAL]                                                                               |
-| :-----: | :-------------------- | :----------------------------------------------------------------------------------------- |
-|  [01]   | `aws::Account`        | `aws::Credential`: access key, web identity, assumed role or the SDK's own chain           |
-|  [02]   | `azure::Subscription` | `azure::Credential`: access token, client secret, workload identity or an ambient one      |
-|  [03]   | `google::Project`     | `google::Credential`: service account, external account or application default credentials |
-|  [04]   | `digitalocean::Team`  | API token                                                                                  |
-|  [05]   | `incus::Project`      | Unix socket or client certificate                                                          |
+Each provider is a feature, and no feature is on by default. Features with a longer name, such as `aws-compute`, are turned on by the package that needs them.
 
-- `azure::Client::connect` takes an authority host or reads `AZURE_AUTHORITY_HOST` and uses its Resource Manager endpoint and token scope
-- `azure::Credential::Environment` takes the first of a client secret, a workload identity, a managed identity and a developer's login
-- `AZURE_CLIENT_ID` alone names a user-assigned identity
-- Set `AZURE_TOKEN_CREDENTIALS` to `prod` on a virtual machine that has a managed identity, or to `dev` to use the login alone
-- `google::Client::open` builds a Google Cloud SDK client once and shares it, and `cached` shares any other value
-- `cloudflare::Client` and `hostinger::Client` take an API token
-- `http::Client` sends JSON requests to any other API with the same retries and errors. `ask` posts a query and repeats it like a read
-- `http::Client::request` starts a request. Pass it to `send`, `query` or `ask`, which add the credential
-- `http::Client::issued` takes an `Issuer` for a credential that ends. It is renewed in time, and once more when the provider answers 401
-- `http::pages` follows the pages of a listing and refuses a repeated one
+| [INDEX] | [FEATURE]      | [ACCOUNT]                              | [CREDENTIAL]                                                          |
+| :-----: | :------------- | :------------------------------------- | :-------------------------------------------------------------------- |
+|  [01]   | `aws`          | `aws::connect`, `aws::Account`         | Access key, web identity, role to assume, or default chain of the SDK |
+|  [02]   | `azure`        | `azure::Client`, `azure::Subscription` | Access token, client secret, workload identity, or `Environment`      |
+|  [03]   | `google`       | `google::Client`, `google::Project`    | Service account, external account, Application Default Credentials    |
+|  [04]   | `digitalocean` | `digitalocean::Client`, `Team`         | API token                                                             |
+|  [05]   | `incus`        | `incus::Client`, `incus::Project`      | Unix socket, or client certificate with its key in PEM                |
+|  [06]   | `hostinger`    | `hostinger::Client`                    | API token, which has every right of its user                          |
+|  [07]   | `cloudflare`   | `cloudflare::Client`                   | API token                                                             |
 
-## [03]-[RESOURCES]
+Rights depend on what you do with the account, and each package lists them for its kinds. Connecting asks the provider nothing, so a wrong token shows at the first request. To try one on AWS or DigitalOcean, call `Scope::account`, which asks whose it is.
 
-`Supplier<T>` is what a provider implements for one kind of resource. The operations below are methods of `dyn Supplier<T>`, so their rules hold for every provider.
+- `Location` limits an account to a region and zone. Without a region, reads cover the whole account, and orders that need one are refused
+- On AWS, the region can come from the configuration. Reading every region needs `ec2:DescribeRegions`
+- `azure::Credential::AccessToken` and session tokens of AWS are never renewed. Others are, before they end
+- `aws::Credential::AssumeRole` assumes the role with the credential of the SDK's default chain
 
-| [INDEX] | [OPERATION] | [RESULT]                                                                                                      |
-| :-----: | :---------- | :------------------------------------------------------------------------------------------------------------ |
-|  [01]   | `discover`  | Every resource in the scope, foreign ones included. A region that cannot be read is a failure beside the rest |
-|  [02]   | `read`      | One resource by native ID, or by the request that owns it                                                     |
-|  [03]   | `made`      | Resource an earlier `create` made for its owner, also after a lost answer                                     |
-|  [04]   | `adopt`     | Writes the owner mark. Another owner's mark is refused                                                        |
-|  [05]   | `release`   | Replaces the owner mark with `Owner::NOBODY`, which reads as no owner, so any owner can adopt the resource    |
-|  [06]   | `create`    | Submits one request under its owner. `replay` states how it can be sent again                                 |
-|  [07]   | `change`    | Compares the live resource with the change and submits it only when they differ                               |
-|  [08]   | `remove`    | Deletes the recorded resource, and does nothing when it is gone                                               |
-|  [09]   | `status`    | Reports an operation as pending, awaiting a person, failed, finished or expired                               |
-|  [10]   | `survey`    | Every resource with its holder and, for each one a team declares, what the declaration changes or conflicts with |
+`azure::Credential::Environment` takes the first of these: client secret, workload identity, managed identity, login of the developer tools. On a virtual machine with a managed identity, set `AZURE_TOKEN_CREDENTIALS=prod`, or the identity is passed over. `AZURE_CLIENT_ID` alone selects a user-assigned identity. `AZURE_AUTHORITY_HOST` selects the cloud, unless you pass one to `Client::connect`.
 
-- `Recorded` holds the native identity and owner a caller stored. A change is refused when either no longer matches
-- `Observation::owner` is empty on an unmarked resource. It is `Owner::Request` for a UUID and `Owner::Other` for other text under the same key
-- `Resource::compare` states how a resource you read stands against one change. Compare each field you intend to manage before adopting it
-- `Supplier::marks` is false where the provider records no owner. An empty `Observation::revision` means that it reports no version
-- `survey` tells your project from another one, someone else and nobody by its `Records`, the objects it recorded and the requests it sent
-- `Resource::MANAGED` names the observed fields a change can write. `Surveyed::declared` pairs each declared field with what the declaration meets
-- `Survey::absent` lists declared IDs the account does not hold. `Survey::failures` lists failed reads beside the resources that were read
-- `Supplier::list` is the one method a resource needs. Creation, marks, changes and removal are refused until a provider supplies them
-- Implement `Kind<Account>` for a type to supply it from every account of a provider. It states the calls and fields that differ
-- `Kind::Native` is the provider's own object. `Natives<Native>` states how an account lists, reads, marks and deletes it
-- `Kind::check_removal` refuses a deletion that would take more than the resource. Implement `Supplier` directly for a part of another object
-- `aws::Account::regional` reads any rows from every region the account covers, each with its region
-- `aws::Account::writer` builds an EC2 client that repeats a write only when it was throttled or never connected. Send every change through it
-- `Subscription` accepts a name in place of an ID within its resource group
-- `Project` accepts the path of a Compute Engine resource, and its zone selects the region it names
-- Marks are stored as the tag, label or key `owning-request`. A team's own `owner` tag stays as it is
+## [03]-[OPERATIONS]
 
-## [04]-[OUTCOMES]
+Every kind has these operations at every provider.
 
-- `ProviderError::rejected` is true when the provider refused a change or never received it. Otherwise read the resource before sending it again
-- Refusals are a 4xx answer, a conflict included, and a lack of capacity. Without a connection or a credential nothing was sent
-- After a 408, any other 5xx or a lost answer the outcome is open
-- `present` turns the answer that a resource does not exist into `None`, for reads and for a deletion that somebody else finished
-- `ProviderError::retry_after` holds the pause a provider asked for. `Looks` spaces the reads of an operation, by that pause or its own
-- `ProviderError::refusal` separates an absent resource, a replaced one, another owner, a state to change first and an unsupported request
-- `Submission` holds the resource ID and the operation to follow. Without an operation, read the resource until it has the requested state
-- Store an operation as JSON and follow it from any process with `Scope::status`. The account that made it knows every kind it can hold
+| [INDEX] | [OPERATION] | [GUARANTEE]                                                                                  |
+| :-----: | :---------- | :------------------------------------------------------------------------------------------- |
+|  [01]   | `discover`  | Streams everything at the location, objects of others included                               |
+|  [02]   | `read`      | `None` only when the provider says that the object does not exist. Failed reads are errors   |
+|  [03]   | `create`    | Sends one order, marked with the UUID you pass, and returns without waiting                  |
+|  [04]   | `made`      | Finds what an earlier `create` made for that UUID                                            |
+|  [05]   | `adopt`     | Writes your mark on an object that has none. Refuses an object with another mark             |
+|  [06]   | `release`   | Marks the object as nobody's, so that any owner can adopt it. Does nothing without your mark |
+|  [07]   | `change`    | Compares the object with the change, and sends it only when they differ                      |
+|  [08]   | `remove`    | Deletes the object you recorded. Does nothing when it is gone                                |
+|  [09]   | `survey`    | Lists every object with its holder, and what your declarations would change. Sends no change |
+|  [10]   | `status`    | Says how far an operation is. Any process with the same account can ask                      |
+
+`create`, `adopt`, `release`, `change` and `remove` return a `Submission`. Store it as JSON. When it holds an operation, ask `status` until that is `Finished`, and wait between questions as long as `Looks::after` says. Then `read` until the object is `ready`.
+
+- `ready` means that the provider has finished working on the object. A machine that is off is ready too
+- `change` and `remove` send nothing while the provider still works on it, and return no error. Repeat them until `read` shows the result
+- `failure` states why an object will never be ready. Remove it yourself
+- `Progress::Awaiting` needs a person, as for an unpaid order. `Expired` means that you have to read the object
+- Failed regions are errors within the stream of `discover`. `try_next` ends at the first one, `survey` keeps the rest
+- `Resource::compare` tells what a change would do to an object you read. `adopt` compares nothing, so look before you adopt
+
+Marks are a tag or label with the key `owning-request`. `change`, `remove` and `adopt` read the object first. They refuse with `Refusal::Replaced` when its ID now belongs to another object, and with `Refusal::Foreign` when the mark is another. `change` and `remove` also refuse a missing mark.
+
+Some objects take no mark, and `Supplier::marks` is false for them. `adopt` then changes nothing at the provider, and nothing there stops a second program from taking the same object. Only your record names the owner.
+
+## [04]-[LOST_REPLIES]
+
+Providers can carry out an order and lose the reply. Take a new UUID for each order, and save it with the request before you call `create`. When `create` fails, ask the error:
+- `rejected()` is true -> nothing was made. Remove the cause and order again
+- `rejected()` is false -> nobody knows yet. Call `made` with the same request and UUID
+
+When `made` finds the object, continue with it. When it finds nothing, `Supplier::replay` decides:
+
+| [INDEX] | [REPLAY] | [PROMISE]                                                           | [NEXT]                                    |
+| :-----: | :------- | :------------------------------------------------------------------ | :---------------------------------------- |
+|  [01]   | `Token`  | Provider answers the same UUID with the first object, while `valid` | Send the unchanged request again          |
+|  [02]   | `Name`   | Provider refuses a second object of that name                       | Send it again. If refused, call `made`    |
+|  [03]   | `Mark`   | Nothing prevents a second object, and `made` finds the first        | Call `made` later, or look at the console |
+|  [04]   | `Never`  | Nothing prevents a second object, and nothing finds the first       | Look at the console                       |
+
+`Replay::repeats` answers the same question for the time since your first attempt. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists what each provider offers. These promises come from the documentation of the providers, and no order to a real account has tested them.
+
+Repeat `adopt`, `release`, `change` and `remove` without asking. They read first and send what is missing. [`zirbana-provisioning`](../../infrastructure/provisioning/README.md) does all of this for you and keeps the records.
+
+## [05]-[ADD_A_KIND]
+
+Implement `Resource` for what the object is, and `Kind<Account>` for how one provider lists and orders it. The account then has every operation above for it. This example adds the certificates of DigitalOcean.
+
+```toml
+[dependencies]
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = "1"
+zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
+```
+
+```rust
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+use zirbana_accounts::digitalocean::{Endpoint, Team};
+use zirbana_accounts::{Fixed, Kind, Observation, Owner, Provider, ProviderError, Replay, Resource, Standing, Submission, Supplier};
+
+#[derive(Debug)]
+pub struct Certificate {
+    pub domains: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Native {
+    id: String,
+    name: String,
+    state: String,
+    dns_names: Vec<String>,
+}
+
+impl Resource for Certificate {
+    type Request<'input> = &'input str;
+    type Change<'input> = Fixed;
+
+    fn compare(_: &Observation<Self>, _: &Fixed, _: Provider) -> Standing { Standing::Settled }
+}
+
+#[async_trait]
+impl Kind<Team> for Certificate {
+    type Native = Value;
+
+    const ENDPOINT: Endpoint = Endpoint { collection: |_| "certificates", listings: &[("certificates", &[])], tagged_as: None };
+    const REPLAY: Replay = Replay::Mark;
+    const MARKS: bool = false;
+
+    async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
+        let Native { id, name, state, dns_names } = Provider::Digitalocean.decode(native)?;
+        let owner = Owner::named("certificate", &name);
+        let failure = (state == "error").then(|| "the certificate was not issued".to_owned());
+        let found = Observation::new(id.clone(), id, owner, state == "verified", Self { domains: dns_names });
+        Ok(Observation { name: Some(name), failure, ..found })
+    }
+
+    async fn create(team: &Team, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
+        let body = json!({ "name": Owner::name("certificate", owner), "type": "lets_encrypt", "dns_names": [domain] });
+        team.post(&["certificates"], body).await
+    }
+}
+
+pub fn certificates(team: &Team) -> &dyn Supplier<Certificate> { team }
+```
+
+Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS` is false. `Fixed` says that the kind has no change. The operations are as reliable as what you state here:
+- `REPLAY` is `Name` unless you state another. Keep that only if the provider refuses a second object of the same name
+- `Observation::identity` needs an `immutable` value that no later object gets, such as a UUID or the creation time
+- `ready` must be false while the provider still works, or a caller builds on a half made object
+- `Kind::id` returns the ID of an order before it is sent, where you choose the name. `made` then reads that ID
+- `Resource::removal` refuses a removal by what was read, and `Kind::check_removal` by what it has to ask first
+- Send orders with `Team::post` or the like. End any other call that writes with `map_err(ProviderError::mutation)`
+
+`mutation` is what makes `rejected` true or false. An error without it counts as rejected, also after a lost reply.
+
+`Kind` works with the accounts of this package. For a part of another object, implement `Supplier` itself, and for an account type of your own also `Scope`. `Provider` is a closed list, so a company it does not name needs a new variant here.
+
+## [06]-[OTHER_REQUESTS]
+
+`http::Client` sends JSON requests to any endpoint of these providers, and the clients of Cloudflare, DigitalOcean and Hostinger are built on it. `Client::hosted` opens one for an HTTPS address, `authorized` adds a fixed token, and `issued` one that is renewed as it ends.
+
+- `get`, `find` and `ask` are repeated up to 3 times after a broken connection, a 408, a 429 or a 5xx
+- `write`, `submit` and `delete` are repeated only after a 429, or when no connection was opened
+- `Retry-After` is followed up to one minute. After a longer one, the error holds it in `retry_after`
+- `send` and `query` return an answer with any status. Call `accepted` or `decode` on it, and `mutation` on the error of a write
+- Requests end after one minute. Redirects are followed for reads, and only on the same host
+- `follow` and `pages` read a listing page by page, and fail when the provider repeats a page

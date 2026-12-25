@@ -20,7 +20,7 @@ use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
 use crate::network::internet_access::rules;
-use crate::state::{Claim, OBJECT, earlier};
+use crate::state::{Claim, OBJECT, Snapshot, earlier};
 use crate::storage::{AssetWork, refused};
 use crate::{DeploymentError, hosted};
 
@@ -30,8 +30,40 @@ pub(crate) struct Suppliers<'run> {
     pub backend: &'run Name,
     pub connections: &'run Connections<'run>,
     pub claim: &'run Claim,
+    pub state: &'run Snapshot,
     pub ingress: Option<&'run Ingress> = None,
     pub dockers: &'run BTreeMap<Id<{ Kind::Machine }>, Docker> = const { &BTreeMap::new() },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Identities<'step> {
+    pub state: &'step Snapshot,
+    step: Option<&'step Step<'step, Address, DeploymentError>> = None,
+}
+
+impl<'step> From<&'step Snapshot> for Identities<'step> {
+    fn from(state: &'step Snapshot) -> Self { Self { state, .. } }
+}
+
+impl<'step> Identities<'step> {
+    pub(crate) const fn of(state: &'step Snapshot, step: &'step Step<'step, Address, DeploymentError>) -> Self { Self { state, step: Some(step) } }
+
+    pub(crate) fn taken(&self, address: &Address) -> Result<Option<Recorded>, DeploymentError> {
+        let name = address.to_string();
+        Ok(self.step.filter(|step| step.change.inputs.contains_key(&name)).map(|step| step.input(&name)).transpose()?)
+    }
+
+    pub(crate) fn acquired(&self, address: &Address, origin: &Origin) -> Result<Option<Recorded>, DeploymentError> {
+        self.taken(address)?.map_or_else(|| self.state.acquired(address, origin), |taken| Ok(Some(taken)))
+    }
+
+    pub(crate) fn held(&self, address: &Address) -> Result<Option<Recorded>, DeploymentError> {
+        match self.step {
+            None => self.state.held(address),
+            Some(step) if step.change.dependencies.contains(address) => self.taken(address),
+            Some(step) => step.earlier(address, OBJECT)?.map_or_else(|| self.state.held(address), |made| Ok(Some(made))),
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -79,14 +111,14 @@ impl Suppliers<'_> {
     pub(crate) async fn perform(&self, step: &mut Step<'_, Address, DeploymentError>, login: Option<&zirbana_ssh::Client>) -> Result<Outputs, DeploymentError> {
         let Connections { project, environment, accounts, .. } = *self.connections;
         let topology = Topology { backend: self.backend, environment, accounts };
-        let (address, action, state) = (&step.change.address.clone(), step.change.action, &*self.claim.state());
+        let (address, action, state) = (&step.change.address.clone(), step.change.action, self.state);
         match (address.segments(), action) {
             (_, Action::Remove) if state.is_borrowed(address) => Ok(Outputs::default()),
             ([Segment::Network(network), Segment::Ingress, Segment::Release], _) => Box::pin(topology.close(network, self.ingress, step, state)).await,
             ([Segment::Network(_), ..], Action::Remove) => Box::pin(topology.retire(step, state)).await,
             ([Segment::Network(_), ..], _) => Box::pin(topology.converge(|network| rules(environment, network, self.ingress), step, state)).await,
             ([asset @ (Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)), part @ ..], _) => {
-                let asset = AssetWork::open(&asset.clone().into(), environment, accounts, state).await?;
+                let asset = AssetWork::open(&asset.clone().into(), environment, accounts, Identities::of(state, step)).await?;
                 match (part, action) {
                     ([], Action::Remove) => Box::pin(asset.remove(step)).await,
                     ([], _) => Box::pin(asset.acquire(step)).await,
@@ -101,8 +133,8 @@ impl Suppliers<'_> {
             }
             ([Segment::Machine(name)], _) => {
                 let machine = environment.machines.iter().find(|machine| machine.id.name() == name).ok_or_else(|| refused(address, "has no recorded declaration"))?;
-                let attachments = topology.attachments(state)?;
-                Box::pin(servers::converge(self.connections, machine, attachments.get(name), step, state)).await
+                let attachment = topology.attachment(&machine.id, Identities::of(state, step))?;
+                Box::pin(servers::converge(self.connections, machine, attachment.as_ref(), step, state)).await
             }
             ([Segment::Machine(name), Segment::Forwarding], _) => Box::pin(topology.forward(&name.clone().try_into()?, login, step, state)).await,
             ([Segment::Instance(_), Segment::Runtime], Action::Remove) => Box::pin(hosted::remove(accounts, step, state)).await,

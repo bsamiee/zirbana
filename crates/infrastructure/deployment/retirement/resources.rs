@@ -173,7 +173,7 @@ impl Inputs<'_> {
     }
 
     async fn asset(&self, state: &Snapshot, target: &Address) -> Result<Result<Option<String>, Reason>, DeploymentError> {
-        let found = AssetWork::open(target, &self.recorded, &self.accounts, state).await?.look().await?;
+        let found = AssetWork::open(target, &self.recorded, &self.accounts, state.into()).await?.look().await?;
         let retiring = self.named.retire_machines.iter().map(|request| Ok(provider(&request.capacity).zip(state.held(&(&request.machine).into())?)));
         let retiring = retiring.filter_map(Result::transpose).collect::<Result<Vec<_>, DeploymentError>>()?;
         let described = found.map(|found| {
