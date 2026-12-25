@@ -14,7 +14,7 @@ use zirbana::names::{Key, Name};
 use zirbana::reference::{Address, Kind, ProcessReference};
 use zirbana::resource::Request;
 use zirbana::resource::postgres::Postgres;
-use zirbana::resource::queue::{Queue, Role as QueueRole};
+use zirbana::resource::queue::{Queue, Received, Role as QueueRole};
 use zirbana_placement::PlanError;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::errors::PlacementConflict;
@@ -147,7 +147,8 @@ fn arrivals() -> impl Strategy<Value = Release> {
                 let received = others.iter().flat_map(|app| app.resources.iter()).find(|(_, request)| request.queue_role() == Some(QueueRole::Receiver));
                 let sent = received.into_iter().filter_map(|(key, request)| {
                     let (Request::Receive(receive), database) = (request, Key::try_new("db").ok()?) else { return None };
-                    let queue = Queue { database: Some(database.clone()), ..receive.queue.clone() };
+                    let Received { name, retention, options } = receive.queue.clone();
+                    let queue = Queue { name: Some(name), retention, database: Some(database.clone()), options };
                     Some([(database, Request::Postgres(Postgres { .. })), (key.clone(), Request::Queue(queue))])
                 });
                 last.resources.extend(others.iter().filter_map(web).chain(sent.flatten()));
@@ -195,7 +196,8 @@ fn uses(app: &App, placement: &Placement) -> Result<BTreeSet<Address>, Failure> 
     let reached = requests(app).zip(app.resources.keys()).map(|((address, _), key)| {
         let served = match bindings.get(app, key)?.ok_or(Failure::Missing("binding"))? {
             Binding::Process(_) => Vec::new(),
-            Binding::Service(service) => iter::once((service.instance, service.share)).chain(bindings.work_database(&address)).flat_map(|(instance, share)| [instance.address(), share.owner.clone()]).collect(),
+            Binding::Service(service) =>
+                iter::once((service.instance, service.share)).chain(bindings.work_database(&address)).flat_map(|(instance, share)| [instance.address(), share.owner.clone()]).collect(),
         };
         Ok(served.into_iter().chain([address]).collect::<Vec<_>>())
     });
@@ -226,11 +228,7 @@ fn a_change_is_refused_exactly_when_what_it_needs_on_one_machine_already_runs_on
 #[case::on_the_machine_of_the_receiver("box", None)]
 #[case::on_another_machine("far", Some("instance:main-app-blog-mail"))]
 fn an_app_joins_a_running_server_only_where_its_messages_can_be_delivered(#[case] server: &str, #[case] unreachable: Option<&str>) -> Result<(), Failure> {
-    let apps = [
-        app("api", r#""db":{"postgres":{}}"#),
-        app("blog", r#""mail":{"receive":{"queue":{"name":"mail"}}}"#),
-        app("shop", r#""db":{"postgres":{}},"mail":{"queue":{"name":"mail"}}"#),
-    ];
+    let apps = [app("api", r#""db":{"postgres":{}}"#), app("blog", r#""mail":{"receive":{"queue":{"name":"mail"}}}"#), app("shop", r#""db":{"postgres":{}},"mail":{"queue":{"name":"mail"}}"#)];
     let place = format!(r#""place":[{{"workload":"app:blog/process:web","on":"machine:box"}},{{"workload":"instance:primary","on":"machine:{server}"}}]"#);
     let instances = r#""instances":[{"service":"postgres","id":"instance:primary","serves":["app:api","app:shop"]}]"#;
     let network = r#""networks":[{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:box","machine:far"]}]}]"#;
@@ -316,7 +314,9 @@ fn a_process_changes_alone_while_its_app_runs_and_brings_an_absent_app_whole(#[s
     let web = format!("{}/process:web", release.chosen).parse::<Address>()?;
     let included = |chosen: &Address, evidence| {
         let after = changed(document, environment, Change { chosen: Some(nebts![chosen.clone()]), .. }, evidence)?;
-        Ok::<_, PlanError>(after.selection.0.into_iter().filter(|(address, member)| member.role == Role::Included && address.kind() != Kind::Route).map(|(address, _)| address).collect::<BTreeSet<_>>())
+        Ok::<_, PlanError>(
+            after.selection.0.into_iter().filter(|(address, member)| member.role == Role::Included && address.kind() != Kind::Route).map(|(address, _)| address).collect::<BTreeSet<_>>(),
+        )
     };
     let running = deployed(&solved(document, environment, observed(environment))?, observed(environment));
     prop_assert_eq!(included(&web, running)?, BTreeSet::from([web.clone()]), "while everything runs");

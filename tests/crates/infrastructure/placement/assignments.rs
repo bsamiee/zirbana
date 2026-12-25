@@ -51,7 +51,7 @@ struct Work {
 impl Work {
     fn needs(&self, is_new: bool, is_read: bool) -> [u64; 4] {
         let [cpus, gibibytes, gpus] = self.demand;
-        let reserved = self.limit.map_or(gibibytes, |limit| if is_new { limit.max(gibibytes) } else { limit });
+        let reserved = self.limit.map_or(gibibytes, |limit| limit.max(gibibytes));
         [cpus, if is_read { reserved } else { gibibytes }, gpus, u64::from(is_new && is_read)]
     }
 
@@ -307,7 +307,7 @@ fn newer_evidence_refuses_a_placement_on_each_overloaded_machine_with_the_amount
         let PlacementConflict::Capacity { machine, resource, needed, held, .. } = conflict else { continue };
         let host = machine.to_string().trim_start_matches('m').parse::<usize>()?;
         let (at, unit) = match resource {
-            Resource::Cpu => (0, 1),
+            Resource::Cpu => (0, 1000),
             Resource::Memory => (1, 1 << 30),
             Resource::Gpu => (2, 1),
             Resource::Disk => (3, LOG_BYTES),
