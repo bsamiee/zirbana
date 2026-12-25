@@ -309,6 +309,29 @@ async fn a_stream_past_its_size_drops_its_oldest_records_and_tells_the_reader_ho
 }
 
 #[tokio::test]
+async fn a_group_has_nothing_left_to_read_once_its_records_expired_though_a_dump_holds_their_tables() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let stored = |name, partition_size| stream(name, StreamStorage { partition_size, max_bytes: None });
+    let pool = installed(&server, "dumped", &[stored("events", const { NonZero::new(100).unwrap() }), stored("other", const { NonZero::new(10).unwrap() })]).await?;
+    let job = NewJob::new(&1)?;
+    schema.send_batch(&pool, [("events", 5), ("other", 10)].into_iter().flat_map(|(name, records)| core::iter::repeat_n((name, &job), records))).await?;
+    schema.maintain(&pool).await?;
+    sqlx::query("UPDATE jobs.stream_record SET sent_at = sent_at - interval '1 year'").execute(&pool).await?;
+    let mut dump = pool.begin().await?;
+    sqlx::query("LOCK TABLE jobs.stream_record IN ACCESS SHARE MODE").execute(&mut *dump).await?;
+    schema.maintain(&pool).await?;
+    let reader = Postgres::new(pool.clone(), Schema::default()).stream("events".to_owned(), "mail".to_owned(), zirbana_jobs::InitialPosition::Start, WorkerConfig::default());
+    tokio::select! {
+        early = work(&reader) => return Err(format!("{early:?} though every record expired").into()),
+        opened = until(&pool, "EXISTS (SELECT FROM jobs.consumer_group)") => opened?,
+    }
+    let groups = schema.statistics(&pool).await?.consumer_groups;
+    assert_eq!(groups.iter().map(|group| (group.lag, group.dropped)).collect::<Vec<_>>(), [(0, 0)], "what the group still has to read, and what it counts as dropped");
+    dump.rollback().await?;
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
 async fn a_new_group_begins_at_the_first_record_though_it_opens_while_that_one_is_being_stored() -> Result<(), Box<dyn Error>> {
     const HOLD: &str = "DO $$ BEGIN EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', (SELECT relation FROM jobs.stream_partition WHERE stream = 'other')); END $$";
     let (server, schema) = (shared::postgres().await?, Schema::default());
