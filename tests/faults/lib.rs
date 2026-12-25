@@ -23,6 +23,7 @@ pub enum Fault {
     Unanswered,
     KilledBefore,
     KilledAfter,
+    Dropped,
 }
 
 #[derive(Debug, derive_more::Display)]
@@ -54,8 +55,11 @@ impl Line {
         yield_now().await;
         let call = self.calls.fetch_add(1, Ordering::Relaxed);
         let is_killing = matches!(self.fault, Fault::KilledBefore | Fault::KilledAfter);
-        if call < self.at || (call > self.at && !is_killing) {
+        if call < self.at || (call > self.at && !is_killing) || self.fault == Fault::Dropped {
             let answer = effect.await;
+            if call == self.at {
+                self.killed.cancel();
+            }
             yield_now().await;
             return answer;
         }
