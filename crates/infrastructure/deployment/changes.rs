@@ -116,10 +116,9 @@ pub(crate) fn nature(address: &Address, work: &Value) -> Nature {
         [Segment::Snapshot(_) | Segment::Image(_)] => Nature { within: minutes(60), is_unpriced: true, made: DataEffect::Copied, changed: (Interruption::None, DataEffect::Copied), .. },
         [Segment::Instance(_), Segment::Runtime] => Nature { within: minutes(45), evidence: Evidence::Containers, changed: stopping(!states("provider")), .. },
         [Segment::Instance(_)] => Nature { within: minutes(45), evidence: Evidence::Record, .. },
-        [Segment::Container(_)] => Nature { evidence: Evidence::Containers, changed: retaining(Interruption::Service), .. },
         [Segment::Daemon(_)] | [Segment::Machine(_), Segment::Daemon(_)] | [Segment::App(_) | Segment::Machine(_), Segment::Release] =>
             Nature { evidence: Evidence::Record, changed: retaining(Interruption::Service), .. },
-        [Segment::App(_), Segment::Process(_)] => Nature { evidence: Evidence::Containers, changed: stopping(states("published") || states("gpus")), .. },
+        [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)] => Nature { evidence: Evidence::Containers, changed: stopping(states("published") || states("gpus")), .. },
         [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Machine(_), Segment::Ingress, Segment::Release] => Nature { evidence: Evidence::Record, changed: reconnecting, .. },
         [.., Segment::Database(_)] => {
             let may_drop = work.pointer("/structure/allow").and_then(Value::as_array).is_some_and(|allowed| !allowed.is_empty());
@@ -154,7 +153,7 @@ impl Live {
 
 pub(crate) fn within(address: &Address) -> Duration { nature(address, &Value::Null).within.unwrap_or_default() }
 
-fn effects(change: &Change<Address, Value>, live: Option<&Live>, prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
+fn effects(change: &Change<Address, Value>, (live, stops): (Option<&Live>, bool), prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
     let nature = nature(&change.address, &change.work);
     let cost = prices.map_or_else(|| (!nature.is_unpriced).then(Vec::new), charges);
     match (change.action, &change.reason) {
@@ -167,7 +166,7 @@ fn effects(change: &Change<Address, Value>, live: Option<&Live>, prices: Option<
         _ if let Some(Live { effects: (interruption, data), .. }) = live => (*interruption, *data, cost),
         (Action::Run, _) if change.address.kind() == Kind::Process => (Interruption::None, DataEffect::Unknown, cost),
         (Action::Create | Action::Adopt | Action::Run, _) | (_, Reason::Missing) => (Interruption::None, nature.made, cost),
-        _ => (nature.changed.0, nature.changed.1, cost),
+        _ => (if stops { Interruption::Service } else { nature.changed.0 }, nature.changed.1, cost),
     }
 }
 
@@ -189,6 +188,7 @@ pub(crate) struct Decisions<'run> {
     pub works: &'run BTreeMap<Address, Value>,
     pub live: &'run BTreeMap<Address, Live> = const { &BTreeMap::new() },
     pub protected: BTreeSet<Address>,
+    pub stopping: BTreeSet<Address> = BTreeSet::new(),
     pub refusals: BTreeMap<Address, String> = BTreeMap::new(),
 }
 
@@ -230,7 +230,7 @@ impl Decisions<'_> {
         let changes = decided.iter().map(|(address, change)| {
             let is_reconciled = matches!(wanted.get(*address), Some(Wanted { goal: Goal::Workload | Goal::Recorded, .. }));
             let change = self.settled(change.clone(), self.renewal(&decided, address).filter(|_| is_reconciled), (is_reconciled, stays(address)));
-            let (interruption, data, cost) = effects(&change, live(address), priced(address));
+            let (interruption, data, cost) = effects(&change, (live(address), self.stopping.contains(*address)), priced(address));
             Change { observed: change.observed.filter(|_| change.action.is_change()), interruption, data, cost, ..change }
         });
         let records = self.state.records.iter().filter(|(address, _)| wanted.contains_key(address));

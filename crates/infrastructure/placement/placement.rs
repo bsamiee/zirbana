@@ -52,6 +52,9 @@ impl Placement {
     pub fn path(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Option<&PrivatePath> { self.paths.between(source, destination).first() }
 
     #[must_use]
+    pub fn is_routed(&self, workload: &Address) -> bool { self.routes.iter().any(|route| matches!(&route.route.target, Target::Declared(target) if target == workload)) }
+
+    #[must_use]
     pub fn instance(&self, address: &Address) -> Option<&Instance<InstancePlacement>> { self.resources.instances.iter().find(|instance| instance.address().contains(address)) }
 
     #[must_use]
@@ -114,11 +117,17 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
         let held = daemon(stated, &environment.daemons, Os::Linux, Scope::System);
         held.map2(Validated::from(on((&stated.id).into())), |held, on| Daemon { on, ..held })
     });
-    let running = runs(here.iter().copied(), Start::Boot).map(|run| on((&run.process).into()).map(|on| Run { on, ..run })).collect::<Validated<Vec<_>, _>>();
-    let copies = grouped::<_, _, Vec<_>>(running.iter().flatten().map(|run| (&run.process.app, [(&run.trigger, run.on.count())])));
-    let (instances, placing) = instances(document, environment, native, here.iter().copied(), |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
     let (routes, unaddressed) = environment.addressed_routes(&document.apps);
     let routes = routes.into_iter().map(|(_, routed)| routed).collect_vec();
+    let entered = routes.iter().filter_map(target).collect::<BTreeSet<_>>();
+    let running = runs(here.iter().copied(), Start::Boot).map(|run| {
+        let address = Address::from(&run.process);
+        let published = run.published.filter(|_| !entered.contains(&address));
+        on(address).map(|on| Run { on, published, ..run })
+    });
+    let running = running.collect::<Validated<Vec<_>, _>>();
+    let copies = grouped::<_, _, Vec<_>>(running.iter().flatten().map(|run| (&run.process.app, [(&run.trigger, run.on.count())])));
+    let (instances, placing) = instances(document, environment, native, here.iter().copied(), |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
     let clustered = (environment.scheduling == Scheduling::Cluster).then(|| Site::from(&environment.id).key("scheduling").refuse("this release schedules on `machine` alone"));
     let refused = placing.into_iter().chain(clustered).chain(unaddressed).chain(collisions(&instances, &Subject::from(&environment.id)));
     let refused = refused.map(Err).collect::<Validated<(), _>>();

@@ -82,7 +82,8 @@ pub(super) async fn connected(
             env: Some(connector.environment.iter().map(|(name, value)| format!("{name}={}", value.expose_secret())).collect()),
             ..ContainerCreateBody::default()
         };
-        gateway.converge(observed, &connector_name(&gateway.name, &held.identity.id), ServiceEngine::Cloudflared, Probe::default(), body).await.map(drop)
+        let spec = gateway.service(&connector_name(&gateway.name, &held.identity.id), ServiceEngine::Cloudflared, Probe::default(), body);
+        gateway.docker.converge_from(&spec, observed).await.map(drop).map_err(DeploymentError::from)
     };
     let Some(&(_, zone, Edge::Tunnel(tunnel))) = declared.first() else { return Ok(Vec::new()) };
     let (tunnels, cache_rules) = accounts.edge(zone, tunnel).await?;

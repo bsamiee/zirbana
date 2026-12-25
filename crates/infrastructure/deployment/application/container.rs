@@ -87,9 +87,8 @@ impl Workload<'_> {
         let (address, name) = (reference.hostname().to_string(), process_name(project, app.id.name(), process, replica));
         let release = if let Mode::Release { runtime, document, environment } = mode { Some((runtime, document, environment)) } else { None };
         let mounts = image.volumes.iter().filter(|_| release.is_some()).map(|target| storage(&name, target)).collect::<Result<Vec<_>, _>>()?;
-        let is_routed = release.is_some_and(|(runtime, ..)| runtime.is_routed);
-        let origin = release.and_then(|(runtime, ..)| runtime.origin).filter(|_| is_routed);
-        let published = run.published.filter(|_| !is_routed && replica.is_none_or(|replica| replica == FIRST));
+        let origin = release.and_then(|(runtime, ..)| runtime.origin);
+        let published = release.map_or(run.published, |(runtime, ..)| runtime.published).filter(|_| replica.is_none_or(|replica| replica == FIRST));
         let addresses = iter::once((Ipv4Addr::LOCALHOST.into(), published)).chain(origin.map(|ip| (ip, None)));
         let port_bindings = port.map(|port| publish(addresses.map(|(ip, fixed)| PublishedPort::tcp(port, ip, fixed))));
         let (telemetry, provenance) = release.map_or_default(|(runtime, document, environment)| {

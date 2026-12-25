@@ -69,7 +69,7 @@ impl Buckets {
         let host = Url::parse(endpoint).ok().and_then(|url| url.host_str()?.strip_suffix(HOST).map(str::to_owned));
         let named = host.and_then(|host| match host.split_once('.') {
             None => Some((host, Jurisdiction::Default)),
-            Some((account, restricted)) => Some((account.to_owned(), Jurisdiction::deserialize(restricted.into_deserializer()).ok::<value::Error>()?)),
+            Some((account, restricted)) => Some((account.to_owned(), Jurisdiction::deserialize(IntoDeserializer::<value::Error>::into_deserializer(restricted)).ok()?)),
         });
         let (account, jurisdiction) = named.ok_or_else(|| PROVIDER.refuse(endpoint, Refusal::Invalid("an R2 endpoint is `https://<account>.r2.cloudflarestorage.com`, with the jurisdiction after the account")))?;
         Ok(Self::new(client, account, jurisdiction, key))

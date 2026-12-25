@@ -40,9 +40,12 @@ pub(crate) mod dns;
 pub(crate) mod edge;
 mod gateway;
 mod publication;
+mod reach;
 
 pub(crate) use gateway::{Gateway, ProxyContainer, account, close};
 pub(crate) use publication::{Publication, Published, ROUTES, detach, file, live_backends, occupied, publications, retained_backends};
+pub use reach::Reach;
+pub(crate) use reach::Seen;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -100,6 +103,7 @@ struct Destination<'deployment> {
 pub(crate) struct Opened<'deployment> {
     container: String,
     loaded: LoadedConfiguration,
+    reach: Reach,
     destinations: BTreeMap<&'deployment Domain, Destination<'deployment>>,
     is_certified: bool,
 }
@@ -172,27 +176,12 @@ pub(crate) fn owner(environment: &Environment, placement: &Placement, state: &Sn
 // --- [ENTRANCE]
 
 impl<'deployment> Ingress<'deployment> {
-    fn addresses(&self, connected: &str) -> Result<Vec<IpAddr>, DeploymentError> {
-        match self.environment.ingress.as_ref().map(|ingress| ingress.addresses.as_slice()) {
-            Some(addresses @ [_, ..]) => Ok(addresses.to_vec()),
-            Some([]) | None => Ok(vec![connected.parse().map_err(|_| refused(self.gateway.owner.name(), "public routes need a declared ingress address when SSH uses a name"))?]),
-        }
-    }
-
-    pub(crate) fn private(&self, paths: &Paths<'_>) -> Result<BTreeSet<IpAddr>, DeploymentError> {
-        let subnets = self.environment.subnets_for(self.gateway.owner).map(|(_, subnet)| subnet.cidr).collect::<Vec<_>>();
-        let active = (!subnets.is_empty()).then(|| paths.active(self.gateway.owner)).transpose()?;
-        Ok(active.into_iter().flatten().filter(|address| subnets.iter().any(|subnet| subnet.contains(address))).collect())
-    }
-
-    pub(crate) async fn open(&self, private: &BTreeSet<IpAddr>, connected: &str, account: Option<&[u8]>) -> Result<(), DeploymentError> {
+    pub(crate) async fn open(&self, reach: Reach, account: Option<&[u8]>) -> Result<(), DeploymentError> {
         let opening = self.proxy.get_or_try_init(async || {
             let agreed = destinations(self.environment, self.placement).into_iter().filter_map(|(host, agreed)| Some((host, agreed.ok()?))).collect::<BTreeMap<_, _>>();
-            let is_direct = agreed.values().any(|destination| destination.edge.is_none());
-            let public = is_direct.then(|| self.addresses(connected)).transpose()?.unwrap_or_default();
-            let certificates = self.environment.ingress.as_ref().filter(|_| is_direct).and_then(|ingress| ingress.certificates.as_ref());
-            let (container, loaded) = self.gateway.listening(self.observed, (&public, private), certificates, account).await?;
-            Ok::<_, DeploymentError>(Opened { container, loaded, destinations: agreed, is_certified: certificates.is_some() })
+            let certificates = certificates(self.environment, self.placement);
+            let (container, loaded) = self.gateway.listening(self.observed, &reach, certificates, account).await?;
+            Ok::<_, DeploymentError>(Opened { container, loaded, reach, destinations: agreed, is_certified: certificates.is_some() })
         });
         opening.await.map(drop)
     }
@@ -217,7 +206,8 @@ impl<'deployment> Ingress<'deployment> {
         Published { standing, open }: Published,
         record: impl AsyncFnOnce(&Publication) -> Result<(), DeploymentError>,
     ) -> Result<Publication, DeploymentError> {
-        let (Opened { container, loaded, is_certified, .. }, owner) = (self.opened()?, self.gateway.owner);
+        let (Opened { container, loaded, reach, is_certified, .. }, owner) = (self.opened()?, self.gateway.owner);
+        routes.iter().find_map(|route| reach.refusal(route)).map_or(Ok(()), Err)?;
         let targets = routes.iter().filter_map(|route| target(route)).collect::<BTreeSet<_>>();
         let reading = stream::iter(targets).map(async |address| Ok::<_, DeploymentError>((address, self.upstream(address, &engines, backends).await?)));
         let upstreams = reading.buffer_unordered(self.bound.get()).try_collect::<BTreeMap<_, _>>().await?;
@@ -264,7 +254,7 @@ impl<'deployment> Ingress<'deployment> {
 
     // --- [NAMES]
 
-    pub(crate) async fn announce(&self, host: &Domain, connected: &str, accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
+    pub(crate) async fn announce(&self, host: &Domain, origins: &BTreeSet<IpAddr>, accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let Gateway { project, owner, .. } = self.gateway;
         let Opened { container, destinations, is_certified, .. } = self.opened()?;
         let &Destination { zone, edge } = destinations.get(host).ok_or_else(|| refused(owner.name(), format!("no public route leads {host} here")))?;
@@ -276,7 +266,7 @@ impl<'deployment> Ingress<'deployment> {
             return Ok(names.publish(vec![entrance.record(host)?], step, state).await?.0.outputs()?);
         }
         let ttl = self.environment.ingress.as_ref().and_then(|entry| entry.ttl);
-        let (published, replaced) = names.publish(names.addresses(&self.addresses(connected)?, ttl, state)?, step, state).await?;
+        let (published, replaced) = names.publish(names.addresses(origins, ttl, state)?, step, state).await?;
         if *is_certified {
             let certified = serving(self.gateway.docker, container).certify(RESOLVER, &BTreeSet::from([host.to_string()]), step.remaining()? / 2).await;
             if let Err(error) = certified {
@@ -288,6 +278,10 @@ impl<'deployment> Ingress<'deployment> {
         names.leave_edge(&replaced, state).await?;
         Ok(published.outputs()?)
     }
+}
+
+pub(crate) fn certificates<'environment>(environment: &'environment Environment, placement: &Placement) -> Option<&'environment Acme> {
+    environment.public_ingress(&placement.routes)?.certificates.as_ref()
 }
 
 fn configured(routes: &[&Addressed], upstreams: &BTreeMap<&Address, Upstream>, is_certified: bool) -> Result<Routes, DeploymentError> {

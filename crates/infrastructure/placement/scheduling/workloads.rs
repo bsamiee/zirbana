@@ -121,10 +121,9 @@ impl Placement<Candidates, Candidates> {
             };
             Demand { workload, copies: on.count(), machines: on.machines.iter().map(|machine| (machine.clone(), bounds.clone())).collect(), compute, .. }
         };
-        let entered = self.routes.iter().filter_map(target).collect::<BTreeSet<_>>();
         let processes = self.processes.iter().map(move |run| {
             let workload = Address::from(&run.process);
-            let ports = run.published.filter(|_| !entered.contains(&workload)).into_iter().collect();
+            let ports = run.published.into_iter().collect();
             let stated = Compute { cpus: run.cpus, memory: run.memory, gpus: run.gpus, .. };
             Demand { stated, ports, ..spread(workload, &run.on, Compute { disk_bytes: written(Logs { .. }), ..stated }) }
         });

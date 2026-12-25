@@ -8,6 +8,7 @@ use futures::future::OptionFuture;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::names::Domain;
@@ -21,12 +22,12 @@ use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::{Zone, ZoneClient};
 use zirbana_docker::{Docker, Project};
 use zirbana_provisioning::execution::{Outputs, Step};
-use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::graph::{Action, DataEffect, Interruption};
 use zirbana_provisioning::record::Record;
 
 use super::edge;
 use crate::accounts::{AccountError, Accounts};
-use crate::changes::within;
+use crate::changes::{Live, Standing, within};
 use crate::state::{Snapshot, object};
 use crate::storage::refused;
 use crate::suppliers::obtain;
@@ -64,7 +65,7 @@ pub(super) struct Names<'route> {
 // --- [PUBLICATION]
 
 impl Names<'_> {
-    pub(super) fn addresses(&self, origins: &[IpAddr], ttl: Option<NonZero<u32>>, state: &Snapshot) -> Result<Vec<RecordSet>, DeploymentError> {
+    pub(super) fn addresses(&self, origins: &BTreeSet<IpAddr>, ttl: Option<NonZero<u32>>, state: &Snapshot) -> Result<Vec<RecordSet>, DeploymentError> {
         let address = Segment::Route(self.host.clone()).into();
         let previous = standing(state, &address)?.unwrap_or_default();
         let sets = RecordSet::addresses(self.host.as_ref(), Ttl::Automatic, origins.iter().copied())?.into_iter().map(|set| {
@@ -127,6 +128,16 @@ pub(crate) async fn confirm(accounts: &Accounts, step: &Step<'_, Address, Deploy
 
 pub(super) fn standing(state: &Snapshot, address: &Address) -> Result<Option<Vec<RecordSet>>, DeploymentError> {
     Ok(state.output::<Published>(address, PUBLISHED)?.map(|held| held.publication.desired))
+}
+
+pub(crate) fn drifted(state: &Snapshot, host: &Domain, origins: &BTreeSet<IpAddr>) -> Result<Live, DeploymentError> {
+    let wanted = RecordSet::addresses(host.as_ref(), Ttl::Automatic, origins.iter().copied())?;
+    let leads = |held: &[RecordSet]| held.len() == wanted.len() && iter::zip(held, &wanted).all(|(held, wanted)| (held.key(), held.values()) == (wanted.key(), wanted.values()));
+    let standing = match standing(state, &Segment::Route(host.clone()).into())? {
+        None => Standing::Absent,
+        Some(held) => Standing::Differs((!leads(&held)).then(|| "addresses".to_owned()).into_iter().collect()),
+    };
+    Ok(Live { standing, effects: (Interruption::None, DataEffect::None), shown: json!({ "addresses": origins }) })
 }
 
 pub(crate) fn expiry(state: &Snapshot, concerns: impl Fn(&Address) -> bool) -> Result<Option<Duration>, DeploymentError> {

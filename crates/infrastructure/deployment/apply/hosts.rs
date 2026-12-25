@@ -34,7 +34,7 @@ use crate::application::{application, launching};
 use crate::changes::{self, within};
 use crate::containers::{ContainerHost, Routed};
 use crate::hosted::{Shared, share};
-use crate::ingress::{Gateway, retained_backends};
+use crate::ingress::{Gateway, Reach, Seen, retained_backends};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
 use crate::machines::bootstrap::{Destination, destination, install_remote};
@@ -126,6 +126,16 @@ impl<'run> Deploying<'run> {
         let peerings = state.standing().filter_map(|address| if let [Segment::Network(network), Segment::Peering(peer)] = address.segments() { Some((network.clone(), peer.clone())) } else { None });
         let (attachments, peerings) = (self.topology.attachments(&state)?, peerings.collect());
         read(&Paths { environment: self.named, placement: &self.placement, routes: &routes, interfaces, attachments: &attachments, peerings: &peerings })
+    }
+
+    pub(super) async fn reach(&self, host: &Host<'_>) -> Result<Option<Reach>, DeploymentError> {
+        let (id, state) = (&host.machine.id, self.claim.state());
+        let held = state.held(&id.into())?;
+        let lookup = held.as_ref().map(|held| held.identity.id.as_str()).or(host.machine.origin.id()).filter(|_| !matches!(host.machine.capacity, Capacity::Ssh(_)));
+        let server = OptionFuture::from(lookup.map(|server| servers::located(&self.operator.accounts, &host.machine.capacity, server, held.as_ref()))).await.transpose()?;
+        let (evidence, _) = demand::evidence(host.facts().map(|facts| (id.name(), facts)), &self.inventory.peers);
+        let seen = Seen::of(id.name(), &evidence, server.as_ref().map(|server| &server.observed), host.ready()?.connection.host());
+        Ok(seen.map(|seen| Reach::new(self.named, &self.placement, id, &seen)))
     }
 
     pub(super) fn connectivity(&self) -> Result<Connectivity, DeploymentError> { self.paths(|paths| Ok(Connectivity::observe(self.operator.document, paths))) }

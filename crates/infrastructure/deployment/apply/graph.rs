@@ -13,6 +13,7 @@ use zirbana::reference::{Address, Id, Kind, Origin, ResourceOptions, Segment};
 use zirbana::route::{Addressed, Route, Visibility};
 use zirbana_docker::Label;
 use zirbana_docker::containers::{labels, name_of};
+use zirbana_docker::projects::replacement::runs_alone;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
@@ -87,9 +88,10 @@ impl<'plan> Planning<'plan> {
             works: &self.works,
             live: &self.inventory.live,
             protected: protected(self.operator.document, Some(self.named)),
+            stopping: self.stopping(&wanted),
             refusals: grouped::<_, _, Vec<_>>(unresolved).into_iter().map(|(subject, reasons)| (subject, reasons.join("\n"))).collect(),
         };
-        let stays = |address: &Address| !(self.is_whole() || matches!(address.segments(), [Segment::Network(_), Segment::Ingress]) || self.covers(address));
+        let stays = |address: &Address| !(self.is_whole() || matches!(address.segments(), [Segment::Network(_) | Segment::Machine(_), Segment::Ingress]) || self.covers(address));
         let priced = |address: &Address| match address.segments() {
             [Segment::Machine(name)] => Some(self.inventory.machines.get(name).and_then(|machine| Some(machine.observed.as_ref()?.offer.prices.as_slice())).unwrap_or_default()),
             [Segment::Instance(_), Segment::Runtime] => {
@@ -155,6 +157,13 @@ impl<'plan> Planning<'plan> {
             },
         };
         self.state.standing().filter(stands).chain(&self.inventory.standing).cloned().collect()
+    }
+
+    fn stopping(&self, wanted: &[Wanted]) -> BTreeSet<Address> {
+        let observed = self.machines.values().filter_map(|reached| reached.engine.as_ref()).flat_map(|(_, _, observed)| &observed.containers);
+        let alone = observed.filter(|held| runs_alone(held)).filter_map(name_of).collect::<BTreeSet<_>>();
+        let is_replaced_alone = |address: &&Address| matches!(address.kind(), Kind::Process | Kind::Container) && self.units(address).iter().any(|unit| alone.contains(unit.as_str()));
+        wanted.iter().map(|wanted| &wanted.address).filter(is_replaced_alone).cloned().collect()
     }
 
     pub(crate) fn units(&self, address: &Address) -> BTreeSet<String> {

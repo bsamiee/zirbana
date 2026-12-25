@@ -16,6 +16,7 @@ use zirbana::app::source::Source;
 use zirbana::names::{Domain, Name};
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::{Docker, DockerError};
+use zirbana_placement::resources::Run;
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Record;
@@ -216,18 +217,15 @@ impl<'run> Deploying<'run> {
         if run.trigger.is_task() {
             return Box::pin(self.run_task(held, &reference.process, run.on.keys().next().0, step)).await;
         }
-        let started = join_all(run.on.iter().map(|(on, copies)| Box::pin(self.launch(held, reference, on, *copies)))).await;
+        let started = join_all(run.on.iter().map(|(on, copies)| Box::pin(self.launch(held, run, on, *copies)))).await;
         DeploymentError::all(started.into_iter().filter_map(Result::err)).map(|()| Outputs::default())
     }
 
-    async fn launch(&self, held: &AppRelease<'run>, reference: &ProcessReference, on: &Id<{ Kind::Machine }>, copies: NonZero<usize>) -> Result<(), DeploymentError> {
+    async fn launch(&self, held: &AppRelease<'run>, Run { process: reference, published, .. }: &Run, on: &Id<{ Kind::Machine }>, copies: NonZero<usize>) -> Result<(), DeploymentError> {
         let (host, app) = (self.host(on.name())?, held.declared()?);
         let (runtime, image, configuration) = (host.ready()?, held.runnable(on.name())?, self.configured(held, host).await?);
-        let is_routed = routed(&self.deployment.assignment.placement)
-            .into_values()
-            .flatten()
-            .any(|route| matches!(&route.route.target, zirbana::route::Target::Declared(address) if *address == Address::from(reference)));
-        let running = Runtime { machine: on.name(), is_routed, origin: self.paths(|paths| origin(paths, on))?, devices: &runtime.devices, release: self.release.revision };
+        let origin = if self.placement.is_routed(&reference.into()) { self.paths(|paths| origin(paths, on))? } else { None };
+        let running = Runtime { machine: on.name(), published: *published, origin, devices: &runtime.devices, release: self.release.revision };
         let mode = Mode::Release { runtime: &running, document: self.operator.document, environment: self.named };
         let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();
         let (name, process) = app.processes().find(|(declared, _)| **declared == reference.process).ok_or_else(|| DeploymentError::Unplaced { environment: reference.process.clone() })?;
@@ -280,13 +278,13 @@ impl<'run> Deploying<'run> {
         let runtime = host.ready()?;
         let gateway = Gateway::new(&runtime.docker, &self.operator.project, &host.machine.id);
         let ingress = Ingress { gateway, observed: &runtime.settled, environment: self.named, placement: &self.placement, proxy: OnceCell::new(), tunnels: Mutex::default(), bound: self.bound };
-        let private = self.paths(|paths| ingress.private(paths))?;
+        let reach = self.reach(host).await?.ok_or_else(|| servers::unsupported(host.machine, "did not report the addresses its routes would answer on"))?;
         let has_moved = publications(&self.claim.state())?.iter().all(|(_, held)| held.gateway != host.machine.id);
         let mut account = None;
         for left in self.leaving()?.iter().filter(|_| has_moved).filter_map(|earlier| self.host(earlier).ok()?.runtime.get()) {
             account = account.or(ingress::account(&left.docker, &self.operator.project).await?);
         }
-        ingress.open(&private, runtime.connection.host(), account.as_deref()).await?;
+        ingress.open(reach, account.as_deref()).await?;
         drop(self.ingress.set(ingress));
         Ok(())
     }
@@ -346,8 +344,9 @@ impl<'run> Deploying<'run> {
 
     pub(super) async fn announce(&self, host: &Domain, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let ingress = self.entrance()?;
-        let connected = self.host(ingress.gateway.owner.name())?.ready()?.connection.host();
-        ingress.announce(host, connected, &self.operator.accounts, step, &self.claim.state()).await
+        let gateway = self.host(ingress.gateway.owner.name())?;
+        let origins = self.origins.get_or_try_init(async || Ok::<_, DeploymentError>(self.reach(gateway).await?.map_or_default(|reach| reach.public))).await?;
+        ingress.announce(host, origins, &self.operator.accounts, step, &self.claim.state()).await
     }
 
     // --- [COMMITS]

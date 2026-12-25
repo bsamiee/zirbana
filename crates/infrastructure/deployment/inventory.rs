@@ -31,7 +31,7 @@ use zirbana_provisioning::graph::Action;
 use self::holdings::Surveying;
 use crate::accounts::{AccountError, Accounts, AssetDetails, Offering};
 use crate::changes::Live;
-use crate::ingress::{dns, edge};
+use crate::ingress::{Reach, dns, edge};
 use crate::machines::connections::Connections;
 use crate::machines::servers::{self, Access};
 use crate::plan::Planner;
@@ -62,6 +62,8 @@ pub struct Inventory {
     pub networks: Vec<Vpc>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub connectivity: BTreeMap<Name, crate::network::Network>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach: Option<Reach>,
     pub platforms: BTreeMap<String, Vec<Arch>>,
     pub zones: Vec<Observation<Zone>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -256,6 +258,7 @@ impl fmt::Display for Inventory {
             observed.into_iter().flat_map(|observed| &observed.changes).try_for_each(|(key, action)| writeln!(f, "  {action} {key}"))?;
             observed.and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.id.name()))
         })?;
+        self.reach.iter().try_for_each(|reach| writeln!(f, "{reach}"))?;
         self.zones.iter().try_for_each(|zone| writeln!(f, "zone {}", zone.observed))?;
         self.holdings.iter().try_for_each(|held| write!(f, "{held}"))?;
         self.overlay.iter().try_for_each(|overlay| writeln!(f, "access: {overlay}"))?;
