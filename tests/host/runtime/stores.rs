@@ -46,7 +46,7 @@ const AZURE_KEY: &str = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVEr
 async fn served(name: &str, image: PinnedImage, port: u16, command: &[&str], env: &[&str]) -> Result<Shared, Box<dyn Error>> {
     let port = NonZero::new(port).ok_or("a server listens on a port")?;
     let words = |stated: &[&str]| Some(stated.iter().map(|&word| word.to_owned()).collect());
-    Shared::start(name, image, port, ContainerCreateBody { cmd: words(command), env: words(env), ..ContainerCreateBody::default() }, Check::Tcp(port)).await
+    Shared::start(name, image, port, ContainerCreateBody { cmd: words(command), env: words(env), ..ContainerCreateBody::default() }, Check::Tcp(port), Vec::new()).await
 }
 
 async fn azure(bucket: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
