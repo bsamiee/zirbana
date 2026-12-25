@@ -172,6 +172,21 @@ fn app_file_keeps_its_identity_until_a_change_requires_replacing_its_bytes() -> 
 }
 
 #[test]
+fn a_folder_without_its_ignore_rule_takes_the_file_an_interrupted_run_or_a_colleague_left() -> Result<(), Failure> {
+    let root = folder(&[("backend.ts", &app(NODE)), ("apps/shop/package.json", "{}"), ("apps/shop/zirbana/..gitignore.a1b2c3", "")])?;
+    let rule = root.path().join("apps/shop/zirbana/.gitignore");
+    let emit = || engine(root.path(), &["generate"]).output().map(|output| stdout(&output).to_vec());
+    let first = emit()?;
+    assert_eq!(fs_err::read_to_string(&rule)?, "*\n", "a staged file of a stopped run is no file of the app");
+    fs_err::remove_file(&rule)?;
+    let file = rule.with_file_name("resources.ts");
+    let current = fs_err::read_to_string(&file)?;
+    fs_err::write(&file, current.replace("ZIRBANA_LOG_LEVEL", "ZIRBANA_FORMER"))?;
+    assert_eq!((emit()?, fs_err::exists(&rule)?, fs_err::read_to_string(&file)?), (first, false, current), "a file checked in without the rule follows the definition");
+    Ok(())
+}
+
+#[test]
 fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -> Result<(), Failure> {
     let root = folder(&[
         (
@@ -219,7 +234,7 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
 )]
 #[case::rust_user_module_directory(
     RUST, &[("apps/tiler/Cargo.toml", cargo!("")), OWN_MODULE, ("apps/tiler/src/resources/mod.rs", "pub const OWNED: u32 = 9;\n")],
-    ExitCode::DataErr, &["app `shop` needs its own directory at", "src/resources/.gitignore"],
+    ExitCode::DataErr, &["app:shop", "src/resources` cannot be written", "a folder with the app's own `mod.rs`"],
 )]
 #[case::rust_ambiguous_binary(RUST, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN, IMPORT], ExitCode::DataErr, &["app:shop", "no unique binary", "import, tiler"])]
 #[case::rust_missing_explicit_binary(
@@ -264,15 +279,16 @@ fn two_apps_cannot_claim_the_same_binding_through_a_directory_alias() -> io::Res
     fs_err::os::unix::fs::symlink("shared", root.path().join("alias"))?;
     let before = listed(root.path())?;
     let output = engine(root.path(), &["generate"]).output()?;
-    assert_failed(&output, ExitCode::DataErr, &["app:admin", "alias/zirbana/resources.ts", "app `shop` takes its name"]);
+    assert_failed(&output, ExitCode::DataErr, &["app:admin", "shared/zirbana/resources.ts", "app `shop` takes its name"]);
     assert_eq!(listed(root.path())?, before);
     Ok(())
 }
 
 #[rstest]
-#[case::unmarked_file("apps/admin/zirbana/resources.ts", "export const userOwned = 7;\n")]
-#[case::different_ignore_rule("apps/admin/zirbana/.gitignore", "*.tmp\n")]
-fn a_user_owned_target_allows_reading_and_prevents_publication(#[case] path: &str, #[case] user_contents: &str) -> Result<(), Failure> {
+#[case::unmarked_file("resources.ts", "export const userOwned = 7;\n")]
+#[case::different_ignore_rule(".gitignore", "*.tmp\n")]
+fn a_user_owned_target_allows_reading_and_prevents_publication(#[case] name: &str, #[case] user_contents: &str) -> Result<(), Failure> {
+    let path = format!("apps/admin/zirbana/{name}");
     let root = folder(&[
         (
             "backend.ts",
@@ -282,7 +298,7 @@ fn a_user_owned_target_allows_reading_and_prevents_publication(#[case] path: &st
         ] };"#,
         ),
         ("apps/shop/package.json", "{}"),
-        (path, user_contents),
+        (&path, user_contents),
     ])?;
     let before = listed(root.path())?;
     let checked = engine(root.path(), &["config"]).output()?;
@@ -295,9 +311,9 @@ fn a_user_owned_target_allows_reading_and_prevents_publication(#[case] path: &st
         ]}),
         "reading returns the declaration despite the binding conflict"
     );
-    assert_eq!((listed(root.path())?, fs_err::read_to_string(root.path().join(path))?), (before.clone(), user_contents.to_owned()));
+    assert_eq!((listed(root.path())?, fs_err::read_to_string(root.path().join(&path))?), (before.clone(), user_contents.to_owned()));
     let output = engine(root.path(), &["generate"]).output()?;
-    assert_failed(&output, ExitCode::DataErr, &["app `admin` needs its own directory at", "apps/admin/zirbana/.gitignore"]);
-    assert_eq!((listed(root.path())?, fs_err::read_to_string(root.path().join(path))?), (before, user_contents.to_owned()));
+    assert_failed(&output, ExitCode::DataErr, &["app:admin", "apps/admin/zirbana` cannot be written", &format!("the app's own `{name}`")]);
+    assert_eq!((listed(root.path())?, fs_err::read_to_string(root.path().join(&path))?), (before, user_contents.to_owned()));
     Ok(())
 }
