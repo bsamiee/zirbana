@@ -298,7 +298,7 @@ impl<'run> LocalEnvironment<'run> {
         refused: &BTreeSet<NonZero<u16>>,
     ) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, Operations), DeploymentError> {
         let (Self { host, resources, lifetime, bound, .. }, owner) = (self, self.owner()?);
-        let images = resolve_images((docker, &daemon.platform), resources.containers.iter().map(|container| &container.image), host, *bound).await?;
+        let images = resolve_images((docker, &daemon.platform), resources.containers.iter().map(|container| container.image.as_ref()), host, *bound).await?;
         let images = images.into_iter().map(|(reference, resolved)| (reference, resolved.map_err(Arc::new))).collect::<HashMap<_, _>>();
         let (placed, misplaced) = previous.place(resources.instances.iter().map(|instance| (instance, instance.placed)));
         let (drawn, undrawn) = services.credentials(placed, &observed);

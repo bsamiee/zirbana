@@ -163,7 +163,10 @@ fn supplied(peer: SocketAddr) -> impl Iterator<Item = (&'static str, String)> {
 fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
     let shares = json!({ "shop_db": { "login": { "password": format!("{MARK}login") } } });
     let server = json!({ "secrets": { "password": format!("{MARK}administrator") }, "ports": {}, "shares": shares });
-    *state = serde_path_to_error::deserialize(json!({ "release_key": format!("{MARK}release-key"), "services": { "instances": { "main": server } } }))?;
+    let launch = json!({ "image": "debian/13", "remote": format!("https://trial:{MARK}images@images.invalid") });
+    let guest = json!({ "id": "machine:guest", "capacity": { "incus.machine": { "endpoint": { "unix": "/run/incus.socket" }, "project": "trial", "launch": launch } } });
+    let declared = json!({ "id": "environment:production", "machines": [guest] });
+    *state = serde_path_to_error::deserialize(json!({ "release_key": format!("{MARK}release-key"), "services": { "instances": { "main": server } }, "declared": declared }))?;
     let database = state.records.entry("app:shop/database:db".parse()?).or_default();
     database.intend(Action::Create, json!({ "name": "shop_db" }), Value::Null);
     database.complete(Outputs::default().with_secret("password", format!("{MARK}output").into()));
@@ -269,6 +272,18 @@ fn one_secret_in_two_checkouts_has_no_digest_in_common() -> io::Result<()> {
     json!({ "state": { "s3Compatible": { "bucket": "journal", "endpoint": "http://trial:confidential-word@state.invalid", "region": "here" } } }),
     &["state", "inspect", "production"],
     "journal"
+)]
+#[case::store_url(json!({ "state": { "postgresStore": { "url": "postgresql://trial:confidential-word/x@state.invalid/studio" } } }), &["plan"], "state.postgresStore.url")]
+#[case::login_in_a_repository(json!({ "registry": "trial:confidential-word@registry.invalid/shop" }), &["plan"], "registry")]
+#[case::secret_in_place_of_its_reference(
+    json!({ "apps": [{ "id": "app:web", "source": { "node": { "path": "./web" } }, "settings": { "stripeKey": { "secret": "confidential-word" } } }] }),
+    &["plan"],
+    "settings.stripeKey"
+)]
+#[case::variable_no_process_can_hold(
+    json!({ "local": { "containers": [{ "id": "container:cache", "image": "busybox", "env": { "TOKEN": "confidential-word\0" } }] } }),
+    &["plan"],
+    "env.TOKEN"
 )]
 #[case::store_in_an_argument(json!({}), &["state", "move", "--to", r#"{"postgresStore":{"url":"postgresql://trial:confidential-word@state.invalid/studio"}}"#], "--to")]
 #[case::header_without_a_name(json!({}), &["telemetry", "probe", "http://127.0.0.1:1", "--header", "confidential-word"], "--header")]

@@ -22,7 +22,7 @@ use crate::roles::connection_limits::{ConnectionLimits, required_roles};
 use crate::roles::privileges::Reach;
 use crate::roles::{self, LoginSpec, Role, RoleNames, RoleState};
 use crate::schema::changes::HazardKind;
-use crate::schema::{Comparison, Declaration, Desired};
+use crate::schema::{Comparison, Declaration, Desired, Pending};
 use crate::server::{LiveState, MAX_IDENTIFIER_LENGTH, Server};
 use crate::{database_settings, extensions};
 
@@ -137,6 +137,8 @@ pub enum DatabaseChange {
     ResetPassword { role: String },
     EnableLogin { role: String },
     DisableRole { role: String },
+    RestrictRole { role: String, statements: Vec<String> },
+    LeaveDatabases { role: String, databases: Vec<String> },
     LimitConnections { role: String, connections: i32 },
     CreateDatabase { database: String, owner: String },
     AlterOwner { database: String, owner: String },
@@ -159,7 +161,13 @@ impl DatabaseChange {
     #[must_use]
     pub fn target(&self) -> ChangeTarget<'_> {
         match self {
-            Self::CreateRole { role } | Self::ResetPassword { role } | Self::EnableLogin { role } | Self::DisableRole { role } | Self::LimitConnections { role, .. } => ChangeTarget::Role(role),
+            Self::CreateRole { role }
+            | Self::ResetPassword { role }
+            | Self::EnableLogin { role }
+            | Self::DisableRole { role }
+            | Self::RestrictRole { role, .. }
+            | Self::LeaveDatabases { role, .. }
+            | Self::LimitConnections { role, .. } => ChangeTarget::Role(role),
             Self::CreateDatabase { database, .. }
             | Self::AlterOwner { database, .. }
             | Self::RefreshCollation { database }
@@ -182,6 +190,15 @@ impl DatabaseChange {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, derive_more::Display)]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+pub enum Effect {
+    Rows,
+    Privileges,
+    Settings,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DatabaseRefusal {
     #[error("database {database} needs a pooled connection for its replicas, where the server leaves {available} for every database")]
@@ -196,6 +213,8 @@ pub enum DatabaseRefusal {
     SchemaManagement { database: String },
     #[error("database {database} declares `{}`, where a schema reads the `.sql` files at the top of its folder alone", path.display())]
     SchemaFile { database: String, path: PathBuf },
+    #[error("database {database} declares `{statement}` in `{}`, where a schema changes no {effect}", path.display())]
+    SchemaStatement { database: String, path: PathBuf, statement: String, effect: Effect },
     #[error("database {database} holds {}, where schema {expected} was applied before", found.as_ref().map_or_else(|| "no declared schema".to_owned(), |found| format!("schema {found}")))]
     SchemaChanged { database: String, expected: String, found: Option<String> },
 }
@@ -209,6 +228,7 @@ impl DatabaseRefusal {
         | Self::Connections { database, .. }
         | Self::SchemaManagement { database }
         | Self::SchemaFile { database, .. }
+        | Self::SchemaStatement { database, .. }
         | Self::SchemaChanged { database, .. }) = self;
         database
     }
@@ -354,13 +374,15 @@ impl Server<'_> {
             _ => None,
         });
         let changing = changing.collect::<BTreeSet<_>>();
+        let configured = changes.iter().filter_map(|change| if let DatabaseChange::Configure { database, settings } = change { Some((database.clone(), settings.clone())) } else { None });
+        let configured = configured.collect::<BTreeMap<_, _>>();
         let comparing = stream::iter(changes).map(async |change| {
             let database = match &change {
                 DatabaseChange::ApplySchema { database, .. } => database.clone(),
                 _ => return Ok(Some(change)),
             };
-            let extensions = observed.extension_changes.get(&database).map_or_default(Vec::as_slice);
-            Box::pin(self.compared(change, observed.databases.get(&database), extensions, changing.contains(&database))).await.map_err(|failure| (database, Box::new(failure)))
+            let pending = Pending { extensions: observed.extension_changes.get(&database).map_or_default(Vec::as_slice), settings: configured.get(&database) };
+            Box::pin(self.compared(change, observed.databases.get(&database), pending, changing.contains(&database))).await.map_err(|failure| (database, Box::new(failure)))
         });
         let (compared, uncompared): (Vec<_>, Vec<_>) = comparing.buffered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().partition_result();
         failures.extend(uncompared.into_iter().map(|(database, failure)| (database, *failure)));
@@ -409,8 +431,8 @@ impl Server<'_> {
         let resolvable = spec.databases.iter().filter(|database| database.acquisition != Acquisition::Read && !is_withheld(database.name)).copied().collect::<Vec<_>>();
         let (extension_changes, unresolved) = self.extension_changes(&resolvable, &databases).await?;
         let identifying = stream::iter(&cluster.roles).map(async |(role, held)| {
-            let identity = self.role(role, held, credentials.get(role).copied(), (&required, &adopted)).await;
-            let (known, failure) = identity.map_or_else(|failure| (Role { state: RoleState::Foreign, connection_limit: None }, Some(failure)), |known| (known, None));
+            let identity = self.role(role, held, credentials.get(role).copied(), (&required, &adopted, &spec.users(role))).await;
+            let (known, failure) = identity.map_or_else(|failure| (Role { state: RoleState::Foreign, connection_limit: None, .. }, Some(failure)), |known| (known, None));
             ((role.clone(), known), failure.map(|failure| blamed(role, failure, spec.users(role))))
         });
         let (roles, unidentified): (BTreeMap<_, _>, Vec<_>) = identifying.buffer_unordered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().unzip();
@@ -526,16 +548,35 @@ impl Server<'_> {
     }
 
     pub async fn drop_database(&self, database: &str, roles: &RoleNames) -> Result<(), PostgresError> {
+        const HELD_ELSEWHERE: &str = "
+            SELECT coalesce(datname::text, current_database()), array_agg(DISTINCT rolname::text),
+                   string_agg(DISTINCT format('%I owns %s', rolname, CASE dbid WHEN 0 THEN pg_describe_object(classid, objid, 0) ELSE format('objects in database %I', datname) END), ', ')
+                       FILTER (WHERE deptype = 'o' AND classid NOT IN ('pg_catalog.pg_default_acl'::regclass, 'pg_catalog.pg_user_mapping'::regclass))
+            FROM pg_catalog.pg_shdepend JOIN pg_catalog.pg_roles role ON refclassid = 'pg_catalog.pg_authid'::regclass AND refobjid = role.oid LEFT JOIN pg_catalog.pg_database held ON held.oid = dbid
+            WHERE rolname = ANY($1) AND datname IS DISTINCT FROM $2
+              AND NOT (classid = 'pg_catalog.pg_database'::regclass AND objid IN (SELECT oid FROM pg_catalog.pg_database WHERE datname = $2)) GROUP BY 1";
         let names = roles.iter().collect::<Vec<_>>();
         let dropping = self.endpoints.with_session(self.endpoints.database, async |connection| {
             let cluster = Cluster::read(&mut *connection, false, (&[database], &names)).await?;
-            let withheld = names.iter().filter(|role| cluster.withholds_role(role, self.owner, const { &BTreeSet::new() })).map(|role| unowned("role", role));
+            let is_used = |role: &str| cluster.databases.values().any(|held| roles.runtime().contains(&role) || held.owner == role);
+            let withheld = names.iter().filter(|role| is_used(role) && cluster.withholds_role(role, self.owner, const { &BTreeSet::new() })).map(|role| unowned("role", role));
             let refused = withheld.chain(cluster.withholds_database((database, roles), self.owner, Acquisition::Create).then(|| unowned("database", database)));
             NEVec::try_from_vec(refused.collect()).map_or(Ok(()), |refused| Err(PostgresError::independent(refused)))?;
+            let owned = cluster.roles.iter().filter(|(_, held)| held.claim(self.owner) == Claim::Own).map(|(role, _)| role.as_str()).collect::<Vec<_>>();
+            let elsewhere = async |session: &mut PgConnection| sqlx::query_as::<_, (String, Vec<String>, Option<String>)>(HELD_ELSEWHERE).bind(&owned).bind(database).fetch_all(session).await;
+            let unless = |held: String| held.is_empty().ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), format_args!("cannot be dropped with its roles, as {held}")));
+            let granted = elsewhere(&mut *connection).await?;
+            unless(granted.iter().filter_map(|(.., objects)| objects.as_deref()).join(", "))?;
+            roles::assume(&mut *connection, &owned).await?;
+            for (other, holders, _) in &granted {
+                let revoked = holders.iter().map(|role| format!("DROP OWNED BY {}", identifier(role))).join("; ");
+                self.endpoints.with_session(other, async |session| Ok(execute(session, revoked).await?)).await?;
+            }
+            unless(elsewhere(&mut *connection).await?.iter().map(|(other, holders, _)| format!("{} hold privileges in database {other}", holders.iter().format(", "))).join(", "))?;
             for held in cluster.databases.keys() {
                 execute(&mut *connection, format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", identifier(held))).await?;
             }
-            Ok(execute(connection, cluster.roles.keys().map(|role| format!("DROP ROLE IF EXISTS {}", identifier(role))).join("; ")).await?)
+            Ok(execute(connection, owned.iter().map(|role| format!("DROP ROLE IF EXISTS {}", identifier(role))).join("; ")).await?)
         });
         dropping.await
     }
@@ -651,6 +692,8 @@ impl Server<'_> {
             DatabaseChange::CreateRole { role } => execute(connection, roles::login("CREATE", role, password(role)?, self.owner)).await?,
             DatabaseChange::ResetPassword { role } | DatabaseChange::EnableLogin { role } => execute(connection, roles::login("ALTER", role, password(role)?, self.owner)).await?,
             DatabaseChange::DisableRole { role } => self.disable(connection, role).await?,
+            DatabaseChange::RestrictRole { statements, .. } => execute(connection, statements.join("; ")).await?,
+            DatabaseChange::LeaveDatabases { role, databases } => self.leave(role, databases).await?,
             DatabaseChange::LimitConnections { role, connections } => execute(connection, format!("ALTER ROLE {} CONNECTION LIMIT {connections}", identifier(role))).await?,
             DatabaseChange::CreateDatabase { database, owner } => {
                 roles::assume(connection, &[owner]).await?;

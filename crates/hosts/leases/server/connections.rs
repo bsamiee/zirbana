@@ -30,13 +30,12 @@ pub(super) struct Requests {
     room: u32,
     unanswered: Semaphore,
     running: Mutex<BTreeMap<Id<'static>, CancellationToken>>,
-    outlives_input: bool,
 }
 
 impl Requests {
-    pub(super) fn new(limit: NonZero<usize>, max_pending: NonZero<usize>, outlives_input: bool) -> Self {
+    pub(super) fn new(limit: NonZero<usize>, max_pending: NonZero<usize>) -> Self {
         let room = u32::try_from(limit.saturating_mul(max_pending).get()).unwrap_or(u32::MAX);
-        Self { closed: CancellationToken::new(), limit, room, unanswered: Semaphore::new(room as usize), running: Mutex::default(), outlives_input }
+        Self { closed: CancellationToken::new(), limit, room, unanswered: Semaphore::new(room as usize), running: Mutex::default() }
     }
 
     pub(super) async fn serve<F: Future<Output = Result<String, ErrorObjectOwned>>>(
@@ -50,9 +49,7 @@ impl Requests {
         stream.set_write_timeout(write_timeout);
         let (sink, lines) = Framed::new(stream, Frame::new(self.limit)).split();
         let ended = stream::poll_fn(|_| {
-            if !self.outlives_input {
-                self.closed.cancel();
-            }
+            self.running.lock().values().for_each(CancellationToken::cancel);
             Poll::Ready(None)
         });
         let answers = lines
@@ -129,7 +126,7 @@ struct Cancel<'line> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn serve<C: core::error::Error>(connection: usize, stream: impl AsyncRead + AsyncWrite, leases: &Mutex<SharedLeases<C>>, changed: &Notify, policy: Policy) -> Result<(), LeaseError> {
-    let (requests, asked) = (Requests::new(policy.frame_limit, policy.max_pending, false), CancellationToken::new());
+    let (requests, asked) = (Requests::new(policy.frame_limit, policy.max_pending), CancellationToken::new());
     let serving = requests.serve(stream, policy.write_timeout, None, |method, params, call| {
         let (answer, answered) = oneshot::channel();
         leases.lock().call(connection, method, params, answer)?;

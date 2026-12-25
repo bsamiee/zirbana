@@ -42,14 +42,14 @@ Each tool carries a hint, by which a client can decide whether to ask you:
 |  [02]   | Destructive | `apply`, `delivery`, `backup-create`, `connect`, `exec`, `daemon-restart`, `prune`, `telemetry-retention`, and `state-unlock`, `-move` and `-share` |
 |  [03]   | Neither     | All others, such as `plan`, `rollback`, `destroy`, `up`, `down`, `generate` and `state-repair`                                                      |
 
-`rollback` and `destroy` only plan here, and refuse `apply: true`. To carry one out, the agent saves its plan with `out: "rollback.json"` and passes that file to `apply` as `plan`, without `environment` or `apps`. Your client can ask you at that call. `plan` saves in the same way, and passing its file again resumes an unfinished deployment. `out` takes a new or empty file, or one that holds a saved plan, and refuses any other.
+`rollback` and `destroy` only plan here, and refuse `apply: true`. To carry one out, the agent saves its plan with `out: "rollback.json"` and passes that file to `apply` as `plan`, without `environment` or `apps`. Your client can ask you at that call. `plan` saves in the same way, and passing its file again resumes an unfinished deployment. `out` takes a new or empty file, or one that holds a saved plan, and refuses any other before it plans.
 
 These hints guide a client and confine nobody:
 - `exec` and `connect` run any command, so an agent that may call them without a question can do everything else as well
 - Reading a project runs its definition, a program with the credentials of the server. `directory` selects any folder of your user
 - Agents read all that `exec`, `connect` and `logs` print, credentials included
 
-Every tool takes `directory`, relative to the project or absolute, and `within`, such as `10m`. The shortest of `within`, the limit of the server and the `timeout` of the definition counts.
+The shortest of `within`, the limit of the server and the `timeout` of the definition counts.
 
 ## [02]-[RUNNING_WORK]
 
@@ -67,7 +67,6 @@ Clients that support tasks get one for each tool that is not read-only, and can 
 
 Failures are results with `isError`, or failed tasks with the same fields under `data`. Wrong arguments give a message alone, which names the argument.
 
-- `message` holds the error with its causes, and `positions` the lines of the definition at fault
 - `class` is `refused`, `forbidden`, `retry`, `unavailable` or `defect`. After `refused`, the same call fails again until somebody corrects something
 - `partial` holds the report of what was done before the failure
 - `next` is a call that can help, with its arguments
@@ -76,4 +75,4 @@ Agents tend to follow `next`. It names `state-unlock` also while another run is 
 
 `exec`, `connect` and `logs` return exit code or signal and both streams. Streams over 512 KiB keep their first and last 256 KiB, and `omittedBytes` counts the rest.
 
-Resources describe the project of the server: `zirbana://schema` holds the JSON Schema of definitions, and `zirbana://document` the evaluated one. `zirbana://sessions` lists what `up` holds in every folder. For another folder, call `config` with `directory`.
+Resources describe the project of the server. For another folder, call `config` with `directory`.

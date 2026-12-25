@@ -20,7 +20,7 @@ use zirbana_docker::containers::{labels, name_of};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
-use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
+use zirbana_placement::services::{Hosting, Instance, InstancePlacement, Share};
 use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
 use zirbana_state::Scope;
@@ -410,7 +410,7 @@ impl<'plan> Relations<'plan> {
         let (named, gateway) = (planning.named, &planning.gateway);
         let Some(gateway) = gateway.as_ref().filter(|_| !owners.is_empty() || !withdrawn.is_empty()) else { return Ok(Vec::new()) };
         let is_proxied =
-            |zone: &Address| owners.values().flatten().any(|route| route.route.visibility == Visibility::Public && route.route.edge.is_some() && Address::from(&route.address.zone) == *zone);
+            |zone: &Address| owners.values().flatten().any(|route| route.route.visibility == Visibility::Public && route.route.edge.is_some() && Address::from(route.address.zone.id()) == *zone);
         let tunnels = edge::tunnels(named).into_iter().filter(|(tunnel, _)| tunnel.parent().is_some_and(|zone| is_proxied(&zone))).flat_map(|(tunnel, (_, declared))| {
             let held = serde_json::to_value(&declared.origin).map(|work| Wanted::new(tunnel.clone(), Goal::Supplied(acquisition(&declared.origin)), work));
             [held, Ok(Wanted::step(tunnel.child(Segment::Runtime), Action::Check))]
@@ -419,7 +419,7 @@ impl<'plan> Relations<'plan> {
             let stated = routes.iter().map(|route| (route.address.fqdn.to_string(), Route { options: ResourceOptions::default(), ..route.route.clone() })).collect::<Vec<_>>();
             let goal = if owner.kind() == Kind::Container { Goal::Recorded } else { Goal::Workload };
             let hosts = routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| {
-                let zone = Address::from(&route.address.zone);
+                let zone = Address::from(route.address.zone.id());
                 let tunnel = route.route.edge.is_some().then(|| zone.child(Segment::Tunnel).child(Segment::Runtime));
                 let work = json!({ "zone": zone, "edge": route.route.edge, "at": named.ingress.as_ref().map(|ingress| &ingress.addresses) });
                 Wanted::new(Segment::Route(route.address.fqdn.clone()).into(), Goal::Recorded, work).needing(tunnel.into_iter().chain([zone, owner.child(Segment::Ingress)]))
@@ -445,8 +445,10 @@ impl<'plan> Relations<'plan> {
         let retained = planning.published.iter().flat_map(|(_, held)| held.backends.keys()).collect::<BTreeSet<_>>();
         let has_routes = self.routes.keys().chain(&self.withdrawn).any(|owner| owner.kind() == Kind::Container);
         let removed = planning.undeclared().into_iter().map(|name| Wanted::new(Address::from(Segment::App(name)).child(Segment::Release), Goal::Withdrawn, Value::Null));
+        let leaves = |share: &Share| planning.inventory.live.get(&share.owner).is_some_and(|live| live.leaves_databases);
         let holds_unclaimed = |instance: &&Instance<InstancePlacement>| {
-            matches!(instance.placed.hosting, Hosting::Machine { engine: ServiceEngine::Postgres, .. } | Hosting::Provider(_)) && !crate::hosted::unclaimed(instance, planning.state).is_empty()
+            matches!(instance.placed.hosting, Hosting::Machine { engine: ServiceEngine::Postgres, .. } | Hosting::Provider(_))
+                && (instance.shares.iter().any(leaves) || !crate::hosted::unclaimed(instance, planning.state).is_empty())
         };
         let shares = planning.placement.resources.instances.iter().filter(holds_unclaimed).map(|instance| Wanted::step(instance.address().child(Segment::Release), Action::Remove));
         let hosts = planning.hosts().filter_map(|name| {

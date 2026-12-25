@@ -80,7 +80,7 @@ impl Host for Container {
 
     async fn peers(&self) -> Result<BTreeSet<SocketAddr>, Failure> {
         let table = String::from_utf8_lossy(&self.docker(&["exec", "traefik", "netstat", "-tn"]).await?).into_owned();
-        let peers = table.lines().filter(|line| line.contains("ESTABLISHED")).filter_map(|line| line.split_whitespace().nth(4));
+        let peers = table.lines().filter(|line| ["ESTABLISHED", "SYN_SENT"].iter().any(|state| line.contains(state))).filter_map(|line| line.split_whitespace().nth(4));
         let peers = peers.map(|peer| peer.trim_start_matches("::ffff:").parse::<SocketAddr>().map_err(io::Error::other));
         Ok(peers.collect::<Result<_, _>>()?)
     }
@@ -154,8 +154,6 @@ Each file changes as a whole. Give hostnames that you release separately their o
 - Longer paths win, and `/api` matches `/api` and `/api/users` but not `/apis`. Backends receive the path unchanged
 - `*.example.com` covers one label, and routes that name the host in full win over it
 - Backends are IP addresses with a port and speak plain HTTP
-- Request bodies have no time limit
-- Routes that repeat host, path and entry point in one file are refused
 
 `Proxy::install` writes any other file of routers, services and middlewares from `traefik::configuration`. Servers that you state there by name are not drained, as connections show addresses alone.
 
@@ -185,16 +183,14 @@ Mount the folder of `directory` at `routes`, here `/srv/traefik` at `/routes`, a
 - `write` replaces the file in one step, as Traefik also loads half of a file, and an empty one removes its routes
 - Write beside it under a name that does not end in `.toml`, `.yaml` or `.yml`, and rename. Deleting an absent file succeeds
 - `get` asks from inside the network of the proxy, as its administration listens on `127.0.0.1` there and has no password
-- `peers` returns every established TCP connection of the proxy. An address you leave out counts as drained
+- `peers` returns every TCP connection of the proxy that stands or is being opened. An address you leave out counts as drained
+- Answers have 30 seconds each, however short your wait is, so it can end that much later. Lost ones are asked for again
 
 ## [06]-[CERTIFICATES]
 
-HTTPS routes order no certificate. Without one, Traefik serves a self-signed certificate of its own. Point DNS at the proxy, open port 80 to the internet and call `Proxy::certify` with the name of the resolver, the hostnames and a time limit. It returns at once if valid certificates cover all of them.
-
-Otherwise it orders them and repeats a failed order after 20 seconds at least and 12 minutes at most, to stay within the limits of the certificate authority. When the time ends, `RouteError::Uncertified` holds what the authority said. 15 minutes leave time for four orders. Traefik renews the certificates itself.
+HTTPS routes order no certificate. Without one, Traefik serves a self-signed certificate of its own. Point DNS at the proxy, open port 80 to the internet and call `Proxy::certify` with the name of the resolver, the hostnames and a time limit. It orders what no valid certificate covers, and repeats a failed order after 20 seconds at least and 12 minutes at most, to stay within the limits of the certificate authority. When the time ends, `RouteError::Uncertified` holds what the authority said. 15 minutes leave time for four orders. Traefik renews the certificates itself.
 
 - `Resolver` redirects every request on its `http` entry point to HTTPS. Give plain HTTP routes another entry point
 - Orders are proven over HTTP, which gives no wildcard certificates
 - `Proxy::certificates` looks once and returns `None` if one hostname is not covered
 - It judges the certificate Traefik serves for the hostname. An expired one of the exact name hides a valid wildcard
-- It does not recognize a default certificate you set in Traefik. In that case look at the TLS handshake

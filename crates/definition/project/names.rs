@@ -1,17 +1,20 @@
-use core::iter;
 use core::net::IpAddr;
-use std::path::{Component, Path, PathBuf};
+use core::ops::Deref;
+use core::str::FromStr;
+use std::path::{Component, Path};
 
 use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
-use nutype::nutype;
+use itertools::Itertools;
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_with::DeserializeFromStr;
 use sha2::{Digest, Sha256};
 use strum::VariantArray;
+use url::{Position, Url};
 
 use crate::errors::InvalidValue;
-use crate::hosting::ServiceKind;
-use crate::literal;
 use crate::reference::Kind;
-use crate::resource::connection::Property;
+use crate::resource::connection::{Interface, Property};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -22,22 +25,36 @@ const KEY: &str = "[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 macro_rules! text {
-    ($($name:ident($expected:literal $(, $pattern:expr $(, $longest:literal)?)?) $(where $held:expr)?;)+) => {$(
-        #[nutype::nutype(
-            validate(with = $name::check, error = $crate::errors::InvalidValue),
-            derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, AsRef, Borrow, Display, FromStr),
-            derive_unchecked(serde_with::DeserializeFromStr, serde_with::SerializeDisplay)
-        )]
+    (@named($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::new($expected, $text) };
+    (@withheld($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::withheld($expected) };
+    ($($name:ident($found:ident $expected:literal $(, $pattern:expr $(, $longest:literal)?)?) $(where $held:expr)?;)+) => {$(
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde_with::DeserializeFromStr, serde_with::SerializeDisplay, derive_more::AsRef, derive_more::Display)]
+        #[as_ref(str)]
         pub struct $name(String);
 
         impl $name {
+            pub fn try_new(text: impl Into<String>) -> Result<Self, $crate::errors::InvalidValue> {
+                let text = text.into();
+                Self::check(&text).map(|()| Self(text))
+            }
+
             fn check(text: &str) -> Result<(), $crate::errors::InvalidValue> {
                 $(
                     static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| $crate::names::pattern($pattern));
                 )?
                 let held = true $(&& PATTERN.is_match(text) $(&& text.len() <= $longest)?)? $(&& ($held)(text))?;
-                held.ok_or_else(|| $crate::errors::InvalidValue::new($expected, text))
+                held.ok_or_else(|| $crate::names::text!(@$found($expected, text)))
             }
+        }
+
+        impl core::str::FromStr for $name {
+            type Err = $crate::errors::InvalidValue;
+
+            fn from_str(text: &str) -> Result<Self, Self::Err> { Self::try_new(text) }
+        }
+
+        impl core::borrow::Borrow<str> for $name {
+            fn borrow(&self) -> &str { &self.0 }
         }
 
         impl schemars::JsonSchema for $name {
@@ -55,34 +72,34 @@ macro_rules! text {
 pub(crate) use text;
 
 text! {
-    Name("a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, never two in a row, 63 characters at most", NAME, 63);
-    Domain(
-        "a domain: labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all",
-        &domain(),
-        253
-    );
-    Host("a host: an IP address, or labels as a domain holds them whose last label is not digits alone")
+    Name(named "a name such as `shop-api`: a lowercase letter, then lowercase letters, digits and single hyphens between them, at most 63 characters", NAME, 63);
+    Domain(named "a domain such as `shop.example.com`: lowercase letters, digits and inner hyphens between its dots, at most 63 characters each, with no port, path or final dot", &domain(), 253);
+    Host(withheld "a host: an IP address, or a lowercase name such as `web.example.com`, with no port and no brackets")
         where |host: &str| host.parse::<IpAddr>().is_ok() || Domain::check(host).is_ok() && !host.rsplit('.').next().is_some_and(is_number);
-    UserName("a user name: not empty, with no control character, `:`, or `/`, no space at either end, neither `.` nor `..`, and neither digits alone nor `-` and digits", r"[^\x00-\x1F\x7F:/]+")
+    UserName(withheld "a user name such as `deploy`: no `:` or `/`, no space at either end, and no number alone", r"[^\x00-\x1F\x7F:/]+")
         where |name: &str| !matches!(name, "." | "..") && name.trim_matches(' ') == name && !is_number(name.strip_prefix('-').unwrap_or(name));
-    Key("a key: an ASCII letter, then ASCII letters, digits and single interior underscores", KEY);
-    Label("a label: a name, or a key", &format!("{NAME}|{KEY}"));
-    Platform("a platform: an operating system, an architecture and an optional variant, such as `linux/arm64/v8`", "[a-z0-9]+(?:/[a-z0-9]+){1,2}")
+    Key(named "a key such as `mainDb` or `main_db`: an ASCII letter, then ASCII letters, digits and single underscores between them", KEY);
+    Label(named "a name such as `shop-api`, or a key such as `mainDb`", &format!("{NAME}|{KEY}"));
+    Platform(named "a platform such as `linux/amd64` or `linux/arm64/v8`, in lowercase", "[a-z0-9]+(?:/[a-z0-9]+){1,2}")
         where |platform: &str| platform.split('/').all(|part| part.parse::<Kind>().is_err());
-    VariableName("a variable name: an ASCII letter or `_`, then ASCII letters, digits, and `_`", "[A-Za-z_][A-Za-z0-9_]*");
-    ContainerVariable("a container's variable name: not empty, with no `=` and no NUL character", r"[^=\x00]+");
+    VariableName(withheld "a variable name such as `LOG_LEVEL`: ASCII letters, digits and `_`, with no digit first", "[A-Za-z_][A-Za-z0-9_]*");
+    ContainerVariable(withheld "a container's variable name such as `LOG_LEVEL`: any text without `=` and NUL", r"[^=\x00]+");
+    Folder(withheld "a path such as `./apps/web`: relative, with no `..`, `://` or NUL")
+        where |path: &str| !path.contains('\0') && !path.contains("://") && Path::new(path).components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
 }
 
 impl Name {
     pub fn derived(prefix: &Self, claim: &str, suffix: Option<&str>) -> Result<Self, InvalidValue> {
-        let ends = |name: Self| suffix.map_or(Ok(()), |suffix| Self::check(&format!("{name}-{suffix}"))).map(|()| name);
-        let spelled = Self::try_new(format!("{prefix}-{claim}")).and_then(ends);
-        spelled.or_else(|_| Self::try_new(format!("{prefix}-{}", hex::encode(&Sha256::digest(claim.as_bytes()).0[..16]))).and_then(ends))
+        let named = |end: &str| {
+            let name = Self::try_new(format!("{prefix}-{end}"))?;
+            suffix.map_or(Ok(()), |suffix| Self::check(&format!("{name}-{suffix}"))).map(|()| name)
+        };
+        named(claim).or_else(|_| named(&hex::encode(&Sha256::digest(claim.as_bytes()).0[..16])))
     }
 }
 
 impl Default for UserName {
-    fn default() -> Self { literal!(UserName, "root") }
+    fn default() -> Self { Self("root".to_owned()) }
 }
 
 impl Key {
@@ -93,8 +110,6 @@ impl Key {
             "Deconstruct",
             "EqualityContract",
             "Equals",
-            "Finalize",
-            "Fixtures",
             "GetHashCode",
             "GetType",
             "Load",
@@ -105,68 +120,77 @@ impl Key {
             "Resources",
             "ToString",
         ];
-        let name = AsUpperCamelCase(self.as_ref()).to_string();
-        let is_record = name.strip_suffix("Connection").is_some_and(|stem| ServiceKind::VARIANTS.iter().any(|category| stem.starts_with(&AsUpperCamelCase(category.to_string()).to_string())));
-        is_record || MEMBERS.binary_search(&name.as_str()).is_ok()
+        let name = AsUpperCamelCase(&self.0).to_string();
+        MEMBERS.contains(&name.as_str()) || Interface::VARIANTS.iter().any(|interface| name == format!("{interface}Connection"))
     }
 
     #[must_use]
     pub fn is_javascript_member(&self) -> bool {
         const MEMBERS: &[&str] = &["constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toJSON", "toLocaleString", "toString", "valueOf"];
-        MEMBERS.binary_search(&self.as_ref()).is_ok()
+        MEMBERS.contains(&self.as_ref())
     }
 }
 
 impl From<&Name> for Label {
-    #[expect(clippy::expect_used, reason = "A label holds every name")]
-    fn from(value: &Name) -> Self { Self::try_new(value.to_string()).expect("a label of a name") }
+    fn from(value: &Name) -> Self { Self(value.0.clone()) }
 }
 
 impl From<&Key> for Label {
-    #[expect(clippy::expect_used, reason = "A label holds every key")]
-    fn from(value: &Key) -> Self { Self::try_new(value.to_string()).expect("a label of a key") }
+    fn from(value: &Key) -> Self { Self(value.0.clone()) }
 }
 
 impl VariableName {
     #[must_use]
-    #[expect(clippy::expect_used, reason = "A variable name, `_` and letters, digits and `_` form a variable name")]
-    pub(crate) fn suffixed(&self, property: Property) -> Self { Self::try_new(format!("{self}_{property}")).expect("a variable of a property") }
+    pub(crate) fn suffixed(&self, property: Property) -> Self { Self(format!("{self}_{property}")) }
 }
 
 impl From<&Key> for VariableName {
-    #[expect(clippy::expect_used, reason = "`ZIRBANA_` and a key's ASCII letters and digits in upper snake case hold ASCII letters, digits, and `_` alone")]
-    fn from(value: &Key) -> Self { Self::try_new(format!("ZIRBANA_{}", AsShoutySnakeCase(value.as_ref()))).expect("a variable of a key") }
+    fn from(value: &Key) -> Self { Self(format!("ZIRBANA_{}", AsShoutySnakeCase(&value.0))) }
 }
-
-#[nutype(
-    validate(with = validate_folder, error = InvalidValue),
-    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deref, TryFrom, Serialize, Deserialize)
-)]
-pub struct Folder(PathBuf);
 
 impl Folder {
     #[must_use]
-    #[expect(clippy::expect_used, reason = "Normal components of two folders hold UTF-8 text with no root, parent, or NUL, all a folder admits")]
-    pub fn join(&self, inner: &Self) -> Self {
-        let joined = iter::chain(self.components(), inner.components()).filter(|component| matches!(component, Component::Normal(_))).collect::<PathBuf>();
-        Self::try_new(joined).expect("a folder of two folders' components")
-    }
+    pub fn join(&self, inner: &Self) -> Self { Self([self, inner].into_iter().flat_map(|folder| folder.0.split('/')).filter(|name| !matches!(*name, "" | ".")).join("/")) }
+
+    #[must_use]
+    pub fn parent(&self) -> Option<Self> { Path::parent(self)?.to_str().map(|parent| Self(parent.to_owned())) }
 }
 
-fn validate_folder(folder: &Path) -> Result<(), InvalidValue> {
-    let relative = folder.components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
-    match folder.to_str() {
-        Some(text) if relative && !text.contains('\0') => Ok(()),
-        Some(_) | None => Err(InvalidValue::new("a folder inside its app's folder: a relative path of UTF-8 text with no `..` component and no NUL character", folder.display().to_string())),
-    }
+impl Deref for Folder {
+    type Target = Path;
+
+    fn deref(&self) -> &Path { Path::new(&self.0) }
 }
 
-impl schemars::JsonSchema for Folder {
-    fn inline_schema() -> bool { true }
+// --- [ENDPOINTS]
 
-    fn schema_name() -> std::borrow::Cow<'static, str> { "Folder".into() }
+macro_rules! endpoint {
+    ($($name:ident($($scheme:literal)|+, $expected:literal);)+) => {$(
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, Serialize, JsonSchema, derive_more::AsRef, derive_more::Debug, derive_more::Display)]
+        #[schemars(with = "Url")]
+        #[display("{}", public(_0))]
+        #[debug("{self}")]
+        pub struct $name(Url);
 
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema { generator.subschema_for::<String>() }
+        impl $name {
+            #[must_use]
+            pub fn disclosed(&self) -> Self { Self(public(&self.0)) }
+        }
+
+        impl FromStr for $name {
+            type Err = InvalidValue;
+
+            fn from_str(text: &str) -> Result<Self, Self::Err> {
+                let url = Url::parse(text).map_err(|reason| InvalidValue::withheld(format!("{} ({reason})", $expected)))?;
+                [$($scheme),+].contains(&url.scheme()).then_some(Self(url)).ok_or_else(|| InvalidValue::withheld($expected))
+            }
+        }
+    )+};
+}
+
+endpoint! {
+    Endpoint("http" | "https", "an HTTP or HTTPS URL such as `https://otel.example.com:4318`");
+    HttpsEndpoint("https", "an HTTPS URL such as `https://netbird.example.com/api`");
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -178,7 +202,14 @@ pub fn python_identifier(word: &str) -> String {
         "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
     ];
     let name = AsSnakeCase(word).to_string();
-    if RESERVED.binary_search(&name.as_str()).is_ok() { format!("{name}_") } else { name }
+    if RESERVED.contains(&name.as_str()) { format!("{name}_") } else { name }
+}
+
+#[expect(clippy::expect_used, reason = "The origin, path and names of an address are an address")]
+pub(crate) fn public(url: &Url) -> Url {
+    let stated = format!("{}{}", &url[..Position::BeforeUsername], &url[Position::BeforeHost..Position::AfterPath]);
+    let names = url.query_pairs().filter(|(_, value)| !value.is_empty()).map(|(name, _)| (name, "withheld")).collect::<Vec<_>>();
+    if names.is_empty() { stated.parse() } else { Url::parse_with_params(&stated, names) }.expect("an address")
 }
 
 #[expect(clippy::expect_used, reason = "Each pattern is a literal of the engine")]
@@ -196,6 +227,6 @@ fn is_number(text: &str) -> bool { text.bytes().all(|byte| byte.is_ascii_digit()
 #[macro_export]
 macro_rules! literal {
     ($type:ident, $text:expr) => {
-        $crate::names::$type::try_new($text).expect("a literal its type's rule holds")
+        $text.parse::<$crate::names::$type>().expect("a literal its type's rule holds")
     };
 }

@@ -1,17 +1,20 @@
 use core::fmt;
+use core::future::pending;
+use core::time::Duration;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::path::Path;
-use std::process::{ExitStatusError, Stdio};
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt;
+use tokio::io::stderr;
 use tokio::process::Command;
+use tokio_util::io::InspectWriter;
 use zirbana::diagnostics::{Diagnostic, SourceMap, SourcePosition};
 use zirbana::project::{Document, DocumentError, Project};
-use zirbana_terminal::process::Group;
+use zirbana_terminal::capture::Capture;
+use zirbana_terminal::process::{ExitStatus, Group};
 
 use crate::errors::both;
 use crate::host::{Host, Run};
@@ -42,9 +45,7 @@ impl Definition {
     #[must_use]
     pub fn bytes(&self) -> &[u8] { &self.bytes }
 
-    pub fn value(&self) -> Result<serde_json::Value, DeploymentError> {
-        zirbana::decoding::read(&self.bytes).map_err(|source| DefinitionError::Malformed { position: self.source.shape(&source).cloned(), source }.into())
-    }
+    pub fn value(&self) -> Result<serde_json::Value, DeploymentError> { Ok(zirbana::decoding::read(&self.bytes)?) }
 
     #[must_use]
     pub fn with_source(&self, error: DeploymentError) -> DeploymentError {
@@ -68,8 +69,8 @@ pub enum DefinitionError {
     Missing,
     #[error("this directory holds both `{}` and `{}`, where a definition is one file", Language::TypeScript.file(), Language::Python.file())]
     Ambiguous,
-    #[error("definition `{}` failed", language.file())]
-    Failed { language: Language, source: ExitStatusError },
+    #[error("definition `{}` failed: `{}` {status}", language.file(), language.runtime().program)]
+    Failed { language: Language, status: ExitStatus, stderr: String },
     #[error("definition `{}` ended before {output} was written", language.file())]
     Unwritten { language: Language, output: &'static str },
     #[error("definition `{}` wrote a map of source positions this engine cannot read", language.file())]
@@ -140,16 +141,20 @@ fn unread(source: io::Error) -> DeploymentError { DeploymentError::from(source).
 async fn evaluate(folder: &Path, path: &OsStr) -> Result<Definition, DeploymentError> {
     let language = Language::detect(folder).await?;
     let Runtime { file, program, arguments, unset } = language.runtime();
-    fs_err::tokio::File::open(folder.join(file)).await.map_err(unread)?.read(&mut [0]).await.map_err(unread)?;
     let output = TempDir::new().map_err(|source| DeploymentError::from(source).during("create a folder for the definition's output"))?;
     let mut command = Command::new(program);
-    command.current_dir(folder).env("PATH", path).args(arguments).arg(output.path()).arg(file).stdin(Stdio::null()).stdout(io::stderr());
+    command.current_dir(folder).env("PATH", path).args(arguments).arg(output.path()).arg(file);
     unset.iter().for_each(|variable| {
         command.env_remove(variable);
     });
-    let running = async { Group::spawn(&mut command)?.wait().await };
-    let status = running.await.map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source).during(format!("start {program}")))?;
-    status.exit_ok().map_err(|source| DefinitionError::Failed { language, source })?;
+    let mut faults = Capture::default();
+    let shown = (stderr(), InspectWriter::new(stderr(), |bytes| faults.push(bytes)));
+    let running = Group::capture(&mut command, None, shown, Duration::ZERO, pending::<!>()).await;
+    let Ok(ended) = running.map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source).during("evaluate the definition"))?;
+    match ended {
+        ExitStatus::Exited(0) => (),
+        status => return Err(DefinitionError::Failed { language, status, stderr: String::from_utf8_lossy(&Vec::<u8>::from(faults.finish())).into_owned() }.into()),
+    }
     let read = async |name: &str, described: &'static str| {
         fs_err::tokio::read(output.path().join(name)).await.map_err(|source| match source.kind() {
             ErrorKind::NotFound => DeploymentError::from(DefinitionError::Unwritten { language, output: described }),

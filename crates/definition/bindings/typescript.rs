@@ -190,7 +190,7 @@ fn documented(built: &Builder<'_>, arguments: &[&Parameter<'_>], is_composed: bo
 
 fn call(site: Site<'_, '_>, built: &Builder<'_>) -> Value {
     let leading = built.leading().map(|parameter| parameter.key);
-    let converted = built.parameters.iter().filter_map(|parameter| Some((parameter.key, site.read.conversion(&parameter.node, &built.parameters)?)));
+    let converted = built.parameters.iter().filter_map(|parameter| Some((parameter.key, site.read.conversion(&parameter.node)?)));
     let declarations = built.declarations().map(|(field, shape, single)| (function_name(shape), if single { json!(field) } else { json!([field]) }));
     let fields = [
         ("builder", json!(built.qualified(&built.name))),
