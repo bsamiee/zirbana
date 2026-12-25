@@ -12,7 +12,7 @@ use sqlx::{Connection, PgConnection};
 use walkdir::WalkDir;
 
 use self::changes::{Catalog, Changes, HazardKind, Lock, Online};
-use crate::connection::{LOCK_TIMEOUT, execute, identifier, milliseconds};
+use crate::connection::{LOCK_TIMEOUT, execute, milliseconds};
 use crate::databases::{Database, DatabaseChange};
 use crate::errors::PostgresError;
 use crate::extensions::ExtensionChange;
@@ -104,16 +104,6 @@ pub(crate) fn digest(pieces: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Stri
 
 // --- [RECONCILIATION]
 
-const FORMATS: &str = "
-    SELECT string_agg(format('SET %I TO %L', s.name, coalesce(own.value, stated.setting, s.boot_val)), '; ')
-    FROM pg_catalog.pg_settings s
-    LEFT JOIN LATERAL (
-        SELECT substring(entry FROM strpos(entry, '=') + 1) AS value FROM pg_catalog.pg_db_role_setting CROSS JOIN unnest(setconfig) entry
-        WHERE lower(split_part(entry, '=', 1)) = lower(s.name) AND setrole IN (0, to_regrole($1)) AND setdatabase IN (0, (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()))
-        ORDER BY setrole = 0, setdatabase = 0 LIMIT 1) own ON true
-    LEFT JOIN pg_catalog.pg_file_settings stated ON lower(stated.name) = lower(s.name) AND stated.applied
-    WHERE s.name IN ('TimeZone', 'DateStyle', 'extra_float_digits')";
-
 impl Catalog {
     pub(crate) const QUERY: &str = include_str!("schema/catalog.sql");
 
@@ -143,6 +133,8 @@ impl Server<'_> {
     }
 
     fn remaining(&self, database: &str, _: &Catalog, _: &BTreeSet<HazardKind>) -> core::future::Ready<Result<(Changes, String), PostgresError>> { core::future::ready(Err(self.incomparable(database))) }
+
+    fn formats(&self, database: &str, _: &str) -> core::future::Ready<Result<String, PostgresError>> { core::future::ready(Err(self.incomparable(database))) }
 
     #[expect(clippy::unused_self, reason = "The server's container supplies it with `docker`")]
     fn incomparable(&self, database: &str) -> PostgresError { PostgresError::refused(format_args!("database `{database}`"), "can compare its declared schema with the `docker` feature alone") }
@@ -195,9 +187,9 @@ impl Server<'_> {
         if changes.is_empty() {
             return Ok(());
         }
-        let formats = self.endpoints.with_session(database, async |connection| Ok(sqlx::query_scalar(FORMATS).bind(identifier(owner)).fetch_one(connection).await?)).await?;
+        let formats = self.formats(database, owner).await?;
         let bounded = format!("SET LOCAL lock_timeout = {}; ", milliseconds(lock_timeout));
-        let options = self.endpoints.maintaining(owner, password, (database, Duration::ZERO))?.options([("check_function_bodies", "off")]);
+        let options = self.endpoints.maintaining(owner, password, (database, Duration::ZERO))?.options([("check_function_bodies", "off")]).extra_float_digits(None);
         let changing = self.endpoints.opened(options, async |connection| {
             let run = async |held: &mut PgConnection, bound: &str, statement: &String| {
                 let ran = execute(held, format!("{bound}{statement}")).await;

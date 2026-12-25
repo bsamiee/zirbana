@@ -70,10 +70,10 @@ fn a_schema_that_would_be_read_in_part_or_taken_over_is_refused() {
     let held = [("gaining", SchemaState::Unmanaged), ("losing", SchemaState::Applied(String::new())), ("newer", SchemaState::Applied("later".to_owned()))];
     let databases = held.map(|(name, schema)| (name.to_owned(), Database { owner: name.to_owned(), schema, ..Database::default() })).into();
     let (_, refusals) = spec(&wanted).plan(&LiveState { databases, ..server(100) }, NonZero::<usize>::MIN);
-    let managed = |database: &str, gains| DatabaseRefusal::SchemaManagement { database: database.to_owned(), gains };
+    let managed = |database: &str| DatabaseRefusal::SchemaManagement { database: database.to_owned() };
     let misplaced = |database: &str, path: &str| DatabaseRefusal::SchemaFile { database: database.to_owned(), path: path.into() };
     let changed = DatabaseRefusal::SchemaChanged { database: "newer".to_owned(), expected: "earlier".to_owned(), found: Some("later".to_owned()) };
-    assert_eq!(refusals, [managed("gaining", true), managed("losing", false), misplaced("nested", "archive/init.sql"), misplaced("cased", "init.SQL"), changed, DatabaseRefusal::Absent {
+    assert_eq!(refusals, [managed("gaining"), managed("losing"), misplaced("nested", "archive/init.sql"), misplaced("cased", "init.SQL"), changed, DatabaseRefusal::Absent {
         database: "gone".to_owned()
     }]);
 }

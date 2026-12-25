@@ -193,6 +193,7 @@ impl DatabaseChange {
 pub enum Effect {
     Rows,
     Privileges,
+    Settings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -205,8 +206,8 @@ pub enum DatabaseRefusal {
     Repeated { database: String },
     #[error("database {database} needs the name `{name}`, which PostgreSQL cuts at {MAX_IDENTIFIER_LENGTH} bytes")]
     LongName { database: String, name: String },
-    #[error("database {database} {}", if *gains { "holds objects no declared schema made, so it cannot gain one" } else { "holds the objects of a declared schema, so it cannot lose it" })]
-    SchemaManagement { database: String, gains: bool },
+    #[error("database {database} cannot gain or lose a declared schema once it holds objects")]
+    SchemaManagement { database: String },
     #[error("database {database} declares `{}`, where a schema reads the `.sql` files at the top of its folder alone", path.display())]
     SchemaFile { database: String, path: PathBuf },
     #[error("database {database} declares `{statement}` in `{}`, where a schema changes no {effect}", path.display())]
@@ -222,7 +223,7 @@ impl DatabaseRefusal {
         | Self::Repeated { database }
         | Self::LongName { database, .. }
         | Self::Connections { database, .. }
-        | Self::SchemaManagement { database, .. }
+        | Self::SchemaManagement { database }
         | Self::SchemaFile { database, .. }
         | Self::SchemaStatement { database, .. }
         | Self::SchemaChanged { database, .. }) = self;
@@ -319,7 +320,7 @@ impl DatabaseSpec<'_> {
             Err(path) => Either::Right(DatabaseRefusal::SchemaFile { database: database(), path: path.clone() }),
         });
         let is_kept = adopts || found.is_none_or(|held| held.schema == SchemaState::Empty || held.schema.is_managed() == schema.is_some());
-        let refusals = misplaced.into_iter().chain((!is_kept).then(|| DatabaseRefusal::SchemaManagement { database: database(), gains: schema.is_some() })).collect();
+        let refusals = misplaced.into_iter().chain((!is_kept).then(|| DatabaseRefusal::SchemaManagement { database: database() })).collect();
         let owner = if schema.is_some() { &roles.owner } else { &roles.writer };
         let reowned = found.is_some_and(|held| held.owner != *owner && (adopts || held.schema == SchemaState::Empty || held.owner == roles.reader || held.schema.is_managed() == schema.is_some()));
         let extended = observed.extension_changes.get(name).is_some_and(|changes| !changes.is_empty());
@@ -366,13 +367,12 @@ impl Server<'_> {
             matches!(change, DatabaseChange::GrantPrivileges { .. } | DatabaseChange::AlterOwner { .. } | DatabaseChange::UpdateExtensions { .. } | DatabaseChange::Configure { .. })
         };
         let changing = changes.iter().filter(|change| prepares(change)).filter_map(|change| change.database().map(str::to_owned)).collect::<BTreeSet<_>>();
-        let is_configured = |database: &str| changes.iter().any(|change| matches!(change, DatabaseChange::Configure { database: held, .. } if held == database));
-        let configured = spec.databases.iter().filter(|held| held.acquisition != Acquisition::Read && is_configured(held.name)).map(|held| (held.name, held.settings)).collect::<BTreeMap<_, _>>();
+        let configured = changes.iter().filter_map(|change| if let DatabaseChange::Configure { database, settings } = change { Some((database.clone(), settings.clone())) } else { None });
+        let configured = configured.collect::<BTreeMap<_, _>>();
         let comparing = stream::iter(changes).map(async |change| {
             let database = change.database().unwrap_or_default().to_owned();
-            let extensions = observed.extension_changes.get(&database).map_or_default(Vec::as_slice);
-            let configured = configured.get(database.as_str()).copied();
-            Box::pin(self.compared(change, observed.databases.get(&database), (extensions, configured), changing.contains(&database))).await.map_err(|failure| (database, Box::new(failure)))
+            let pending = (observed.extension_changes.get(&database).map_or_default(Vec::as_slice), configured.get(&database));
+            Box::pin(self.compared(change, observed.databases.get(&database), pending, changing.contains(&database))).await.map_err(|failure| (database, Box::new(failure)))
         });
         let (compared, uncompared): (Vec<_>, Vec<_>) = comparing.buffered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().partition_result();
         failures.extend(uncompared.into_iter().map(|(database, failure)| (database, *failure)));

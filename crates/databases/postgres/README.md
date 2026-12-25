@@ -116,11 +116,12 @@ Writers read, change and maintain tables, so they can refresh a materialized vie
 - `allowed_hazards` permits dropped tables, columns, sequences, types and schemas, changed column types, restarted sequences and rows that open to more readers
 - Rows can open when a table that stays loses row security or `FORCE`, or when a view loses `security_invoker`
 - On a table with row security, they also open when a restrictive policy is dropped or changed, or a permissive one is added or changed
+- A policy changes with each function it calls. One `FOR INSERT` reaches no existing row and opens none
 - Values are read in the time zone and date format the database has once the plan is applied. A new time zone changes a default written without one
 - Apply reads the catalog again and fails while any object still differs
-- Statements that write rows or change privileges are refused by file, since a comparison of catalogs would leave them out
+- Statements that write rows, move a sequence or change privileges or settings are refused by file, since a comparison of catalogs would leave them out
 - Collations, operators, text search, casts, languages, foreign tables, publications, subscriptions and event triggers are refused by name
-- `Declaration::lock_timeout` bounds each wait for a lock that blocks the app, 3 seconds by default. Concurrent builds and validations block nobody and wait without a limit
+- `Declaration::lock_timeout` bounds each wait for a lock that blocks the app, 3 seconds by default. Concurrent builds and validations block nobody and wait without a limit. A new partition is attached beside running reads and writes
 - An unchanged database is compared with the record of its last apply, without a temporary server
 - Pooled connections are replaced after a change, so prepared statements see new columns
 

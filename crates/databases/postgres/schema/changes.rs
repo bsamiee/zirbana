@@ -269,7 +269,9 @@ impl<'schema> Comparison<'schema> {
         let table = held.or(wanted).and_then(|policy| policy.parent.as_ref()).filter(|table| !self.leaves(table));
         let is_guarded = table.and_then(|table| self.live.get(table)).is_some_and(|table| table.guard > Guard::Open);
         let admits = held.is_some_and(|held| held.policy == Some(Policy::Restrictive)) || wanted.is_some_and(|wanted| wanted.policy == Some(Policy::Permissive));
-        is_unguarded || is_guarded && admits && held.map(Object::stated) != wanted.map(Object::stated)
+        let differs = |id: &String| self.live.get(id).map(Object::stated) != self.desired.get(id).map(Object::stated);
+        let calls_changed = || wanted.is_some_and(|policy| policy.needs.iter().any(|need| need.starts_with("routine ") && differs(need)));
+        is_unguarded || is_guarded && admits && (held.map(Object::stated) != wanted.map(Object::stated) || calls_changed())
     }
 
     fn hazards(&self) -> impl Iterator<Item = Hazard> {

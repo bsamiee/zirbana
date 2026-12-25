@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::PathBuf;
 
+use bollard::models::ExecConfig;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
@@ -26,8 +27,7 @@ const REHEARSAL: &str = "SET search_path = '';\nSET check_function_bodies = off;
 
 const EFFECTS: &str = include_str!("../schema/effects.sql");
 
-const NOTED: &[u8] = b"SELECT coalesce(jsonb_agg(jsonb_build_object('path', path, 'statement', statement, 'effect', effect) ORDER BY place), '[]')
-FROM (SELECT path, statement, effect, min(place) AS place FROM \"folder effects\".effects GROUP BY path, statement, effect) noted;
+const NOTED: &[u8] = b"SELECT coalesce(jsonb_agg(effects ORDER BY place), '[]') FROM \"folder effects\".effects;
 DROP SCHEMA \"folder effects\" CASCADE;";
 
 const OWNER: &[u8] = b"SELECT format('CREATE ROLE %I', :'owner') WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = :'owner') \\gexec
@@ -72,6 +72,15 @@ impl Server<'_> {
         Ok((live.changes(desired, database, allowed)?, digest))
     }
 
+    pub(crate) async fn formats(&self, database: &str, owner: &str) -> Result<String, PostgresError> {
+        const FORMATS: &str = "SELECT string_agg(format('SET %I TO %L', name, setting), '; ') FROM pg_catalog.pg_settings WHERE name IN ('TimeZone', 'DateStyle')";
+        let container = self.container()?;
+        let command = ["psql", "-XqAt", "-c", FORMATS].map(str::to_owned).into();
+        let environment = vec![format!("PGDATABASE={database}"), format!("PGUSER={owner}")];
+        let printed = container.docker.output(&container.unit(), ExecConfig { cmd: Some(command), env: Some(environment), ..ExecConfig::default() }).await?;
+        Ok(String::from_utf8_lossy(&printed).into_owned())
+    }
+
     pub(crate) async fn compare(
         &self,
         (database, owner): (&str, &str),
@@ -89,7 +98,7 @@ impl Server<'_> {
             let refused = |reason: String| PostgresError::refused(format_args!("SQL file `{}`", file.display()), reason);
             let sql = str::from_utf8(bytes).map_err(|source| refused(source.to_string()))?;
             let name = file.to_str().ok_or_else(|| refused("has a name that is no UTF-8".to_owned()))?;
-            Ok(format!("SELECT pg_catalog.set_config('declaration.file', {}, false);\n{sql}\n;", literal(name)))
+            Ok(format!("SELECT pg_catalog.set_config('declaration.file', {}, false);\n{sql}\n;\nSELECT \"folder effects\".end_file();", literal(name)))
         };
         let texts = files.iter().map(text).collect::<Result<Vec<_>, PostgresError>>()?;
         let (container, password, fence) = (self.container()?, draw(), draw());

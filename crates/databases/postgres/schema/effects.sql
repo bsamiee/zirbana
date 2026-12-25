@@ -1,26 +1,40 @@
 CREATE SCHEMA "folder effects";
 
+GRANT USAGE ON SCHEMA "folder effects" TO PUBLIC;
+
 CREATE TABLE "folder effects".effects (
     place bigint GENERATED ALWAYS AS IDENTITY,
-    path text DEFAULT current_setting('declaration.file', true),
-    statement text DEFAULT rtrim(split_part(current_query(), E'\n', 1), '; '),
-    effect text NOT NULL
+    path text NOT NULL DEFAULT current_setting('declaration.file'),
+    statement text NOT NULL DEFAULT left(rtrim(regexp_replace(current_query(), '\s+', ' ', 'g'), '; '), 200),
+    effect text NOT NULL,
+    UNIQUE (path, statement, effect)
 );
 
 CREATE FUNCTION "folder effects".write_rows() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN
-    INSERT INTO "folder effects".effects (effect) VALUES ('rows');
+    INSERT INTO "folder effects".effects (effect) VALUES ('rows') ON CONFLICT DO NOTHING;
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION "folder effects".run_command() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ DECLARE made regclass; BEGIN
+CREATE FUNCTION "folder effects".run_command() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ DECLARE changed record; BEGIN
     INSERT INTO "folder effects".effects (effect)
-        SELECT 'privileges' FROM pg_event_trigger_ddl_commands() WHERE command_tag IN ('GRANT', 'REVOKE', 'ALTER DEFAULT PRIVILEGES') LIMIT 1;
-    FOR made IN SELECT objid FROM pg_event_trigger_ddl_commands()
-        WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO') AND object_type = 'table' AND schema_name <> 'pg_temp'
+        SELECT 'privileges' FROM pg_event_trigger_ddl_commands() WHERE command_tag IN ('GRANT', 'REVOKE', 'ALTER DEFAULT PRIVILEGES') AND NOT in_extension
+        ON CONFLICT DO NOTHING;
+    FOR changed IN SELECT objid::regclass AS name, command_tag IN ('CREATE TABLE AS', 'SELECT INTO') AS is_filled FROM pg_event_trigger_ddl_commands()
+        WHERE object_type = 'table' AND schema_name <> 'pg_temp' AND NOT in_extension
     LOOP
-        EXECUTE format('INSERT INTO "folder effects".effects (effect) SELECT ''rows'' FROM %s LIMIT 1', made);
-        EXECUTE format('CREATE OR REPLACE TRIGGER write_rows BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION "folder effects".write_rows()', made);
+        EXECUTE format('INSERT INTO "folder effects".effects (effect) SELECT ''rows'' FROM %s WHERE %L LIMIT 1 ON CONFLICT DO NOTHING', changed.name, changed.is_filled);
+        EXECUTE format('CREATE OR REPLACE TRIGGER "folder effects" BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION "folder effects".write_rows()', changed.name);
     END LOOP;
 END $$;
 
-CREATE EVENT TRIGGER run_command ON ddl_command_end EXECUTE FUNCTION "folder effects".run_command();
+CREATE EVENT TRIGGER "folder effects" ON ddl_command_end EXECUTE FUNCTION "folder effects".run_command();
+
+CREATE FUNCTION "folder effects".end_file() RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog BEGIN ATOMIC
+    INSERT INTO "folder effects".effects (statement, effect)
+        SELECT format('SELECT setval(''%I.%I'', %s)', schemaname, sequencename, last_value), 'rows' FROM pg_sequences
+            WHERE sequenceowner = session_user AND last_value IS NOT NULL AND NOT EXISTS (SELECT FROM "folder effects".effects WHERE effect = 'rows')
+        UNION ALL SELECT format('GRANT ON DATABASE %I', datname), 'privileges' FROM pg_database WHERE xmin = pg_current_xact_id()::xid
+        UNION ALL SELECT format('ALTER %s SET', concat_ws(' IN ', 'ROLE ' || nullif(setrole, 0)::regrole, 'DATABASE ' || quote_ident(datname))), 'settings'
+            FROM pg_db_role_setting held LEFT JOIN pg_database d ON d.oid = setdatabase WHERE held.xmin = pg_current_xact_id()::xid
+        EXCEPT SELECT statement, effect FROM "folder effects".effects;
+END;

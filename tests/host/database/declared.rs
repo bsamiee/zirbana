@@ -370,7 +370,10 @@ async fn an_unchanged_folder_compares_nothing_until_somebody_changes_the_databas
 
 #[tokio::test]
 async fn a_statement_that_blocks_nobody_outlasts_a_writer_whatever_the_lock_timeout() -> Result<(), Box<dyn Error>> {
-    outlasts(["CREATE TABLE line (n bigint);", "CREATE TABLE line (n bigint); CREATE INDEX line_n ON line (n);"], "INSERT INTO line VALUES (17)", None).await
+    const FIRST: &str =
+        "CREATE TABLE line (n bigint); CREATE TABLE trip (n bigint DEFAULT 7 CHECK (n >= 0)) PARTITION BY RANGE (n); CREATE TABLE trip_low PARTITION OF trip FOR VALUES FROM (0) TO (10);";
+    let second = format!("{FIRST} CREATE INDEX line_n ON line (n); CREATE TABLE trip_high PARTITION OF trip FOR VALUES FROM (10) TO (20);");
+    outlasts([FIRST, &second], "INSERT INTO line VALUES (17); INSERT INTO trip VALUES (7)", None).await
 }
 
 #[tokio::test]
@@ -407,17 +410,20 @@ async fn a_change_reads_every_value_in_the_formats_its_own_plan_gives_the_databa
 
 #[tokio::test]
 async fn a_change_that_may_show_hidden_rows_names_what_it_opens_and_one_that_hides_more_names_nothing() -> Result<(), Box<dyn Error>> {
-    const WHOLE: &str = "CREATE TABLE note (body text, hour int); ALTER TABLE note ENABLE ROW LEVEL SECURITY; ALTER TABLE note FORCE ROW LEVEL SECURITY;
-        CREATE POLICY hours ON note AS RESTRICTIVE USING (hour > 8); CREATE POLICY own ON note USING (body = current_user);
+    const WHOLE: &str =
+        "CREATE FUNCTION opening() RETURNS int RETURN 8; CREATE TABLE note (body text, hour int); ALTER TABLE note ENABLE ROW LEVEL SECURITY; ALTER TABLE note FORCE ROW LEVEL SECURITY;
+        CREATE POLICY hours ON note AS RESTRICTIVE USING (hour > opening()); CREATE POLICY own ON note USING (body = current_user);
         CREATE VIEW page WITH (security_invoker) AS SELECT body FROM note; CREATE TABLE board (body text);";
-    const EDITS: [(&str, &str, &[(&str, &str)]); 13] = [
+    const EDITS: [(&str, &str, &[(&str, &str)]); 15] = [
         ("ALTER TABLE note ENABLE ROW LEVEL SECURITY;", "", &[("expose-rows", "public.note")]),
         ("ALTER TABLE note FORCE ROW LEVEL SECURITY;", "", &[("expose-rows", "public.note")]),
-        ("CREATE POLICY hours ON note AS RESTRICTIVE USING (hour > 8);", "", &[("expose-rows", "public.note.hours")]),
-        ("hour > 8", "hour > 6", &[("expose-rows", "public.note.hours")]),
+        ("CREATE POLICY hours ON note AS RESTRICTIVE USING (hour > opening());", "", &[("expose-rows", "public.note.hours")]),
+        ("hour > opening()", "hour > 6", &[("expose-rows", "public.note.hours")]),
+        ("RETURN 8", "RETURN 6", &[("expose-rows", "public.note.hours")]),
         ("AS RESTRICTIVE ", "", &[("expose-rows", "public.note.hours")]),
         ("body = current_user", "true", &[("expose-rows", "public.note.own")]),
         ("CREATE VIEW", "CREATE POLICY shared ON note USING (body = 'shared'); CREATE VIEW", &[("expose-rows", "public.note.shared")]),
+        ("CREATE VIEW", "CREATE POLICY adding ON note FOR INSERT WITH CHECK (true); CREATE VIEW", &[]),
         ("WITH (security_invoker) ", "", &[("expose-rows", "public.page")]),
         ("CREATE POLICY own ON note USING (body = current_user);", "", &[]),
         ("own ON note USING", "own ON note AS RESTRICTIVE USING", &[]),
@@ -439,17 +445,21 @@ async fn a_change_that_may_show_hidden_rows_names_what_it_opens_and_one_that_hid
 
 #[tokio::test]
 async fn a_statement_with_an_effect_no_catalog_holds_is_refused_by_its_file_before_and_after_the_first_schema() -> Result<(), Box<dyn Error>> {
-    const DECLARING: &str = "CREATE TABLE note (body text); CREATE TABLE shape AS SELECT body FROM note WITH NO DATA; CREATE TEMP TABLE draft (n int); INSERT INTO draft VALUES (1);
+    const DECLARING: &str =
+        "CREATE SEQUENCE ticket; CREATE TABLE note (body text); CREATE TABLE shape AS SELECT body FROM note WITH NO DATA; CREATE TEMP TABLE draft (n int); INSERT INTO draft VALUES (1);
         CREATE FUNCTION fill() RETURNS void BEGIN ATOMIC INSERT INTO note VALUES ('filled'); END;";
-    const EFFECTS: [(&str, &str, &[(&str, Effect)]); 5] = [
-        ("10.sql", "/* a comment */ INSERT INTO note\nVALUES ('new');", &[("/* a comment */ INSERT INTO note", Effect::Rows)]),
-        ("20.sql", "UPDATE note SET body = 'changed';\nDELETE FROM note; TRUNCATE note", &[
+    const EFFECTS: [(&str, &str, &[(&str, Effect)]); 8] = [
+        ("05.sql", "SELECT setval('ticket', 7);", &[("SELECT setval('public.ticket', 7)", Effect::Rows)]),
+        ("10.sql", "/* a\ncomment */\nINSERT INTO note\nVALUES ('new');", &[("/* a comment */ INSERT INTO note VALUES ('new')", Effect::Rows)]),
+        ("20.sql", "UPDATE note SET body = 'changed';\nDELETE FROM note; ALTER TABLE note DISABLE TRIGGER USER; TRUNCATE note", &[
             ("UPDATE note SET body = 'changed';", Effect::Rows),
             ("DELETE FROM note;", Effect::Rows),
             ("TRUNCATE note", Effect::Rows),
         ]),
         ("30.sql", "DO $$ BEGIN PERFORM fill(); PERFORM fill(); END $$;", &[("DO $$ BEGIN PERFORM fill(); PERFORM fill(); END $$;", Effect::Rows)]),
         ("40.sql", "CREATE TABLE copied AS SELECT 'row' AS body;", &[("CREATE TABLE copied AS SELECT 'row' AS body;", Effect::Rows)]),
+        ("50.sql", "GRANT CONNECT ON DATABASE NAME TO PUBLIC;", &[("GRANT ON DATABASE NAME", Effect::Privileges)]),
+        ("60.sql", "ALTER DATABASE NAME SET timezone = 'Asia/Tehran';", &[("ALTER DATABASE NAME SET", Effect::Settings)]),
         ("it's.sql", "GRANT SELECT ON note TO PUBLIC; REVOKE ALL ON FUNCTION fill() FROM PUBLIC; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC;", &[
             ("GRANT SELECT ON note TO PUBLIC;", Effect::Privileges),
             ("REVOKE ALL ON FUNCTION fill() FROM PUBLIC;", Effect::Privileges),
@@ -458,11 +468,15 @@ async fn a_statement_with_an_effect_no_catalog_holds_is_refused_by_its_file_befo
     ];
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
     let declared = Declared::new(&shared, "tests", &password);
-    let files = |stated: &[(&str, &str)]| stated.iter().map(|(path, sql)| (PathBuf::from(path), sql.as_bytes().to_vec())).collect();
+    let files = |stated: &[(&str, &str)]| stated.iter().map(|(path, sql)| (PathBuf::from(path), sql.replace("NAME", &declared.name).into_bytes())).collect();
     let stated = core::iter::once(("00.sql", DECLARING)).chain(EFFECTS.map(|(path, sql, _)| (path, sql))).collect::<Vec<_>>();
     let [whole, plain] = [files(&stated), files(&stated[..1])].map(|files| Folder { files, ..Folder::new("", BTreeSet::new()) });
-    let refusal =
-        |path: &str, statement: &str, effect| DatabaseRefusal::SchemaStatement { database: declared.name.clone(), path: path.into(), statement: statement.trim_end_matches(';').to_owned(), effect };
+    let refusal = |path: &str, statement: &str, effect| DatabaseRefusal::SchemaStatement {
+        database: declared.name.clone(),
+        path: path.into(),
+        statement: statement.trim_end_matches(';').replace("NAME", &declared.name),
+        effect,
+    };
     let expected = EFFECTS.iter().flat_map(|(path, _, effects)| effects.iter().map(|(statement, effect)| refusal(path, statement, *effect))).collect::<Vec<_>>();
     let refused = async || match declared.reconcile(whole.spec(&declared)).await {
         Err(PostgresError::Independent(failures)) =>
