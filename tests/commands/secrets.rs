@@ -21,6 +21,7 @@ use zirbana_state::StateKey;
 
 use super::mcp::Client;
 use super::{Answer, Project, answering, parsed};
+use super::{Answer, Project, answering};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -138,7 +139,7 @@ fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
     *state = serde_path_to_error::deserialize(json!({ "release_key": format!("{MARK}release-key"), "services": { "instances": { "main": server } } }))?;
     let database = state.records.entry("app:shop/database:db".parse()?).or_default();
     database.intend(Action::Create, json!({ "name": "shop_db" }), Value::Null);
-    database.complete(Outputs::default());
+    database.complete(Outputs::default().with_secret("password", format!("{MARK}output").into()));
     Ok(())
 }
 
@@ -160,7 +161,7 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
         }
         let written = NamedTempFile::new()?;
         let mut command = project.engine(&name.split(' ').collect::<Vec<_>>());
-        command.args(form).args(PROBED.iter().filter(|_| ["telemetry probe", "telemetry slo"].contains(&name))).args(arguments).envs(supplied(peer)).env("ZIRBANA_TIMEOUT", "20s");
+        command.args(form).args(PROBED.iter().filter(|_| ["telemetry probe", "telemetry slo"].contains(&name))).args(arguments).envs(supplied(peer)).env("ZIRBANA_TIMEOUT", "4s");
         let output = written.reopen()?;
         let engine = command.stdout(output.try_clone()?).stderr(output).spawn()?;
         Ok::<_, Box<dyn Error>>((name, project, written, engine))
@@ -222,5 +223,19 @@ fn one_secret_in_two_checkouts_has_no_digest_in_common() -> io::Result<()> {
         work.map(Value::to_string).ok_or_else(|| io::Error::other(planned.stdout.clone()))
     };
     assert_ne!(digests()?, digests()?, "whoever reads a report can try each value until its digest fits");
+    Ok(())
+}
+
+#[rstest]
+#[case::store_address(
+    json!({ "state": { "s3Compatible": { "bucket": "journal", "endpoint": "http://trial:confidential-word@state.invalid", "region": "here" } } }),
+    &["state", "inspect", "production"],
+    "journal"
+)]
+fn what_is_refused_or_explained_names_the_place_of_a_secret_and_never_its_value(#[case] declared: Value, #[case] arguments: &[&str], #[case] place: &str) -> io::Result<()> {
+    let project = Project::declaring(&format!("...{declared}"))?;
+    let answer = Answer::of(project.engine(arguments).args(PROBED.iter().filter(|_| arguments.first() == Some(&"telemetry"))).env("ZIRBANA_MAINTENANCE", "confidential-word"))?;
+    let printed = [answer.stdout.as_str(), &answer.stderr].concat();
+    assert_eq!((printed.contains(place), marked(printed.as_bytes())), (true, BTreeSet::new()), "{printed}");
     Ok(())
 }

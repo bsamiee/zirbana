@@ -6,7 +6,7 @@ use crate::{docker, named};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CLOUD: &str = "motoserver/moto@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219";
+const CLOUD: &str = "ghcr.io/getmoto/motoserver@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219";
 const REGISTRY: &str = "public.ecr.aws/docker/library/registry:3@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -42,7 +42,8 @@ pub fn store(kind: Store, id: &str, secret: &str) -> io::Result<String> {
     let address = match kind {
         Store::Seaweedfs => {
             let [key, value] = stated(["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]);
-            let options = [&key, &value, &image("seaweedfs")?, "mini", "-s3", "-ip.bind=0.0.0.0", "-s3.port=8333", "-s3.autoCreateBucket=false", "-s3.iam.readOnly=false"];
+            let options =
+                [&key, &value, &image("seaweedfs")?, "mini", "-s3", "-ip.bind=0.0.0.0", "-s3.port=8333", "-master.volumeSizeLimitMB=64", "-s3.autoCreateBucket=false", "-s3.iam.readOnly=false"];
             serving("zirbana-seaweedfs", 8333, &options, "components are running and ready")
         }
         Store::Rustfs => {

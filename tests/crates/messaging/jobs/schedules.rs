@@ -17,7 +17,7 @@ pub async fn replicas_send_missed_times_once(store: &impl Store, missed: MissedT
     let daily = |hours: &[i64]| {
         let hours = hours.iter().map(|&hours| Offset::UTC.to_datetime(ago(hours)).hour().to_string()).collect::<Vec<_>>();
         let cron = format!("0 {} * * *", hours.join(",")).parse::<Cron>()?;
-        Ok::<_, ScheduleError>(WorkerConfig { schedule: Some(Schedule { missed, name: "digest".to_owned(), ..cron.into() }), ..WorkerConfig::default() })
+        Ok::<_, ScheduleError>(WorkerConfig { schedules: vec![Schedule { missed, name: "digest".to_owned(), ..cron.into() }], ..WorkerConfig::default() })
     };
     let first = store.worker(daily(&[5])?);
     if missed != MissedTimes::Skip {
