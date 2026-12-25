@@ -101,10 +101,12 @@ async fn a_migration_that_failed_or_is_lost_is_not_run_again_and_the_released_ve
 async fn a_failed_task_holds_its_app_back_until_it_is_settled_and_then_runs_again(#[case] run: Value) -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("settled").await?;
     let define = |script: &str| machine.define(&json!([app("web", &json!({ "db": { "postgres": {} } }), &json!({ "work": { "entry": ["sh", "-c", script], "run": run } }))]), &json!({}));
-    let applied = async || -> Result<(bool, usize, bool), Box<dyn Error>> {
+    let applied = async |expected: (bool, usize, bool), case: &str| -> Result<(), Box<dyn Error>> {
         let (report, changes) = machine.changes(machine.apply()).await?;
         let started = changes.iter().filter(|change| change.starts_with("start ") && change.contains(".app.web.work.")).count();
-        Ok((report.released.contains("web"), started, report.failures.iter().any(|failure| failure.contains("refused"))))
+        let found = (report.released.contains("web"), started, report.failures.iter().any(|failure| failure.contains("refused")));
+        assert_eq!(found, expected, "{case}: {report:?}");
+        Ok(())
     };
     let settled = async || -> Result<(), Box<dyn Error>> {
         let state = machine.state().await?;
@@ -112,12 +114,14 @@ async fn a_failed_task_holds_its_app_back_until_it_is_settled_and_then_runs_agai
         succeeded(machine.engine(&["state", "settle", "production", &open.id.to_string(), "--absent"]).output().await?).map(drop)
     };
     define("echo refused; exit 3")?;
-    assert_eq!([applied().await?, applied().await?], [(false, 1, true), (false, 0, true)], "a failed task is reported again and does not run again");
+    applied((false, 1, true), "the task fails").await?;
+    applied((false, 0, true), "its failure is reported again, and it does not run again").await?;
     settled().await?;
-    assert_eq!(applied().await?, (false, 1, true), "once settled, it runs from its beginning");
+    applied((false, 1, true), "once settled, it runs from its beginning").await?;
     settled().await?;
     define("true")?;
-    assert_eq!([applied().await?, applied().await?], [(true, 1, false), (true, 0, false)], "the corrected task runs once, and its app is released");
+    applied((true, 1, false), "the corrected task runs, and its app is released").await?;
+    applied((true, 0, false), "it does not run again").await?;
     Ok(())
 }
 
