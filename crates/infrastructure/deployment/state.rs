@@ -24,6 +24,7 @@ use zirbana_state::{Scope, StateFailure};
 
 use crate::application::task::Attempt;
 use crate::development::checkouts::Checkout;
+use crate::disclosure::Disclose;
 use crate::ownership::unit;
 use crate::storage::refused;
 use crate::{DeploymentError, record};
@@ -105,6 +106,14 @@ pub struct Snapshot {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Disclose for Snapshot {
+    fn disclosed(self) -> Self {
+        let instances = self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), ..held }));
+        let (services, records) = (record::Record { instances: instances.collect() }, self.records.disclosed());
+        Self { records, services, declared: self.declared.disclosed(), release_key: None, ..self }
+    }
+}
+
 impl Snapshot {
     // --- [RECORDS]
 
@@ -165,12 +174,6 @@ impl Snapshot {
             zone: current.zone.clone().or_else(|| prior.zone.clone().filter(|zone| live(&zone.id().into()))),
             ..Environment::new(current.id.clone())
         }
-    }
-
-    pub(crate) fn redacted(self) -> Self {
-        let instances = self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), ..held })).collect();
-        let records = self.records.into_iter().map(|(address, record)| (address, record.redacted())).collect();
-        Self { records, services: record::Record { instances }, release_key: None, ..self }
     }
 
     // --- [PROTECTION]

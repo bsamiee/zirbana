@@ -1,17 +1,21 @@
 use core::error::Error;
+use core::iter;
 use core::time::Duration;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-use bollard::models::{SystemInfo, VolumeListResponse};
+use bollard::models::{ContainerConfig, SystemInfo, VolumeListResponse};
+use bollard::query_parameters::{CommitContainerOptions, RemoveImageOptions};
 use itertools::Itertools;
 use redis::{AsyncTypedCommands, Client, ConnectionAddr, IntoConnectionInfo, RedisConnectionInfo};
+use rustix::process::{Pid, Signal, kill_process};
 use secrecy::ExposeSecret;
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use tiny_http::{Method, Server};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
@@ -19,7 +23,7 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::LOCAL;
 use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_deployment::ownership::{checkout, labelled};
+use zirbana_deployment::ownership::{NAMESPACE, checkout, labelled};
 use zirbana_deployment::state::ClaimStore;
 use zirbana_docker::containers::labels;
 use zirbana_docker::{Docker, Label};
@@ -59,6 +63,14 @@ impl Checkout {
     fn move_aside(&self) -> io::Result<()> { fs_err::rename(&self.folder, self.folder.with_file_name("away")) }
 
     fn restore(&self) -> io::Result<()> { fs_err::rename(self.folder.with_file_name("away"), &self.folder) }
+
+    fn cloned(&self, trial: &Trial) -> io::Result<PathBuf> {
+        let folder = self.folder.with_file_name(unique("clone"));
+        own_project(&trial.docker, &checkout(&trial.backend, &folder).name)?;
+        fs_err::create_dir_all(&folder)?;
+        fs_err::copy(self.folder.join("backend.ts"), folder.join("backend.ts"))?;
+        Ok(folder)
+    }
 
     async fn owner(&self) -> Result<Option<String>, redis::RedisError> { self.client.get_multiplexed_async_connection().await?.get(OWNER).await }
 }
@@ -236,6 +248,57 @@ async fn prune_skips_only_the_applying_checkout_and_reconsiders_it_after_release
             let (next, previous) = tokio::join!(trial.resume(idle), trial.resume(busy));
             pair = [next?, previous?];
         }
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn prune_leaves_what_another_home_built_for_the_same_backend_on_the_same_engine() -> Result<(), Box<dyn Error>> {
+    Box::pin(trial(async |trial, [mine, _]| {
+        let home = home()?;
+        let other = Trial { docker: trial.docker.clone(), backend: trial.backend.clone(), daemon: trial.daemon.clone(), alias: home.path().join("docker.sock"), home };
+        let folder = mine.cloned(&other)?;
+        let theirs = other.apply(&folder, &other.daemon).await?;
+        let built = [&mine, &theirs].map(|held| format!("{NAMESPACE}/{}/portfolio:built", checkout(&trial.backend, &held.folder).name));
+        for (held, image) in iter::zip([&mine, &theirs], &built) {
+            let [_, container] = held.ids.clone();
+            let (repo, tag) = image.split_once(':').ok_or("an image has a tag")?;
+            let options = CommitContainerOptions { container: Some(container), repo: Some(repo.to_owned()), tag: Some(tag.to_owned()), ..CommitContainerOptions::default() };
+            trial.docker.api().commit_container(options, ContainerConfig::default()).await?;
+        }
+        theirs.move_aside()?;
+        other.prune().await?;
+        let [kept, removed] = &built;
+        let held = tokio::join!(trial.docker.image(kept, None), trial.docker.image(removed, None));
+        assert_eq!((held.0?.is_some(), held.1?.is_some()), (true, false), "{kept} belongs to a checkout of another home, and the folder of {removed} is gone");
+        trial.docker.api().remove_image(kept, None::<RemoveImageOptions>, None).await?;
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn a_first_session_serves_beside_a_container_that_outlasts_it() -> Result<(), Box<dyn Error>> {
+    Box::pin(trial(async |trial, [mine, _]| {
+        let folder = mine.cloned(trial)?;
+        let project = checkout(&trial.backend, &folder);
+        let mut up = trial.engine(&folder, "up", &trial.daemon).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let mut printed = BufReader::new(up.stdout.take().ok_or("up has no stdout")?).lines();
+        let serving = async {
+            while let Some(line) = printed.next_line().await? {
+                if line.starts_with("app:portfolio/process:web") {
+                    return Ok::<_, io::Error>(true);
+                }
+            }
+            Ok(false)
+        };
+        let is_serving = timeout(Duration::from_mins(3), serving).await??;
+        up.id().and_then(|id| Pid::from_raw(id.try_into().ok()?)).map(|id| kill_process(id, Signal::INT)).transpose()?;
+        let ended = timeout(Duration::from_mins(1), up.wait_with_output()).await??;
+        assert_eq!((is_serving, ended.status.code()), (true, Some(0)), "{}", String::from_utf8_lossy(&ended.stderr));
+        let search = trial.docker.container(&project.container_name("search")).await?;
+        assert_eq!(search.as_ref().map(running), Some(Some(true)), "the container that outlasts the session");
         Ok(())
     }))
     .await

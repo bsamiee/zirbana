@@ -47,9 +47,6 @@ pub fn checkout(backend: &Name, root: &Path) -> Project {
     Project { folder: Some(root.display().to_string()), ..project(backend, &environment.expect("a checkout's name")) }
 }
 
-#[must_use]
-pub fn fixture(owner: Owner) -> Project { Project::new(NAMESPACE, format!("fixture.{}.{}", owner.session, owner.home)).owned_by(owner) }
-
 pub fn unit(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, InvalidValue> { unit_name(instance, unit).map(|name| project.container_name(name)) }
 
 pub fn unit_name(instance: &Name, unit: Option<&str>) -> Result<Name, InvalidValue> { unit.map_or_else(|| Ok(instance.clone()), |suffix| Name::try_new(format!("{instance}-{suffix}"))) }
