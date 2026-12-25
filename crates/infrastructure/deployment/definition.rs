@@ -49,7 +49,7 @@ impl Definition {
     #[must_use]
     pub fn with_source(&self, error: DeploymentError) -> DeploymentError {
         match error {
-            DeploymentError::Cleanup { source, cleanup } => self.with_source(*source).cleanup(self.with_source(*cleanup)),
+            DeploymentError::Cleanup { failure, cleanup } => self.with_source(*failure).cleanup(self.with_source(*cleanup)),
             DeploymentError::Failed(errors) => DeploymentError::Failed(errors.into_nonempty_iter().map(|failure| self.with_source(failure)).collect()),
             DeploymentError::At { subject, source } => self.with_source(*source).at(subject),
             DeploymentError::During { operation, source } => self.with_source(*source).during(operation),
