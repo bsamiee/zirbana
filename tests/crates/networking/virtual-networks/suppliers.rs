@@ -19,7 +19,7 @@ use itertools::Itertools;
 use reqwest::{Method, StatusCode, Url};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Mutation, Native, Path};
+use zirbana_accounts::compute_engine::{self, Native, Path};
 use zirbana_accounts::{Location, Observation, Provider, ProviderError, Scope, Supplier, azure, digitalocean, google, http};
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, Shelf, bought, converges, google_key, keeps_the_contract, online, reply, swept};
 use zirbana_faults::{Fault, Line};
@@ -351,7 +351,7 @@ fn google_tells_a_rule_that_somebody_else_denies() -> Outcome {
             for (port, sources) in DENIED {
                 let denied = Denied::new().set_ip_protocol("tcp").set_ports([port]);
                 let native = model::Firewall::new().set_network(network).set_priority(100).set_source_ranges(sources.iter().copied()).set_denied([denied]);
-                native.insert(Path { place: "", name: &format!("by-hand-{port}") }).submit(&project()?).await?;
+                native.insert(&project()?, Path { place: compute_engine::Location::Global, name: &format!("by-hand-{port}") }).await?;
             }
             Ok(())
         };

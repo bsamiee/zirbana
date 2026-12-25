@@ -7,12 +7,12 @@ use async_trait::async_trait;
 use futures::future::join_all;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, disk, disks, instances, snapshot};
+use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, RegionDisksResizeRequest, disk, disks, instances, region_disks, snapshot};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Mutation, Native, Path, last, marks, resource_path, zone_of};
+use zirbana_accounts::compute_engine::{self, Mutation, Native, Path, last, marks, resource_path, zone_of};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Identity, Kind, Location, Lookup, Natives, Observation, Operation, Owner, ProviderError, Submission};
+use zirbana_accounts::{Kind, Location, Lookup, Natives, Observation, Operation, Owner, ProviderError, Submission};
 
 use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes, check_source};
 use crate::machines::google::PROVIDER;
@@ -95,8 +95,14 @@ impl Kind<Project> for Disk {
         let Path { place, name } = model::Disk::at(project, found)?;
         match change {
             Change::Grow(bytes) => {
-                let body = DisksResizeRequest::new().set_size_gb(PROVIDER.gibibytes::<i64>(*bytes)?);
-                disks::ResizeRequest::new().set_zone(place).set_disk(name).set_body(body).submit(project).await
+                let size = PROVIDER.gibibytes::<i64>(*bytes)?;
+                if let compute_engine::Location::Region(region) = place {
+                    let body = RegionDisksResizeRequest::new().set_size_gb(size);
+                    region_disks::ResizeRequest::new().set_region(region).set_disk(name).set_body(body).submit(project).await
+                } else {
+                    let body = DisksResizeRequest::new().set_size_gb(size);
+                    disks::ResizeRequest::new().set_zone(place.name()).set_disk(name).set_body(body).submit(project).await
+                }
             }
             Change::Attach(holder) => {
                 let body = AttachedDisk::new().set_device_name(holder.interface.unwrap_or(name)).set_source(source(project, &found.location, &found.identity.id)?).set_auto_delete(false);
@@ -122,7 +128,6 @@ impl Kind<Project> for Disk {
         let kind = last(native.r#type.as_deref()).map(|kind| DiskKind { name: kind, iops: count(native.provisioned_iops), throughput: count(native.provisioned_throughput) });
         let found = native.observation(native.status == Some(disk::Status::Ready), Self { bytes: bytes(native.size_gb), kind, attached })?;
         Ok(Observation {
-            identity: Identity { id: placed_id(link, "zones").unwrap_or(found.identity.id), ..found.identity },
             location: Location { region: found.location.region.or_else(|| last(native.region.as_deref())), ..found.location },
             failure: (native.status == Some(disk::Status::Failed)).then(|| "creating the Compute Engine disk failed".to_owned()),
             ..found
@@ -130,9 +135,9 @@ impl Kind<Project> for Disk {
     }
 }
 
-pub(crate) fn placed_id(link: Option<&str>, scope: &str) -> Option<String> {
+pub(crate) fn placed_id(link: Option<&str>) -> Option<String> {
     let path = resource_path(link?);
-    if path.split('/').any(|part| part == scope) { last(Some(path)) } else { Some(path.to_owned()) }
+    if path.split('/').any(|part| part == "zones") { last(Some(path)) } else { Some(path.to_owned()) }
 }
 
 pub(crate) fn performance(zone: &str, kind: Option<&DiskKind>) -> (Option<String>, Option<i64>, Option<i64>) {
@@ -154,8 +159,7 @@ impl Kind<Project> for Snapshot {
     }
 
     async fn observe(_: &Project, native: model::Snapshot) -> Result<Observation<Self>, ProviderError> {
-        let observed =
-            Self { bytes: bytes(native.disk_size_gb), source: placed_id(native.source_disk.as_deref(), "zones"), created_at: native.creation_timestamp.as_deref().and_then(|at| at.parse().ok()) };
+        let observed = Self { bytes: bytes(native.disk_size_gb), source: placed_id(native.source_disk.as_deref()), created_at: native.creation_timestamp.as_deref().and_then(|at| at.parse().ok()) };
         Ok(Observation {
             failure: (native.status == Some(snapshot::Status::Failed)).then(|| "taking the Compute Engine snapshot failed".to_owned()),
             ..native.observation(native.status == Some(snapshot::Status::Ready), observed)?

@@ -90,7 +90,8 @@
             "retireMachines": [
                 { "machine": "machine:stopped", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "1", "storage": "delete" },
                 { "refused": { "machine": "machine:wiped", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "2" } },
-                { "machine": "machine:billed", "capacity": { "refused": { "hostinger.vps": { "plan": "KVM 2" } } }, "providerId": "3", "storage": "delete" },
+                { "machine": "machine:unrenewed", "capacity": { "hostinger.vps": { "plan": "KVM 2" } }, "providerId": "3", "storage": "delete" },
+                { "refused": { "machine": "machine:prepaid-disk", "capacity": { "hostinger.vps": { "plan": "KVM 2" } }, "providerId": "4" } },
                 { "machine": "machine:spare", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small" } }, "providerId": "i-1" }
             ],
             "networks": [
@@ -104,8 +105,8 @@
                 { "id": "disk:found", "on": "machine:incus", "existing": "vol-1", "placement": { "storagePool": "fast" } },
                 { "id": "disk:lost", "on": { "refused": "machine:ghost" }, "size": "10 GB" },
                 { "id": "disk:ssh", "on": { "refused": "machine:own" }, "size": "10 GB" },
-                { "id": "disk:slot", "on": "machine:buy", "size": "10 GB", "slot": { "refused": { "lun": 1 } }, "placement": { "refused": { "resourceGroup": "studio" } } },
-                { "id": "disk:first", "on": "machine:azure", "size": "10 GB", "slot": { "related": { "lun": 1 } } },
+                { "id": "disk:slot", "on": "machine:buy", "size": "10 GB", "slot": { "refused": { "lun": 1 } }, "placement": { "refused": { "resourceGroup": "studio" } }, "kind": { "refused": { "name": "gp3" } } },
+                { "id": "disk:first", "on": "machine:azure", "size": "10 GB", "kind": { "name": "Premium_LRS" }, "slot": { "related": { "lun": 1 } } },
                 { "id": "disk:second", "on": "machine:azure", "size": "10 GB", "slot": { "refused": { "lun": 1 } } },
                 { "id": "disk:aside", "on": "machine:azure", "size": "10 GB", "slot": { "lun": 1 }, "detached": true },
                 { "id": "disk:copy", "on": "machine:east", "size": "10 GB", "snapshot": "snapshot:before" },

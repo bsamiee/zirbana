@@ -19,6 +19,7 @@ use google_cloud_gax::throttle_result::ThrottleResult;
 use reqwest::StatusCode;
 use reqwest::header::AUTHORIZATION;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::cache::Cache;
@@ -41,6 +42,8 @@ const HOST: &str = "googleapis.com";
 
 const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 
+const EMAIL_SCOPE: &str = "https://www.googleapis.com/auth/userinfo.email";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
@@ -51,8 +54,15 @@ pub enum Credential<'credential> {
 }
 
 #[derive(Debug, Clone)]
+enum Login {
+    Ambient,
+    Stated(Option<String>),
+}
+
+#[derive(Debug, Clone)]
 pub struct Client {
     credentials: Credentials,
+    login: Login,
     desk: Arc<str>,
     cache: Cache,
 }
@@ -60,20 +70,40 @@ pub struct Client {
 impl Client {
     pub fn connect(credential: Credential<'_>) -> Result<Self, ProviderError> {
         let decode = |json: &str| parse(json.as_bytes()).map_err(ProviderError::sdk(Provider::Google, "decode credential"));
-        match credential {
-            Credential::ServiceAccount(json) => service_account::Builder::new(decode(json)?).with_access_specifier(service_account::AccessSpecifier::from_scopes([SCOPE])).build(),
-            Credential::ExternalAccount(json) => external_account::Builder::new(decode(json)?).with_scopes([SCOPE]).build(),
-            Credential::ApplicationDefault => credentials::Builder::default().with_scopes([SCOPE]).build(),
-        }
-        .map(|credentials| Self { credentials, desk: Uuid::new_v4().to_string().into(), cache: Cache::default() })
-        .map_err(ProviderError::sdk(Provider::Google, "build credential"))
+        let (built, login) = match credential {
+            Credential::ServiceAccount(json) => {
+                let key: Value = decode(json)?;
+                let login = Login::Stated(key.get("client_email").and_then(Value::as_str).map(str::to_owned));
+                (service_account::Builder::new(key).with_access_specifier(service_account::AccessSpecifier::from_scopes([SCOPE])).build(), login)
+            }
+            Credential::ExternalAccount(json) => {
+                let source: Value = decode(json)?;
+                let impersonated = source.get("service_account_impersonation_url").and_then(|url| url.as_str()?.rsplit_once("/serviceAccounts/")?.1.strip_suffix(":generateAccessToken"));
+                let login = Login::Stated(impersonated.map(str::to_owned));
+                (external_account::Builder::new(source).with_scopes([SCOPE]).build(), login)
+            }
+            Credential::ApplicationDefault => (credentials::Builder::default().with_scopes([SCOPE]).build(), Login::Ambient),
+        };
+        built.map(|credentials| Self { credentials, login, desk: Uuid::new_v4().to_string().into(), cache: Cache::default() }).map_err(ProviderError::sdk(Provider::Google, "build credential"))
     }
 
-    pub async fn token(&self) -> Result<String, ProviderError> {
-        const AUTHORIZE: &str = "issue an access token";
-        let issued = self.credentials.headers(http::Extensions::new()).await.map_err(ProviderError::sdk(Provider::Google, AUTHORIZE))?;
-        let bearer = if let CacheableResource::New { data, .. } = &issued { data.get(AUTHORIZATION).and_then(|value| value.to_str().ok()?.strip_prefix("Bearer ")) } else { None };
-        bearer.map(str::to_owned).ok_or_else(|| ProviderError::sdk(Provider::Google, AUTHORIZE)("the credential gave no bearer token"))
+    pub async fn token(&self) -> Result<String, ProviderError> { bearer(&self.credentials).await }
+
+    pub async fn account(&self) -> Result<Option<String>, ProviderError> {
+        const NAME: &str = "name the signed-in account";
+        let ambient = async || match credentials::Builder::default().with_scopes([SCOPE]).build_signer() {
+            Err(unsigned) if unsigned.is_not_supported() => {
+                let login = credentials::Builder::default().with_scopes([EMAIL_SCOPE]).build().map_err(ProviderError::sdk(Provider::Google, NAME))?;
+                let client = crate::http::Client::hosted(Provider::Google, "https://openidconnect.googleapis.com/v1")?.authorized("Bearer", &bearer(&login).await?)?;
+                let profile = client.get::<Value>(["userinfo"], &[]).await?;
+                Ok(profile.get("email").and_then(Value::as_str).map(str::to_owned))
+            }
+            signer => signer.map_err(ProviderError::sdk(Provider::Google, NAME))?.client_email().await.map(Some).map_err(ProviderError::sdk(Provider::Google, NAME)),
+        };
+        match &self.login {
+            Login::Ambient => self.cached("account", ambient).await,
+            Login::Stated(account) => Ok(account.clone()),
+        }
     }
 
     pub async fn open<F, T>(&self, builder: ClientBuilder<F, Credentials>) -> Result<T, ProviderError>
@@ -189,6 +219,13 @@ impl Scope for Project {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn bearer(credentials: &Credentials) -> Result<String, ProviderError> {
+    const AUTHORIZE: &str = "issue an access token";
+    let issued = credentials.headers(http::Extensions::new()).await.map_err(ProviderError::sdk(Provider::Google, AUTHORIZE))?;
+    let bearer = if let CacheableResource::New { data, .. } = &issued { data.get(AUTHORIZATION).and_then(|value| value.to_str().ok()?.strip_prefix("Bearer ")) } else { None };
+    bearer.map(str::to_owned).ok_or_else(|| ProviderError::sdk(Provider::Google, AUTHORIZE)("the credential gave no bearer token"))
+}
 
 pub fn optional<T>(answer: Result<T, Error>, operation: &'static str) -> Result<Option<T>, ProviderError> { present(answer.map_err(ProviderError::sdk(Provider::Google, operation))) }
 

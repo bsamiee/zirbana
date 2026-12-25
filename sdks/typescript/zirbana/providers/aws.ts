@@ -59,6 +59,8 @@ export type Zone = {
     readonly existing?: string;
     /** Domain of the zone. The document writes it as `zone:<domain>`. */
     readonly id: `zone:${string}`;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     /** The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint. */
@@ -120,6 +122,7 @@ function route53(domain: string, options?: Pick<Zone,
     | "aliases"
     | "credential"
     | "existing"
+    | "mark"
     | "protect"
     | "region"
 >): {

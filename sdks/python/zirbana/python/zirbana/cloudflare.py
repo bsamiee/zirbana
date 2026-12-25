@@ -26,6 +26,7 @@ def tunnel(
     cache: bool | None = None,
     credential: str | None = None,
     existing: str | None = None,
+    mark: str | None = None,
     protect: bool | None = None,
 ) -> Tunnel:
     """Publish the route through a Cloudflare tunnel.
@@ -36,6 +37,7 @@ def tunnel(
         cache: Enable Cloudflare caching where the origin's response permits it.
         credential: Credential prefix for the account managing this tunnel.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return build(
@@ -46,6 +48,7 @@ def tunnel(
             "cache": cache,
             "credential": credential,
             "existing": existing,
+            "mark": mark,
             "protect": protect,
         },
         tag="cloudflare.tunnel",
@@ -94,6 +97,7 @@ def zone(
     aliases: ListOf[zirbana.Address] | None = None,
     credential: str | None = None,
     existing: str | None = None,
+    mark: str | None = None,
     protect: bool | None = None,
 ) -> Zone:
     """Cloudflare zone located by exact domain and optional account.
@@ -104,6 +108,7 @@ def zone(
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return build(
@@ -115,6 +120,7 @@ def zone(
             "aliases": aliases,
             "credential": credential,
             "existing": existing,
+            "mark": mark,
             "protect": protect,
         },
         tag="cloudflare.zone",

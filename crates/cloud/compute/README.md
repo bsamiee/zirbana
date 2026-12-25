@@ -27,10 +27,10 @@ pub async fn builder(token: &str, public_key: &str, owner: Uuid) -> Result<Optio
     let team = Team::new(Client::connect(token)?, Some("fra1".to_owned()));
     let machines: &dyn Supplier<Machine> = &team;
     let size = Size::Named("s-1vcpu-1gb".to_owned());
-    let launch = digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() }.into();
+    let launch = digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() };
     let request = Request { name: "builder", size: &size, boot: BootDisk::default(), network: None, public_key, port: None, launch: &launch };
     if let Err(error) = machines.create(request, owner).await
-        && error.rejected()
+        && error.is_rejected()
     {
         return Err(error);
     }
@@ -76,27 +76,32 @@ Credentials need these rights to do everything here:
 |  [07]   | Hostinger    | Any API token. It can buy whatever its user can                                                                   |
 |  [08]   | Incus        | Certificate for the project. A restricted one suffices                                                            |
 
-On Google Cloud, the APIs of Compute Engine, Cloud Billing and Cloud Monitoring must be enabled in the project.
+On Google Cloud, the APIs of Compute Engine, Cloud Billing and Cloud Monitoring must be enabled in the project. A project with OS Login also needs that API, and `roles/compute.osAdminLogin` for `sudo`.
 
 ## [03]-[PRICE_AND_QUOTA]
 
-`create`, `Resize` and `Grow` cost money, and nothing compares them with a price or your quota. This function says whether one more machine of a size can be ordered. It also needs `jiff = "1"`.
+`create`, `Resize` and `Grow` cost money, and nothing compares them with a price or your quota. This function says whether one more machine of a size can be ordered. `Order` also stands for a disk, a snapshot or an address. It also needs `jiff = "1"`.
 
 ```rust
 use jiff::Timestamp;
 use zirbana_accounts::ProviderError;
 use zirbana_compute::machines::Size;
 use zirbana_compute::offers::Catalog;
+use zirbana_compute::quotas::{Order, charges};
 
 pub async fn can_order(account: &dyn Catalog, size: &Size) -> Result<bool, ProviderError> {
     let now = Timestamp::now();
     let offer = account.offer(size, now).await?;
-    let quotas = account.quotas(size, now).await?.into_iter().collect::<Result<Vec<_>, _>>()?;
-    Ok(!offer.is_unavailable() && quotas.iter().all(|quota| quota.used + quota.required <= quota.limit))
+    let quotas = account.quotas(Order::Machine(size), now).await?.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let reservations = account.reservations(size, now).await?;
+    let charges = charges([(size.to_string(), quotas.as_slice(), reservations.as_slice())]);
+    Ok(!offer.is_unavailable() && charges.iter().all(|charge| charge.required.values().sum::<u64>() <= charge.remaining))
 }
 ```
 
-`Offer::prices` are public prices on demand for Linux. Boot disk, public address, traffic and discounts of your account are not in them. `is_unavailable` says that an order would fail. `notes` and `price_warnings` name what the provider left out, so an offer without a price is not free of charge. Hostinger sells prepaid terms and reports no quotas.
+`charges` adds up all orders you give it. A machine that a free slot of a reservation fits takes the slot, and only the quotas that the reservation does not already fill. DigitalOcean publishes no limit for snapshots, so an order of one reads no quota.
+
+`Offer::prices` are public prices on demand for Linux. Boot disk, public address, traffic and discounts of your account are not in them. `is_unavailable` says that an order would fail. `notes` and `price_warnings` name what the provider left out, so an offer without a price is not free of charge. `disk_price` prices a disk of one kind and size, and is `None` where more than the size decides the price. Hostinger sells prepaid terms and reports no quotas.
 
 ## [04]-[CHANGES]
 
@@ -111,7 +116,7 @@ On Azure, a stopped machine can still be billed as `PowerState::Halted`. A secon
 
 To retire a machine, send `Power::Off` until it is `Stopped`, choose what happens to its disks with `Change::Retain`, and call `remove`. Without `Retain`, the boot disk stays on AWS, Azure and Google Cloud and costs money. On DigitalOcean, Hostinger and Incus it is deleted with the machine. Disks you attached stay everywhere.
 
-- Machines with `Machine::is_removed_running`, such as EC2 Spot machines, are removed while they run
+- `Machine::removal` says when a machine goes. EC2 Spot machines are `Running` when you remove them, and those of Hostinger stay until `TermEnd`
 - Removing a machine of a persistent Spot request also cancels the request, which needs `ec2:CancelSpotInstanceRequests`
 - Fleets and Auto Scaling groups replace a machine you remove. End the fleet or detach the machine first
 
@@ -130,16 +135,85 @@ pub async fn review(account: &dyn Compute, records: &Records, machine: &str, siz
 }
 ```
 
+`adopt` of a machine puts your mark on its disks too, where they have the same former mark. On Azure, it also marks network card and address.
+
 `Records` holds the objects and orders you know. `Inventory` prints one line for each object with its holder, and what your declaration changes on it.
 
 ## [06]-[PROVIDER_DETAILS]
 
 - Azure: images need a machine that you generalized in the guest, which never starts again, and launched with `Security::Standard`
 - Azure: machines on a `NetworkAttachment` get a public address unless `Launch::private` is true
-- AWS: without `Launch::public_ip`, the subnet decides about a public address. Removed images leave their snapshots, which are billed
-- Google Cloud: organizations that enforce OS Login refuse the order, as machines take their SSH key from metadata
+- AWS: without `Launch::public_ip`, the subnet decides about a public address. A removed image takes its snapshots along, except one that another image uses, which needs `ec2:DeleteSnapshot`
+- Google Cloud: in a project with OS Login, `create` adds the key to the profile of the signed-in account, where it stays. `Launch::user` has no effect, and `Compute::user` names the login
+- Google Cloud: regional disks and global addresses have their resource path as ID. `create` orders zonal disks and regional addresses
 - DigitalOcean: name a `Launch::user` other than `root`, whose expired password refuses every command over SSH
 - DigitalOcean: reserved addresses record no owner, so store the IP that `create` returns
 - Incus: volumes of kind `filesystem` are attached with `disks::incus::mount`, which takes the path in the guest
 
-Hostinger sells a subscription that renews and charges the default payment method. `status` does more than read: once an order is paid, it sends the setup, so ask it until it is `Finished`. `Progress::Awaiting` means that the order is unpaid, or that you have to finish its setup in hPanel. Do not order again. `remove` turns off the renewal, and the server runs until its term ends. `rebuild` and both kinds of `restore` overwrite the server.
+Hostinger sells a subscription that renews and charges the default payment method. `status` does more than read: once an order is paid, it sends the setup, so ask it until it is `Finished`. `Progress::Awaiting` means that the order is unpaid, or that you have to finish its setup in hPanel. Do not order again. `remove` turns off the renewal without a stop, and `status` is `Ending` while the server runs until its term ends. `rebuild` and both kinds of `restore` overwrite the server.
+
+## [07]-[MACHINES_OF_ANOTHER_COMPANY]
+
+Order at a company that has no feature here through `Kind` and an account type of your own. This adds machines to the `Harbor` of the [accounts package](../accounts/README.md#06-add_a_supplier):
+
+```rust
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+use zirbana_accounts::{Kind, Observation, Operation, Owner, ProviderError, Submission};
+use zirbana_compute::hardware::Hardware;
+use zirbana_compute::machines::{Change, Machine, Power, PowerState, Removal, Request};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Berth {
+    pub image: String,
+}
+
+#[derive(Deserialize)]
+struct Native {
+    name: String,
+    uid: String,
+    owner: Option<Owner>,
+    size: String,
+    is_running: bool,
+}
+
+#[async_trait]
+impl Kind<Harbor> for Machine {
+    type Native = Value;
+
+    const ENDPOINT: &'static str = "machines";
+
+    async fn observe(_: &Harbor, native: Value) -> Result<Observation<Self>, ProviderError> {
+        let Native { name, uid, owner, size, is_running } = HARBOR.decode(native)?;
+        let power = if is_running { PowerState::Running } else { PowerState::Stopped };
+        let (disks, interfaces, public, private) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let machine = Self { state: power.to_string(), power, size, hardware: Hardware::default(), disks, interfaces, public, private, removal: Removal::Stopped };
+        Ok(Observation::new(name, uid, owner, true, machine))
+    }
+
+    async fn create(harbor: &Harbor, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let Berth { image } = request.launch::<Berth>(HARBOR)?;
+        let stated = json!({ "owner": owner, "size": request.size.name(HARBOR)?, "image": image, "user_data": request.user_data("deploy") });
+        harbor.order("machines", owner, &stated).await
+    }
+
+    async fn apply(harbor: &Harbor, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let stated = match change {
+            Change::Power(power) => json!({ "is_running": *power == Power::On }),
+            Change::Resize(size) => json!({ "size": size.name(HARBOR)? }),
+            Change::Retain(_) => return Err(HARBOR.refuse(&found.identity.id, "it deletes the disk with the machine")),
+        };
+        harbor.change("machines", &found.identity.id, &stated).await
+    }
+}
+```
+
+`&Harbor` is now a `&dyn Supplier<Machine>`, which takes `Request { launch: &Berth { .. }, .. }` and every change above. Disks and addresses work the same way with `Kind<Harbor> for Disk` and `Address`.
+
+- Any type with `Debug` and `PartialEq` can be `launch`
+- `Request::launch` refuses the settings or the network of another company, so call it before you send the order
+- `Request::user_data` writes the login, its key and the SSH port for cloud-init
+- Report the disks of a machine in `Machine::disks`, or nothing can tell what its removal deletes
+- For `survey` of a whole account, implement `Compute`, and `Catalog` and `Allowance` for its prices and quotas

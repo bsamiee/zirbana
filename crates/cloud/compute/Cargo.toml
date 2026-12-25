@@ -29,6 +29,16 @@ path = "../../../tests/crates/cloud/compute/inventory.rs"
 required-features = ["digitalocean"]
 
 [[test]]
+name = "offers"
+path = "../../../tests/crates/cloud/compute/offers.rs"
+required-features = ["azure", "digitalocean"]
+
+[[test]]
+name = "quotas"
+path = "../../../tests/crates/cloud/compute/quotas.rs"
+required-features = ["digitalocean"]
+
+[[test]]
 name = "suppliers"
 path = "../../../tests/crates/cloud/compute/suppliers.rs"
 required-features = ["azure", "digitalocean", "google", "hostinger", "incus"]
@@ -43,7 +53,7 @@ required-features = ["aws"]
 aws = ["dep:aws-sdk-ec2", "dep:aws-sdk-servicequotas", "dep:aws-smithy-types", "dep:aws-smithy-types-convert", "zirbana-accounts/aws-compute", "zirbana-costs/aws-prices"]
 azure = ["dep:azure_core", "zirbana-accounts/azure", "zirbana-costs/azure"]
 digitalocean = ["dep:serde_with", "zirbana-accounts/digitalocean", "zirbana-costs/digitalocean"]
-google = ["dep:google-cloud-billing-v1", "dep:google-cloud-compute-v1", "dep:google-cloud-monitoring-v3", "dep:google-cloud-wkt", "zirbana-accounts/google-compute", "zirbana-costs/google"]
+google = ["dep:google-cloud-billing-v1", "dep:google-cloud-compute-v1", "dep:google-cloud-monitoring-v3", "dep:google-cloud-oslogin-common", "dep:google-cloud-oslogin-v1", "dep:google-cloud-wkt", "zirbana-accounts/google-compute", "zirbana-costs/google"]
 hostinger = ["dep:serde_with", "zirbana-accounts/hostinger"]
 incus = ["zirbana-accounts/incus"]
 
@@ -54,13 +64,15 @@ aws-smithy-types = { workspace = true, optional = true }
 aws-smithy-types-convert = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
 google-cloud-billing-v1 = { workspace = true, optional = true }
-google-cloud-compute-v1 = { workspace = true, features = ["addresses", "disks", "images", "instances", "machine-types", "projects", "regions", "reservations", "snapshots", "zones"], optional = true }
+google-cloud-compute-v1 = { workspace = true, features = ["addresses", "disks", "images", "instances", "machine-types", "projects", "region-disks", "regions", "reservations", "snapshots", "zones"], optional = true }
 google-cloud-monitoring-v3 = { workspace = true, optional = true }
+google-cloud-oslogin-common = { workspace = true, optional = true }
+google-cloud-oslogin-v1 = { workspace = true, optional = true }
 google-cloud-wkt = { workspace = true, optional = true }
 
 async-trait.workspace = true
 bytesize.workspace = true
-derive_more = { workspace = true, features = ["display", "from", "try_into"] }
+derive_more = { workspace = true, features = ["display"] }
 futures = { workspace = true, features = ["alloc", "async-await"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }

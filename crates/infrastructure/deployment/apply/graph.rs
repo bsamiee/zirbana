@@ -1,6 +1,6 @@
-use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
+use core::{iter, slice};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
@@ -112,6 +112,7 @@ impl<'plan> Planning<'plan> {
         let stays = |address: &Address| !(matches!(address.segments(), [Segment::Network(_) | Segment::Machine(_), Segment::Ingress] | [.., Segment::RouteTable]) || self.covers(address));
         let priced = |address: &Address| match address.segments() {
             [Segment::Machine(name)] => Some(self.inventory.machines.get(name).and_then(|machine| Some(machine.observed.as_ref()?.offer.prices.as_slice())).unwrap_or_default()),
+            [Segment::Disk(name)] => Some(self.inventory.disks.get(name).map_or_default(slice::from_ref)),
             [Segment::Instance(_), Segment::Runtime] => {
                 let name = self.placement.instance(address).map(Instance::name).filter(|name| self.inventory.managed.contains_key(*name))?;
                 Some(self.inventory.databases.get(name).map_or_default(|offer| offer.prices.as_slice()))

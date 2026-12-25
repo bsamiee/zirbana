@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 use zirbana_accounts::ProviderError;
+use zirbana_accounts::{Company, Observation, Provider, Refusal, Resource, Standing, is_same};
 #[cfg(any(feature = "azure", feature = "google"))]
 use zirbana_accounts::{Looks, Operation, Progress, Scope};
-use zirbana_accounts::{Observation, Provider, Refusal, Resource, Standing, is_same};
 
 use crate::disks::{Attachment, Placement, settling};
 use crate::machines::Machine;
@@ -58,7 +58,7 @@ pub enum Change<'input> {
 
 impl Address {
     #[must_use]
-    pub const fn moves_directly(provider: Provider) -> bool { matches!(provider, Provider::Aws | Provider::Digitalocean) }
+    pub const fn moves_directly(provider: Provider) -> bool { matches!(provider, Provider::Aws | Provider::Digitalocean | Provider::Other(Company { moves_addresses: true, .. })) }
 
     #[must_use]
     pub fn is_at(&self, provider: Provider, machine: &str, interface: Option<&str>) -> bool {
@@ -121,13 +121,13 @@ fn selected<'input>(place: &Placement<'input>, provider: Provider) -> Result<&'i
 }
 
 #[cfg(any(feature = "azure", feature = "google"))]
-async fn finished(account: &dyn Scope, operation: &Operation, action: &'static str) -> Result<(), ProviderError> {
+pub(crate) async fn finished(account: &dyn Scope, operation: &Operation, action: &'static str) -> Result<(), ProviderError> {
     let mut looks = Looks::default();
     loop {
         match account.status(operation).await.map_err(ProviderError::unconfirmed)? {
             Progress::Pending { after } => sleep(looks.after(after)).await,
             Progress::Failed { reason } => break Err(ProviderError::sdk(account.provider(), action)(reason)),
-            Progress::Finished | Progress::Expired | Progress::Awaiting(_) => break Ok(()),
+            Progress::Finished | Progress::Expired | Progress::Awaiting(_) | Progress::Ending { .. } => break Ok(()),
         }
     }
 }

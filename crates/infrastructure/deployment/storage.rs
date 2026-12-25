@@ -1,23 +1,26 @@
 use core::net::IpAddr;
 use core::num::NonZero;
 
-use futures::future::OptionFuture;
+use futures::future::{OptionFuture, join};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zirbana::environment::Environment;
 use zirbana::machine::Machine;
-use zirbana::machine::assets::{AddressFamily, Asset, DiskPlacement, DiskSlot, DiskSnapshot, SnapshotSource};
+use zirbana::machine::assets::{AddressFamily, Asset, DiskPlacement, DiskSlot, DiskSnapshot, ReservedAddress, SnapshotSource};
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{self, Id, Kind, Origin, Segment};
-use zirbana_accounts::{Lookup, Observation, Recorded, is_same};
+use zirbana_accounts::{Lookup, Observation, ProviderError, Recorded, is_same};
 use zirbana_compute::addresses::{self, Address};
 use zirbana_compute::disks::{self, Disk, Placement, Snapshot};
 use zirbana_compute::images::Image;
 use zirbana_compute::machines::{self, PowerState};
+use zirbana_compute::quotas::{Order, Quota};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::supplier::Native;
 
+use crate::accounts::compute::kind;
 use crate::accounts::providers::{Account, Stocked};
 use crate::accounts::{Accounts, AssetDetails};
 use crate::changes::{joined, stated};
@@ -63,6 +66,12 @@ impl<'definition> Place<'definition> {
         let machines = [other.on, other.from.as_ref()];
         self.on.into_iter().chain(&self.from).any(|machine| machines.contains(&Some(machine)))
     }
+}
+
+pub(crate) struct Observed {
+    pub found: Option<Observation<AssetDetails>>,
+    pub standing: Vec<reference::Address>,
+    pub quotas: Option<Vec<Result<Quota, ProviderError>>>,
 }
 
 pub(crate) struct AssetWork<'definition> {
@@ -117,6 +126,8 @@ impl<'definition> AssetWork<'definition> {
             (None, Some(id)) => supplied!(self, supplier => supplier.read(Lookup::Id(id)).await?.map(|found| found.map(AssetDetails::from))),
             (None, None) => None,
         };
+        let is_of_kind = found.as_ref().is_none_or(|found| self.is_of_kind(found));
+        is_of_kind.ok_or_else(|| self.refuse("has another `kind`, which stays as it was ordered. Restore the former one, or declare another disk from a snapshot"))?;
         match (found, self.asset.origin()) {
             (Some(found), Origin::Existing(_)) => self.usable(found).map(Some),
             (found, _) => Ok(found),
@@ -126,6 +137,20 @@ impl<'definition> AssetWork<'definition> {
     pub(crate) async fn recorded(&self, held: &Recorded) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
         Ok(supplied!(self, supplier => supplier.recorded(held).await?.map(|found| found.map(AssetDetails::from))))
     }
+
+    async fn quotas(&self) -> Vec<Result<Quota, ProviderError>> {
+        let kind = if let Asset::Disk(disk) = self.asset { kind(disk) } else { None };
+        let order = match self.asset {
+            Asset::Disk(_) => self.size().map(|bytes| Order::Disk(disks::Request { bytes, kind: kind.as_ref(), snapshot: None })),
+            Asset::Snapshot(_) => Some(Order::Snapshot),
+            Asset::Address(address) => Some(Order::Address(family(address))),
+            Asset::Image(_) => None,
+        };
+        let quotas = OptionFuture::from(order.map(|order| self.provider.stock().quotas(order, Timestamp::now()))).await;
+        quotas.map_or_default(|quotas| quotas.unwrap_or_else(|error| vec![Err(error)]))
+    }
+
+    fn is_ordered(&self) -> bool { self.held.is_none() && self.asset.origin().id().is_none() }
 
     fn usable(&self, found: Observation<AssetDetails>) -> Result<Observation<AssetDetails>, DeploymentError> {
         let is_placed = |holder: &Recorded| self.asset.attachment().is_none() || self.is_attached(&found, &holder.identity.id);
@@ -139,6 +164,15 @@ impl<'definition> AssetWork<'definition> {
     fn is_grown(&self, found: &Observation<AssetDetails>) -> bool {
         let held = if let AssetDetails::Disk(Disk { bytes, .. }) = found.observed { bytes } else { None };
         found.ready && self.size().is_none_or(|size| held.is_some_and(|held| held >= size.get()))
+    }
+
+    fn is_of_kind(&self, found: &Observation<AssetDetails>) -> bool {
+        match (self.asset, &found.observed) {
+            (Asset::Disk(disk), AssetDetails::Disk(Disk { kind: Some(held), .. })) => kind(disk).is_none_or(|stated| {
+                self.is_same(&stated.name, &held.name) && [(stated.iops, held.iops), (stated.throughput, held.throughput)].into_iter().all(|(stated, held)| stated.is_none() || stated == held)
+            }),
+            _ => true,
+        }
     }
 
     fn is_attached(&self, found: &Observation<AssetDetails>, machine: &str) -> bool {
@@ -166,16 +200,15 @@ impl<'definition> AssetWork<'definition> {
                 self.obtained::<Disk>(step, async |ordering| {
                     let bytes = ordered.ok_or_else(|| self.refuse("a new disk needs a size"))?.0;
                     let snapshot = disk.snapshot.as_ref().map(|_| source()).transpose()?.map(|held| &held.identity);
-                    Ok(ordering.create(self.provider.storage()?, disks::Request { bytes, kind: None, snapshot }).await?)
+                    Ok(ordering.create(self.provider.storage()?, disks::Request { bytes, kind: kind(disk).as_ref(), snapshot }).await?)
                 })
                 .await?,
             Asset::Snapshot(_) =>
                 self.obtained::<Snapshot>(step, async |ordering| Ok(ordering.create(self.provider.storage()?, &self.provider.storage::<Disk>()?.require(source()?).await?).await?)).await?,
             Asset::Address(address) =>
                 self.obtained::<Address>(step, async |ordering| {
-                    let family = if address.family == AddressFamily::Ipv4 { addresses::AddressFamily::Ipv4 } else { addresses::AddressFamily::Ipv6 };
                     let machine = OptionFuture::from(self.holder.as_ref().map(|holder| self.machine(self.target_machine(), holder))).await.transpose()?;
-                    Ok(ordering.create(self.provider.storage()?, addresses::Request { family, machine: machine.as_ref() }).await?)
+                    Ok(ordering.create(self.provider.storage()?, addresses::Request { family: family(address), machine: machine.as_ref() }).await?)
                 })
                 .await?,
             Asset::Image(_) =>
@@ -187,8 +220,7 @@ impl<'definition> AssetWork<'definition> {
                 .await?,
         };
         let origin = self.asset.origin();
-        let is_ordered = self.held.is_none() && origin.id().is_none();
-        let found = match (origin, ordered.filter(|_| !is_ordered)) {
+        let found = match (origin, ordered.filter(|_| !self.is_ordered())) {
             (Origin::Existing(_), _) => self.usable(found)?,
             (_, Some(_)) if matches!(found.observed, AssetDetails::Disk(Disk { bytes: None, .. })) => return Err(self.refuse("the provider did not report the recorded disk's capacity")),
             (_, Some(Size(bytes))) => step.change(self.provider.storage::<Disk>()?, &held, disks::Change::Grow(bytes), None).await?.map(AssetDetails::from),
@@ -308,24 +340,27 @@ pub(crate) fn work(asset: Asset<'_>, environment: &Environment) -> Result<Value,
     Ok(joined(declared, json!({ "location": serde_json::to_value(location)? })))
 }
 
-pub(crate) async fn observe(
-    environment: &Environment,
-    accounts: &Accounts,
-    state: &state::Snapshot,
-    bound: NonZero<usize>,
-) -> Vec<(reference::Address, Result<(Option<Observation<AssetDetails>>, Vec<reference::Address>), DeploymentError>)> {
+pub(crate) async fn observe(environment: &Environment, accounts: &Accounts, state: &state::Snapshot, bound: NonZero<usize>) -> Vec<(reference::Address, Result<Observed, DeploymentError>)> {
     each(environment.assets(), bound, async |asset| {
         let address = asset.address();
         let read = async {
             let work = AssetWork::open(&address, environment, accounts, state.into()).await?;
-            let found = work.look().await?;
+            let (found, quotas) = join(work.look(), OptionFuture::from(work.is_ordered().then(|| work.quotas()))).await;
+            let found = found?;
             let stands = found.as_ref().filter(|found| work.held.is_some() && work.is_grown(found)).map(|_| address.clone());
             let placed = found.as_ref().filter(|found| work.is_placed(found)).map(|_| address.child(Segment::Attachment));
-            Ok((found, stands.into_iter().chain(placed).collect()))
+            Ok(Observed { found, standing: stands.into_iter().chain(placed).collect(), quotas })
         };
         (address.clone(), read.await)
     })
     .await
+}
+
+const fn family(address: &ReservedAddress) -> addresses::AddressFamily {
+    match address.family {
+        AddressFamily::Ipv4 => addresses::AddressFamily::Ipv4,
+        AddressFamily::Ipv6 => addresses::AddressFamily::Ipv6,
+    }
 }
 
 fn interface(asset: Asset<'_>) -> Option<String> {

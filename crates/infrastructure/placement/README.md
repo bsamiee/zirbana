@@ -67,7 +67,7 @@ instance:main on machine:web (1)
 |  [07]   | `messages`                       | Queues and streams each database holds    | They are as the definition states them         |
 |  [08]   | `installed`                      | PostgreSQL extensions of a running server | No restart is predicted                        |
 |  [09]   | `addresses`, `overlay_addresses` | Private addresses of each machine         | Servers serve their own machine alone          |
-|  [10]   | `allocating`, `quotas`           | Machines to order, limits of the account  | Machine exists, order has no limit             |
+|  [10]   | `allocating`, `quotas`           | Machines to order, limits and orders      | Machine exists, order has no limit             |
 |  [11]   | `reviewed`                       | Machines and copies of an earlier review  | Every allowed machine is considered            |
 
 `placed` lists the machines that the definition allows for each workload, so you know which ones to observe. Leave an amount of `Limits` at `None` when you could not read it. Workloads that need a stated amount are then refused there.

@@ -14,7 +14,7 @@ use uuid::Uuid;
 use zirbana_accounts::incus::{Endpoint, Project, Row};
 use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier};
 
-use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, Size};
+use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Removal, Request, Size};
 use crate::disks::check_exclusive;
 use crate::hardware::{Hardware, architecture};
 use crate::images::incus::launch_source;
@@ -167,7 +167,7 @@ impl Kind<Project> for Machine {
             interfaces: of_kind("nic").map(|(label, _)| NetworkInterface { id: label.clone(), primary: false }).collect(),
             public,
             private,
-            is_removed_running: false,
+            removal: Removal::Stopped,
         };
         let name = Some(instance.settings.description).filter(|text| !text.is_empty()).unwrap_or_else(|| id.clone());
         let owner = marked(instance.settings.config.as_ref());

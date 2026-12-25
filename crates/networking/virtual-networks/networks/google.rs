@@ -11,7 +11,7 @@ use google_cloud_compute_v1::model::subnetwork::State as SubnetworkState;
 use google_cloud_compute_v1::model::{self, Instance, NetworkPeering, NetworksAddPeeringRequest, NetworksRemovePeeringRequest, Subnetwork};
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Mutation, Native, Path, described, last, region_of, resource_path};
+use zirbana_accounts::compute_engine::{Location, Mutation, Native, Path, described, last, region_of, resource_path};
 use zirbana_accounts::google::Project;
 use zirbana_accounts::{Discovery, Kind, Natives, Observation, Operation, Provider, ProviderError, Refusal, Submission, Supplier, present};
 
@@ -76,14 +76,14 @@ async fn together(writes: impl IntoIterator<Item = impl Future<Output = Result<O
 }
 
 async fn insert<N: Native + Clone + Sync>(project: &Project, name: &str, body: &N) -> Result<Option<Operation>, ProviderError> {
-    match uncontended(is_contended, async || body.clone().insert(Path { place: "", name }).submit(project).await).await {
+    match uncontended(is_contended, async || body.clone().insert(project, Path { place: Location::Global, name }).await).await {
         Err(error) if error.status().is_some_and(|status| status.as_u16() == 409) => Ok(None),
         made => made.map(Some),
     }
 }
 
 async fn remove<N: Native>(project: &Project, name: &str) -> Result<Option<Operation>, ProviderError> {
-    present(uncontended(is_contended, async || N::delete(Path { place: "", name }).submit(project).await).await)
+    present(uncontended(is_contended, async || N::delete(project, Path { place: Location::Global, name }).await).await)
 }
 
 fn is_contended(error: &ProviderError) -> bool {

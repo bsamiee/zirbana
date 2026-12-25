@@ -15,6 +15,7 @@ mod azure;
 mod cloudflare;
 mod digitalocean;
 mod google;
+mod harbor;
 mod hostinger;
 mod incus;
 
@@ -69,7 +70,7 @@ macro_rules! shelves {
 }
 
 impl Shelf {
-    shelves! { azure cloudflare digitalocean google hostinger incus }
+    shelves! { azure cloudflare digitalocean google harbor hostinger incus }
 }
 
 #[async_trait]

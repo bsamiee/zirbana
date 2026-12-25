@@ -130,7 +130,7 @@ struct Claim<'plan, D> {
 }
 
 impl<'plan, D> Claim<'plan, D> {
-    fn adopted(&self) -> Option<&'plan str> { if let Origin::Adopt(id) = self.origin { Some(id) } else { None } }
+    fn adopted(&self) -> Option<&'plan str> { self.origin.id().filter(|_| matches!(self.origin, Origin::Adopt(_))) }
 }
 
 struct Station<'plan> {
@@ -199,7 +199,8 @@ impl<'plan> Surveying<'plan> {
 
     fn records(&self) -> Records {
         let requests = self.state.records.values().flat_map(Record::requests).map(|request| request.id);
-        Records { objects: self.state.records.keys().filter_map(|address| self.state.held(address).ok()?).collect(), requests: requests.chain(self.topology.owners()).collect() }
+        let lost = self.planner.operator.document.declarations(Some(self.planner.named)).into_iter().filter_map(|declared| declared.origin.mark());
+        Records { objects: self.state.records.keys().filter_map(|address| self.state.held(address).ok()?).collect(), requests: requests.chain(self.topology.owners()).chain(lost).collect() }
     }
 
     fn claim<D>(&self, address: Address, origin: &'plan Origin, declared: D) -> Option<Claim<'plan, D>> {

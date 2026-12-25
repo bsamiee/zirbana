@@ -14,11 +14,12 @@ use zirbana::names::Name;
 use zirbana::project::{Document, Project, Version};
 use zirbana::reference::Address;
 use zirbana_accounts::digitalocean::{Client, owner_tag};
+use zirbana_accounts::{Owner, hostinger};
 use zirbana_accounts_tests::{Outcome, Shelf, connected};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::plan::{Apps, Proposal};
-use zirbana_deployment::retirement::report::Settlement;
+use zirbana_deployment::retirement::report::{Reason, Settlement};
 use zirbana_deployment::retirement::{Selection, plan};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_provisioning::execution::Outputs;
@@ -61,10 +62,13 @@ impl Trial {
         Ok(claim.release().await?)
     }
 
-    async fn destroy(&self, data: &[&str]) -> Outcome<Vec<Settlement>> {
+    async fn destroy(&self, data: &[&str]) -> Outcome<Vec<Settlement>> { self.reviewed(data).await.map(|(_, settled)| settled) }
+
+    async fn reviewed(&self, data: &[&str]) -> Outcome<(String, Vec<Settlement>)> {
         let (run, data) = (Run::new("destroy", Timestamp::now()), data.iter().map(|address| (*address).to_owned()).collect::<BTreeSet<_>>());
         let planned = Box::pin(plan(&run, &self.document, &self.environment, &self.host, Selection::Obsolete { data })).await?;
-        Ok(Box::pin(planned.apply(&run, &self.document, &self.host)).await?.outcomes.into_iter().map(|outcome| outcome.settlement).collect())
+        let applied = Box::pin(planned.apply(&run, &self.document, &self.host)).await?;
+        Ok((planned.to_string(), applied.outcomes.into_iter().map(|outcome| outcome.settlement).collect()))
     }
 
     async fn holds(&self, address: &Address) -> Outcome<bool> { Ok(self.store.read(&self.environment).await?.record(address).is_some_and(|record| record.standing.is_some())) }
@@ -144,6 +148,34 @@ fn a_removal_deletes_what_a_failed_order_left(#[case] kind: &str, #[case] addres
         let removed = temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(trial.destroy(named)))?;
         let left = runtime.block_on(Client::connect("token")?.list::<Value>([kind], []))?;
         assert_eq!((removed, left.len(), runtime.block_on(trial.holds(&target))?), (vec![Settlement::Removed], 0, false));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_retired_prepaid_server_loses_its_renewal_and_runs_on() -> Outcome {
+    let shelf = Shelf::hostinger(|objects| {
+        objects.publish("subscriptions", &json!({ "expires_at": "2126-03-27T11:54:22Z" }));
+        objects.stock("virtual-machines", "api/vps/v1/virtual-machines/7", &json!({ "id": 7, "hostname": format!("{}.internal", Owner::name("vm", ORDER)) }));
+    });
+    connected(shelf, |_, runtime| {
+        let vps = json!({ "hostinger.vps": { "plan": "KVM 2", "dataCenter": 521 } });
+        let machine = "machine:web".parse::<Address>()?;
+        let recorded = |state: &mut Snapshot, at| {
+            let object = json!({ "identity": { "id": "7", "immutable": "7" }, "owner": ORDER, "account": null });
+            let scope = json!({ "credential": null, "location": { "hostinger": { "dataCenter": 521 } } });
+            state.records.insert(machine.clone(), standing(at, Value::Null, &[("object", object), ("scope", scope)])?);
+            Ok(())
+        };
+        let retired = json!({ "retireMachines": [{ "machine": "machine:web", "capacity": vps, "providerId": "7", "storage": "delete" }] });
+        let trial = runtime.block_on(Trial::of(retired, recorded))?;
+        let (plan, settled) = temp_env::with_var("HOSTINGER_API_TOKEN", Some("token"), || runtime.block_on(trial.reviewed(&[])))?;
+        assert!(plan.contains("machine:web: turn off the renewal of Hostinger server 7."), "{plan}");
+        assert!(matches!(settled.as_slice(), [Settlement::Kept(Reason::Stated(_))]), "{settled:?}");
+        let account = hostinger::Client::connect("token")?;
+        let renewals = runtime.block_on(account.subscriptions())?.into_iter().map(|subscription| subscription.is_auto_renewed).collect::<Vec<_>>();
+        let servers = runtime.block_on(account.get::<Vec<Value>>(["vps", "v1", "virtual-machines"], &[]))?;
+        assert_eq!((renewals, servers.len(), runtime.block_on(trial.holds(&machine))?), (vec![Some(false)], 1, false));
         Ok(())
     })
 }

@@ -1,9 +1,10 @@
 use core::fmt;
 use core::num::NonZero;
 
+use async_trait::async_trait;
 use futures::future::{OptionFuture, join};
 use serde::Serialize;
-use zirbana_accounts::{Declaration, Provider, Records, Supplier, Survey, is_same};
+use zirbana_accounts::{Declaration, Observation, Provider, ProviderError, Records, Supplier, Survey, is_same};
 
 use crate::addresses::{self, Address};
 use crate::disks::{self, Attachment, Disk, Placement, Snapshot};
@@ -22,8 +23,11 @@ pub struct Stock<'account> {
     pub addresses: Option<&'account dyn Supplier<Address>> = None,
 }
 
+#[async_trait]
 pub trait Compute: Catalog {
     fn stock(&self) -> Stock<'_>;
+
+    async fn user(&self, _: &Observation<Machine>, _: &str) -> Result<Option<String>, ProviderError> { Ok(None) }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -110,10 +114,13 @@ fn unplaced<'input, T>(survey: Survey<T>, wanted: impl IntoIterator<Item = &'inp
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 macro_rules! stocked {
-    ($($feature:literal $account:path { $($kind:ident),* })+) => {$(
+    ($($feature:literal $account:path { $($kind:ident),* } $([$user:path])?)+) => {$(
         #[cfg(feature = $feature)]
+        #[async_trait]
         impl Compute for $account {
             fn stock(&self) -> Stock<'_> { Stock { machines: self, $($kind: Some(self),)* .. } }
+
+            $(async fn user(&self, machine: &Observation<Machine>, public_key: &str) -> Result<Option<String>, ProviderError> { $user(self, machine, public_key).await })?
         }
     )+};
 }
@@ -122,7 +129,7 @@ stocked! {
     "aws" zirbana_accounts::aws::Account { disks, snapshots, images, addresses }
     "azure" zirbana_accounts::azure::Subscription { disks, snapshots, images, addresses }
     "digitalocean" zirbana_accounts::digitalocean::Team { disks, snapshots, images, addresses }
-    "google" zirbana_accounts::google::Project { disks, snapshots, images, addresses }
+    "google" zirbana_accounts::google::Project { disks, snapshots, images, addresses } [crate::machines::google::user]
     "hostinger" crate::machines::hostinger::Account {}
     "incus" zirbana_accounts::incus::Project { disks, snapshots, images }
 }

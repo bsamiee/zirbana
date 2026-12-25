@@ -53,7 +53,7 @@ impl<N: Native> Regional<N> {
 }
 
 macro_rules! natives {
-    ($($native:ident $id:ident $tags:ident [$describe:ident $(.$setting:ident($value:expr))*] $([$delete:ident $named:ident])? $(except $gone:expr)?;)+) => {$(
+    ($($native:ident $id:ident $tags:ident [$describe:ident $(.$setting:ident($value:expr))*] $([$delete:ident $named:ident $(.$option:ident($choice:expr))*])? $(except $gone:expr)?;)+) => {$(
         impl Native for $native {
             fn list(client: &Client, filters: Option<Vec<Filter>>) -> BoxStream<'static, Result<Self, ProviderError>> {
                 let rows = items(client.$describe()$(.$setting(($value)(filters.as_ref())))*.set_filters(filters).into_paginator().items().send(), concat!("call ec2.", stringify!($describe)));
@@ -65,21 +65,22 @@ macro_rules! natives {
 
             fn marks(&self) -> &[Tag] { self.$tags() }
 
-            $(deleted!($delete $named);)?
+            $(deleted!($delete $named $(.$option($choice))*);)?
         }
     )+};
 }
 
 macro_rules! deleted {
-    ($delete:ident $named:ident) => {
+    ($delete:ident $named:ident $(.$option:ident($choice:expr))*) => {
         fn delete(client: Client, id: String) -> BoxFuture<'static, Result<(), ProviderError>> {
-            async move { client.$delete().$named(id).send().await.map(drop).map_err(write_error(concat!("call ec2.", stringify!($delete)))) }.boxed()
+            async move { client.$delete().$named(id)$(.$option($choice))*.send().await.map(drop).map_err(write_error(concat!("call ec2.", stringify!($delete)))) }.boxed()
         }
     };
 }
 
 natives! {
-    Image image_id tags [describe_images.include_disabled(|_: Option<&_>| true).set_owners(own)] [deregister_image image_id] except |held: &Self| held.state() == Some(&ImageState::Deregistered);
+    Image image_id tags [describe_images.include_disabled(|_: Option<&_>| true).set_owners(own)] [deregister_image image_id.delete_associated_snapshots(true)]
+        except |held: &Self| held.state() == Some(&ImageState::Deregistered);
     InternetGateway internet_gateway_id tags [describe_internet_gateways];
     NetworkInterface network_interface_id tag_set [describe_network_interfaces];
     RouteTable route_table_id tags [describe_route_tables] [delete_route_table route_table_id];

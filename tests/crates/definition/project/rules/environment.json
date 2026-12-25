@@ -33,7 +33,8 @@
                         "limits": { "reservedConnections": 2, "tempFilePercent": { "refused": 20 } }
                     }
                 },
-                "db": { "postgres": { "structure": "sql", "extensions": ["vector"], "settings": { "TimeZone": "UTC" }, "limits": { "tempFilePercent": 20 } } }
+                "db": { "postgres": { "structure": "sql", "extensions": ["vector"], "settings": { "TimeZone": "UTC" }, "limits": { "tempFilePercent": 20 } } },
+                "drafts": { "bucket": {} }
             }
         },
         { "id": "app:idle", "source": { "node": { "path": "./idle" } }, "resources": { "db": { "postgres": {} }, "inbox": { "receive": { "queue": { "name": "idle" } } } } }
@@ -120,7 +121,7 @@
                 },
                 { "app": "app:mail", "resources": { "media": { "related": { "existing": "media" } }, "shared": { "existing": "shared" } } },
                 { "app": "app:press", "resources": { "db": { "adopt": "press" }, "media": { "refused": { "adopt": "media" } }, "shared": { "existing": "shared" } } },
-                { "app": "app:books", "resources": { "ledger": { "related": { "existing": "postgres" } }, "db": { "refused": { "adopt": "postgres" } } } },
+                { "app": "app:books", "resources": { "ledger": { "related": { "existing": "postgres" } }, "db": { "refused": { "adopt": "postgres" } }, "drafts": { "refused": { "adopt": "drafts", "mark": "0198c0de-0000-7000-8000-000000000001" } } } },
                 { "app": { "refused": "app:idle" } },
                 { "refused": { "app": "app:shop" } }
             ]

@@ -16,15 +16,22 @@ When you state another port than 22 in `connection.port`, a new server listens f
 
 ## [02]-[ORDER]
 
-On AWS, Azure and Google Cloud, the boot disk, public address and traffic are billed beside the price that `plan` prints. Changes show `cost: unknown` when the catalog lists more than one price for a size, such as each prepaid term of Hostinger, or none. `apply` orders them all the same. Disks, addresses, snapshots, images and NAT gateways always show it.
+On AWS, Azure and Google Cloud, the boot disk, public address and traffic are billed beside the price that `plan` prints. Changes show `cost: unknown` when the catalog lists more than one price for a size, such as each prepaid term of Hostinger, or none. `apply` orders them all the same. Addresses, snapshots, images and NAT gateways always show it, and so do [disks](#05-disks_and_addresses) whose price is more than one rate.
 
 `apply` waits up to 15 minutes until a new server runs, and up to 15 more until it accepts the key, finishes cloud-init and has Docker. When a step fails or runs out of time, the server stays, and it costs money. Your next `apply` continues with it and orders no second one, as it does after a [lost reply](providers.md#04-lost_replies).
 
 - Orders wait while the catalog does not answer or no location offers the size
+- New servers, disks, snapshots and addresses count together against the quotas of their account. When they pass one, `plan` names it and `apply` orders nothing
+- New servers take the free slots of a matching reservation at AWS or Google Cloud before they count. At AWS, it has to be open to every matching server
+- When an AWS server states no zone, a free slot in any zone of its region counts, and AWS can still place the server elsewhere
+- Boot disks and public addresses of new servers, growing disks, IOPS, throughput and images are not compared with a quota
 - A quota or reservation that the supplier does not report is a note, so the supplier can still refuse the order
 - Hostinger can hold an order until you pay it, or until you finish a failed setup in hPanel. Do that, then run `apply` again
 - Hostinger orders that are refunded or cancelled bring nothing, and the next `apply` buys again
-- Google Cloud organizations that enforce OS Login refuse the server, as the engine logs in with a key in its metadata
+- Google Cloud projects with `enable-oslogin` in their metadata, which organizations can enforce, admit no key from the metadata of a server. There, `apply` adds the key to the OS Login profile of the account it signs in with, and the engine logs in as the user of that profile in place of `connection.user`
+- That account needs the OS Login API and `roles/compute.osAdminLogin`. External accounts have to impersonate a service account, or the order is refused
+- When a project turns `enable-oslogin` on later, its running servers refuse the engine until you add the key with `gcloud compute os-login ssh-keys add`
+- Keys stay in that profile after a server is retired, as another server can use the same one. Remove them with `gcloud compute os-login ssh-keys remove`
 
 ## [03]-[HOST_CHANGES]
 
@@ -56,11 +63,20 @@ If somebody stops or suspends a server at its supplier, the next `apply` starts 
 
 Disks arrive in the server as raw block devices. Zirbana does not format or mount them, and no service stores its data there. After a disk grew, extend its partition and filesystem yourself.
 
+- On AWS, Azure and Google Cloud, `kind: { name: 'io2', iops: 4000 }` states the type of a disk. Some types also take `throughput`
+- Without `kind`, disks are `gp3` at AWS, `Standard_LRS` at Azure and `pd-standard` at Google Cloud
+- Ordered disks keep their type, and `plan` refuses another
+- `plan` prints the monthly or hourly price of the whole disk, without what use adds, such as operations on `Standard_LRS`
+- Disks with `iops` or `throughput`, Hyperdisk, `pd-extreme` and `UltraSSD_LRS` show `cost: unknown`, and so do disks on Incus
 - Disks leave a server only while it is stopped. Stop it at its supplier first, and `apply` starts it after the disk has left
 - When servers exchange disks, move one disk with each `apply`
 - `machineImage` copies the boot disk of a stopped server. Stop it first, and `apply` starts it after the copy
-- On Azure, `machineImage` needs a server that you generalized, which never starts again, and refuses one with Trusted Launch
-- Azure chooses Trusted Launch for new servers where image and size allow it, and the definition has no option against it
+- At AWS, an image that `destroy` deletes takes its snapshots along, except one that another image uses
+- On Azure, `machineImage` needs a server that you generalized, which never starts again, and was ordered with `security: 'standard'`
+- Azure chooses Trusted Launch for new servers where image and size allow it. State `launch.security` as `'standard'` or `'trusted-launch'` to decide it yourself
+- `'trusted-launch'` turns on Secure Boot and a virtual TPM, so unsigned drivers such as CUDA need `'standard'`. An ordered server keeps its choice
+- Regional disks and global addresses of Google Cloud have their resource path as ID, such as `projects/shop/regions/europe-west1/disks/data`. They are adopted and removed like others, and such a disk grows and moves too
+- Global addresses belong to a load balancer, so no server takes one
 - Reserved addresses replace the public address a server was launched with. AWS, Azure and Google Cloud give that one up, and connections to it end
 - AWS and DigitalOcean move an address in one step. Azure and Google Cloud release it first, and it answers nowhere for that moment
 - When public traffic enters at the address, it moves last, after apps, services and routes run on the new machine
@@ -69,7 +85,7 @@ Disks arrive in the server as raw block devices. Zirbana does not format or moun
 
 `plan` chooses a machine for each workload and prints what ruled the others out. `place` limits the choice. These rules apply in order:
 1. Machine runs the platform of the image, reaches what the workload calls, and holds the service's data if there is any
-2. Processors, memory, GPUs, disk, ports and quota suffice for everything on it, beside what other projects and programs hold
+2. Processors, memory, GPUs, disk and ports suffice for everything on it, beside what other projects and programs hold, and quotas and free reservations for everything that is ordered
 3. Copies that run stay where they are
 4. Copies spread over zones or regions, then over machines
 5. Cheapest machines win. Unknown prices or mixed currencies turn this rule off
@@ -97,6 +113,8 @@ A server you own only has to leave the definition. `destroy` deletes nothing on 
 
 Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
 
+When the state is lost and the server still stands, take the server back [with its mark](definition.md#032-lost_state). The engine then refuses to start a service on a volume that needs a password from the lost state, and the volume stays as it is. Boot disks take the new mark together with the server, as do network card and address on Azure.
+
 After you reinstall a server you own, it presents a new host key, and its volumes are gone. Give it another name in the definition and follow the same steps.
 
 ## [08]-[RETIREMENT]
@@ -116,22 +134,22 @@ export const production = environment('production', web, retireMachine(former, d
 
 Run `apply` first, which moves the apps. `destroy production` then shows the removal, and `destroy production --apply` runs it.
 
-- Boot disks stay unless you state `storage: 'delete'`. DigitalOcean, Incus and servers with an ephemeral boot disk cannot keep one, so they need it
+- Boot disks stay unless you state `storage: 'delete'`. DigitalOcean, Hostinger, Incus and ephemeral boot disks need it, as none of them is kept
 - Other disks stay, except those local to the host. `destroy` names the disks it erases and the ones it leaves
 - EC2 servers on Spot or instance store, and Azure servers with an ephemeral boot disk, are deleted without a stop
 - Their supplier refuses that stop for most of them. It asks the guest to shut down before it deletes the server
 - End an EC2 fleet or Auto Scaling group before you retire a server of it. Otherwise it orders another one
 - Retirement is refused while an app, container, daemon or the proxy runs on the server, and with `delete` also while a service has data there
-- Hostinger servers cannot be retired. Turn off their renewal at Hostinger. They run until their term ends
+- Hostinger servers lose their renewal, and run with their disk until the paid term ends. The environment forgets them at once
+- With a token of another Hostinger account, `destroy` says that the server is gone and forgets it, and it renews. Check the token first
 
 After `destroy`, suppliers still bill these objects. Find them in the supplier's console by their [mark](providers.md#03-ownership).
 
-| [INDEX] | [OBJECT]                             | [TO_END_IT]                                                          |
-| :-----: | :----------------------------------- | :------------------------------------------------------------------- |
-|  [01]   | Boot disk of a retired server        | Delete it at the supplier, as state holds no record of it            |
-|  [02]   | Disk, snapshot or image              | Name it, as in `--delete disk:data`                                  |
-|  [03]   | Snapshots behind a deleted EC2 image | Delete them at AWS                                                   |
-|  [04]   | Address on a server that stays       | State `detached: true` and apply, then take it out and run `destroy` |
+| [INDEX] | [OBJECT]                       | [TO_END_IT]                                                          |
+| :-----: | :----------------------------- | :------------------------------------------------------------------- |
+|  [01]   | Boot disk of a retired server  | Delete it at the supplier, as state holds no record of it            |
+|  [02]   | Disk, snapshot or image        | Name it, as in `--delete disk:data`                                  |
+|  [03]   | Address on a server that stays | State `detached: true` and apply, then take it out and run `destroy` |
 
 `detached: true` takes a disk or address off its server and keeps it. Stop the server first for a disk.
 

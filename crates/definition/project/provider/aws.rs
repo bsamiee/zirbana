@@ -28,7 +28,7 @@ impl Ec2 {
             login: Login::Stated,
             unattached: self.launch.as_ref().is_some_and(|launch| launch.subnet.is_none()),
             private: self.launch.as_ref().is_some_and(|launch| launch.public_ip == Some(false)),
-            options: &[AssetOption::Device, AssetOption::Interface],
+            options: &[AssetOption::Device, AssetOption::DiskKind, AssetOption::Interface],
             ..
         }
     }

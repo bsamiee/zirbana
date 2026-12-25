@@ -1,4 +1,4 @@
-#![feature(error_reporter, once_cell_try, type_changing_struct_update)]
+#![feature(default_field_values, error_reporter, once_cell_try, type_changing_struct_update)]
 #![cfg_attr(any(feature = "aws", feature = "azure", feature = "google"), feature(nonpoison_mutex, sync_nonpoison))]
 #![cfg_attr(feature = "google-compute", feature(macro_metavar_expr_concat))]
 
@@ -45,7 +45,7 @@ mod survey;
 
 pub use errors::{Call, ProviderError, Refusal, present};
 pub use kind::{CONCURRENT_READS, Kind, Natives};
-pub use provider::{Looks, Operation, Progress, Provider, Replay, Submission};
+pub use provider::{Company, Looks, Operation, Progress, Provider, Replay, Submission};
 pub use reach::look_once;
 pub use resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded, is_same};
 pub use supplier::{Fixed, Resource, Scope, Standing, Supplier};

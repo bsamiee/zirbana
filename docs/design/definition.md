@@ -79,13 +79,11 @@ With `existing`, the engine still runs containers on an existing machine, create
 
 Before the first `existing` or `adopt` in an account, `plan` lists what the account holds in that location, with the owner of each object. Where you stated an object, it also names the fields that would change or conflict. Read this list before you apply an `adopt`, as a machine of another size is stopped and resized.
 
-Objects with the [mark](providers.md#03-ownership) of another project are refused. Hostinger and Cloudflare keep no mark, nor do Google Cloud for networks and DigitalOcean for networks, zones and reserved addresses. There nothing stops another project from adopting the same object.
+Objects with the [mark](providers.md#03-ownership) of another project are refused, unless you [state that mark](#032-lost_state). Hostinger and Cloudflare keep no mark, nor do Google Cloud for networks and DigitalOcean for networks, zones and reserved addresses. There nothing stops another project from adopting the same object.
 
 State remembers that an object was adopted, also after `adopt` left the definition. A DNS zone is the exception. Without `adopt`, the engine lets go of it and reads the zone that serves the domain.
 
 To let go of an object, state its ID as `existing`. The next `apply` replaces its mark with one that names nobody, and any environment can then adopt it. Machines you own, and machines under `existing`, are forgotten by the next complete `apply` after they left the definition, unless state records data on them.
-
-To let go of an adopted object, state its ID as `existing`. Its mark `owning-request` stays at the supplier. Delete it there before any environment adopts the object again.
 
 ### [03.1]-[DATABASES_AND_BUCKETS]
 
@@ -108,6 +106,24 @@ export default backend('studio', orders, environment('production', web, primary,
 `adopt` takes the database with its tables. Its login of the same name gets a new password, unless this environment already holds one for it. All tables go to that login, and their former owners lose access. Programs that used the database before stop working until they have the new password. The declared schema, extensions and settings then apply as to any other database. `adopt` refuses `postgres` and names that begin with `pg_`, as PostgreSQL reserves these logins. `existing` takes such a database.
 
 Apps that already have a database of their own under that key cannot switch to another one. Use a new key, or remove the request and delete its data first.
+
+### [03.2]-[LOST_STATE]
+
+After the state of an environment is lost, its objects still carry the ID of their orders. `plan` prints that ID beside each object of an account in which you `adopt` one, and the supplier's console shows it too. State it as `mark` beside `adopt`:
+
+```ts
+import { machine } from 'zirbana';
+import { digitalocean } from 'zirbana/digitalocean';
+
+const size = { region: 'fra1', size: 's-1vcpu-1gb' };
+export const web = machine('web', digitalocean.droplet(size), { adopt: '481516234', mark: '0198c0de-6f1a-7c3e-9b2d-5a4f3e2d1c0b' });
+```
+
+- `apply` takes the object when it carries this mark or none, and puts the ID of its own order there. Under any other mark, it refuses the object
+- Environments that still have their state can no longer change or remove an object you take this way. Make sure that nobody runs them
+- `mark` works for machines, disks, snapshots, images, addresses, hosted servers and zones. Kinds that keep no mark need `adopt` alone
+- Networks take no `mark`. Under the former names of backend, environment and network, `apply` finds the ones it made without `adopt`
+- Databases, buckets and queues on a machine stay closed, as [the lost state held their passwords](machines.md#07-loss)
 
 ## [04]-[REFERENCES]
 

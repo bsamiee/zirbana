@@ -18,6 +18,7 @@ use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::route::Visibility;
 use zirbana_accounts::Observation;
 use zirbana_compute::offers::{self, Availability, LocationKind, Storage};
+use zirbana_compute::quotas::{Charge, charges};
 use zirbana_docker::Project;
 use zirbana_docker::containers::{is_running, labels, name_of};
 use zirbana_mesh_networks::peers::Peer;
@@ -194,7 +195,7 @@ impl Inventory {
         });
         let private = self.machines.iter().filter_map(|(name, machine)| Some((name.clone(), machine.server.as_ref()?.observed.private.iter().copied().collect::<BTreeSet<_>>())));
         let starting = self.machines.iter().filter(|(_, machine)| machine.starts()).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
-        let (quotas, notes) = self.quotas();
+        let (quotas, notes) = self.charged();
         let evidence = Evidence {
             machines: machines.collect(),
             running: grouped(observed.running.into_iter().chain(standing)),
@@ -256,25 +257,20 @@ impl Inventory {
         self.exposure = Some(exposure);
     }
 
-    fn quotas(&self) -> (Vec<Quota>, Vec<String>) {
-        let ordered = self.machines.iter().filter(|(_, machine)| machine.provision == Some(Provision::Allocate));
-        let offerings = ordered.filter_map(|(name, machine)| Some((name, machine.observed.as_ref()?))).collect_vec();
-        let readings = offerings.iter().flat_map(|&(machine, offering)| {
-            let provider = offering.offer.provider;
-            offering.quotas.iter().map(move |reading| ((provider, &reading.scope, &reading.name), [(machine, reading)]))
-        });
-        let (quotas, varying): (Vec<_>, Vec<_>) = grouped::<_, _, Vec<_>>(readings)
+    fn charged(&self) -> (Vec<Quota>, Vec<String>) {
+        let machines = self.machines.iter().filter(|(_, machine)| machine.provision == Some(Provision::Allocate));
+        let machines = machines.filter_map(|(name, machine)| Some((Address::from(Segment::Machine(name.clone())), machine.observed.as_ref()?)));
+        let machines = machines.map(|(address, offering)| (address, offering.quotas.as_slice(), offering.reservations.as_slice()));
+        let orders = machines.chain(self.quotas.iter().map(|(address, quotas)| (address.clone(), quotas.as_slice(), <&[_]>::default()))).collect_vec();
+        let unlisted = orders.iter().filter(|(_, quotas, _)| quotas.is_empty()).map(|(order, ..)| format!("no quota was read for {order}, so its supplier can still refuse the order"));
+        let unlisted = unlisted.collect_vec();
+        let (quotas, varying): (Vec<_>, Vec<_>) = charges(orders)
             .into_iter()
-            .map(|((provider, scope, name), readings)| {
-                let scope = format!("{provider} {scope}");
-                let remaining = readings.iter().map(|(_, reading)| reading.limit.saturating_sub(reading.used)).min().unwrap_or_default();
-                let is_steady = readings.iter().map(|(_, reading)| (reading.limit, reading.used)).all_equal();
+            .map(|Charge { scope, name, remaining, is_steady, required }| {
                 let varying = (!is_steady).then(|| format!("quota {name} in {scope} changed while it was read, and its lowest reading ({remaining} remaining) counts"));
-                let by_machine = readings.into_iter().map(|(machine, reading)| (machine.clone(), reading.required)).collect();
-                (Quota { scope, name: name.clone(), remaining, by_machine }, varying)
+                (Quota { scope: scope.to_string(), name: name.to_owned(), remaining, orders: required }, varying)
             })
             .unzip();
-        let unlisted = offerings.iter().filter(|(_, offering)| offering.quotas.is_empty()).map(|(name, _)| format!("no quota was read for machine {name}, so its supplier can still refuse the order"));
         (quotas, varying.into_iter().flatten().chain(unlisted).collect())
     }
 }

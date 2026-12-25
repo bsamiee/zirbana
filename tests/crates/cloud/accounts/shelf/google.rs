@@ -91,6 +91,7 @@ fn written(objects: &mut Objects, call: &Call, (method, path, place): (&str, &[&
             Ok(json!({ "id": id, "status": "pending" }))
         }
         ("POST", [owner @ .., "setLabels"]) => edited(objects, &owner.join("/"), &json!({ "labels": at(&call.body, "/labels") })),
+        ("POST", [disk @ .., "resize"]) => edited(objects, &disk.join("/"), &json!({ "sizeGb": at(&call.body, "/sizeGb") })),
         ("POST", [owner @ .., "addPeering" | "removePeering"]) => {
             let (owner, added, name) = (owner.join("/"), at(&call.body, "/networkPeering"), at(&call.body, "/name"));
             let held = objects.held.get(&owner).and_then(|network| network["peerings"].as_array()).cloned().unwrap_or_default();

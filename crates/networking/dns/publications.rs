@@ -82,7 +82,7 @@ impl ZoneClient {
         let standing = standing.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(standing
             .into_iter()
-            .filter(|progress| !matches!(progress, Progress::Finished | Progress::Expired))
+            .filter(|progress| !matches!(progress, Progress::Finished | Progress::Expired | Progress::Ending { .. }))
             .min_by_key(|progress| matches!(progress, Progress::Pending { .. }))
             .unwrap_or(Progress::Finished))
     }
@@ -116,7 +116,7 @@ impl ZoneClient {
 
     async fn look(&self, resolver: &TokioResolver, publication: &Publication, operations: &mut Vec<Operation>) -> Result<Publication, DnsError> {
         match self.progress(operations).await? {
-            Progress::Finished | Progress::Expired => {
+            Progress::Finished | Progress::Expired | Progress::Ending { .. } => {
                 operations.clear();
                 let seen = propagation(resolver, &self.zone.observed, publication.provable().collect()).await?;
                 let unproven = seen.into_iter().filter(|seen| !seen.is_proven()).collect::<Vec<_>>();

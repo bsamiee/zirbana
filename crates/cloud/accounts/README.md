@@ -31,7 +31,7 @@ pub async fn adopt(token: &str, name: &str, owner: Uuid) -> Result<Option<Record
     let named = disks.discover().try_filter(|disk| ready(disk.name.as_deref() == Some(name))).try_next().await?;
     let Some(disk) = named else { return Ok(None) };
     let held = disks.record(disk.identity, Some(owner)).await?;
-    disks.adopt(&held).await?;
+    disks.adopt(&held, None).await?;
     Ok(Some(held))
 }
 ```
@@ -45,7 +45,7 @@ Each provider is a feature, and no feature is on by default.
 | [INDEX] | [FEATURE]      | [ACCOUNT]                              | [CREDENTIAL]                                                          |
 | :-----: | :------------- | :------------------------------------- | :-------------------------------------------------------------------- |
 |  [01]   | `aws`          | `aws::connect`, `aws::Account`         | Access key, web identity, role to assume, or default chain of the SDK |
-|  [02]   | `azure`        | `azure::Client`, `azure::Subscription` | Access token, client secret, workload identity, or `Environment`      |
+|  [02]   | `azure`        | `azure::Client`, `azure::Subscription` | Access token, secret, workload or managed identity, or `Environment`  |
 |  [03]   | `google`       | `google::Client`, `google::Project`    | Service account, external account, Application Default Credentials    |
 |  [04]   | `digitalocean` | `digitalocean::Client`, `Team`         | API token                                                             |
 |  [05]   | `incus`        | `incus::Client`, `incus::Project`      | Unix socket, or client certificate with its key in PEM                |
@@ -56,30 +56,33 @@ Each package lists the rights its kinds need. Connecting asks the provider nothi
 
 - `Location` limits an account to a region and zone. Without a region, reads cover the whole account
 - `cloudflare::Account` can leave its ID out while the token lists exactly one account
+- `google::Client::account` names the signed-in account by its email, and is `None` for an external account that impersonates none
 - Access tokens of Azure and session tokens of AWS end after a while, and are not renewed
-- On an Azure machine with a managed identity, set `AZURE_TOKEN_CREDENTIALS=prod`, or `Environment` passes the identity over
+- `ManagedIdentity` of Azure takes the client ID of a user-assigned identity
+- For the system-assigned identity of an Azure machine, set `AZURE_TOKEN_CREDENTIALS=prod`, or `Environment` passes it over
 
 ## [03]-[OPERATIONS]
 
 `discover` streams everything at the location. `read` finds one object by ID or UUID, and returns `None` only when the provider says that it does not exist. `survey` lists every object with its holder and what you would change.
 
-`create` sends one order, marked with the UUID you pass. `adopt` marks an object that has no mark. `change` sends only what differs. `remove` deletes the object you recorded. `release` marks an object of yours as nobody's, so that any owner can adopt it.
+`create` sends one order, marked with the UUID you pass. `adopt` marks an object that has no mark, or one that still has the mark you pass as `lost`. `change` sends only what differs. `remove` deletes the object you recorded. `release` marks an object of yours as nobody's, so that any owner can adopt it.
 
 None of these calls waits for the provider. They return a `Submission`, which you can store as JSON. When it holds an operation, ask `status` until that is `Finished`. Then `read` until the object is `ready`, or until `failure` says why it never will be.
 
 - While the provider works on the object, `change` and `remove` can return without sending anything. Repeat them until `read` shows the result
 - `Progress::Awaiting` needs a person, as for an unpaid order
+- `Progress::Ending` needs nobody. The object goes by itself when its paid term ends
 - Failed objects stay, and can cost money until you remove them
 - Regions that fail are errors within the stream of `discover`. `try_next` ends at the first one, `survey` keeps the rest
 - `adopt` does not compare the object with what you want, so look at it first
 
-Marks are tags or labels with the key `owning-request`. `adopt`, `change` and `remove` refuse an object with another mark. `change` and `remove` also refuse one without a mark. Some kinds take none, and `Supplier::marks` is false for them. Only your record then names the owner, and a second program can take the same object.
+Marks are tags or labels with the key `owning-request`. `adopt`, `change` and `remove` refuse an object with another mark. After you lost the record of an object, pass the UUID in its mark to `adopt` as `lost`, and yours takes its place. `change` and `remove` also refuse one without a mark. Some kinds take none, and `Supplier::marks` is false for them. Only your record then names the owner, and a second program can take the same object.
 
 ## [04]-[LOST_REPLIES]
 
 Providers can carry out an order and lose the reply. Take a new UUID for each order, and save it with the request before you call `create`. When `create` fails, ask the error:
-- `rejected()` is true -> nothing was made. Remove the cause and order again
-- `rejected()` is false -> nobody knows yet. Call `made` with the same request and UUID
+- `is_rejected()` is true -> nothing was made. Remove the cause and order again
+- `is_rejected()` is false -> nobody knows yet. Call `made` with the same request and UUID
 
 When `made` finds the object, continue with it. When it finds nothing, `Supplier::replay` decides:
 
@@ -164,12 +167,86 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 - `ready` must be false while the provider still works
 - Send orders with `Team::post` or the like, or end the call with `map_err(ProviderError::mutation)`. Otherwise a lost reply counts as rejected
 
-## [06]-[LIMITS]
+## [06]-[ADD_A_SUPPLIER]
+
+Bring a company that this package does not name with an account type of your own. State the company as a `Provider`, the login in `Scope`, and in `Natives` how its API lists, marks and deletes. This also needs `futures` and `reqwest`, and no feature of this package:
+
+```rust
+#![feature(default_field_values)]
+
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt, stream};
+use reqwest::Method;
+use serde_json::{Value, json};
+use uuid::Uuid;
+use zirbana_accounts::http::Client;
+use zirbana_accounts::{Company, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Scope, Submission};
+
+pub const HARBOR: Provider = Provider::Other(&Company { name: "Harbor", .. });
+
+#[derive(Debug)]
+pub struct Harbor {
+    api: Client,
+    account: String,
+}
+
+impl Harbor {
+    pub fn connect(token: &str, account: String) -> Result<Self, ProviderError> { Ok(Self { api: Client::hosted(HARBOR, "https://api.harbor.example/v1/")?.authorized("Bearer", token)?, account }) }
+
+    pub async fn order(&self, kind: &str, owner: Uuid, stated: &Value) -> Result<Submission, ProviderError> {
+        let name = Owner::name("harbor", owner);
+        self.api.submit(Method::PUT, [kind, &name], Some(stated)).await.map(|()| Submission::new(name, None))
+    }
+
+    pub async fn change(&self, kind: &str, id: &str, stated: &Value) -> Result<Option<Operation>, ProviderError> {
+        self.api.submit(Method::PATCH, [kind, id], Some(stated)).await.map(|()| None)
+    }
+}
+
+#[async_trait]
+impl Scope for Harbor {
+    fn provider(&self) -> Provider { HARBOR }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.account.clone())) }
+}
+
+#[async_trait]
+impl Natives<Value> for Harbor {
+    type Endpoint = &'static str;
+
+    fn rows(&self, kind: &'static str, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Value, ProviderError>> {
+        stream::once(self.api.get::<Vec<Value>>([kind], &[])).map_ok(|rows| stream::iter(rows).map(Ok)).try_flatten().boxed()
+    }
+
+    async fn fetch(&self, kind: &'static str, id: &str) -> Result<Option<Value>, ProviderError> { self.api.find([kind, id]).await }
+
+    async fn tag<T: Sync>(&self, kind: &'static str, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.change(kind, &found.identity.id, &json!({ "owner": owner })).await
+    }
+
+    async fn erase<T: Sync>(&self, kind: &'static str, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.api.delete([kind, &found.identity.id]).await.map(|()| None)
+    }
+}
+```
+
+Each `Kind<Harbor>` you write then has every operation above. The [compute package](../compute/README.md#07-machines_of_another_company) shows its machines. An account that shares nothing between its kinds can implement `Supplier` for each instead.
+
+`Company` states what holds for every account of the company:
+- `ignores_case` -> IDs and sizes that differ in case alone are the same. Otherwise each is an object of its own
+- `moves_addresses` -> an address goes from one machine to the next in one request. Otherwise unassign it first
+
+What differs by account is in `Scope`:
+- `location` limits it to a region and zone. Name both on each `Observation` too, as nothing derives one from the other
+- `status` follows an `Operation`. Write it when an order or change returns one
+- `reaches` is needed when one login opens more than one account
+
+## [07]-[LIMITS]
 
 - This package keeps no records and waits for nothing. [`zirbana-provisioning`](../../infrastructure/provisioning/README.md) does both
 - No order to a real account has tested this package. What `replay` promises comes from the documentation of the providers
-- `Provider` is a closed list. Another company needs a new variant in this package
-- One login can reach more than one account. For an account type of your own, write `Scope::reaches` then
+- Stored operations of your own company can be read back. A `Provider` in other JSON is read only when this package names it
 - Run work that looks once in `look_once`. A host that never answered then fails each later request at once
 - Build a client of the AWS SDK on `aws_sdk::http_client`, and one of `object_store` on `object_store::RedactingConnector`. Both keep your session token out of errors and logs
 - For a request that no kind covers, `http::Client` sends JSON to any endpoint of these providers

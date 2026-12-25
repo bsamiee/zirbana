@@ -14,6 +14,7 @@ use zirbana::errors::InvalidValue;
 use zirbana::machine::{Certificate, Cipher, Compression, HostKeyAlgorithm, KeyExchange, Mac, PublicKey};
 use zirbana::names::{ContainerVariable, Domain, Endpoint, Folder, Host, HttpsEndpoint, Key, Name, Platform, Threshold, UserName, VariableName};
 use zirbana::provider::github::{Branch, Repository};
+use zirbana::provider::google::BillingExport;
 use zirbana::provider::incus::SocketPath;
 use zirbana::provider::{DatabaseUrl, ProviderName};
 use zirbana::quantities::{Days, Duration, Interval, Size};
@@ -57,6 +58,11 @@ fn found<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { text.pa
     &["0 3 * *", "0 3 * * 5-7", "0 3 * SUN *", "*/0 * * * *", "0 /4 * * *", "0 3 * */FEB *", "0 0 30 2 *", "0 3 L * *", "0 3 * * 5#1"]
 )]
 #[case::binary(kept::<BinaryName>, &["worker", "my-app_2"], &["", "-worker", "bin/worker", "my app"])]
+#[case::billing_export(
+    kept::<BillingExport>,
+    &["shop.billing.gcp_billing_export_resource_v1_0A1B2C_3D4E5F", "example.com:shop.billing.charges-view"],
+    &["", "gcp_billing_export_v1_1", "billing.gcp_billing_export_v1_1", "shop.billing.", "shop.billing.a` WHERE TRUE"]
+)]
 #[case::provider_name(kept::<ProviderName>, &["KVM 2", "projects/debian-cloud/global/images/family/debian-13"], &["", " ", "eu-west-1 ", "eu-\nwest-1"])]
 #[case::public_key(
     kept::<PublicKey>,
