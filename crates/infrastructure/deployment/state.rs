@@ -275,7 +275,7 @@ impl Snapshot {
             *running = earlier.chain(committed.apps.clone()).collect();
             Some(Committed { apps: running.clone(), ..committed.clone() })
         });
-        running.collect::<Vec<_>>().into_iter().rev()
+        running.collect::<Vec<_>>().into_iter().rev().unique_by(|held| held.release.revision).collect::<Vec<_>>().into_iter()
     }
 
     pub(crate) fn earlier(&self) -> Option<Committed> {
