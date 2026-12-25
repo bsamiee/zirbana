@@ -50,7 +50,7 @@ opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_ex
 petgraph = { workspace = true, features = ["graphmap", "std"] }
 procfs-core.workspace = true
 regex-syntax.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["net"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_jcs.workspace = true

@@ -264,8 +264,13 @@ fn a_process_connection_takes_the_host_it_is_given_and_the_declared_port() -> Re
 #[case::both_units_missing(&[], "5432, 6432")]
 fn connection_whose_record_holds_no_loopback_port_for_a_unit_is_refused_naming_every_missing_port(#[case] kept: &[(u16, u16)], #[case] missing: &str) -> Result<(), InvalidValue> {
     let (password, instance) = (SecretString::from("q8Lr2VxT"), Name::try_new("main")?);
-    let unported =
-        outputs(Connection::Database { native_name: "shop_db", login: "shop_db", password: &password, reader: &password }, ServiceKind::RelationalDatabase, &instance, ServiceEngine::Postgres, &loopback(kept));
+    let unported = outputs(
+        Connection::Database { native_name: "shop_db", login: "shop_db", password: &password, reader: &password },
+        ServiceKind::RelationalDatabase,
+        &instance,
+        ServiceEngine::Postgres,
+        &loopback(kept),
+    );
     assert_matches!(&unported, Err(PlanError::Unconnected { subject, reason }) if **subject == named(&instance) && reason.ends_with(missing), "a database whose record keeps {kept:?}");
     Ok(())
 }

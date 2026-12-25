@@ -1,5 +1,5 @@
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use secrecy::SecretString;
@@ -28,6 +28,10 @@ pub(super) fn container(engine: Engine, category: ServiceKind, secrets: &BTreeMa
 async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOnce(Server) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let connecting = async |port| work(Server::connect(port, target.stored.secret(Generated::Password)?, Ready::within().into()).await?).await;
     target.docker.with_loopback(target.stored.port(PORT)?, connecting).await
+}
+
+pub(super) async fn others(target: ServiceTarget<'_>, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, DeploymentError> {
+    connected(target, async |server| Ok(server.other_data(known).await?)).await
 }
 
 pub(crate) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> { connected(target, async |server| Ok(server.clear(name).await?)).await }

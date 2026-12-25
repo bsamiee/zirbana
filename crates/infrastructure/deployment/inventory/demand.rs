@@ -67,8 +67,8 @@ pub(crate) fn evidence<'observed>(
 }
 
 fn recorded(evidence: &mut Evidence, state: &Snapshot) {
-    let instances = &state.contents.record.instances;
-    evidence.retained = state.contents.volumes.iter().map(|(name, on)| (state.contents.record.address(name), on.clone())).collect();
+    let instances = &state.services.instances;
+    evidence.retained = state.volumes.iter().map(|(name, on)| (state.services.address(name), on.clone())).collect();
     evidence.installed.extend(instances.iter().filter_map(|(name, held)| Some((name.clone(), Installation::clone(held.postgres.as_deref()?)))));
     for (address, request) in state.records.iter().filter_map(|(address, record)| Some((address, record.standing.as_ref()?))) {
         let workload = if let [Segment::Instance(_), Segment::Runtime] = address.segments() { address.parent() } else { None }.unwrap_or_else(|| address.clone());

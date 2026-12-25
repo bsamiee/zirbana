@@ -180,13 +180,13 @@ pub(crate) async fn share(
     let ((host, port), endpoints) = (endpoint(name, &access.endpoint)?, administered(name, &access)?);
     let logins = instance.shares.iter().flat_map(|share| [share.native_name.clone(), engine_role(&share.native_name, EngineRole::Reader)]).collect::<Vec<_>>();
     let drawing = claim.update(|state| {
-        let record = core::mem::take(&mut state.contents.record);
-        state.contents.record = draw_credentials(record, name, logins.iter().map(|role| (role.as_str(), CredentialKind::Login)), UnwrapErr(SysRng));
+        let record = core::mem::take(&mut state.services);
+        state.services = draw_credentials(record, name, logins.iter().map(|role| (role.as_str(), CredentialKind::Login)), UnwrapErr(SysRng));
         Ok::<_, DeploymentError>(())
     });
     drawing.await?;
     let state = claim.state();
-    let record = state.contents.record.instances.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
+    let record = state.services.instances.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
     let requests = instance.shares.iter().filter_map(|share| match &share.kind {
         ShareKind::Database { extensions, settings, limits, .. } => Some(DatabaseRequest::new(share, (extensions, settings), *limits)),
         _ => None,
@@ -237,7 +237,7 @@ pub(crate) async fn share(
 }
 
 pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {
-    let recorded = state.contents.record.instances.get(instance.name()).map_or_default(|record| postgres::recorded_roles(&[], record));
+    let recorded = state.services.instances.get(instance.name()).map_or_default(|record| postgres::recorded_roles(&[], record));
     recorded.into_keys().filter(|database| !instance.shares.iter().any(|share| share.native_name == *database)).collect()
 }
 
@@ -295,7 +295,7 @@ pub(crate) async fn major<Machine>(
         (major, _) => major,
     };
     let is_moved = |held: &Configuration| (&held.provider.region, &held.provider.credential) != (&provider.region, &provider.credential);
-    let retained = state.contents.volumes.get(name).map(|machine| format!("the retained volume on {machine} requires a data transfer before switching to managed hosting"));
+    let retained = state.volumes.get(name).map(|machine| format!("the retained volume on {machine} requires a data transfer before switching to managed hosting"));
     let moved = prior.as_ref().filter(|prior| is_moved(prior)).map(|_| "moving a managed database requires a data transfer".to_owned());
     let upgraded = prior.as_ref().filter(|prior| stated.is_some_and(|major| major != prior.major)).map(|_| "changing a managed PostgreSQL major requires an upgrade".to_owned());
     retained.or(moved).or(upgraded).map_or(Ok(()), |reason| Err(unsupported_by(name, reason)))?;
@@ -319,6 +319,12 @@ pub(crate) async fn find(accounts: &Accounts, state: &Snapshot, address: &Addres
     let found = servers.read(Lookup::Id(&held.identity.id)).await?;
     let is_same = found.as_ref().is_none_or(|found| found.is(team.provider(), &held.identity) && servers.owns(found, held.owner));
     is_same.then_some(found).ok_or_else(|| refused(address, "differs from its recorded owner"))
+}
+
+pub(crate) async fn others(address: &Address, known: &BTreeSet<&str>, accounts: &Accounts, state: &Snapshot, bound: NonZero<usize>) -> Result<BTreeSet<String>, DeploymentError> {
+    let Some((configuration, found)) = configuration(state, address)?.zip(find(accounts, state, address).await?) else { return Ok(BTreeSet::new()) };
+    let (access, name) = (configuration.account(accounts).await?.connection(&found, false).await?, Name::try_new(&*configuration.resource)?);
+    Ok(postgres::server(administered(&name, &access)?, bound).other_databases(known).await?)
 }
 
 pub(crate) async fn dispose(instance: &Address, database: &str, accounts: &Accounts, state: &Snapshot, bound: NonZero<usize>) -> Result<(), DeploymentError> {

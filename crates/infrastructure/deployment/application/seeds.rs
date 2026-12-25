@@ -38,7 +38,7 @@ pub(crate) struct Contents<'run> {
 impl Contents<'_> {
     pub(crate) async fn reconcile(&self, services: &Services<'_>, retires: bool, settled: impl Fn(&Address, Result<(), DeploymentError>)) -> Result<(), DeploymentError> {
         let _writing = OptionFuture::from(services.shares_a_proxy().then(|| self.proxies.lock())).await;
-        let record = self.claim.state().contents.record.clone();
+        let record = self.claim.state().services.clone();
         let failures = services.reconcile(self.docker, &record, retires, async |instance, created| self.intend(instance, created).await, settled).await?;
         DeploymentError::all(failures.into_iter().map(|(_, error)| error))
     }

@@ -6,7 +6,7 @@ use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSet
 use itertools::Itertools;
 use uuid::Uuid;
 
-use crate::containers::{auto_removes, is_active, is_running, ports};
+use crate::containers::{auto_removes, is_running, ports};
 use crate::devices::identity;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -69,9 +69,6 @@ impl Occupancy<'_> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[must_use]
-pub fn must_stop_before(current: &ContainerInspectResponse, next: &ContainerInspectResponse) -> bool { current.id != next.id && is_active(current) && !Occupancy::from(next).can_run_beside(current) }
 
 fn reserves_same_address(next: &EndpointSettings, held: &EndpointSettings) -> bool {
     let requested = next.ipam_config.as_ref();

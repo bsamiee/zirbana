@@ -47,7 +47,7 @@ fn register(home: &Path, root: &Path, docker: Option<CheckoutDocker>) -> io::Res
     stored(async {
         let claim = store.open(&literal!(Name, LOCAL), Scope::everything(), &holder).await?;
         let registering = claim.update(|state| {
-            state.contents.checkout = Some(Checkout { folder: root.into(), docker });
+            state.checkout = Some(Checkout { folder: root.into(), docker });
             Ok::<_, StateFailure>(())
         });
         registering.await?;
@@ -58,7 +58,7 @@ fn register(home: &Path, root: &Path, docker: Option<CheckoutDocker>) -> io::Res
 
 fn registered(home: &Path, root: &Path) -> io::Result<Option<Checkout>> {
     let (store, _) = records(home, root);
-    Ok(stored(store.read(&literal!(Name, LOCAL)))?.contents.checkout)
+    Ok(stored(store.read(&literal!(Name, LOCAL)))?.checkout)
 }
 
 // --- [PROCESSES] -----------------------------------------------------------------------

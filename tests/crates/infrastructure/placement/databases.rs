@@ -31,9 +31,15 @@ fn at(address: &str) -> Result<Address, InvalidValue> { address.parse() }
 #[test]
 fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(), Failure> {
     fn here<const S: usize>(name: Address, retention: &str, senders: [(Address, usize); S]) -> Result<MessageBinding, InvalidValue> {
-        Ok(MessageBinding { native_name: resource_name(&name, ServiceKind::Queue), name, delivery: DeliveryMode::Stored { retention: retention.parse()?, partition: None, size: None, senders: BTreeMap::from(senders) } })
+        Ok(MessageBinding {
+            native_name: resource_name(&name, ServiceKind::Queue),
+            name,
+            delivery: DeliveryMode::Stored { retention: retention.parse()?, partition: None, size: None, senders: BTreeMap::from(senders) },
+        })
     }
-    fn there(name: Address, receiver: &str) -> Result<MessageBinding, InvalidValue> { Ok(MessageBinding { native_name: resource_name(&name, ServiceKind::Queue), name, delivery: DeliveryMode::Forwarded(Id::try_from(Name::try_new(receiver)?)?) }) }
+    fn there(name: Address, receiver: &str) -> Result<MessageBinding, InvalidValue> {
+        Ok(MessageBinding { native_name: resource_name(&name, ServiceKind::Queue), name, delivery: DeliveryMode::Forwarded(Id::try_from(Name::try_new(receiver)?)?) })
+    }
     fn database<const Q: usize, const T: usize>(
         owner: Address,
         native_name: &str,
