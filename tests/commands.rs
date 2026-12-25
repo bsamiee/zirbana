@@ -124,7 +124,7 @@ fn answering(status: &'static str) -> io::Result<SocketAddr> {
             thread::spawn(move || {
                 let head = BufReader::new(&asked).lines().take_while(|line| line.as_ref().is_ok_and(|line| !line.is_empty())).collect::<io::Result<Vec<_>>>()?.join("\n");
                 let code = status.split(' ').skip(1).collect::<String>();
-                let body = format!("<Error><Code>{code}</Code><Message>The request is refused.</Message><Token-0><![CDATA[{head}]]></Token-0></Error>");
+                let body = format!("<Error><Code>{code}</Code><Message><![CDATA[The request is refused. It said {head}]]></Message></Error>");
                 write!(asked, "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
             });
         });

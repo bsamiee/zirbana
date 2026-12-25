@@ -9,6 +9,7 @@ use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvid
 use jiff::{SignedDuration, Timestamp};
 use object_store::aws::{AmazonS3Builder, AwsCredential, AwsCredentialProvider, resolve_bucket_region};
 use object_store::azure::{AzureCredential, MicrosoftAzureBuilder};
+use object_store::client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector};
 use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
 use object_store::{BackoffConfig, ClientOptions, CredentialProvider, ObjectStore, RetryConfig, StaticCredentialProvider};
 use sqlx::postgres::PgConnectOptions;
@@ -35,7 +36,8 @@ pub(crate) struct Opened {
 
 impl Opened {
     fn bucket(name: &str, storage: ObjectStorage, endpoint: &str, region: &str, credentials: AwsCredentialProvider) -> Result<Self, StateFailure> {
-        let state = AmazonS3Builder::new().with_bucket_name(name).with_endpoint(endpoint).with_region(region).with_allow_http(true).with_credentials(credentials).build()?;
+        let state = AmazonS3Builder::new().with_bucket_name(name).with_endpoint(endpoint).with_region(region).with_allow_http(true).with_credentials(credentials);
+        let state = state.with_http_connector(Unechoed).build()?;
         Ok(Self { state: Some(Arc::new(state)), archives: Some(Arc::new(S3 { storage, bucket: name.to_owned() })) })
     }
 
@@ -44,6 +46,28 @@ impl Opened {
         let resumed = RetryConfig { retry_timeout: Duration::MAX, backoff: BackoffConfig { init_backoff: Duration::from_secs(1), ..BackoffConfig::default() }, ..RetryConfig::default() };
         let (state, archives) = (build(ClientOptions::new(), RetryConfig::default())?, build(transfers, resumed)?);
         Ok(Self { state: Some(Arc::new(state)), archives: Some(Arc::new(Objects { store: Arc::new(archives), provider })) })
+    }
+}
+
+#[derive(Debug)]
+struct Unechoed;
+
+impl HttpConnector for Unechoed {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> { ReqwestConnector::default().connect(options).map(|client| HttpClient::new(UnechoedClient(client))) }
+}
+
+#[derive(Debug)]
+struct UnechoedClient(HttpClient);
+
+#[async_trait]
+impl HttpService for UnechoedClient {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let token = request.headers().get("x-amz-security-token").and_then(|token| token.to_str().ok()).map(str::to_owned);
+        let answer = self.0.execute(request).await?;
+        let Some(token) = token.filter(|_| !answer.status().is_success()) else { return Ok(answer) };
+        let (head, body) = answer.into_parts();
+        let body = String::from_utf8_lossy(&body.bytes().await?).replace(&token, "…");
+        Ok(HttpResponse::from_parts(head, body.into()))
     }
 }
 

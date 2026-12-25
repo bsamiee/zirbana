@@ -200,3 +200,5 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 - `send` and `query` return an answer with any status. Call `accepted` or `decode` on it, and `mutation` on the error of a write
 - Requests end after one minute. Redirects are followed for reads, and only on the same host
 - `follow` and `pages` read a listing page by page, and fail when the provider repeats a page
+
+Every AWS and S3 client shares the connections of `aws_sdk::http_client`. A refusal that repeats the session token arrives without it, so no error or log line can hold it.
