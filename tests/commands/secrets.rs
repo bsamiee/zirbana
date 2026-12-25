@@ -300,6 +300,18 @@ fn one_secret_in_two_checkouts_has_no_digest_in_common() -> io::Result<()> {
     &["state", "inspect", "production"],
     "journal"
 )]
+#[case::store_url(json!({ "state": { "postgresStore": { "url": "postgresql://trial:confidential-word/x@state.invalid/studio" } } }), &["plan"], "state.postgresStore.url")]
+#[case::login_in_a_repository(json!({ "registry": "trial:confidential-word@registry.invalid/shop" }), &["plan"], "registry")]
+#[case::secret_in_place_of_its_reference(
+    json!({ "apps": [{ "id": "app:web", "source": { "node": { "path": "./web" } }, "settings": { "stripeKey": { "secret": "confidential-word" } } }] }),
+    &["plan"],
+    "settings.stripeKey"
+)]
+#[case::variable_no_process_can_hold(
+    json!({ "local": { "containers": [{ "id": "container:cache", "image": "busybox", "env": { "TOKEN": "confidential-word\0" } }] } }),
+    &["plan"],
+    "env.TOKEN"
+)]
 #[case::store_in_an_argument(json!({}), &["state", "move", "--to", r#"{"postgresStore":{"url":"postgresql://trial:confidential-word@state.invalid/studio"}}"#], "--to")]
 #[case::header_without_a_name(json!({}), &["telemetry", "probe", "http://127.0.0.1:1", "--header", "confidential-word"], "--header")]
 #[case::endpoint(json!({}), &["telemetry", "probe", "http://trial:confidential-word@127.0.0.1:99999"], "<ENDPOINT>")]

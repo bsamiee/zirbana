@@ -127,7 +127,7 @@ impl Accounts {
     pub(crate) async fn service_storage(&self, offering: &HostedService) -> Result<Option<ObjectStorage>, DeploymentError> {
         let accounts = self.scope(offering.credential_scope());
         Ok(match offering {
-            HostedService::AwsObjectStorage(spec) => Some(ObjectStorage::aws(&accounts.aws(&spec.region, offering).await?, Location { region: Some(spec.region.clone()), zone: None })),
+            HostedService::AwsObjectStorage(spec) => Some(ObjectStorage::aws(&accounts.aws(&spec.region, offering).await?, Location { region: Some(spec.region.to_string()), zone: None })),
             HostedService::DigitaloceanSpaces(spec) => {
                 let [id, secret] = accounts.keys(SPACES, offering)?;
                 Some(ObjectStorage::digitalocean(&spec.region, AccessKey { id, secret, session_token: None }))
@@ -146,7 +146,7 @@ impl Accounts {
         let opened = match store {
             Store::Aws(spec) => {
                 let region = match &spec.region {
-                    Some(region) => region.clone(),
+                    Some(region) => region.to_string(),
                     None => accounts.region_of(name, store).await?,
                 };
                 let config = accounts.aws(&region, store).await?;
@@ -184,7 +184,7 @@ impl Accounts {
                 let client = accounts.azure(store)?;
                 let endpoint = client.blob_endpoint(&spec.account);
                 let credentials = accounts.issuing(Issued(client), credentials::AZURE, store).await?;
-                let container = MicrosoftAzureBuilder::new().with_account(&spec.account).with_container_name(name).with_endpoint(endpoint).with_credentials(credentials);
+                let container = MicrosoftAzureBuilder::new().with_account(spec.account.as_ref()).with_container_name(name).with_endpoint(endpoint).with_credentials(credentials);
                 Opened::objects(Provider::Azure, |limits, retries| container.clone().with_client_options(limits).with_retry(retries).build())?
             }
             Store::Postgres(spec) => {

@@ -133,12 +133,16 @@ impl<'model> Model<'model> {
     }
 
     pub(super) fn misplaced(&self) -> impl Iterator<Item = PlacementConflict> {
-        let joined = self.workloads.prerequisites.iter().filter(|edge| edge.is_new && [&edge.workload, &edge.target].iter().all(|end| self.workloads.held.contains_key(*end)));
-        let parted = joined.flat_map(move |edge| self.candidates(&edge.workload).filter_map(move |source| self.missing(edge, source)));
-        self.placed().flat_map(move |(demand, machine, _)| self.suitable(demand, machine).err().into_iter().chain(self.unreachable(demand, machine))).chain(parted)
+        self.placed().flat_map(move |(demand, machine, _)| self.suitable(demand, machine).err().into_iter().chain(self.unreachable(demand, machine)))
     }
 
-    fn conflicts(&self) -> Vec<PlacementConflict> { self.overcommitted(self.placed()).into_iter().chain(self.misplaced()).collect() }
+    fn parted(&self) -> impl Iterator<Item = PlacementConflict> {
+        let Workloads { held, prerequisites, .. } = self.workloads;
+        let joined = prerequisites.iter().filter(move |edge| edge.is_new && held.contains_key(&edge.workload) && held.contains_key(&edge.target));
+        joined.flat_map(move |edge| self.candidates(&edge.workload).filter_map(move |source| self.missing(edge, source)))
+    }
+
+    fn conflicts(&self) -> Vec<PlacementConflict> { self.overcommitted(self.placed()).into_iter().chain(self.misplaced()).chain(self.parted()).collect() }
 
     pub(super) fn admit(&self) -> Result<(), PlanError> { none(self.conflicts()).map_err(PlanError::Conflicts) }
 
@@ -173,7 +177,7 @@ impl<'model> Model<'model> {
     pub(super) fn solve(&self, search: Search, options: &mut SolveOptions) -> Result<(Workloads, Option<TerminationReason>), PlanError> {
         let choices = self.workloads.requested.values().map(|demand| self.choice(demand)).collect_vec();
         let certain = choices.iter().flat_map(Eligible::certain).collect_vec();
-        none(choices.iter().flat_map(Eligible::refusals).chain(self.overcommitted(certain.iter().copied()))).map_err(PlanError::Conflicts)?;
+        none(choices.iter().flat_map(Eligible::refusals).chain(self.overcommitted(certain.iter().copied())).chain(self.parted())).map_err(PlanError::Conflicts)?;
         let settled = choices.iter().all(Eligible::is_settled).then_some((certain, None));
         let solved = settled.map_or_else(|| assign(self, &choices, search, options), Ok);
         let (placed, termination) = solved.map_err(|error| match error {

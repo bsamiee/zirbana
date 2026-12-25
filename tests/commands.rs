@@ -49,7 +49,11 @@ impl Project {
         Ok(project)
     }
 
-    fn declaring(definition: &str) -> io::Result<Self> { Self::new(&[("backend.ts", &format!(r#"export default {{ schema: "<version>", backend: "tools", {definition} }};"#))]) }
+    fn declaring(definition: &str) -> io::Result<Self> {
+        let project = Self::new(&[("backend.ts", &format!(r#"export default {{ schema: "<version>", backend: "tools", {definition} }};"#))])?;
+        ["site", "web", "worker"].into_iter().try_for_each(|app| fs_err::create_dir(project.path(app)))?;
+        Ok(project)
+    }
 
     fn path(&self, name: &str) -> PathBuf { self.folder.path().join(name) }
 

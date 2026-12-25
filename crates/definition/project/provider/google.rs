@@ -1,24 +1,21 @@
 use crate::machine::{AssetOption, Login, Offering, ProviderLocation, ProviderScope};
 use crate::names::VariableName;
+use crate::provider::ProviderName;
 use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[record(PartialOrd, Ord)]
-#[schemars(rename = "google.Compute", description = "A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing.")]
+#[schemars(rename = "google.Compute", description = "A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing.")]
 pub struct Compute {
     #[schemars(description = "The Google Cloud project ID.")]
-    pub project: String,
+    pub project: ProviderName,
     #[schemars(description = "The Compute Engine zone.")]
-    pub zone: String,
+    pub zone: ProviderName,
     #[schemars(description = "The Compute Engine machine type name.")]
-    pub machine_type: String,
-    #[schemars(description = "The source image resource path for the boot disk.")]
-    pub image: Option<String> = None,
-    #[schemars(description = "An existing network resource path. Omit when a subnetwork identifies its network.")]
-    pub network: Option<String> = None,
-    pub subnetwork: Option<String> = None,
-    pub external_ip: bool = false,
+    pub machine_type: ProviderName,
+    #[schemars(description = "Image and network of the instance to create.")]
+    pub launch: Option<Launch> = None,
     #[schemars(description = "Credential variable prefix for Google Cloud.")]
     pub credential: Option<VariableName> = None,
 }
@@ -26,11 +23,11 @@ pub struct Compute {
 impl Compute {
     pub(crate) fn offering(&self) -> Offering<'_> {
         Offering {
-            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Google { project: &self.project, zone: &self.zone } },
-            launches: self.image.is_some(),
+            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Google { project: &self.project, zone: Some(&self.zone) } },
+            launches: self.launch.is_some(),
             login: Login::Unprivileged,
-            unattached: self.network.is_none() && self.subnetwork.is_none(),
-            private: !self.external_ip,
+            unattached: self.launch.as_ref().is_some_and(|launch| launch.network.is_none() && launch.subnetwork.is_none()),
+            private: self.launch.as_ref().is_some_and(|launch| !launch.external_ip),
             options: &[AssetOption::Device, AssetOption::Interface],
             ..
         }
@@ -38,19 +35,32 @@ impl Compute {
 }
 
 #[record(PartialOrd, Ord)]
+#[schemars(rename = "google.Launch", description = "Image and network of a Compute Engine instance to create.")]
+pub struct Launch {
+    #[schemars(description = "The source image resource path for the boot disk.")]
+    pub image: ProviderName,
+    #[schemars(description = "An existing network resource path. Omit when a subnetwork identifies its network.")]
+    pub network: Option<ProviderName> = None,
+    #[schemars(description = "An existing subnetwork resource path. Omit when a declared subnet assigns this machine.")]
+    pub subnetwork: Option<ProviderName> = None,
+    #[schemars(description = "Assign a public IPv4 address.")]
+    pub external_ip: bool = false,
+}
+
+#[record(PartialOrd, Ord)]
 #[schemars(rename = "google.CloudSql", description = "Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable.")]
 pub struct CloudSql {
     #[schemars(description = "The Google Cloud project ID.")]
-    pub project: String,
+    pub project: ProviderName,
     #[schemars(description = "The Google Cloud region.")]
-    pub region: String,
+    pub region: ProviderName,
     #[schemars(description = "The Cloud SQL instance tier.")]
-    pub tier: String,
+    pub tier: ProviderName,
     pub credential: Option<VariableName> = None,
 }
 
 #[record(PartialOrd, Ord)]
 #[schemars(rename = "google.Zone")]
 pub struct Zone {
-    pub project: String,
+    pub project: ProviderName,
 }

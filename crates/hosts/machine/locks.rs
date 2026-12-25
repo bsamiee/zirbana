@@ -21,8 +21,8 @@ impl Machine {
                     let _guard = Lock::acquire_async(path, Access::Exclusive).await?;
                     Ok(work.await)
                 } else {
-                    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-                    let mut holder = self.reconnect().await?.open(shell(HOLD, [parent, path]), privilege).await?;
+                    let file = Path::new(".").join(path);
+                    let mut holder = self.reconnect().await?.open(shell(HOLD, [file.parent().unwrap_or(&file), &file]), privilege).await?;
                     let outcome = match holder.read_u8().await {
                         Ok(0) => tokio::select! {
                             biased;
