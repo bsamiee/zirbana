@@ -237,8 +237,8 @@ pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project,
             },
         }
     };
-    let (machine, connectivity, (docker, accelerators, engine, bootstrap)) = tokio::join!(Host::observe(&host), Interface::observe(&host), Box::pin(answered));
-    Ok((Observation { machine: machine?, docker, connectivity: connectivity.into(), accelerators, bootstrap }, engine))
+    let (machine, connectivity, (docker, accelerators, reached, bootstrap)) = tokio::join!(Host::observe(&host), Interface::observe(&host), Box::pin(answered));
+    Ok((Observation { machine: machine?, docker, connectivity: connectivity.into(), accelerators, bootstrap }, reached))
 }
 
 fn known<T, E: Error>(out: &mut fmt::Formatter<'_>, subject: &str, reading: &Result<T, E>, show: impl FnOnce(&mut fmt::Formatter<'_>, &T) -> fmt::Result) -> fmt::Result {

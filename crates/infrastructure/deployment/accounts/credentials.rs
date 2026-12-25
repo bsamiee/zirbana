@@ -173,7 +173,7 @@ impl fmt::Display for Secret {
             Self::Named(name) => write!(f, "secret `{name}`"),
             Self::Credential { .. } => {
                 let sets = self.sets();
-                write!(f, "credential {}", sets.iter().format_with(", or ", |set, out| out(&set.iter().format_with(" with ", |name, out| out(&format_args!("`{name}`"))))))
+                write!(f, "credential {}", sets.iter().format_with(", or ", |set, joined| joined(&set.iter().format_with(" with ", |name, out| out(&format_args!("`{name}`"))))))
             }
         }
     }

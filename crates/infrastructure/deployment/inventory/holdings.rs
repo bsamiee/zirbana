@@ -1,9 +1,10 @@
+use core::future::ready;
 use core::num::NonZero;
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::FutureExt;
-use futures::future::{BoxFuture, join, ready};
+use futures::future::{BoxFuture, join};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;

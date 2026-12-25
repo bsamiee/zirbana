@@ -50,10 +50,10 @@ pub(crate) fn required_release(installation: &Installation, failure: &DockerErro
 }
 
 pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_ssh::Client, Docker, Daemon), DeploymentError> {
-    let answered = async |connection: zirbana_ssh::Client| {
-        let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
+    let answered = async |client: zirbana_ssh::Client| {
+        let docker = Docker::connect(zirbana_docker::Host::from(&client))?;
         let daemon = docker.daemon().await?;
-        Ok::<_, DockerError>((connection, docker, daemon))
+        Ok::<_, DockerError>((client, docker, daemon))
     };
     match answered(connection.clone()).await {
         Ok(engine) => Ok(engine),
@@ -64,8 +64,7 @@ pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_s
                 let installation = Installation::observe(&prepared, GROUP).await?;
                 let release = required_release(&installation, &failure);
                 prepare(&mut prepared, &installation.changes(&release), &release, GROUP, async || INSTALLER.read(&reqwest::Client::new()).await).await?;
-                let connection = prepared.into_client().ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
-                Ok(answered(connection).await?)
+                Ok(answered(prepared.into_client().ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?).await?)
             };
             machine.while_locked(&EngineHome::System.path(Location::InstallLock), Privilege::Root, preparing, DeploymentError::from).await
         }

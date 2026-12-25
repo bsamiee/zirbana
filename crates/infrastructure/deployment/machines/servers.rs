@@ -1,10 +1,13 @@
+use core::iter;
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::io;
 
 use backon::{ExponentialBuilder, Retryable};
 use futures::future::OptionFuture;
 use itertools::Itertools;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::time::Instant;
 use zirbana::machine::{Capacity, Machine, Retirement};
 use zirbana::names::Name;
@@ -86,13 +89,14 @@ fn retains(machine: &Machine, recorded: &Capacity) -> Result<(), DeploymentError
     is_here.ok_or_else(|| unsupported(machine, format!("its server is recorded as {recorded}, in another account or location than declared. Retire that server first")))?;
     let login = machine.server_connection().filter(|_| recorded.launches() && machine.capacity.launches());
     let launched = |capacity: &Capacity| launch(capacity, login.as_ref()?);
-    let [held, stated] = [recorded, &machine.capacity].try_map(serde_json::to_value)?;
-    let options = [&held, &stated].into_iter().filter_map(Value::as_object).flatten().filter_map(|(kind, options)| Some((kind, options.as_object()?)));
-    let options = options.flat_map(|(kind, options)| options.keys().map(move |option| (kind, option))).unique();
-    let fixed = options.filter_map(|(kind, option)| {
-        let mut changed = held.clone();
-        changed[kind][option] = stated[kind][option].clone();
-        serde_json::from_value(changed).map(|changed| (launched(&changed) != launched(recorded)).then_some(option)).transpose()
+    let stated = |capacity: &Capacity| BTreeMap::<String, BTreeMap<String, Value>>::deserialize(serde_json::to_value(capacity)?);
+    let (held, wanted) = (stated(recorded)?, stated(&machine.capacity)?);
+    let fixed = iter::zip(&held, &wanted).flat_map(|((kind, held), (_, wanted))| {
+        held.keys().chain(wanted.keys()).unique().filter_map(move |option| {
+            let changed = held.iter().filter(|(name, _)| *name != option).chain(wanted.get_key_value(option)).collect::<BTreeMap<_, _>>();
+            let changed = Capacity::deserialize(json!({ kind.as_str(): changed }));
+            changed.map(|changed| (launched(&changed) != launched(recorded)).then_some(option)).transpose()
+        })
     });
     let fixed = fixed.collect::<Result<Vec<_>, _>>()?;
     fixed.is_empty().ok_or_else(|| {
@@ -125,7 +129,7 @@ pub(crate) fn provider_scope(capacity: &Capacity) -> Result<Value, serde_json::E
 
 pub(crate) fn work(machine: &Machine) -> Result<Value, serde_json::Error> {
     let login = machine.server_connection().map(|login| (login.user, login.private));
-    Ok(serde_json::json!({ "capacity": serde_json::to_value(&machine.capacity)?, "origin": serde_json::to_value(&machine.origin)?, "login": serde_json::to_value(login)? }))
+    Ok(json!({ "capacity": serde_json::to_value(&machine.capacity)?, "origin": serde_json::to_value(&machine.origin)?, "login": serde_json::to_value(login)? }))
 }
 
 pub(crate) async fn converge(

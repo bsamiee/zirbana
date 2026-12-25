@@ -90,8 +90,8 @@ impl<'environment> Connections<'environment> {
             Some(Jump { client, .. }) => {
                 let mut held = client.lock().await;
                 let stated = (endpoint.host.as_ref(), endpoint.port, endpoint.user.as_ref());
-                match held.as_ref().filter(|client| !client.is_closed() && (client.host(), client.port(), client.user()) == stated) {
-                    Some(client) => Ok(client.clone()),
+                match held.as_ref().filter(|open| !open.is_closed() && (open.host(), open.port(), open.user()) == stated) {
+                    Some(open) => Ok(open.clone()),
                     None => Ok(held.insert(self.connect(machine, endpoint, state).await?).clone()),
                 }
             }
@@ -129,12 +129,12 @@ impl<'environment> Connections<'environment> {
 
     async fn through(&self, jump: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<Client, Arc<DeploymentError>> {
         let Jump { machine, attempt, .. } = self.jumps.get(jump).ok_or_else(|| DeploymentError::Unplaced { environment: jump.name().clone() })?;
-        let attempt = {
+        let shared = {
             let mut held = attempt.lock().await;
-            drop(held.take_if(|attempt| attempt.get().is_some_and(|ended| ended.as_ref().ok().is_none_or(Client::is_closed))));
+            drop(held.take_if(|earlier| earlier.get().is_some_and(|ended| ended.as_ref().ok().is_none_or(Client::is_closed))));
             held.get_or_insert_default().clone()
         };
-        attempt.get_or_init(async || self.open(machine, state).await.map_err(Arc::new)).await.clone()
+        shared.get_or_init(async || self.open(machine, state).await.map_err(Arc::new)).await.clone()
     }
 
     pub(crate) async fn login(&self, machine: &Machine) -> Result<Auth, DeploymentError> {

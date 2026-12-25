@@ -400,17 +400,17 @@ impl Inventory {
         let Planner { operator, named, bound, .. } = planner;
         let (accounts, topology, bound, mesh) = (&operator.accounts, operator.topology(named), *bound, operator.document.network.as_ref());
         let (placed, offers) = (&*requested, &self.databases);
-        let recorded = OptionFuture::from(state.map(async |state| {
+        let recorded = OptionFuture::from(state.map(async |held| {
             let instances = &placed.resources.instances;
             let databases = instances.iter().filter_map(|instance| Some((instance.address(), hosted::managed(instance)?))).collect();
             tokio::join!(
-                each(instances, bound, async |instance| hosted::major(instance, named, accounts, offers, state).await),
-                storage::observe(named, accounts, state, bound),
+                each(instances, bound, async |instance| hosted::major(instance, named, accounts, offers, held).await),
+                storage::observe(named, accounts, held, bound),
                 each(edge::tunnels(named).into_keys(), bound, async |tunnel| {
-                    let found = edge::find(named, accounts, state, &tunnel).await;
+                    let found = edge::find(named, accounts, held, &tunnel).await;
                     (tunnel, found)
                 }),
-                async { Surveying { planner, topology, state, databases }.read().await },
+                async { Surveying { planner, topology, state: held, databases }.read().await },
             )
         }));
         let (seen, networks, peers, recorded) = tokio::join!(
@@ -450,8 +450,8 @@ impl Inventory {
             }
         }
         for (address, _, origin) in dns::adopted(named) {
-            let recorded = self.settle(address.clone(), state.acquired(&address, origin)).flatten();
-            let is_held = recorded.is_some_and(|held| {
+            let acquired = self.settle(address.clone(), state.acquired(&address, origin)).flatten();
+            let is_held = acquired.is_some_and(|held| {
                 let is_same = |found: &Observation<Zone>| found.observed.provider.is_some_and(|provider| found.is(provider, &held.identity));
                 self.zones.iter().any(|found| is_same(found) && found.owning_request().is_none_or(|owner| Some(owner) == held.owner))
             });
