@@ -1,7 +1,9 @@
+use core::fmt;
 use core::num::NonZero;
+use std::collections::BTreeMap;
 
 use bytesize::ByteSize;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use microlp::{Stats, TerminationReason};
 use nonempty_collections::NEVec;
 use zirbana::errors::{InvalidValue, Refusal, Subject};
@@ -17,15 +19,15 @@ use crate::scheduling::Resource;
 pub enum PlanError {
     #[error("{}", _0.iter().format("\n"))]
     Refused(NEVec<Refusal>),
-    #[error("no service instance satisfies `{owner}`")]
+    #[error("no service instance serves `{owner}`")]
     Unbound { owner: Address },
     #[error("{subject} {reason}")]
     Unconnected { subject: Box<Subject>, reason: String },
     #[error("{}", .0.iter().format("\n"))]
     Conflicts(NEVec<PlacementConflict>),
-    #[error("placement ended before a feasible assignment was found ({reason:?}, {} nodes)", stats.nodes_solved)]
+    #[error("{} ended the search before every workload had a machine ({} nodes)", limit(*reason), stats.nodes_solved)]
     Interrupted { reason: TerminationReason, stats: Stats },
-    #[error("placement solver: {0}")]
+    #[error("cannot solve the placement")]
     Solver(#[from] microlp::Error),
 }
 
@@ -37,10 +39,12 @@ impl PlanError {
     pub(crate) fn unconnected(subject: Subject, reason: impl Into<String>) -> Self { Self::Unconnected { subject: Box::new(subject), reason: reason.into() } }
 
     #[must_use]
-    pub fn unrecorded(instance: &Name) -> Self { Self::unconnected(service(instance), "has no endpoint record") }
+    pub fn unrecorded(instance: &Name) -> Self { Self::unconnected(service(instance), "is not recorded as deployed") }
 
     #[must_use]
-    pub fn unpublished(instance: &Name, ports: &[NonZero<u16>]) -> Self { Self::unconnected(service(instance), format!("publishes no port {}", ports.iter().format(", "))) }
+    pub fn unpublished(instance: &Name, ports: &[NonZero<u16>]) -> Self {
+        Self::unconnected(service(instance), format!("publishes no port{}", ports.iter().format_with(",", |port, out| out(&format_args!(" {port}")))))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
@@ -51,27 +55,36 @@ pub enum PlacementConflict {
     Stranded(Link),
     #[display("{_0}")]
     Invalid(Refusal),
-    #[display("{workload} requires {copies} copies, assigned {assigned}")]
+    #[display("{assigned} of {copies} copies of {workload} fit on its machines")]
     Count { workload: Address, copies: usize, assigned: usize },
     #[display("{workload} cannot use {machine}: {reason}")]
     Unsuitable { workload: Address, machine: Name, reason: String },
-    #[display("{workload} cannot reach {destination} from {machine}")]
+    #[display("no open path joins {workload} on {machine} and {destination}")]
     Unreachable { workload: Address, machine: Name, destination: String },
-    #[display("{machine} needs {}", resource.shortage(*required, *held, *observed))]
-    Capacity { machine: Name, resource: Resource, required: u128, held: u128, observed: Option<u64> },
-    #[display("{machine} cannot publish TCP port {port} for {}", workloads.iter().format(", "))]
+    #[display(
+        "{machine} is short of {resource}: {} needed{}, {} held by its other workloads{}, {} observed",
+        resource.amount(Some(needed.values().sum())),
+        resource.shares(needed),
+        resource.amount(Some(held.values().sum())),
+        resource.shares(held),
+        resource.amount(observed.map(u128::from))
+    )]
+    Capacity { machine: Name, resource: Resource, needed: BTreeMap<Address, u128>, held: BTreeMap<Address, u128>, observed: Option<u64> },
+    #[display("{machine} can publish TCP port {port} for one workload, and each of these states it: {}", workloads.iter().format(", "))]
     Port { machine: Name, port: NonZero<u16>, workloads: NEVec<Address> },
-    #[display("quota {name} in {scope} requires {required}, with {remaining} remaining")]
+    #[display("quota {name} in {scope} has {remaining} left, and the machines need {required}")]
     Quota { scope: String, name: String, required: u128, remaining: u64 },
-    #[display("no joint assignment for {}", _0.iter().format(", "))]
+    #[display("no assignment places all of these at once: {}", _0.iter().format(", "))]
     Joint(NEVec<Address>),
+    #[display("{}, which ended the search before this was tried", limit(*_0))]
+    Untried(TerminationReason),
 }
 
 impl PlacementConflict {
     #[must_use]
     pub const fn machine(&self) -> Option<&Name> {
         match self {
-            Self::Unknown(_) | Self::Stranded(_) | Self::Invalid(_) | Self::Count { .. } | Self::Quota { .. } | Self::Joint(_) => None,
+            Self::Unknown(_) | Self::Stranded(_) | Self::Invalid(_) | Self::Count { .. } | Self::Quota { .. } | Self::Joint(_) | Self::Untried(_) => None,
             Self::Unsuitable { machine, .. } | Self::Unreachable { machine, .. } | Self::Capacity { machine, .. } | Self::Port { machine, .. } => Some(machine),
         }
     }
@@ -83,17 +96,29 @@ pub(crate) fn none<T>(faults: impl IntoIterator<Item = T>) -> Result<(), NEVec<T
 
 pub(crate) fn service(instance: &Name) -> Subject { Subject::from(Segment::Instance(instance.clone())) }
 
+const fn limit(reason: TerminationReason) -> &'static str {
+    match reason {
+        TerminationReason::TimeLimit => "the solver's time limit",
+        TerminationReason::NodeLimit => "the solver's node limit",
+        _ => "the solver's own limit",
+    }
+}
+
 impl Resource {
-    fn shortage(self, required: u128, held: u128, observed: Option<u64>) -> String {
-        let amount = move |amount: u128| match (self, u64::try_from(amount)) {
-            (Self::Memory | Self::Disk, Ok(bytes)) => format!("{} ({bytes} bytes) of {self}", ByteSize::b(bytes).display().iec()),
-            (Self::Memory | Self::Disk, Err(_)) => format!("{amount} bytes of {self}"),
-            (Self::Cpu | Self::Gpu, _) => format!("{amount} {self}"),
+    fn shares(self, held: &BTreeMap<Address, u128>) -> impl fmt::Display {
+        let share = move |amount: u128| match self {
+            Self::Memory | Self::Disk => Either::Left(ByteSize(u64::try_from(amount).unwrap_or(u64::MAX))),
+            Self::Cpu | Self::Gpu => Either::Right(amount),
         };
-        let beside = match held {
-            0 => String::new(),
-            _ => format!(" beside the {} its other workloads hold", amount(held)),
-        };
-        format!("{}{beside}, observed {}", amount(required), observed.map_or_else(|| "unknown".to_owned(), |capacity| amount(capacity.into())))
+        let listed = held.iter().map(move |(workload, &amount)| format!("{workload} {}", share(amount))).join(", ");
+        fmt::from_fn(move |out| if listed.is_empty() { Ok(()) } else { write!(out, " ({listed})") })
+    }
+
+    fn amount(self, amount: Option<u128>) -> impl fmt::Display {
+        fmt::from_fn(move |out| match (self, amount) {
+            (_, None) => out.write_str("none"),
+            (Self::Memory | Self::Disk, Some(bytes)) => write!(out, "{} ({bytes} bytes)", ByteSize(u64::try_from(bytes).unwrap_or(u64::MAX))),
+            (Self::Cpu | Self::Gpu, Some(count)) => write!(out, "{count}"),
+        })
     }
 }

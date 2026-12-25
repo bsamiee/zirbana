@@ -1,9 +1,10 @@
-use core::fmt;
 use core::num::NonZero;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::sync::Arc;
 
+use bytesize::ByteSize;
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
@@ -12,16 +13,17 @@ use oci_spec::image::Arch;
 use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana::errors::{Refusal, Subject};
-use zirbana::hosting::{HostedService, Replicas, ServiceKind};
+use zirbana::hosting::{HostedService, Replicas};
 use zirbana::names::Name;
-use zirbana::network::Vpc;
+use zirbana::network::{Mesh, Vpc};
 use zirbana::reference::{Address, Kind, Origin, Segment};
-use zirbana_accounts::{Observation, Recorded};
+use zirbana_accounts::{Observation, Resource, Scope, Standing};
 use zirbana_compute::machines;
+use zirbana_dns::zones::Zone;
 use zirbana_docker::Project;
 use zirbana_managed_databases::offers;
 use zirbana_mesh_networks::peers::Peer;
-use zirbana_object_storage::buckets::Bucket;
+use zirbana_object_storage::buckets::{Bucket, BucketSpec};
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::services::{BucketPolicy, ServicePlacement, Share, ShareKind};
 use zirbana_provisioning::graph::Action;
@@ -44,6 +46,9 @@ pub struct Inventory {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<(Address, Option<Observation<AssetDetails>>)>,
     pub databases: BTreeMap<Name, offers::Offer>,
+    #[serde_as(as = "BTreeMap<_, ErrorReport>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    unoffered: BTreeMap<Name, AccountError>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) managed: BTreeMap<Name, hosted::Change>,
     pub buckets: Vec<BucketEvidence>,
@@ -54,7 +59,7 @@ pub struct Inventory {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub connectivity: BTreeMap<Name, crate::network::Network>,
     pub platforms: BTreeMap<String, Vec<Arch>>,
-    pub zones: Vec<Observation<zirbana_dns::zones::Zone>>,
+    pub zones: Vec<Observation<Zone>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub holdings: Vec<holdings::Holdings>,
     pub overlay: Option<String>,
@@ -62,8 +67,8 @@ pub struct Inventory {
     #[serde_as(as = "Option<ErrorReport>")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unscheduled: Option<DeploymentError>,
-    #[serde(rename = "quotaDiagnostics", skip_serializing_if = "Vec::is_empty")]
-    quota_diagnostics: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     #[serde_as(as = "Vec<ErrorReport>")]
     pub failures: Vec<DeploymentError>,
     #[serde_as(as = "BTreeMap<DisplayFromStr, _>")]
@@ -110,14 +115,13 @@ pub struct BucketEvidence {
     pub owner: Address,
     pub offering: HostedService,
     pub name: String,
+    pub standing: Standing,
     #[serde(flatten)]
     pub bucket: Bucket,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub notes: Vec<String>,
 }
 
 #[serde_as]
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Machine {
     pub capacity: String,
     pub requested: Demand,
@@ -136,8 +140,15 @@ pub struct Machine {
 }
 
 impl Machine {
-    pub(crate) fn stands(&self, declared: &zirbana::machine::Machine) -> bool {
-        self.server.is_some() && (self.provision.is_none() || declared.origin == Origin::Create && self.provision == Some(Provision::Initialize))
+    pub(crate) const fn stands(&self) -> bool { self.server.is_some() && matches!(self.provision, None | Some(Provision::Initialize)) }
+
+    fn doubts(&self) -> Option<String> {
+        let Self { observed, catalog_error, .. } = Some(self).filter(|machine| matches!(machine.provision, Some(Provision::Allocate | Provision::Resize)))?;
+        let offer = observed.as_ref().map(|offering| &offering.offer);
+        let unavailable = offer.filter(|offer| offer.is_unavailable()).map(|_| "the provider reports no available location".to_owned());
+        let unlisted = catalog_error.iter().map(|error| Report::new(error.as_ref()).to_string());
+        let doubts = unlisted.chain(offer.into_iter().flat_map(|offer| &offer.warnings).cloned()).chain(unavailable).join(", ");
+        (!doubts.is_empty()).then_some(doubts)
     }
 }
 
@@ -148,7 +159,6 @@ pub(crate) struct Reached {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
-#[display(rename_all = "lowercase")]
 pub enum Provision {
     #[display("allocate provider server")]
     Allocate,
@@ -158,6 +168,18 @@ pub enum Provision {
     Adopt,
     #[display("resize provider server with downtime")]
     Resize,
+    #[display("start provider server")]
+    Start,
+}
+
+impl Provision {
+    #[must_use]
+    pub const fn is_reconnecting(self) -> bool {
+        match self {
+            Self::Allocate | Self::Initialize | Self::Resize | Self::Start => true,
+            Self::Adopt => false,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize, derive_more::Add)]
@@ -174,34 +196,47 @@ pub struct Demand {
     pub unspecified_memory: u128,
 }
 
+impl fmt::Display for Demand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { replicas, containers, services, daemons, cpus, memory_bytes, gpus, unspecified_cpu, unspecified_memory } = *self;
+        let stated = |count: u128, what: &str| (count > 0).then(|| format!("{count} {what}"));
+        let held = [
+            stated(replicas, "process replicas"),
+            stated(containers, "containers"),
+            stated(services, "services"),
+            stated(daemons, "daemons"),
+            stated(cpus, "CPUs"),
+            (memory_bytes > 0).then(|| format!("{} memory", ByteSize(u64::try_from(memory_bytes).unwrap_or(u64::MAX)))),
+            stated(gpus, "GPUs"),
+            stated(unspecified_cpu, "without a CPU limit"),
+            stated(unspecified_memory, "without a memory limit"),
+        ];
+        let held = held.into_iter().flatten().join(", ");
+        f.write_str(if held.is_empty() { "nothing" } else { &held })
+    }
+}
+
 impl fmt::Display for Inventory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.machines.iter().try_for_each(|(name, machine)| {
+        self.machines.iter().filter(|(name, _)| !self.outside.contains(*name)).try_for_each(|(name, machine)| {
             write!(f, "machine {name}: {}", machine.capacity)?;
             machine.observed.iter().try_for_each(|offering| write!(f, ", {offering}"))?;
-            machine.catalog_error.iter().try_for_each(|error| write!(f, ", catalog unavailable ({error})"))?;
+            machine.catalog_error.iter().try_for_each(|error| write!(f, ", catalog unavailable ({})", Report::new(error.as_ref())))?;
             machine.server.iter().try_for_each(|server| write!(f, ", server {}, {}", server.identity.id, server.observed))?;
             machine.provision.iter().try_for_each(|provision| write!(f, ", {provision}"))?;
             machine.host.iter().try_for_each(|host| write!(f, ", {host}"))?;
-            let Demand { replicas, containers, services, daemons, cpus, memory_bytes, gpus, unspecified_cpu, unspecified_memory } = machine.requested;
-            writeln!(
-                f,
-                "\n  {replicas} process replicas, {containers} containers, {services} services, {daemons} daemons \
-                request {cpus} CPUs, {memory_bytes} bytes, {gpus} GPUs ({unspecified_cpu} CPU and {unspecified_memory} memory limits unset)"
-            )?;
+            writeln!(f)?;
+            self.unscheduled.is_none().then(|| writeln!(f, "  carries {}", machine.requested)).transpose()?;
             machine.services.iter().try_for_each(|(instance, change)| writeln!(f, "  service {instance} {change}"))
         })?;
-        for (asset, resource) in &self.assets {
-            match resource {
-                Some(resource) => writeln!(f, "{asset} at {} is {}", resource.identity.id, if resource.ready { "ready" } else { "pending" })?,
-                None => writeln!(f, "{asset} is absent")?,
-            }
-        }
-        self.databases.iter().try_for_each(|(name, offer)| writeln!(f, "database {name}: {offer}"))?;
-        self.buckets.iter().try_for_each(|BucketEvidence { offering, name, bucket, notes, .. }| {
-            writeln!(f, "bucket {name} in {offering}: {bucket}")?;
-            notes.iter().try_for_each(|note| writeln!(f, "  unresolved: {note}"))
+        self.assets.iter().try_for_each(|(asset, found)| match found {
+            Some(Observation { identity, ready: true, .. }) => writeln!(f, "{asset} at {} is ready", identity.id),
+            Some(Observation { identity, .. }) => writeln!(f, "{asset} at {} is pending", identity.id),
+            None => writeln!(f, "{asset} is absent"),
         })?;
+        self.databases.iter().try_for_each(|(name, offer)| writeln!(f, "database {name}: {offer}"))?;
+        self.unoffered.iter().try_for_each(|(name, error)| writeln!(f, "database {name}: offer unavailable ({})", Report::new(error)))?;
+        self.buckets.iter().try_for_each(|BucketEvidence { offering, name, standing, bucket, .. }| writeln!(f, "bucket {name} in {offering} {standing}: {bucket}"))?;
         self.platforms.iter().try_for_each(|(image, arches)| writeln!(f, "{image} runs on Linux {}", arches.iter().format(", ")))?;
         self.networks.iter().try_for_each(|network| {
             writeln!(f, "declared network {}: {}", network.id.name(), network.blocks.iter().format(", "))?;
@@ -217,12 +252,16 @@ impl fmt::Display for Inventory {
         self.holdings.iter().try_for_each(|held| write!(f, "{held}"))?;
         self.overlay.iter().try_for_each(|overlay| writeln!(f, "access: {overlay}"))?;
         self.peers.iter().try_for_each(|peer| {
-            let connected = peer.observed.connected.map_or("unknown", |value| if value { "connected" } else { "disconnected" });
+            let connected = match peer.observed.connected {
+                Some(true) => "connected",
+                Some(false) => "disconnected",
+                None => "unknown",
+            };
             writeln!(f, "  candidate {} [{}] ({connected}): {}", peer.name.as_deref().unwrap_or_default(), peer.identity.id, peer.observed.addresses.iter().format(", "))
         })?;
         self.renamed.iter().try_for_each(|(former, current)| writeln!(f, "rename {former} to {current}, with everything recorded below it"))?;
         self.undeclared.iter().try_for_each(|(target, stays)| writeln!(f, "undeclared: {target} stays{stays}"))?;
-        self.quota_diagnostics.iter().try_for_each(|error| writeln!(f, "quota: {error}"))?;
+        self.notes.iter().try_for_each(|note| writeln!(f, "note: {note}"))?;
         self.unscheduled.iter().try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
         self.failures.iter().try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
         self.missing.iter().try_for_each(|item| writeln!(f, "missing: {item}"))
@@ -238,92 +277,113 @@ pub(crate) async fn each<Subject, Found>(subjects: impl IntoIterator<Item = Subj
 pub(crate) async fn inventory(Planner { operator, named, bound, .. }: &Planner<'_>, placement: &Placement<Candidates, Candidates>, missing: Vec<Refusal>) -> Inventory {
     let (document, accounts, bound) = (operator.document, &operator.accounts, *bound);
     let (at, instances) = (Timestamp::now(), &placement.resources.instances);
-    let hosted = instances.iter().filter_map(|instance| Some((instance, instance.placed.provider()?)));
-    let buckets = hosted.clone().flat_map(|(instance, offering)| {
-        let policies = instance.shares.iter().filter_map(|share| if let ShareKind::Bucket(policy) = &share.kind { Some((share, policy)) } else { None });
-        policies.map(move |(share, policy)| (share, offering, policy))
-    });
-    let relational = hosted.filter(|(instance, _)| instance.category == ServiceKind::RelationalDatabase);
-    let is_ordered = |machine: &&zirbana::machine::Machine| !matches!(machine.origin, Origin::Existing(_));
-    let capacities = named.machines.iter().filter(is_ordered).map(|machine| &machine.capacity).collect::<BTreeSet<_>>();
-    let (capacities, zones, access, offers, buckets) = tokio::join!(
+    let is_offered = |machine: &&zirbana::machine::Machine| !matches!(machine.origin, Origin::Existing(_));
+    let capacities = named.machines.iter().filter(is_offered).map(|machine| &machine.capacity).collect::<BTreeSet<_>>();
+    let (capacities, zones, hosted) = tokio::join!(
         each(capacities, bound, async |capacity| (capacity, accounts.offering(capacity, at).await.map_err(Arc::new))),
         each(named.served_zones(&document.apps), bound, async |zone| (zone.id(), accounts.zone_client(zone).await.map(|client| client.zone().clone()))),
-        OptionFuture::from(document.network.as_ref().map(|network| accounts.mesh_peers(network))),
-        each(relational, bound, async |(instance, offering)| (instance, accounts.database_offer(offering, instance.placed.major, at).await)),
-        each(buckets, bound, async |(share, offering, policy)| (share.owner.clone(), bucket(accounts, offering, share, policy).await)),
+        each(instances.iter().filter_map(|instance| Some((instance, instance.placed.provider()?))), bound, async |(instance, offering)| {
+            let (offer, buckets) = tokio::join!(accounts.database_offer(offering, instance.placed.major, at), buckets(accounts, offering, &instance.shares, bound));
+            (instance, offer, buckets)
+        }),
     );
     let capacities = capacities.into_iter().collect::<BTreeMap<_, _>>();
-    let machines = named.machines.iter().map(|machine| {
-        let (observed, catalog_error) = match capacities.get(&machine.capacity).filter(|_| is_ordered(&machine)) {
-            Some(Ok(offering)) => (offering.clone(), None),
-            Some(Err(error)) => (None, Some(Arc::clone(error))),
-            None => (None, None),
-        };
-        let capacity = machine.capacity.to_string();
-        (machine.id.name().clone(), Machine { capacity, requested: Demand::default(), observed, catalog_error, server: None, provision: None, host: None, services: BTreeMap::new() })
-    });
     let mut inventory = Inventory {
-        machines: machines.collect(),
         missing,
         networks: named.networks.clone(),
         overlay: document.network.as_ref().map(ToString::to_string),
         instances: instances.iter().map(|instance| (instance.name().clone(), instance.address())).collect(),
         ..Inventory::default()
     };
-    inventory.zones = zones.into_iter().filter_map(|(zone, answer)| inventory.read(zone, answer)).collect();
-    inventory.databases = offers.into_iter().filter_map(|(instance, offer)| Some((instance.name().clone(), inventory.read(instance.address(), offer)??))).collect();
-    inventory.buckets = buckets.into_iter().filter_map(|(owner, bucket)| inventory.read(owner, bucket)?).collect();
-    if let Some(peers) = access.and_then(|peers| inventory.read(Subject::Backend, peers)) {
-        inventory.peers = peers.into_iter().filter(|peer| peer.name.as_deref().is_some_and(|name| inventory.machines.contains_key(name))).collect();
-        let counts = inventory.peers.iter().filter_map(|peer| peer.name.as_deref()).counts();
-        let unidentified = inventory.machines.keys().filter_map(|machine| {
-            let reason = match counts.get(machine.as_ref()).copied().unwrap_or_default() {
-                1 => return None,
-                0 => "no private-network peer has its name".to_owned(),
-                count => format!("{count} private-network peers have its name. A name alone cannot identify the machine"),
-            };
-            Some(unread(Segment::Machine(machine.clone()), reason))
-        });
-        let unidentified = unidentified.collect::<Vec<_>>();
-        inventory.failures.extend(unidentified);
+    let machines = named.machines.iter().map(|machine| {
+        let offered = capacities.get(&machine.capacity).filter(|_| is_offered(&machine));
+        let catalog_error = offered.and_then(|offered| offered.as_ref().err()).filter(|error| !inventory.explains(&(&machine.id).into(), error)).cloned();
+        let observed = offered.and_then(|offered| offered.as_ref().ok()?.clone());
+        (machine.id.name().clone(), Machine { capacity: machine.capacity.to_string(), observed, catalog_error, ..Machine::default() })
+    });
+    inventory.machines = machines.collect();
+    inventory.zones = zones.into_iter().filter_map(|(zone, answer)| inventory.settle(zone, answer)).collect();
+    for (instance, offer, buckets) in hosted {
+        match offer {
+            Ok(offer) => inventory.databases.extend(offer.map(|offer| (instance.name().clone(), offer))),
+            Err(error) if inventory.explains(&instance.address().into(), &error) => (),
+            Err(error) => drop(inventory.unoffered.insert(instance.name().clone(), error)),
+        }
+        for (share, bucket) in inventory.settle(instance.address(), buckets).into_iter().flatten() {
+            match inventory.settle(share.owner.clone(), bucket) {
+                Some(Some(evidence)) => inventory.buckets.push(evidence),
+                Some(None) => inventory.notes.push(format!("{} has no bucket `{}` yet", share.owner, share.object())),
+                None => (),
+            }
+        }
     }
     inventory
 }
 
-async fn bucket(accounts: &Accounts, offering: &HostedService, share: &Share, policy: &BucketPolicy) -> Result<Option<BucketEvidence>, DeploymentError> {
-    let Some(storage) = accounts.service_storage(offering).await? else { return Ok(None) };
-    let name = share.native_name.clone();
-    let found = Box::pin(storage.bucket(&name)).await?.ok_or_else(|| zirbana_accounts::Scope::provider(&storage).refuse(&name, zirbana_accounts::Refusal::Absent))?;
-    let expires = found.observed.expiration_days().0.into_iter().map(u64::from).eq(policy.expire.map(|days| days.0.get()));
-    let notes = [
-        policy.lock.then_some("Version retention alone cannot prevent a new upload or delete marker from hiding an object"),
-        policy.public.then_some("Bucket policy status alone cannot establish anonymous object reads"),
-        (!expires).then_some("Current bucket expiration differs from the request"),
-    ];
-    let notes = notes.into_iter().flatten().map(str::to_owned).collect();
-    Ok(Some(BucketEvidence { owner: share.owner.clone(), offering: offering.clone(), name, bucket: found.observed, notes }))
+async fn buckets<'placed>(
+    accounts: &Accounts,
+    offering: &HostedService,
+    shares: &'placed [Share],
+    bound: NonZero<usize>,
+) -> Result<Vec<(&'placed Share, Result<Option<BucketEvidence>, DeploymentError>)>, DeploymentError> {
+    let Some(storage) = accounts.service_storage(offering).await? else { return Ok(Vec::new()) };
+    let policies = shares.iter().filter_map(|share| if let ShareKind::Bucket(policy) = &share.kind { Some((share, policy)) } else { None });
+    let read = async |share: &Share, &BucketPolicy { public, expire, lock }: &BucketPolicy| {
+        let expiration_days = expire.map(|days| NonZero::<u32>::try_from(days.0).unwrap_or(NonZero::<u32>::MAX));
+        let spec = BucketSpec { public, expiration_days, append_only: lock, ..BucketSpec::default() };
+        match (Box::pin(storage.bucket(share.object())).await?, share.origin.id()) {
+            (Some(found), _) => {
+                let standing = Bucket::compare(&found, &spec, storage.provider());
+                Ok(Some(BucketEvidence { owner: share.owner.clone(), offering: offering.clone(), name: share.object().to_owned(), standing, bucket: found.observed }))
+            }
+            (None, Some(id)) => Err(DeploymentError::Reported(format!("{id} is gone at its supplier"))),
+            (None, None) => Ok(None),
+        }
+    };
+    Ok(each(policies, bound, async |(share, policy)| (share, read(share, policy).await)).await)
 }
 
 pub(crate) fn unread(subject: impl Into<Subject>, reason: impl Into<String>) -> DeploymentError { DeploymentError::Reported(reason.into()).at(subject) }
 
+fn gone(address: &Address, origin: &Origin, state: &Snapshot) -> Option<DeploymentError> {
+    let recorded = state.acquired(address, origin).ok().flatten();
+    let recorded = recorded.map(|held| format!("{} is gone at its supplier. Once its declaration is out, `destroy` drops its record", held.identity.id));
+    recorded.or_else(|| origin.id().map(|id| format!("{id} is gone at its supplier"))).map(|reason| unread(address.clone(), reason))
+}
+
+fn causes(failure: &DeploymentError) -> Vec<(Option<&Subject>, String)> {
+    match failure {
+        DeploymentError::At { subject, source } => vec![(Some(subject), Report::new(source.as_ref()).to_string())],
+        DeploymentError::Refused { refusals, .. } => refusals.iter().map(|refusal| (Some(&refusal.at.subject), refusal.reason.to_string())).collect(),
+        failure => vec![(None, Report::new(failure).to_string())],
+    }
+}
+
 impl Inventory {
     pub(crate) fn settle<T>(&mut self, subject: impl Into<Subject>, reading: Result<T, impl Into<DeploymentError>>) -> Option<T> {
-        reading.map_err(|source| self.failures.push(source.into().at(subject))).ok()
+        reading.map_err(|source| self.fail([source.into().at(subject)])).ok()
     }
 
-    fn read<T>(&mut self, subject: impl Into<Subject>, reading: Result<T, impl Into<DeploymentError>>) -> Option<T> {
-        match reading.map_err(Into::into) {
-            Err(DeploymentError::Account(AccountError::MissingCredential { .. })) => None,
-            reading => self.settle(subject, reading),
-        }
+    fn fail(&mut self, failures: impl IntoIterator<Item = DeploymentError>) {
+        let mut known = self.failures.iter().map(|failure| Report::new(failure).to_string()).collect::<BTreeSet<_>>();
+        let is_explained = |failure: &DeploymentError| matches!(failure, DeploymentError::At { subject, source: DeploymentError::Account(error) } if self.explains(subject, error));
+        let failures = failures.into_iter().filter(|failure| !is_explained(failure) && known.insert(Report::new(failure).to_string())).collect::<Vec<_>>();
+        self.failures.extend(failures);
+    }
+
+    fn explains(&self, subject: &Subject, error: &AccountError) -> bool {
+        let AccountError::MissingCredential { credential, .. } = error else { return false };
+        let is_about = |held: &Subject| held == subject || matches!((held, subject), (Subject::Declared(held), Subject::Declared(part)) if held.contains(part));
+        self.missing.iter().any(|refusal| is_about(&refusal.at.subject) && refusal.reason.contains(&credential.to_string()))
     }
 
     pub(crate) fn narrow(&mut self, concerns: impl Fn(&Subject) -> bool) {
-        let instance = |name: &Name| self.instances.get(name).cloned().unwrap_or_else(|| Segment::Instance(name.clone()).into()).into();
-        self.failures.retain(|failure| if let DeploymentError::At { subject, .. } = failure { concerns(subject) } else { true });
+        let is_ours = |name: &Name| self.instances.get(name).is_none_or(|address| concerns(&address.clone().into()));
+        self.failures.retain(|failure| causes(failure).into_iter().any(|(subject, _)| subject.is_none_or(&concerns)));
         self.missing.retain(|refusal| concerns(&refusal.at.subject));
-        self.databases.retain(|name, _| concerns(&instance(name)));
+        self.assets.retain(|(address, _)| concerns(&address.clone().into()));
+        self.databases.retain(|name, _| is_ours(name));
+        self.unoffered.retain(|name, _| is_ours(name));
         self.buckets.retain(|evidence| concerns(&evidence.owner.clone().into()));
         self.outside = self.machines.keys().filter(|name| !concerns(&Segment::Machine((*name).clone()).into())).cloned().collect();
     }
@@ -338,65 +398,95 @@ impl Inventory {
         state: Option<&Snapshot>,
     ) -> Result<BTreeMap<Name, Reached>, DeploymentError> {
         let Planner { operator, named, bound, .. } = planner;
-        let (accounts, topology, bound) = (&operator.accounts, operator.topology(named), *bound);
-        if let Some(state) = state {
-            for instance in &mut requested.resources.instances {
-                let major = hosted::major(instance, named, accounts, &self.databases, state).await;
-                instance.placed.major = self.settle(instance.address(), major).flatten();
-            }
-        }
-        let (seen, assets, networks) = tokio::join!(
+        let (accounts, topology, bound, mesh) = (&operator.accounts, operator.topology(named), *bound, operator.document.network.as_ref());
+        let (placed, offers) = (&*requested, &self.databases);
+        let recorded = OptionFuture::from(state.map(async |held| {
+            let instances = &placed.resources.instances;
+            let databases = instances.iter().filter_map(|instance| Some((instance.address(), hosted::managed(instance)?))).collect();
+            tokio::join!(
+                each(instances, bound, async |instance| hosted::major(instance, named, accounts, offers, held).await),
+                storage::observe(named, accounts, held, bound),
+                each(edge::tunnels(named).into_keys(), bound, async |tunnel| {
+                    let found = edge::find(named, accounts, held, &tunnel).await;
+                    (tunnel, found)
+                }),
+                async { Surveying { planner, topology, state: held, databases }.read().await },
+            )
+        }));
+        let (seen, networks, peers, recorded) = tokio::join!(
             each(access, bound, async |(name, opened)| {
-                let seen = observe_machine(&operator.project, requested, &name, opened, bound).await;
+                let seen = observe_machine(&operator.project, placed, &name, opened, bound).await;
                 (name, seen)
             }),
-            OptionFuture::from(state.map(|state| storage::observe(named, accounts, state, bound))),
-            topology.observe(state, named.public_ingress(&requested.routes), bound),
+            topology.observe(state, named.public_ingress(&placed.routes), bound),
+            OptionFuture::from(mesh.map(|mesh| accounts.mesh_peers(mesh))),
+            Box::pin(recorded),
         );
-        let machines = seen.into_iter().filter_map(|(name, seen)| self.admit(name, seen)).collect();
+        let machines = seen.into_iter().filter_map(|(name, seen)| self.admit(name, seen)).collect::<BTreeMap<_, _>>();
+        if let Some((mesh, peers)) = mesh.zip(peers) {
+            self.identify(mesh, peers, machines.keys());
+        }
         let networks = self.settle(&named.id, networks).unwrap_or_default();
         self.connectivity = networks.into_iter().filter_map(|(name, result)| Some((name.clone(), self.settle(Segment::Network(name), result)?))).collect();
-        self.assets = assets
-            .into_iter()
-            .flatten()
-            .filter_map(|(address, found)| {
-                let (found, standing) = self.settle(address.clone(), found)?;
-                self.standing.extend(standing);
-                Some((address, found))
-            })
-            .collect();
-        let stands = |machine: &&zirbana::machine::Machine| self.machines.get(machine.id.name()).is_some_and(|held| held.stands(machine));
-        let held = named.machines.iter().filter(stands).map(|machine| Address::from(&machine.id)).chain(edge::tunnels(named).into_keys()).collect::<Vec<_>>();
-        self.standing.extend(held);
-        if let Some(state) = state {
-            self.standing.extend(topology.standing(&self.connectivity, state)?);
-            let databases = requested.resources.instances.iter().filter_map(|instance| Some((instance.address(), hosted::managed(instance)?))).collect();
-            let (holdings, conflicts) = Box::pin(Surveying { planner, topology, state, databases }.read()).await;
-            self.holdings = holdings;
-            self.failures.extend(conflicts);
-            for (address, _, origin) in dns::adopted(named) {
-                let recorded = self.settle(address.clone(), state.acquired(&address, origin)).flatten();
-                let is_held = |zone: Recorded| self.zones.iter().any(|found| found.identity == zone.identity && found.owning_request().is_none_or(|owner| Some(owner) == zone.owner));
-                self.standing.extend(recorded.is_some_and(is_held).then_some(address));
+        self.standing.extend(self.machines.iter().filter(|(_, machine)| machine.stands()).map(|(name, _)| Address::from(Segment::Machine(name.clone()))));
+        let Some((state, (majors, assets, tunnels, (holdings, conflicts)))) = state.zip(recorded) else { return Ok(machines) };
+        for (instance, major) in iter::zip(&mut requested.resources.instances, majors) {
+            instance.placed.major = self.settle(instance.address(), major).flatten();
+        }
+        for (address, found) in assets {
+            let Some((found, standing)) = self.settle(address.clone(), found) else { continue };
+            let declared = named.assets().find(|asset| found.is_none() && asset.address() == address);
+            match declared.and_then(|asset| gone(&address, asset.origin(), state)) {
+                Some(gone) => self.fail([gone]),
+                None => self.assets.push((address, found)),
+            }
+            self.standing.extend(standing);
+        }
+        for (tunnel, found) in tunnels {
+            match self.settle(tunnel.clone(), found) {
+                Some(Some(_)) => drop(self.standing.insert(tunnel)),
+                Some(None) => self.fail(gone(&tunnel, &Origin::Create, state)),
+                None => (),
             }
         }
+        for (address, _, origin) in dns::adopted(named) {
+            let acquired = self.settle(address.clone(), state.acquired(&address, origin)).flatten();
+            let is_held = acquired.is_some_and(|held| {
+                let is_same = |found: &Observation<Zone>| found.observed.provider.is_some_and(|provider| found.is(provider, &held.identity));
+                self.zones.iter().any(|found| is_same(found) && found.owning_request().is_none_or(|owner| Some(owner) == held.owner))
+            });
+            self.standing.extend(is_held.then_some(address));
+        }
+        self.standing.extend(topology.standing(&self.connectivity, state)?);
+        self.holdings = holdings;
+        self.fail(conflicts);
         Ok(machines)
     }
 
     fn admit(&mut self, name: Name, seen: Result<Seen, DeploymentError>) -> Option<(Name, Reached)> {
         let at = Address::from(Segment::Machine(name.clone()));
-        let Seen { access: Access { instance, connection, provision }, evidence } = self.settle(at.clone(), seen)?;
-        let (host, engine) = self.settle(at.clone(), evidence.transpose()).flatten().unzip();
-        let connection = self.settle(at.clone(), connection).flatten();
+        let Seen { server, provision, reached } = self.settle(at.clone(), seen)?;
+        let (host, reached) = self.settle(at, reached).flatten().unzip();
         let machine = self.machines.get_mut(&name)?;
-        let is_unavailable = provision == Some(Provision::Allocate) && machine.observed.as_ref().is_some_and(|offering| offering.offer.is_unavailable());
-        (machine.server, machine.provision, machine.host) = (instance, provision, host);
-        self.failures.extend(is_unavailable.then(|| unread(at, "the provider reports no available location for this allocation")));
-        connection.map(|connection| (name, Reached { connection, engine: engine.flatten() }))
+        (machine.server, machine.provision, machine.host) = (server, provision, host);
+        Some((name, reached?))
+    }
+
+    fn identify<'reached>(&mut self, mesh: &Mesh, peers: Result<Vec<Observation<Peer>>, AccountError>, reached: impl Iterator<Item = &'reached Name>) {
+        match peers {
+            Ok(peers) => {
+                self.peers = peers.into_iter().filter(|peer| peer.name.as_deref().is_some_and(|name| self.machines.contains_key(name))).collect();
+                let counts = self.peers.iter().filter_map(|peer| peer.name.as_deref()).counts();
+                let counted = reached.map(|name| (name, counts.get(name.as_ref()).copied().unwrap_or_default())).filter(|(_, count)| *count != 1);
+                self.notes.extend(counted.map(|(name, count)| format!("{count} peers of {mesh} are named {name}, where one identifies the machine. No private path uses the mesh there")));
+            }
+            Err(error) if self.explains(&Subject::Backend, &error) => (),
+            Err(error) => self.notes.push(format!("the peers of {mesh} were not read, so no private path uses it: {}", Report::new(&error))),
+        }
     }
 
     pub(crate) async fn manage(&mut self, planner: &Planner<'_>, placement: &Placement, concerns: impl Fn(&Subject) -> bool, state: &Snapshot) {
-        let managed = placement.resources.instances.iter().filter(|instance| hosted::managed(instance).is_some() && concerns(&instance.address().into()));
+        let managed = placement.resources.instances.iter().filter(|instance| hosted::managed(instance).is_some() && instance.placed.major.is_some() && concerns(&instance.address().into()));
         let observed = each(managed, planner.bound, async |instance| (instance, hosted::Change::observe(planner, instance, state).await)).await;
         for (instance, change) in observed {
             let Some(change) = self.settle(instance.address(), change) else { continue };
@@ -408,7 +498,7 @@ impl Inventory {
     pub(crate) fn excludes_operators(&self) -> bool {
         self.networks.iter().any(|network| {
             let access = self.connectivity.get(network.id.name()).and_then(|observed| observed.internet_access.as_ref());
-            let mut members = network.subnets.iter().flat_map(|subnet| &subnet.machines).filter_map(|id| self.machines.get(id.name()));
+            let mut members = network.subnets.iter().flat_map(|subnet| &subnet.machines).filter(|id| !self.outside.contains(id.name())).filter_map(|id| self.machines.get(id.name()));
             access.is_some_and(|access| !access.admits_operators()) && members.any(|machine| machine.server.is_some() && machine.provision.is_none() && machine.host.is_none())
         })
     }
@@ -420,32 +510,29 @@ impl Inventory {
     pub(crate) fn blocked(&self) -> bool { self.unscheduled.is_some() || self.unresolved().any(|(subject, _)| subject.is_none()) }
 
     pub(crate) fn unresolved(&self) -> impl Iterator<Item = (Option<Address>, String)> {
-        let scoped = |subject: &Subject| if let Subject::Declared(address) = subject { Some(address.clone()).filter(|address| address.kind() != Kind::Environment) } else { None };
-        let failures = self.failures.iter().map(move |failure| match failure {
-            DeploymentError::At { subject, source } => (scoped(subject), Report::new(source.as_ref()).to_string()),
-            failure => (None, Report::new(failure).to_string()),
-        });
+        let scoped = |subject: &Subject| match subject {
+            Subject::Declared(address) if !matches!(address.kind(), Kind::Environment | Kind::Daemon) => Some(address.clone()),
+            Subject::Declared(_) | Subject::Backend | Subject::Local => None,
+        };
+        let failures = self.failures.iter().flat_map(causes).map(move |(subject, reason)| (subject.and_then(scoped), reason));
         let missing = self.missing.iter().map(move |refusal| (scoped(&refusal.at.subject), refusal.reason.to_string()));
-        let ordered = |name: &Name| self.managed.get(name).is_none_or(|change| change.action != Action::Keep);
-        let databases = self.databases.iter().filter(move |(name, offer)| !offer.warnings.is_empty() && ordered(name));
-        let databases = databases.map(|(name, offer)| (self.instances.get(name).cloned(), format!("its offer is uncertain: {}", offer.warnings.iter().format(", "))));
-        let buckets = self.buckets.iter().filter(|evidence| !evidence.notes.is_empty() || evidence.bucket.unread().next().is_some() || !evidence.bucket.expiration_days().1.is_empty());
-        let buckets = buckets.map(|evidence| (Some(evidence.owner.clone()), "the settings of its bucket are unresolved".to_owned()));
-        let machines =
-            self.machines.iter().filter(|(name, _)| !self.outside.contains(*name)).filter(|(_, machine)| machine.server.is_none() || machine.provision == Some(Provision::Resize)).filter_map(
-                |(name, machine)| {
-                    let warnings = machine.observed.as_ref().map_or(&[][..], |offering| &offering.offer.warnings);
-                    let reason = machine.catalog_error.as_ref().map(|error| Report::new(error.as_ref()).to_string()).or_else(|| (!warnings.is_empty()).then(|| warnings.iter().join(", ")))?;
-                    Some((Some(Segment::Machine(name.clone()).into()), format!("its offer is uncertain: {reason}")))
-                },
-            );
-        failures.chain(missing).chain(databases).chain(buckets).chain(machines)
+        let buckets = self.buckets.iter().filter(|evidence| evidence.standing != Standing::Settled);
+        let buckets = buckets.map(|BucketEvidence { owner, name, standing, .. }| (Some(owner.clone()), format!("its bucket {name} {standing}")));
+        let is_ordered = |name: &Name| self.managed.get(name).is_none_or(|change| !matches!(change.action, Action::Keep | Action::Read));
+        let warned = self.databases.iter().filter(|(_, offer)| !offer.warnings.is_empty()).map(|(name, offer)| (name, offer.warnings.join(", ")));
+        let databases = warned.chain(self.unoffered.iter().map(|(name, error)| (name, Report::new(error).to_string()))).filter(move |(name, _)| is_ordered(name));
+        let databases = databases.map(|(name, doubts)| (self.instances.get(name).cloned(), doubts));
+        let machines = self.machines.iter().filter(|(name, _)| !self.outside.contains(*name));
+        let machines = machines.filter_map(|(name, machine)| Some((Some(Segment::Machine(name.clone()).into()), machine.doubts()?)));
+        let offers = databases.chain(machines).map(|(address, doubts)| (address, format!("its offer holds it back: {doubts}")));
+        failures.chain(missing).chain(buckets).chain(offers)
     }
 }
 
 struct Seen {
-    access: Access,
-    evidence: Option<Result<(ssh::Observation, Option<ssh::Engine>), DeploymentError>>,
+    server: Option<Observation<machines::Machine>>,
+    provision: Option<Provision>,
+    reached: Result<Option<(ssh::Observation, Reached)>, DeploymentError>,
 }
 
 async fn observe_machine(
@@ -455,11 +542,15 @@ async fn observe_machine(
     access: Result<Access, DeploymentError>,
     bound: NonZero<usize>,
 ) -> Result<Seen, DeploymentError> {
-    let access = access?;
-    let here = requested.processes.iter().filter(|run| run.on.machines.iter().any(|machine| machine.name() == name));
-    let workloads = ssh::GpuWorkloads::from_runs(project, here.map(|run| (run, if let Replicas::Count(count) = run.on.replicas { count.into() } else { NonZero::<usize>::MIN })));
-    let evidence = OptionFuture::from(access.connection.as_ref().ok().and_then(Option::as_ref).map(|connection| ssh::observe(connection, project, &workloads, bound))).await;
-    Ok(Seen { access, evidence })
+    let Access { instance, connection, provision } = access?;
+    let reached = async {
+        let Some(connection) = connection? else { return Ok(None) };
+        let here = requested.processes.iter().filter(|run| run.on.machines.iter().any(|machine| machine.name() == name));
+        let workloads = ssh::GpuWorkloads::from_runs(project, here.map(|run| (run, if let Replicas::Count(count) = run.on.replicas { count.into() } else { NonZero::<usize>::MIN })));
+        let (host, engine) = ssh::observe(&connection, project, &workloads, bound).await?;
+        Ok(Some((host, Reached { connection, engine })))
+    };
+    Ok(Seen { server: instance, provision, reached: reached.await })
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

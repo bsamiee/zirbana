@@ -14,10 +14,10 @@ use super::containers::{SETTINGS_FILE, upload};
 use super::helpers::{Disposable, Helper, Session, WORKING_DIRECTORY, draw, with_disposable};
 use super::{Container, FILE_LIMIT};
 use crate::backup::{Inventory, Snapshot, VerifiedRestore};
-use crate::connection::{ADMINISTRATOR, execute_formatted};
+use crate::connection::{ADMINISTRATOR, execute, identifier};
 use crate::errors::PostgresError;
 use crate::replica::Replica;
-use crate::server::Server;
+use crate::server::{MAX_IDENTIFIER_LENGTH, Server};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -50,32 +50,33 @@ impl Server<'_> {
         let Container { docker, .. } = self.container()?;
         let id = self.container()?.image().await?;
         let digests = docker.api().inspect_image(&id, None::<InspectImageOptions>).await.map_err(DockerError::from)?.repo_digests;
-        let options = self.endpoints.options(database)?.options([("event_triggers", "off")]);
-        let captured = self.endpoints.opened((self.endpoints.server, options), (self.endpoints.administrator, database), async |connection| {
-            let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
-            let held = sqlx::query_scalar::<_, Json<Held>>(
-                "SELECT jsonb_build_object('identity', pg_export_snapshot(), 'captured', transaction_timestamp(),
-                    'system', (pg_control_system()).system_identifier, 'bytes', pg_database_size(current_database()))",
-            );
-            let Json(Held { identity, captured, system, bytes }) = held.fetch_one(&mut *transaction).await?;
-            let settings = SETTINGS_FILE.stated(&mut transaction).await?;
-            self.system.filter(|&expected| expected != system).map_or(Ok(()), |expected| Err(PostgresError::ClusterMismatch { expected, found: system }))?;
-            let replica = Replica::read(&mut transaction).await?;
-            self.with_client(async |helper| {
-                let session = helper.administrator("127.0.0.1", database, self.endpoints.password);
-                session.run("mkdir", &["-m", "700", DIRECTORY], None).await?;
+        let options = self.endpoints.options(database)?.options([("event_triggers", "off"), ("idle_in_transaction_session_timeout", "0")]);
+        let capturing = self.with_client(async |helper| {
+            let session = helper.administrator("127.0.0.1", database, self.endpoints.password);
+            session.run("mkdir", &["-m", "700", DIRECTORY], None).await?;
+            let captured = self.endpoints.opened((self.endpoints.server, options), (self.endpoints.administrator, database), async |connection| {
+                let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+                let held = sqlx::query_scalar::<_, Json<Held>>(
+                    "SELECT jsonb_build_object('identity', pg_export_snapshot(), 'captured', transaction_timestamp(),
+                        'system', (pg_control_system()).system_identifier, 'bytes', pg_database_size(current_database()))",
+                );
+                let Json(Held { identity, captured, system, bytes }) = held.fetch_one(&mut *transaction).await?;
+                self.system.filter(|&expected| expected != system).map_or(Ok(()), |expected| Err(PostgresError::ClusterMismatch { expected, found: system }))?;
+                let settings = SETTINGS_FILE.stated(&mut transaction).await?;
+                let replica = Replica::read(&mut transaction).await?;
                 let manifest = Manifest { bytes, replica, inventory: session.inventory(&format!("SET TRANSACTION SNAPSHOT '{identity}';")).await? };
                 let content = serde_json::to_vec(&manifest).map_err(std::io::Error::from)?;
                 docker.upload(helper.id, &[upload(MANIFEST, content)]).await?;
                 let jobs = format!("--jobs={}", self.concurrency);
                 session.run("pg_dump", &["--format=directory", &jobs, "--compress=zstd", "--statistics", "--snapshot", &identity, "--file", DATA], None).await?;
-                Ok(docker.download_archive(helper.id, &format!("{WORKING_DIRECTORY}/{DIRECTORY}"), archive).await?)
-            })
-            .await?;
-            transaction.rollback().await?;
-            Ok(Snapshot { database: database.to_owned(), captured, system, image: digests.into_iter().flatten().next().unwrap_or(id), settings })
+                transaction.rollback().await?;
+                Ok(Snapshot { database: database.to_owned(), captured, system, image: digests.into_iter().flatten().next().unwrap_or(id), settings })
+            });
+            let snapshot = captured.await?;
+            docker.download_archive(helper.id, &format!("{WORKING_DIRECTORY}/{DIRECTORY}"), archive).await?;
+            Ok(snapshot)
         });
-        captured.await
+        capturing.await
     }
 }
 
@@ -97,8 +98,7 @@ impl Server<'_> {
             let recovered = self.endpoints.with_session(self.endpoints.database, async |connection| {
                 let held = manifest.admit(&mut *connection, (target, &provisional), free).await?;
                 let restored = manifest.restore(helper.administrator("127.0.0.1", ADMINISTRATOR, self.endpoints.password), &provisional, (&held, self.concurrency.get())).await?;
-                let publish = "SELECT format('ALTER DATABASE %I RENAME TO %I', $1::text, $2::text)";
-                execute_formatted(connection, sqlx::query_scalar(publish).bind(&provisional).bind(target)).await?;
+                execute(connection, format!("ALTER DATABASE {} RENAME TO {}", identifier(&provisional), identifier(target))).await?;
                 Ok(restored)
             });
             recovered.await
@@ -126,8 +126,8 @@ impl Server<'_> {
         (databases == BTreeSet::from([recovered, serving].map(str::to_owned)))
             .ok_or_else(|| refused(format!("needs `{recovered}` to exist and `{retained}` to be free, where the server holds {}", databases.iter().format(", "))))?;
         followers.is_empty().ok_or_else(|| refused(format!("still has {}, which would follow the retired database", followers.iter().format(", "))))?;
-        let rename = "SELECT format('ALTER DATABASE %1$I RENAME TO %2$I; ALTER DATABASE %3$I RENAME TO %1$I', $1::text, $2::text, $3::text)";
-        let exchanged = self.endpoints.with_session(maintenance, async |connection| Ok(execute_formatted(connection, sqlx::query_scalar(rename).bind(serving).bind(retained).bind(recovered)).await?));
+        let rename = format!("ALTER DATABASE {0} RENAME TO {1}; ALTER DATABASE {2} RENAME TO {0}", identifier(serving), identifier(retained), identifier(recovered));
+        let exchanged = self.endpoints.with_session(maintenance, async |connection| Ok(execute(connection, rename).await?));
         let vacated = self.endpoints.with_session(maintenance, async |connection| {
             loop {
                 sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ANY($1)").bind([serving, recovered]).execute(&mut *connection).await?;
@@ -175,7 +175,7 @@ impl Manifest {
             wal: u64,
         }
         let refused = |reason: String| PostgresError::refused(format_args!("database `{target}`"), reason);
-        (provisional.len() <= 63).ok_or_else(|| refused("needs a shorter name".to_owned()))?;
+        (provisional.len() <= MAX_IDENTIFIER_LENGTH).ok_or_else(|| refused("needs a shorter name".to_owned()))?;
         let held = sqlx::query_scalar::<_, Json<Held>>(
             "SELECT jsonb_build_object('is_locked', pg_try_advisory_lock(hashtextextended($1, 0)), 'databases', ARRAY(SELECT datname FROM pg_database WHERE datname IN ($1, $2)),
                 'roles', (SELECT coalesce(jsonb_object_agg(rolname, shobj_description(oid, 'pg_authid')), '{}') FROM pg_roles WHERE rolname = ANY($3)),
@@ -193,7 +193,7 @@ impl Manifest {
         ];
         let refusals = refusals.into_iter().flatten().join(", ");
         refusals.is_empty().ok_or_else(|| refused(refusals))?;
-        execute_formatted(connection, sqlx::query_scalar("SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', $1::text)").bind(provisional)).await?;
+        execute(connection, format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", identifier(provisional))).await?;
         Ok(roles.into_keys().collect())
     }
 

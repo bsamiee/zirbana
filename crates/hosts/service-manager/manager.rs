@@ -1,17 +1,19 @@
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use nonempty_collections::NEVec;
-use zirbana_machine::Machine;
+use tokio::time;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::files::Entry;
+use zirbana_machine::Machine;
 
-use crate::errors::{Field, ServiceError};
+use crate::errors::ServiceError;
 use crate::launchd::Domain;
-use crate::service::{FileKind, Service, ServiceId};
-use crate::status::ServiceStatus;
-use crate::supervision::{Scope, Signal, Start};
+use crate::service::{Service, ServiceId};
+use crate::status::{ActiveState, ServiceStatus};
+use crate::supervision::{Field, Manager, Scope, Signal, Start};
 use crate::systemd::bus::Bus;
 use crate::{launchd, systemd};
 
@@ -23,6 +25,12 @@ pub(crate) trait Supervisor: Send + Sync {
 
     async fn status(&self, name: &str) -> Result<ServiceStatus, ServiceError>;
 
+    async fn ended(&self, name: &str) {
+        while !matches!(self.status(name).await, Ok(ServiceStatus { active: Some(ActiveState::Failed | ActiveState::Inactive), .. })) {
+            time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     async fn open_file_limit(&self) -> Result<Option<u64>, ServiceError> { Ok(None) }
 
     async fn reload(&self) -> Result<(), ServiceError> { Ok(()) }
@@ -32,29 +40,6 @@ pub(crate) trait Supervisor: Send + Sync {
     async fn stop(&self, name: &str, retired: bool) -> Result<(), ServiceError>;
 
     async fn control(&self, name: &str, action: Control) -> Result<(), ServiceError>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, derive_more::Display)]
-#[serde(rename_all = "lowercase")]
-#[display(rename_all = "lowercase")]
-pub enum Manager {
-    Launchd,
-    Systemd,
-}
-
-impl Manager {
-    pub const LOCAL: Self = cfg_select! {
-        target_os = "macos" => Self::Launchd,
-        _ => Self::Systemd,
-    };
-
-    #[must_use]
-    pub const fn default_path(self) -> &'static str {
-        match self {
-            Self::Launchd => "/usr/bin:/bin:/usr/sbin:/sbin",
-            Self::Systemd => "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,16 +115,19 @@ impl ServiceManager {
 
     pub async fn installed(&self, prefix: &str, scope: Scope) -> Result<Vec<InstalledService>, NEVec<ServiceError>> {
         let read = self.read_units(scope, prefix).await?.into_iter().filter_map(|(path, entry)| {
-            let command = match (FileKind::of(&path)?, entry) {
-                (FileKind::Service, Entry::File(bytes)) => systemd::command(&bytes),
-                (FileKind::Plist, Entry::File(bytes)) => launchd::command(&bytes),
-                (_, Entry::File(_)) => Some(BTreeSet::new()),
-                (_, Entry::Link(target)) if is_mask(&target) => None,
-                (_, Entry::Link(_)) => return None,
-            };
-            Some(InstalledService { service: ServiceId::new(path.file_stem()?.to_str()?.to_owned(), scope), path, command })
+            let service = ServiceId::new(path.file_stem()?.to_str()?.to_owned(), scope);
+            let is_unit = [Start::Login, Start::Manual].iter().any(|&start| self.unit_path(&service, start) == path);
+            is_unit.then(|| InstalledService { service, path, command: self.command(&entry) })
         });
         Ok(read.collect())
+    }
+
+    pub(crate) fn command(&self, unit: &Entry) -> Option<BTreeSet<String>> {
+        match (self.manager, unit) {
+            (Manager::Launchd, Entry::File(bytes)) => launchd::command(bytes),
+            (Manager::Systemd, Entry::File(bytes)) => systemd::command(bytes),
+            (Manager::Launchd | Manager::Systemd, Entry::Link(_)) => None,
+        }
     }
 
     #[must_use]
@@ -180,7 +168,9 @@ impl ServiceManager {
     #[must_use]
     pub fn log_path(&self, ServiceId { name, scope }: &ServiceId) -> PathBuf { self.folders(*scope).logs.join(format!("{name}.log")) }
 
-    pub(crate) fn upload(&self, service: &Service) -> Option<(PathBuf, PathBuf)> { service.upload.as_ref().map(|source| (self.uploads(&service.id).join(&service.program), source.clone())) }
+    pub(crate) fn upload(&self, Service { id, program, upload, .. }: &Service) -> Option<(PathBuf, PathBuf)> {
+        upload.as_ref().map(|source| (self.uploads(id).join(Path::new(program).file_name().unwrap_or_default()), source.clone()))
+    }
 
     pub(crate) fn execution(&self, service: &Service) -> Result<(String, Option<String>), ServiceError> {
         let Service { id, program, working_directory, schedule, .. } = service;
@@ -191,7 +181,7 @@ impl ServiceManager {
 
     pub(crate) async fn read_units(&self, scope: Scope, prefix: &str) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
         let owned = self.owned_paths(&ServiceId::new(prefix.to_owned(), scope));
-        let folders = owned.iter().filter_map(|path| path.parent()).chain([self.folders(scope).state.as_path()]).collect::<BTreeSet<_>>();
+        let folders = owned.iter().filter_map(|path| path.parent()).collect::<BTreeSet<_>>();
         Ok(self.machine.read_folders(folders, prefix, scope.into()).await?)
     }
 

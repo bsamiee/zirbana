@@ -12,6 +12,7 @@ use zirbana::container::Container;
 use zirbana::daemon::{Daemon, OUTBOX_RELAY};
 use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
+use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::containers::name_of;
 use zirbana_docker::containers::ports::published;
@@ -88,6 +89,8 @@ impl<'run> Host<'run> {
         Self { machine, target, runtime, planned: assignment.machines.get(name), provision: known.and_then(|held| held.provision), facts: known.and_then(|held| held.host.as_ref()), login, proxies }
     }
 
+    fn standing(&self) -> Option<&'run Reached> { self.planned.filter(|_| !self.provision.is_some_and(Provision::is_reconnecting)) }
+
     fn facts(&self) -> Option<&ssh::Observation> { self.runtime.get().and_then(|runtime| runtime.facts.as_ref()).or(self.facts) }
 
     pub(super) fn ready(&self) -> Result<&Runtime, DeploymentError> { self.runtime.get().ok_or_else(|| servers::unsupported(self.machine, "the host is not prepared")) }
@@ -105,8 +108,7 @@ impl<'run> Deploying<'run> {
     // --- [CONNECTIONS]
 
     pub(super) async fn login(&self, host: &'run Host<'run>) -> Result<&'run zirbana_ssh::Client, DeploymentError> {
-        let is_changing = matches!(host.provision, Some(Provision::Allocate | Provision::Initialize | Provision::Resize));
-        let opened = host.login.get_or_try_init(async || match (host.planned.filter(|_| !is_changing), &host.machine.capacity) {
+        let opened = host.login.get_or_try_init(async || match (host.standing(), &host.machine.capacity) {
             (Some(planned), _) => Ok(planned.connection.clone()),
             (None, Capacity::Ssh(_)) => Err(servers::unsupported(host.machine, "the SSH connection was not resolved")),
             (None, _) => Box::pin(servers::first_login(&self.connections, host.machine, &self.claim.state())).await,
@@ -139,11 +141,11 @@ impl<'run> Deploying<'run> {
             servers::record_host(self.claim, name, trusted).await?;
         }
         let workloads = GpuWorkloads::from_runs(project, self.placement.runs_on(id).filter(|(placed, _)| placed.gpus.is_some()));
-        let standing = host.planned.filter(|planned| planned.connection.host() == connection.host()).and_then(|planned| planned.engine.as_ref());
+        let standing = host.standing().filter(|planned| planned.connection.host() == connection.host()).and_then(|planned| planned.engine.as_ref());
         let (connection, (docker, daemon, observed), facts) = match standing {
             Some(engine) => (connection, engine.clone(), None),
             None => {
-                let (connection, docker, daemon) = crate::machines::engine(connection).await?;
+                let (connection, docker, daemon) = crate::machines::engine(connection, within(&changes::machine(name, Some(Segment::Runtime))) / 2).await?;
                 let (facts, engine) = ssh::observe(&connection, project, &workloads, self.bound).await?;
                 self.admits(name, &facts)?;
                 let (_, _, observed) = engine.ok_or_else(|| servers::unsupported(host.machine, "Docker stopped answering during preparation"))?;
@@ -196,7 +198,9 @@ impl<'run> Deploying<'run> {
     // --- [SERVICES]
 
     fn resolved(&self, host: &'run Host<'run>) -> (Services<'run>, Vec<(Address, DeploymentError)>) {
-        Services::resolve(&self.operator.project, &host.target.instances, &self.named.postgres, self.bound, &self.deployment.artifacts.schemas)
+        let capacity = host.runtime.get().and_then(|runtime| Some(Size(NonZero::new(u64::try_from(runtime.daemon.info.mem_total?).ok()?)?)));
+        let memory = |instance: &Instance| self.placement.service_memory(&instance.address(), capacity);
+        Services::resolve(&self.operator.project, &host.target.instances, &self.named.postgres, self.bound, &self.deployment.artifacts.schemas, memory)
     }
 
     pub(super) async fn serve(&self, name: &Name, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {

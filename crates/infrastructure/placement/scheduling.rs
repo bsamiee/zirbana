@@ -1,22 +1,27 @@
+use core::num::NonZero;
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use microlp::SolveOptions;
-use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec};
+use microlp::{SolveOptions, TerminationReason};
+use nonempty_collections::{IntoNonEmptyIterator, NEBTreeMap, NEBTreeSet, NEVec, NonEmptyIterator};
 use zirbana::container::Container;
-use zirbana::daemon::Daemon;
+use zirbana::daemon::{Daemon, OUTBOX_RELAY};
 use zirbana::environment::Environment;
 use zirbana::errors::Subject;
+use zirbana::hosting::ServiceKind;
+use zirbana::literal;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::resource::postgres::Setting;
+use zirbana::route::Ingress;
 use zirbana_postgres::installation::Installation;
 
-use self::model::Model;
+use self::model::{Eligible, Model};
+use self::solver::Search;
 use self::workloads::Demand;
 use crate::PlanError;
-use crate::catalog::{Routing, interface};
+use crate::catalog::{Routing, ServiceEngine, interface, service_memory};
 use crate::dependencies::{Link, Relation};
 use crate::errors::{PlacementConflict, none};
 use crate::network::Routes;
@@ -34,7 +39,7 @@ mod model;
 mod solver;
 mod workloads;
 
-pub use choice::{Choice, Passed};
+pub use choice::{Choice, Goal, Passed};
 pub use evidence::{Compute, Evidence, FailureDomain, Limits, Price, Quota, Resource};
 pub(crate) use workloads::Workloads;
 
@@ -51,6 +56,7 @@ pub struct Allocation<'placement> {
 #[derive(Debug)]
 pub struct Schedule {
     candidates: Placement<Candidates, Candidates>,
+    gateway: Option<Demand>,
     settings: BTreeMap<String, Setting>,
     within: Subject,
     change: Change,
@@ -58,46 +64,67 @@ pub struct Schedule {
     paths: Routes,
 }
 
+struct Assignment {
+    change: Change,
+    candidates: Workloads,
+    solved: Workloads,
+    instances: Vec<Instance<InstancePlacement>>,
+    termination: Option<TerminationReason>,
+}
+
 impl Schedule {
     pub fn eligibility(&self, workload: &Address) -> Result<BTreeMap<Id<{ Kind::Machine }>, Result<RangeInclusive<usize>, PlacementConflict>>, PlanError> {
         let (workloads, _) = self.workloads(&self.change)?;
-        let choice = workloads.requested.get(workload).map(|demand| self.model(&workloads).choice(demand));
-        let hosts = choice.into_iter().flat_map(|choice| {
-            let omitted = choice.omitted.into_iter().filter_map(|(_, conflict)| Some((Id::try_from(conflict.machine()?.clone()).ok()?, Err(conflict))));
-            omitted.chain(choice.active.into_iter().map(|(machine, copies)| (machine.clone(), Ok(copies)))).collect_vec()
+        let model = self.model(&workloads);
+        let eligible = workloads.requested.get(workload).map(|demand| model.choice(demand));
+        let machines = eligible.into_iter().flat_map(|Eligible { active, omitted, .. }| {
+            let omitted = omitted.into_iter().map(|(machine, (_, conflict))| (machine.clone(), Err(conflict)));
+            omitted.chain(active.into_iter().map(|(machine, copies)| (machine.clone(), Ok(copies))))
         });
-        Ok(hosts.collect())
+        Ok(machines.collect())
     }
 
     pub fn solve(&self, mut options: SolveOptions) -> Result<Placement, PlanError> {
-        match self.placement(&self.change, &mut options) {
-            Err(PlanError::Conflicts(conflicts)) => {
-                let (_, placed, refused) = self.separately(self.candidates.dependencies.units(&self.change), BTreeSet::new(), None, &mut options)?;
-                placed.map(|placed| Placement { refused, ..placed }).ok_or(PlanError::Conflicts(conflicts))
-            }
-            placed => placed,
+        let units = self.candidates.dependencies.units(&self.change);
+        match self.assign(self.change.clone(), Search::Best, &mut options) {
+            Ok(assigned) => self.placement(assigned, BTreeMap::new()),
+            Err(PlanError::Conflicts(mut conflicts)) if units.len() > 1 => match self.separately(units, None, BTreeMap::new(), &mut options)? {
+                (Some(fitting), refused) => match self.assign(fitting.change.clone(), Search::Best, &mut options) {
+                    Err(PlanError::Interrupted { reason, .. }) => self.placement(Assignment { termination: Some(reason), ..fitting }, refused),
+                    best => self.placement(best?, refused),
+                },
+                (None, refused) => {
+                    let further = refused.into_values().flatten().filter(|conflict| !conflicts.contains(conflict)).unique_by(ToString::to_string).collect_vec();
+                    conflicts.extend(further);
+                    Err(PlanError::Conflicts(conflicts))
+                }
+            },
+            Err(error) => Err(error),
         }
     }
 
     fn separately(
         &self,
         units: BTreeSet<Address>,
-        accepted: BTreeSet<Address>,
-        placed: Option<Placement>,
+        assigned: Option<Assignment>,
+        refused: BTreeMap<Address, NEVec<PlacementConflict>>,
         options: &mut SolveOptions,
-    ) -> Result<(BTreeSet<Address>, Option<Placement>, BTreeMap<Address, NEVec<PlacementConflict>>), PlanError> {
-        let before = accepted.len();
-        let (accepted, placed, refused) = units.into_iter().try_fold((accepted, placed, BTreeMap::new()), |(accepted, placed, mut refused), unit| {
-            let together = accepted.iter().chain([&unit]).cloned().collect::<BTreeSet<_>>();
-            match self.placement(&Change { chosen: NEBTreeSet::try_from_set(together.clone()), ..self.change }, options) {
-                Err(PlanError::Conflicts(conflicts)) => {
+    ) -> Result<(Option<Assignment>, BTreeMap<Address, NEVec<PlacementConflict>>), PlanError> {
+        let tried = units.len();
+        let (assigned, refused) = units.into_iter().try_fold((assigned, refused), |(assigned, mut refused), unit| {
+            let mut chosen = NEBTreeSet::new(unit.clone());
+            chosen.extend(assigned.iter().flat_map(|held| &held.change.chosen).flatten().cloned());
+            let earlier = refused.remove(&unit);
+            match self.assign(Change { chosen: Some(chosen), ..self.change }, Search::Fitting, options).map_err(|error| withheld(error, earlier)) {
+                Ok(together) => Ok((Some(together), refused)),
+                Err(Ok(conflicts)) => {
                     refused.insert(unit, conflicts);
-                    Ok((accepted, placed, refused))
+                    Ok((assigned, refused))
                 }
-                solved => solved.map(|solved| (together, Some(solved), refused)),
+                Err(Err(error)) => Err(error),
             }
         })?;
-        if refused.is_empty() || accepted.len() == before { Ok((accepted, placed, refused)) } else { self.separately(refused.into_keys().collect(), accepted, placed, options) }
+        if refused.is_empty() || refused.len() == tried { Ok((assigned, refused)) } else { self.separately(refused.keys().cloned().collect(), assigned, refused, options) }
     }
 
     const fn model<'model>(&'model self, workloads: &'model Workloads) -> Model<'model> { Model { workloads, evidence: &self.evidence, paths: &self.paths, provisional: true } }
@@ -110,28 +137,39 @@ impl Schedule {
             Some(Role::Required) => true,
             Some(Role::Affected) | None => present.contains(address),
         };
-        let instances = candidates.resources.instances.iter().filter(|instance| kept(&instance.address()));
-        let instances = instances.map(|instance| Instance { shares: instance.shares.iter().filter(|share| kept(&share.owner)).cloned().collect(), ..instance.clone() }).collect_vec();
+        let instances = candidates.resources.instances.iter().filter(|instance| kept(&instance.address())).cloned().map(|mut instance| {
+            instance.shares.retain(|share| kept(&share.owner));
+            instance
+        });
+        let instances = instances.collect_vec();
         let needed = instances.iter().filter(|instance| !change.removed && matches!(selection.role(&instance.address()), Some(Role::Included | Role::Required)));
         none(needed.flat_map(|instance| self.faults(instance))).map_err(PlanError::Conflicts)?;
 
         let demands = candidates.demands().map(|demand| (demand.workload.clone(), demand));
         let (covered, mut others): (BTreeMap<_, _>, BTreeMap<_, _>) = demands.partition(|(workload, _)| selection.role(workload) == Some(Role::Included));
+        let gateway = self.gateway.iter().filter(|gateway| gateway.machines.keys().any(|machine| evidence.machines.get(machine.name()).is_some_and(|limits| limits.available)));
+        let standing = evidence.hosts().into_iter().chain(gateway.clone().map(|gateway| (gateway.workload.clone(), gateway.hosts().map(|(machine, copies)| (machine.clone(), copies)).collect())));
+        let standing = standing.collect::<BTreeMap<_, _>>();
         let neighbors = evidence.hosts().into_iter().filter(|(workload, _)| !covered.contains_key(workload));
         let held = neighbors.map(|(workload, hosts)| {
             let demand = others.remove(&workload).unwrap_or_else(|| Demand { workload: workload.clone(), copies: 0, machines: BTreeMap::new(), .. });
             let compute = evidence.compute.get(&workload).copied().unwrap_or(Compute { disk_bytes: 0, ..demand.compute });
             (workload, Demand { compute, ..demand }.assigned(hosts))
         });
-        let gateway = candidates.ingress.iter().filter(|machine| evidence.machines.get(machine.name()).is_some_and(|limits| limits.available));
-        let held = held.chain(gateway.map(|machine| (machine.into(), Demand::pinned(machine.into(), machine)))).collect();
+        let held = held.chain(gateway.map(|gateway| (gateway.workload.clone(), gateway.clone()))).collect();
         let requested = covered.into_iter().filter(|_| !change.removed).map(|(workload, demand)| (workload, demand.observed(evidence))).collect();
-        Ok((Workloads { requested, held, prerequisites: candidates.prerequisites() }, instances))
+        Ok((Workloads { requested, held, prerequisites: candidates.prerequisites(kept) }.yielding(evidence, &standing), instances))
     }
 
     fn faults(&self, instance: &Instance<InstancePlacement<Candidates>>) -> Vec<PlacementConflict> {
-        let installation = instance.postgres_installation().and_then(|installation| installation.map(|installation| parameters(&installation, &self.settings)).transpose());
-        let invalid = installation.err().into_iter().flat_map(|invalid| invalid.0).map(|invalid| PlacementConflict::Invalid(instance.site(&self.within).refuse(invalid.to_string())));
+        let installed = self.evidence.installed.get(instance.name());
+        let settled = |requested: Installation| match installed {
+            Some(_) => requested.preserving(installed),
+            None => Ok(requested),
+        };
+        let requested = instance.postgres_installation();
+        let set = requested.and_then(|requested| requested.map(|requested| settled(requested).and_then(|installation| parameters(&installation, &self.settings))).transpose());
+        let invalid = set.err().into_iter().flat_map(|invalid| invalid.0).map(|invalid| PlacementConflict::Invalid(instance.site(&self.within).refuse(invalid.to_string())));
         let stored = instance.placed.provider().zip(self.evidence.retained.get(&instance.address())).map(|(offering, machine)| PlacementConflict::Unsuitable {
             workload: instance.address(),
             machine: machine.clone(),
@@ -140,37 +178,50 @@ impl Schedule {
         invalid.chain(stored).collect()
     }
 
-    fn placement(&self, change: &Change, options: &mut SolveOptions) -> Result<Placement, PlanError> {
-        let (workloads, instances) = self.workloads(change)?;
-        let (mut workloads, termination) = self.model(&workloads).solve(options)?;
-        let Placement { resources: Resources { containers, daemons, .. }, processes, mut routes, ingress, mut dependencies, .. } = self.candidates.clone();
-        let mut instances = instances.into_iter().filter_map(|instance| instance.assigned(|address| workloads.machine(address))).collect_vec();
-        let fronted =
-            instances.iter().filter(|instance| interface(instance.category).routing == Routing::Proxied).filter_map(|instance| Some((instance.address(), instance.placed.machine()?.clone())));
-        for (instance, on) in fronted.collect_vec() {
-            let front = reverse_proxy(Some(on.name()), |engine| InstancePlacement { hosting: Hosting::Machine { engine, on: on.clone() }, major: None });
-            let front = front.map_err(|refused| PlanError::Refused(NEVec::new(refused)))?;
-            dependencies.links.insert(Link::new(instance, Relation::Configures, front.address()));
-            if !workloads.held.contains_key(&front.address()) {
-                workloads.requested.insert(front.address(), Demand::pinned(front.address(), &on));
-            }
-            if !instances.contains(&front) {
-                instances.push(front);
-            }
-        }
+    fn assign(&self, change: Change, search: Search, options: &mut SolveOptions) -> Result<Assignment, PlanError> {
+        let (candidates, instances) = self.workloads(&change)?;
+        let (solved, termination) = self.model(&candidates).solve(search, options)?;
+        let mut instances = instances.into_iter().filter_map(|instance| instance.assigned(|address| solved.machine(address))).collect_vec();
+        let storing = instances.iter().filter(|instance| is_proxied(instance)).filter_map(|instance| instance.placed.machine()).collect::<BTreeSet<_>>();
+        let proxies = storing.into_iter().map(|on| reverse_proxy(Some(on.name()), |engine| InstancePlacement { hosting: Hosting::Machine { engine, on: on.clone() }, major: None }));
+        let proxies = proxies.collect::<Result<Vec<_>, _>>().map_err(|refused| PlanError::Refused(NEVec::new(refused)))?;
+        instances.extend(proxies);
         none(collisions(&instances, &self.within)).map_err(PlanError::Refused)?;
-        let containers = containers.into_iter().filter_map(|container| Some(Container { on: workloads.machine(&(&container.id).into())?, ..container }));
-        let daemons = daemons.into_iter().filter_map(|daemon| Some(Daemon { on: workloads.machine(&(&daemon.id).into())?, ..daemon }));
-        let resources = Resources { containers: containers.collect(), daemons: daemons.collect(), instances };
-        let processes = processes.into_iter().filter_map(|run| {
+        Ok(Assignment { change, candidates, solved, instances, termination })
+    }
+
+    fn placement(
+        &self,
+        Assignment { change, candidates, solved: mut workloads, instances, termination }: Assignment,
+        refused: BTreeMap<Address, NEVec<PlacementConflict>>,
+    ) -> Result<Placement, PlanError> {
+        let choices = self.model(&candidates).choices(&workloads);
+        let proxies = instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy).filter_map(|proxy| Some((proxy.address(), proxy.placed.machine()?))).collect_vec();
+        let started = proxies.iter().filter(|(proxy, _)| !workloads.held.contains_key(proxy)).map(|(proxy, on)| (proxy.clone(), Demand::pinned(proxy.clone(), on))).collect_vec();
+        workloads.requested.extend(started);
+
+        let Resources { containers, daemons, .. } = &self.candidates.resources;
+        let containers = containers.iter().filter_map(|container| Some(Container { on: workloads.machine(&(&container.id).into())?, ..container.clone() })).collect();
+        let daemons = daemons.iter().filter_map(|daemon| Some(Daemon { on: workloads.machine(&(&daemon.id).into())?, ..daemon.clone() })).collect();
+        let processes = self.candidates.processes.iter().filter_map(|run| {
             let on = workloads.hosts(&(&run.process).into()).filter_map(|(machine, copies)| Some((machine.clone(), copies.try_into().ok()?))).collect();
-            Some(Run { on: NEBTreeMap::try_from_map(on)?, ..run })
+            Some(Run { on: NEBTreeMap::try_from_map(on)?, ..run.clone() })
         });
         let processes = processes.collect();
-        routes.retain(|routed| target(routed).is_none_or(|workload| workloads.get(&workload).is_some()));
-        dependencies.links.extend(workloads.demands().flat_map(|demand| demand.hosts().map(|(machine, _)| Link::new(demand.workload.clone(), Relation::RunsOn, machine))));
-        let (selection, paths) = (dependencies.select(change, &self.evidence)?, self.paths.clone().selected(&workloads.connections().collect()));
-        Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused: BTreeMap::new(), choices: BTreeMap::new(), paths, termination, workloads })
+        let routes = self.candidates.routes.iter().filter(|routed| target(routed).is_none_or(|workload| workloads.get(&workload).is_some())).cloned().collect();
+
+        let mut dependencies = self.candidates.dependencies.clone();
+        let fronted = instances.iter().filter(|instance| is_proxied(instance)).cartesian_product(&proxies).filter(|(instance, (_, on))| instance.placed.machine() == Some(*on));
+        let fronted = fronted.map(|(instance, (proxy, _))| Link::new(instance.address(), Relation::Configures, proxy.clone()));
+        let running = workloads.demands().flat_map(|demand| demand.hosts().map(|(machine, _)| Link::new(demand.workload.clone(), Relation::RunsOn, machine)));
+        let relayed = instances.iter().filter_map(|instance| Some((instance, instance.placed.machine()?))).flat_map(|(instance, on)| {
+            let messaging = instance.shares.iter().filter(|share| share.kind.messages().next().is_some());
+            messaging.map(move |share| Link::new(share.owner.clone(), Relation::Configures, Address::from(on).child(Segment::Daemon(literal!(Name, OUTBOX_RELAY)))))
+        });
+        dependencies.links.extend(fronted.chain(running).chain(relayed));
+        let (selection, paths) = (dependencies.select(&change, &self.evidence)?, self.paths.clone().selected(&workloads.connections().collect()));
+        let (resources, ingress) = (Resources { containers, daemons, instances }, self.candidates.ingress.clone());
+        Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused, choices, paths, termination, workloads })
     }
 }
 
@@ -186,8 +237,14 @@ impl Placement<Candidates, Candidates> {
             extending.map(|share| Link::new(share.owner.clone(), Relation::Configures, instance.address()))
         });
         candidates.dependencies.links.extend(extending);
+        let gateway = environment.ingress.as_ref().map(|ingress| {
+            let public = environment.public_ingress(&self.routes).into_iter();
+            let ports = public.flat_map(|public| [Some(Ingress::HTTP_PORT), public.certificates.as_ref().map(|_| Ingress::HTTPS_PORT)]).flatten().filter_map(NonZero::new);
+            let compute = Compute { memory: service_memory(ServiceKind::ReverseProxy, ServiceEngine::Traefik), .. };
+            Demand { compute, ports: ports.collect(), elastic: true, ..Demand::pinned((&ingress.machine).into(), &ingress.machine) }
+        });
         let paths = Routes::new(document, environment, &evidence, true);
-        Schedule { candidates, settings: environment.postgres.clone(), within: Subject::from(&environment.id), change, evidence, paths }
+        Schedule { candidates, gateway, settings: environment.postgres.clone(), within: Subject::from(&environment.id), change, evidence, paths }
     }
 }
 
@@ -199,8 +256,23 @@ impl Placement {
     pub fn admit(&self, document: &Document, environment: &Environment, evidence: &Evidence) -> (Routes, Result<(), PlanError>) {
         let paths = Routes::new(document, environment, evidence, false);
         let requested = self.workloads.requested.iter().map(|(workload, demand)| (workload.clone(), demand.clone().observed(evidence)));
-        let workloads = Workloads { requested: requested.collect(), ..self.workloads.clone() };
+        let workloads = Workloads { requested: requested.collect(), held: self.workloads.held.clone(), prerequisites: self.workloads.prerequisites.clone() };
         let admission = Model { workloads: &workloads, evidence, paths: &paths, provisional: false }.admit();
         (paths, admission)
+    }
+}
+
+fn is_proxied<P>(instance: &Instance<P>) -> bool { interface(instance.category).routing == Routing::Proxied }
+
+fn withheld(error: PlanError, earlier: Option<NEVec<PlacementConflict>>) -> Result<NEVec<PlacementConflict>, PlanError> {
+    match error {
+        PlanError::Conflicts(conflicts) => Ok(conflicts),
+        PlanError::Refused(refusals) => Ok(refusals.into_nonempty_iter().map(PlacementConflict::Invalid).collect()),
+        PlanError::Interrupted { reason, .. } => {
+            let untried = PlacementConflict::Untried(reason);
+            let earlier = earlier.into_iter().flatten().filter(|conflict| *conflict != untried).collect();
+            Ok(NEVec::from((untried, earlier)))
+        }
+        error @ (PlanError::Unbound { .. } | PlanError::Unconnected { .. } | PlanError::Solver(_)) => Err(error),
     }
 }

@@ -24,30 +24,62 @@ pub async fn uploads(buckets: &dyn Supplier<Bucket>, owner: Uuid) -> Result<(), 
 
 Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/README.md): `discover`, `read`, `create`, `made`, `adopt`, `change` and `remove`. `ObjectStorage` covers stores that S3 calls manage. R2 and B2 have suppliers of their own, with their object operations in the field `storage`.
 
-| [INDEX] | [STORE]         | [SUPPLIER]                     | [OWNER]     | [PUBLIC]        | [LOCK]      |
-| :-----: | :-------------- | :----------------------------- | :---------- | :-------------- | :---------- |
-|  [01]   | Amazon S3       | `ObjectStorage::aws`           | Tag         | Bucket policy   | Object Lock |
-|  [02]   | Cloudflare R2   | `buckets::cloudflare::Buckets` | None        | `r2.dev` domain | Bucket lock |
-|  [03]   | Spaces          | `ObjectStorage::digitalocean`  | None        | Bucket policy   | None        |
-|  [04]   | Backblaze B2    | `buckets::backblaze::Buckets`  | Bucket info | Bucket type     | Object Lock |
-|  [05]   | Other S3 stores | `ObjectStorage::compatible`    | None        | Bucket policy   | Object Lock |
+| [INDEX] | [STORE]         | [SUPPLIER]                     | [OWNER]     | [PUBLIC]                  | [LOCK]      |
+| :-----: | :-------------- | :----------------------------- | :---------- | :------------------------ | :---------- |
+|  [01]   | Amazon S3       | `ObjectStorage::aws`           | Tag         | Bucket policy             | Object Lock |
+|  [02]   | Cloudflare R2   | `buckets::cloudflare::Buckets` | None        | `r2.dev` or custom domain | Bucket lock |
+|  [03]   | Spaces          | `ObjectStorage::digitalocean`  | None        | Bucket policy             | None        |
+|  [04]   | Backblaze B2    | `buckets::backblaze::Buckets`  | Bucket info | Bucket type               | Object Lock |
+|  [05]   | Other S3 stores | `ObjectStorage::compatible`    | None        | Bucket policy             | Object Lock |
 
-- `cloudflare::Buckets` joins `ObjectStorage::cloudflare` with a Cloudflare client and account ID, and `backblaze::Buckets::open` takes one application key
+- `cloudflare::Buckets::new` takes a client, the account ID, a `Jurisdiction` and an access key. `backblaze::Buckets::open` takes one application key
+- `configured` changes timeouts, retries, checksums or the HTTP client of any store
 - `made` finds a bucket by its name after a lost answer. A store without an owner mark cannot tell who made it, so look at the bucket and adopt it
-- `change` keeps policy statements, lifecycle rules and locks of others, and refuses a statement that already decides anonymous access
-- `Bucket` holds each setting as a `Result`. `unread` lists settings the store refused to show, and a change that needs one is refused
+- `Bucket` holds each setting as a `Result`. `unresolved` lists what the store refused to show, and only a change that needs such a setting is refused
 - Settings a store lacks refuse only the request that needs them
-- `append_only` locks all versions until they expire, for at most 36,500 days. Existing versions take the same deadline
+
+### [02.1]-[CHANGES]
+
+`Bucket::changes` lists what differs from a `BucketSpec`, and `change_bucket` merges one change into the live setting. It writes directly after reading, so statements, rules and tags that others set before stay. It then reads again and repeats until its own part is there.
+
+S3 and R2 have no conditional write for these settings, so writers at the same moment can lose a part:
+
+- What another writer adds between the reading and the write is gone, and `change_bucket` reports success
+- When another writer read before the write and writes after the last reading, the part of `change_bucket` is gone until the next `change`
+
+B2 refuses a write over a newer revision, so both parts stay there.
+
+- When a statement of others already decides anonymous access, `public` is refused. A custom domain of R2 keeps a bucket public until it is disabled
+- Turning `public` on opens the public access block of the bucket, and turning it off closes the block again
+- `append_only` holds all versions until they expire, for at most 36,500 days, or 3,000 on B2. Existing versions get the same hold
+- Uploads that began before the lock escape it. The change names the key and is complete once such an upload ends
+- Unlocking ends the default retention `append_only` set and removes replaced versions a day after their hold ends. A lock of others stays
 - Expiry also removes replaced versions and aborts unfinished multipart uploads
 - Object Lock protects versions. A newer version or delete marker can still hide an object
 
 ## [03]-[OBJECTS]
 
-- `list_objects`, `head_object` and `delete_objects` work on every store. Deletion goes one by one where a store has no batches
-- `presign_download` and `presign_upload` return signed requests
-- Feature `transfers` adds `upload`, `download` and `abort_uploads` for large files
-- `Upload::create_only` keeps an existing object, and `Upload::retain_until` locks the new version until that time
+- `list_objects` streams the objects under a prefix, and `head_object` reads one
+- `delete_objects` returns each failure with its objects, and `Refusal::State` marks an object that a hold keeps
+- Deletion goes one by one where a store has no batches
+- `retain_until` holds one version until a time. It extends a shorter hold and keeps a longer one
+- `s3` returns the client of the SDK for every other call, such as signed requests
+
+Feature `transfers` adds `upload`, `download` and `abort_uploads` for large files.
+
+- `Upload::create_only` sends nothing when an object holds the key and returns `Uploaded::Held`
+- B2 judges no conditional write, so uploads of one key at the same moment can both be stored there
+- `Upload::lock` holds the new version until a time, in governance or compliance mode
+- `abort_uploads` selects unfinished uploads by key and by the moment the last part arrived
+- Cancelling `upload` leaves its parts in the bucket until `abort_uploads` or an expiry rule removes them
 
 ## [04]-[SEAWEEDFS]
 
-Feature `seaweedfs` declares buckets with a user and access key each on a SeaweedFS server. `Server::observe` reads them, `Tenant::plan` compares one with its `BucketSpec` and `Server::apply` runs the changes. A `Tenancy` names the user and the bucket, which can differ. A `Grant` with `is_read` gives the user its key and policy, and leaves the settings of the bucket alone. `append_only` also removes delete access from the user.
+Feature `seaweedfs` declares buckets with a user and an access key each on a SeaweedFS server. `Server::observe` reads them, `Tenant::plan` compares one with its `Grant`, and `Server::apply` runs the changes of each tenant in order and returns those that stopped.
+
+- `Tenancy` names the user and the bucket, which can differ
+- When the key changes, the old one goes after the new one has listed the bucket. `Grant::former` keeps the old key until its consumers have switched
+- `Grant::is_read` gives the user its key and policy, and leaves the settings of the bucket alone
+- `append_only` also removes delete access from the user
+- Without a grant, the user and its keys go and the bucket stays
+- `healthcheck` returns the command that asks a server from inside its container

@@ -20,15 +20,17 @@ path = "../../../tests/crates/cloud/accounts/main.rs"
 required-features = ["aws-sdk", "google"]
 
 [features]
-aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-types-convert", "dep:aws-types"]
+aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-types-convert", "dep:aws-types", "dep:tokio"]
 aws-pricing = ["aws", "dep:aws-sdk-pricing"]
-aws-compute = ["aws", "dep:aws-sdk-ec2"]
+aws-compute = ["aws", "derive_more/deref", "dep:aws-sdk-ec2"]
+aws-dns = ["aws", "dep:aws-sdk-route53"]
 aws-sdk = ["dep:aws-credential-types", "dep:aws-runtime", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types"]
 azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity", "dep:tokio"]
 cloudflare = ["derive_more/deref"]
 digitalocean = ["derive_more/deref"]
 google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:http", "dep:tokio"]
 google-compute = ["dep:google-cloud-compute-v1", "google"]
+google-dns = ["dep:google-cloud-dns-v1", "google"]
 google-sql = ["dep:google-cloud-sql-v1", "google"]
 hostinger = ["derive_more/deref", "dep:rust_decimal"]
 incus = []
@@ -39,6 +41,7 @@ aws-credential-types = { workspace = true, optional = true }
 aws-runtime = { workspace = true, optional = true }
 aws-sdk-ec2 = { workspace = true, optional = true }
 aws-sdk-pricing = { workspace = true, optional = true }
+aws-sdk-route53 = { workspace = true, optional = true }
 aws-sdk-sts = { workspace = true, optional = true }
 aws-smithy-runtime-api = { workspace = true, optional = true }
 aws-smithy-types = { workspace = true, optional = true }
@@ -49,6 +52,7 @@ azure_core = { workspace = true, optional = true }
 azure_identity = { workspace = true, optional = true }
 google-cloud-auth = { workspace = true, optional = true }
 google-cloud-compute-v1 = { workspace = true, features = ["addresses", "disks", "firewalls", "global-operations", "images", "instances", "networks", "region-operations", "routes", "snapshots", "subnetworks", "zone-operations"], optional = true }
+google-cloud-dns-v1 = { workspace = true, optional = true }
 google-cloud-gax = { workspace = true, optional = true }
 google-cloud-sql-v1 = { workspace = true, optional = true }
 
@@ -71,8 +75,6 @@ tokio = { workspace = true, features = ["sync"], optional = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
-aws-smithy-runtime-api.workspace = true
-aws-smithy-types.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 

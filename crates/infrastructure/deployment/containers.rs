@@ -92,14 +92,11 @@ pub(crate) fn spec<I>(
     };
     let is_replaced = |entry: &str| gateway.is_some() && entry.split_once(':').is_some_and(|(alias, _)| alias == HOST_ALIAS);
     let hosts = host.extra_hosts.take().into_iter().flatten().filter(|entry| !is_replaced(entry)).chain(gateway.clone()).collect::<Vec<_>>();
-    let policy = match restart {
-        Restart::Never => RestartPolicyNameEnum::NO,
-        Restart::OnFailure => RestartPolicyNameEnum::ON_FAILURE,
-        Restart::Always => RestartPolicyNameEnum::UNLESS_STOPPED,
-    };
-    let retries = match (restart, attempts) {
-        (Restart::OnFailure, Attempts::Count(count)) => i64::from(count.get()),
-        _ => 0,
+    let (policy, retries) = match (restart, attempts) {
+        (Restart::Always, _) => (RestartPolicyNameEnum::UNLESS_STOPPED, 0),
+        (Restart::OnFailure, Attempts::Unlimited) => (RestartPolicyNameEnum::ON_FAILURE, 0),
+        (Restart::OnFailure, Attempts::Count(starts)) if starts.get() > 1 => (RestartPolicyNameEnum::ON_FAILURE, i64::from(starts.get()) - 1),
+        (Restart::OnFailure | Restart::Never, _) => (RestartPolicyNameEnum::NO, 0),
     };
     let endpoint = |network: &String| (network.clone(), EndpointSettings { aliases: Some(vec![id.name().to_string()]), ..EndpointSettings::default() });
     let body = ContainerCreateBody {
@@ -191,7 +188,7 @@ pub(crate) async fn resolve_images<'read>(
             if reference.digest().is_some() {
                 let pinned = PinnedImage::parse(&reference.whole())?;
                 if docker.image(&pinned.reference, Some(platform)).await?.is_some_and(|image| image.has_digest(&pinned.digest)) {
-                    return Ok(Either::Left((reference, Ok(pinned.with_credentials(registry.credentials()).await?))));
+                    return Ok(Either::Left((reference, Ok(registry.authorize(pinned).await?))));
                 }
             }
             Ok::<_, DeploymentError>(Either::Right(reference))
