@@ -20,22 +20,24 @@ const shop = app('shop', node('./apps/shop', { env: { MODE: 'standard' } }), {
     settings: { region: 'eu', retries: 3, beta: false },
     processes: { web: { port: 3000 }, fill: { run: { seed: orders } } },
 });
+const letters = queue('letters');
+const mail = app('mail', node('./apps/mail'), { resources: { letters: receive(letters) } });
 const primary = machine('primary', aws.ec2({ instanceType: 'c8g.large', region: 'us-east-1', zone: 'us-east-1a' }));
 
 const production = environment(
     'production',
     primary,
     instance('postgres', 'accounts', {
-        serves: [billing, invoices],
+        serves: [billing, letters],
         hosted: azure.flexibleServer({ subscription: 'data-team', region: 'westus2', tier: 'GeneralPurpose', size: 'Standard_D2s_v3' }),
     }),
     place(billing, { on: primary }),
     route(shop.processes.web),
-    { zone: cloudflare.zone('example.com'), apps: [billing, shop] },
+    { zone: cloudflare.zone('example.com'), apps: [billing, shop, mail] },
 );
 
 const development = local(instance('postgres', 'development', { serves: [billing, shop] }));
-export default backend('studio', billing, shop, production, development, {
+export default backend('studio', billing, shop, mail, production, development, {
     state: cloudflare.r2('studio-state'),
     hosted: [aws.objectStorage({ region: 'eu-west-1' })],
 });

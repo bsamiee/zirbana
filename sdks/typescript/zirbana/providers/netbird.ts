@@ -2,13 +2,13 @@
 
 import {build} from "#/values";
 
-/** @param endpoint Management API root, including its API path. Hosted and self-managed endpoints use the same contract. */
+/** @param endpoint Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract. */
 function network(endpoint: string, options?: {
     readonly credential?: string;
 }): {
     readonly "netbird.network": {
         readonly credential?: string;
-        /** Management API root, including its API path. Hosted and self-managed endpoints use the same contract. */
+        /** Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract. */
         readonly endpoint: string;
     };
 };

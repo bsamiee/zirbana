@@ -2,8 +2,8 @@
     "schema": "<version>",
     "backend": "studio",
     "apps": [
-        { "id": "app:shop", "source": { "node": { "path": "./shop" } }, "processes": { "web": { "port": 3000 }, "work": {} } },
-        { "id": "app:idle", "source": { "files": { "folder": "./idle" } } }
+        { "related": { "id": "app:shop", "source": { "node": { "path": "./shop" } }, "processes": { "web": { "port": 3000 }, "work": {} } } },
+        { "refused": { "id": "app:idle", "source": { "files": { "folder": "./idle" } } } }
     ],
     "environments": [
         {
@@ -43,6 +43,15 @@
                 { "target": "identity" },
                 { "target": "container:search", "subdomain": { "refused": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }
             ]
+        },
+        {
+            "id": "environment:derived",
+            "zone": { "related": { "externalZone": { "id": "zone:example.info" } } }
+        },
+        {
+            "id": "environment:doubled",
+            "apps": ["app:shop"],
+            "zone": { "refused": { "externalZone": { "id": "zone:example.info" } } }
         },
         { "id": "environment:bare", "routes": [{ "refused": { "target": "app:shop/process:web" } }] }
     ]

@@ -30,17 +30,18 @@
             },
             "settings": { "region": "eu", "retries": 3, "beta": false },
             "processes": { "web": { "port": 3000 }, "fill": { "run": { "seed": "db" } } }
-        }
+        },
+        { "id": "app:mail", "source": { "node": { "path": "./apps/mail" } }, "resources": { "letters": { "receive": { "queue": { "name": "letters" } } } } }
     ],
     "environments": [{
         "id": "environment:production",
         "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
-        "apps": ["app:billing", "app:shop"],
+        "apps": ["app:billing", "app:shop", "app:mail"],
         "machines": [{ "id": "machine:primary", "capacity": { "aws.ec2": { "instanceType": "c8g.large", "region": "us-east-1", "zone": "us-east-1a" } } }],
         "instances": [{
             "id": "instance:accounts",
             "service": "postgres",
-            "serves": ["app:billing", "queue:invoices"],
+            "serves": ["app:billing", "queue:letters"],
             "hosted": { "azure.flexibleServer": { "subscription": "data-team", "region": "westus2", "tier": "GeneralPurpose", "size": "Standard_D2s_v3" } }
         }],
         "place": [{ "workload": "app:billing/process:work", "on": "machine:primary" }],

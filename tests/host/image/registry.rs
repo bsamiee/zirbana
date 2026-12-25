@@ -1,89 +1,128 @@
 use core::error::Error;
+use core::net::SocketAddr;
 use core::time::Duration;
-use std::collections::BTreeSet;
-use std::io;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::process::Command;
+use std::sync::Arc;
 
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Arch, Os};
 use tempfile::TempDir;
-use tokio::time::{sleep, timeout};
-use zirbana_build::{Artifact, Build, BuildError, Builder, Capture, Content, Destination, Image, WorkingTree};
+use tokio::time::timeout;
+use zirbana_build::ecosystems::evaluation::Evaluation;
+use zirbana_build::{Application, Artifact, Build, BuildError, Builder, Capture, Content, Destination, Ecosystem, Image, WorkingTree};
 use zirbana_docker::Docker;
-use zirbana_docker_tests::Object;
+use zirbana_docker_tests::{Object, docker as command, registry};
+use zirbana_faults::{Fault, Line, sweep, wire};
 use zirbana_registry::{AuthConfig, Client, PinnedImage, platforms};
 
-use crate::image::bases::Trial;
+use crate::image::{application, captured};
 use crate::support::container::run_image;
 use crate::support::endpoint::local_docker;
-use crate::support::registry::started;
 use crate::support::{own, unique};
 
-async fn captured(checkout: &Path) -> Result<Capture, Trial> {
-    let folder = checkout.join("public");
-    fs_err::tokio::create_dir_all(&folder).await?;
-    fs_err::tokio::write(folder.join("index.html"), unique("page")).await?;
-    let snapshots = TempDir::new()?;
-    let content = Content::Files { folder: "public".into(), from: None };
-    let platforms = nev![platforms::new(Os::Linux, Arch::ARM64, None), platforms::new(Os::Linux, Arch::Amd64, None)];
-    let request = Image { content, platforms, .. };
-    WorkingTree::read(snapshots.path(), checkout).await?.capture(&request, async |_| Err(Trial::from(io::Error::other("a folder of files needs no evaluation")))).await
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+type Outcome<T> = Result<T, Box<dyn Error>>;
+
+fn client() -> Client { Client::new(AuthConfig::default()) }
+
+fn named(host: &str, repository: &str) -> Reference { Reference::with_tag(host.to_owned(), repository.to_owned(), String::new()) }
+
+async fn page(names: &[&str]) -> Outcome<Capture> {
+    let (checkout, snapshots) = (TempDir::new()?, TempDir::new()?);
+    fs_err::write(checkout.path().join("index.html"), unique("page"))?;
+    let platforms = NEVec::try_from_vec(names.iter().filter_map(|name| platforms::parse(name)).collect()).ok_or("a platform")?;
+    let image = Image { content: Content::Files { folder: "".into(), from: None }, platforms, .. };
+    let unasked = async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new());
+    Ok(WorkingTree::read(snapshots.path(), checkout.path()).await?.capture(&image, unasked).await?)
 }
 
 async fn published(docker: &Docker, capture: &Capture, repository: &Reference) -> Result<PinnedImage, NEVec<BuildError>> {
-    let (registry, builders) = (Client::new(AuthConfig::default()), [Builder::docker(docker).await?]);
+    let (registry, builders) = (client(), [Builder::docker(docker).await?]);
     capture.build(&Build { registry: &registry, repository, destination: Destination::Registry(&builders), .. }).await
 }
 
-#[tokio::test]
-async fn runners_that_publish_one_capture_together_end_with_one_image() -> Result<(), Box<dyn Error>> {
-    let (docker, checkout) = (local_docker().await?, TempDir::new()?);
-    let (repository, capture) = (started().await?, captured(checkout.path()).await?);
-    own(&docker, &[Object::Image(&format!("{}/{}", repository.registry(), repository.repository()))])?;
-    let [first, second] = <[_; 2]>::from(tokio::join!(published(&docker, &capture, &repository), published(&docker, &capture, &repository))).map(|image| image.map_err(Trial::from));
-    let (first, second) = (first?, second?);
-    assert_eq!(first, second, "both runners of {repository}");
+fn shown(failures: impl Into<Vec<BuildError>>) -> Box<dyn Error> { format!("{:?}", failures.into()).into() }
 
-    let registry = Client::new(AuthConfig::default());
-    let found = Capture::find(&registry, &repository, &capture.definition().digest()).await?;
-    assert!(matches!(&found, Some(Artifact::Image(image)) if *image == first), "a third runner finds {first}, got {found:?}");
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn runners_that_publish_one_capture_together_end_with_one_image_for_every_platform() -> Outcome<()> {
+    let (docker, repository, capture) = (local_docker().await?, named(&registry(None)?, "apps"), page(&["linux/amd64", "linux/arm64"]).await?);
+    own(&docker, &[Object::Image(&format!("{}/apps", repository.registry()))])?;
+    let (image, other) = Box::pin(async { tokio::join!(published(&docker, &capture, &repository), published(&docker, &capture, &repository)) }).await;
+    let image = &image.map_err(shown)?;
+    assert_eq!(&other.map_err(shown)?, image);
+    let registry = client();
     let inspected = registry.inspect(&capture.definition().published_in(&repository)).await?;
-    let runs = inspected.variants.iter().map(|variant| platforms::display(&variant.platform).to_string()).collect::<BTreeSet<_>>();
-    assert_eq!(runs, BTreeSet::from(["linux/amd64", "linux/arm64"].map(str::to_owned)), "platforms of {first}");
+    assert_eq!(inspected.variants.iter().map(|variant| platforms::display(&variant.platform).to_string()).collect::<BTreeSet<_>>(), ["linux/amd64", "linux/arm64"].map(str::to_owned).into());
     let platform = &docker.daemon().await?.platform;
-    assert!(!registry.attestations(&inspected.image, inspected.variant(platform)?).await?.is_empty(), "{first} states its provenance");
-    assert_eq!(Capture::fetch(&registry, &first).await?.definition(), capture.definition(), "the capture {first} refers to");
-    let pulled = docker.acquire(&first, Some(platform)).await?;
-    assert!(pulled.has_digest(&first.digest), "Docker pulled {first} for {}, got {pulled:?}", platforms::display(platform));
-    let (_, status, help, _) = run_image(&docker, &first.reference, &["--version"]).await?;
-    assert_eq!(status, 0, "{}", String::from_utf8_lossy(&help));
+    assert!(!registry.attestations(&inspected.image, inspected.variant(platform)?).await?.is_empty(), "{image} states its provenance");
+    assert_eq!(Capture::fetch(&registry, image).await?.definition(), capture.definition(), "the capture {image} refers to");
+    assert!(docker.acquire(image, Some(platform)).await?.has_digest(&image.digest));
+    assert_eq!(run_image(&docker, &image.reference, &["--version"]).await?.1, 0, "{image} runs");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_runner_without_the_checkout_finishes_an_interrupted_build() -> Result<(), Box<dyn Error>> {
-    let (docker, checkout) = (local_docker().await?, TempDir::new()?);
-    let (repository, capture) = (started().await?, captured(checkout.path()).await?);
-    let (registry, digest) = (Client::new(AuthConfig::default()), capture.definition().digest());
-    let absent = Capture::find(&registry, &repository, &digest).await?;
-    assert!(absent.is_none(), "nothing is published yet, got {absent:?}");
-    let left = tokio::select! {
-        ended = published(&docker, &capture, &repository) => Err(format!("the first build ended before its interruption: {ended:?}")),
-        found = timeout(Duration::from_secs(20), async {
-            loop {
-                match Capture::find(&registry, &repository, &digest).await {
-                    Ok(None) => sleep(Duration::from_millis(5)).await,
-                    found => break found,
-                }
+async fn a_publication_cut_at_any_write_is_finished_by_a_runner_without_the_checkout() -> Outcome<()> {
+    let (docker, host) = (local_docker().await?, registry(None)?);
+    let server = host.parse::<SocketAddr>()?;
+    let run = async |line: &Arc<Line>| {
+        let (apps, registry, capture) = (unique("apps"), client(), page(&["linux/amd64"]).await?);
+        let (repository, digest) = (named(&host, &apps), capture.definition().digest());
+        let (relay, wire) = wire::http_over_tcp(server, line, |method| !matches!(method.as_str(), "GET" | "HEAD")).await?;
+        drop(line.until_killed(Box::pin(published(&docker, &capture, &named(&relay.to_string(), &apps)))).await);
+        drop(wire);
+        let finished = match Capture::find(&registry, &repository, &digest).await? {
+            None => published(&docker, &capture, &repository).await.map_err(shown)?,
+            Some(Artifact::Capture(left)) => {
+                drop(capture);
+                published(&docker, &left, &repository).await.map_err(shown)?
             }
-        }) => Ok(found??),
-    }?;
-    drop(checkout);
-    let Some(Artifact::Capture(left)) = left else { return Err(format!("the interrupted build left {left:?}").into()) };
-    assert_eq!(left.definition(), capture.definition(), "the capture in {repository}");
-    let image = published(&docker, &left, &repository).await.map_err(Trial::from)?;
-    let found = Capture::find(&registry, &repository, &digest).await?;
-    assert!(matches!(&found, Some(Artifact::Image(named)) if *named == image), "{repository} names {image}, got {found:?}");
+            Some(Artifact::Image(image)) => image,
+        };
+        let found = Capture::find(&registry, &repository, &digest).await?;
+        assert!(matches!(&found, Some(Artifact::Image(image)) if image.digest == finished.digest), "{found:?} after {line}");
+        assert_eq!(Capture::fetch(&registry, &finished).await?.definition().digest(), digest, "the capture after {line}");
+        registry.copy(&finished, &named(&host, &format!("{apps}-copied")).clone_with_digest(finished.digest.to_string())).await?;
+        Outcome::Ok(())
+    };
+    let swept = sweep(Fault::KilledAfter, 4, async |line| Box::pin(run(line)).await);
+    timeout(Duration::from_mins(5), swept).await?.map(drop).map_err(|broken| broken.to_string().into())
+}
+
+#[tokio::test]
+async fn a_secret_of_a_build_reaches_its_command_and_nothing_that_is_published() -> Outcome<()> {
+    let (docker, host, secret, argument) = (local_docker().await?, registry(None)?, unique("secret"), unique("argument"));
+    let script = format!(r#"test "$TOKEN" = "$(printf %s '{}' | rev)" && mkdir dist && echo "$VISIBLE" > dist/server.js"#, secret.chars().rev().collect::<String>());
+    let stated = Application {
+        command: Some(nev!["sh".to_owned(), "-c".to_owned(), script]),
+        arguments: BTreeMap::from([("VISIBLE".to_owned(), argument.clone())]),
+        secrets: ["TOKEN".to_owned()].into(),
+        ..application(Ecosystem::Node { folder: "./".into() })
+    };
+    let capture = captured(&docker, "lone", Content::Application(stated), &[], "secret").await?;
+    let (repository, registry, builders) = (named(&host, "apps"), client(), [Builder::docker(&docker).await?]);
+    let build = |secrets| Build { registry: &registry, repository: &repository, destination: Destination::Registry(&builders), secrets, .. };
+    let refused = capture.build(&build(BTreeMap::new())).await;
+    assert!(matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Secret { name }) if name == "TOKEN"), "{refused:?}");
+    capture.build(&build(BTreeMap::from([("TOKEN".to_owned(), secret.clone().into())]))).await.map_err(shown)?;
+    let server = command(&["ps", "--quiet", "--filter", &format!("publish={}", host.rsplit(':').next().unwrap_or_default())], "")?;
+    let stored = Command::new("docker").args(["cp", &format!("{server}:/var/lib/registry"), "-"]).output()?.stdout;
+    let (mut hidden, mut visible) = (false, false);
+    for entry in tar::Archive::new(stored.as_slice()).entries()? {
+        let (mut entry, mut bytes) = (entry?, Vec::new());
+        entry.read_to_end(&mut bytes)?;
+        let mut unpacked = Vec::new();
+        if bytes.starts_with(&[0x1F, 0x8B]) {
+            flate2::read::GzDecoder::new(bytes.as_slice()).read_to_end(&mut unpacked)?;
+        }
+        let holds = |text: &str| [&bytes, &unpacked].into_iter().any(|bytes| bytes.windows(text.len()).any(|window| window == text.as_bytes()));
+        (hidden, visible) = (hidden || holds(&secret), visible || holds(&argument));
+    }
+    assert_eq!((hidden, visible), (false, true), "the argument is found where the secret is not");
     Ok(())
 }
