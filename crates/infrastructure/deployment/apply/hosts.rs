@@ -15,7 +15,6 @@ use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::containers::name_of;
 use zirbana_docker::containers::ports::published;
-use zirbana_docker::images::Image;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{Docker, DockerError};
@@ -29,7 +28,7 @@ use zirbana_ssh::forwarding::Forward;
 
 use super::Deploying;
 use super::graph::{Assignment, Planning};
-use crate::application::image::built_app;
+use crate::application::image::discard_unneeded;
 use crate::application::{application, launching};
 use crate::changes::{self, within};
 use crate::containers::{ContainerHost, Routed};
@@ -382,13 +381,8 @@ impl<'run> Deploying<'run> {
         let earlier = state.released().filter(|(app, _)| self.includes(app)).filter_map(|(_, request)| Running::read(request).transpose()).collect::<Result<Vec<_>, _>>()?;
         let digests = |held: &[Running]| held.iter().filter_map(|running| running.images.get(name)).cloned().collect::<Vec<Digest>>();
         let (known, needed) = (digests(&earlier), digests(&kept));
-        let is_one_of = |held: &Image, among: &[Digest]| among.iter().any(|digest| held.has_digest(digest));
-        let current = self.apps.values().filter_map(|app| app.images().remove(name)).collect::<Vec<Digest>>();
-        let is_candidate = |held: &Image, image: &str| self.is_whole() && built_app(project, image).is_some() || is_one_of(held, &known);
-        let is_needed = |held: &Image, image: &str| !is_candidate(held, image) || is_one_of(held, &needed) || is_one_of(held, &current);
-        let pruned = docker.prune_images(None, is_needed, self.bound).await?;
-        tracing::info!(machine = %name, images = pruned.len(), "removed what no release needs");
-        Ok(())
+        let current = self.apps.values().filter_map(|app| app.images().remove(name));
+        discard_unneeded(docker, project, &known, &needed.into_iter().chain(current).collect::<Vec<_>>(), self.is_whole(), self.bound).await
     }
 }
 

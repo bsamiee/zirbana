@@ -129,7 +129,7 @@ Definitions come from the production branch, and the app files and schemas from 
 - Template with a public route serves one pull request at a time. Another is refused with the number of the first
 - Preview ends when its pull request closes or moves to another branch, or `lifetime` after the pull request was opened
 - Its database volumes stay on the machine, where a reopened pull request finds them. `docker volume ls --filter name=.pr-` lists them
-- Images built for it stay too, and fill the disk until you delete them. `docker image ls 'zirbana/*.pr-*/*'` lists them
+- Its images go with it, apart from names you gave them yourself
 
 ## [07]-[REMOVAL]
 
@@ -150,7 +150,7 @@ Take a declaration out of the definition to remove it. `apply` for the whole env
 
 Provider machines are deleted once [`retireMachine`](machines.md#08-retirement) names them. If DNS records led to one, `destroy` first waits until their TTL has passed.
 
-`destroy --workloads` stops an environment and keeps its machines, managed servers and volumes. It also gives an unfinished release up, which every other `destroy` refuses to touch.
+`destroy --workloads` stops an environment, removes the images of its releases and keeps its machines, managed servers and volumes. It also gives an unfinished release up, which every other `destroy` refuses to touch.
 
 Keep a machine in the definition until nothing is left on it. If you took it out too early, `destroy` names what it holds, keeps service containers and provider machines, and exits with status 69. Declare the machine again to continue.
 

@@ -202,8 +202,9 @@ fn linked(inputs: &Inputs<'_>, state: &Snapshot, changes: Vec<Change<Address, Va
 pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, selection: Selection) -> Result<Retirement, DeploymentError> {
     let inputs = Inputs::read(run, document, environment, host, &selection).await?;
     let Discovery { machines, actions, outcomes } = run.observing(async || inputs.discover(&inputs.state, &selection, run.parallel).await).await?;
-    let gateways = machines.keys().filter(|_| matches!(selection, Selection::Workloads)).map(|machine| changes::machine(machine, Some(Segment::Ingress)));
-    let steps = actions.iter().map(|(target, effect)| changed(target, effect)).chain(gateways).collect::<BTreeSet<_>>();
+    let emptied = machines.keys().filter(|_| matches!(selection, Selection::Workloads));
+    let emptied = emptied.flat_map(|machine| [Segment::Ingress, Segment::Release].map(|part| changes::machine(machine, Some(part))));
+    let steps = actions.iter().map(|(target, effect)| changed(target, effect)).chain(emptied).collect::<BTreeSet<_>>();
     let planned = Retirement {
         backend: document.backend.clone(),
         environment: environment.clone(),
