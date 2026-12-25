@@ -67,14 +67,13 @@ impl Worker {
                         }
                         Command::RepeatLease(request) => requests.push(lease(request)),
                         Command::Update(changes) => requests.push(Box::pin(async move {
-                            let deadline = Instant::now() + stated.lease.get();
                             let result = store.update(&changes, stated).await;
-                            Input::Updated { deadline, changes, result }
+                            Input::Updated { changes, result }
                         })),
                         Command::EnqueueScheduled { schedule, name, due } => requests.push(Box::pin(async move { Input::Scheduled { schedule, result: store.enqueue_scheduled(&name, due).await } })),
                         Command::RecordStep(request, reply) => requests.push(Box::pin(async move {
-                            let (delivery, kind) = (request.lease.delivery, request.operation.kind);
-                            Input::StepRecorded { delivery, kind, recorded: store.record_step(request).await, reply }
+                            let delivery = request.lease.delivery;
+                            Input::StepRecorded { delivery, recorded: store.record_step(request).await, reply }
                         })),
                     }
                 }

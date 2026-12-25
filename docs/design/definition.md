@@ -117,7 +117,7 @@ Create the bucket or database yourself, and use separate buckets for state and b
 - `state` also needs `ZIRBANA_ROOT_KEY`, which [encrypts it](security.md#03-state_keys)
 - Records stand under `<backend>/<environment>`, so only backends with different names can share a store
 - `AZURE_ACCESS_TOKEN` must be issued for `https://storage.azure.com`, which does not cover Azure machines. Use a `credential` prefix to hold both
-- `postgresStore` needs PostgreSQL 18 or later. Its login needs `CREATE` on the schema `public` for the table `state_records`
+- `postgresStore` needs PostgreSQL 13 or later. Its login needs `CREATE` on the schema `public` for the table `state_records`
 
 Run [`state move`](../../cli/README.md#014-state) before you name another store. An empty store looks like an environment that was never applied, and `apply` would order its machines again.
 

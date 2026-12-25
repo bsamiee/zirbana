@@ -27,7 +27,7 @@ zirbana rollback production
 |  [04]   | `apply`                      | Installs services, containers and daemons that outlast a session       | Apps, which only `up` starts  |
 |  [05]   | `prune`                      | Removes what ended sessions, unused engines and deleted checkouts left | Volumes, which it lists       |
 
-[Development](../docs/design/development.md) explains sessions and how to delete local data.
+`prune` prints the engines and checkouts it removed. [Development](../docs/design/development.md) explains sessions and how to delete local data. On a machine you deploy to, `prune --system` cleans the engine installed there.
 
 ### [01.2]-[RELEASES]
 
@@ -52,6 +52,7 @@ zirbana apply --plan release.json
 - With a [`registry`](../docs/design/builds.md#04-delivery), `plan --out` uploads the source of each app. Without one, both need the same files
 - Plans of chosen apps stay valid when other apps are released
 - After an interruption, the same file continues
+- `--out` replaces a plan saved before, and refuses to write over any other file
 - `rollback --out` and `destroy --out` save such a file too. After an interruption, plan the rollback again
 
 ### [01.3]-[RUNNING_SYSTEM]
@@ -81,13 +82,20 @@ State records what the engine made, which releases an environment had and who ch
 - `backup` archives the PostgreSQL databases on your machines and tests that an archive loads. [Backups](../docs/design/backup-and-movement.md)
 - `cost`, `metrics` and `telemetry` read prices and bills, sample an environment and check endpoints. [Observability](../docs/design/observability.md)
 - `mcp` serves these commands to an [agent](../crates/infrastructure/mcp/README.md)
-
 ## [02]-[OPTIONS]
 
 - `--timeout` and the `timeout` of the definition stop a command as Ctrl+C does. The shorter one counts
 - Both limit only the start of `up`, `exec`, `connect`, `logs --follow` and `telemetry probe --watch`, which then run until you stop them
 - `--parallel` limits the steps at once on each machine, and not how many apps are released at once
 - `-v` prints each change as it starts and ends
+
+Installed in a Python virtual environment, `zirbana` runs `backend.py` with that environment's Python, also before you activate it. To complete commands, options and files with Tab, add the line of your shell to its start file, in `zsh` after `compinit`:
+
+```sh
+source <(ZIRBANA_COMPLETE=bash zirbana)
+source <(ZIRBANA_COMPLETE=zsh zirbana)
+ZIRBANA_COMPLETE=fish zirbana | source
+```
 
 Commands read credentials from their environment, and `plan` names each one that is missing.
 

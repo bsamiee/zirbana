@@ -139,6 +139,10 @@ Restarts end the sessions of every database on the server. Plans state the inter
 This [image](../../images/postgres/image.nix) shows the extensions a server on a machine holds. Dependencies come with the extension you list. `timescaledb`, `pg_repack` and `pg_squeeze` are not in it and are refused.
 
 - Extensions without a version follow the server's default. Newer images update them, and the plan calls the interruption `unknown`
+- After such an update, indexes and stored values that the extension computed stay as they were. Read its release notes for what to rebuild
+- PostGIS is at 3.7.1 in the image. Its [notes](https://github.com/postgis/postgis/blob/3.7.1/NEWS) ask to `REINDEX` some `geography` indexes
+- Lines and areas with a vertex at ±180° or a pole need `UPDATE t SET g = g::geometry::geography` before that `REINDEX`
+- Those notes also name expression and partial indexes, generated columns and materialized views
 - `pg_cron` and `pg_net` work in one database of a server. Another database is refused, also after the first one stopped asking
 - Extensions you no longer list stay installed with their data and libraries
 - When a new image sorts text differently, apply rebuilds the affected indexes beside reads and writes
