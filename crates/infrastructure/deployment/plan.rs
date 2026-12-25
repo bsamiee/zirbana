@@ -229,7 +229,7 @@ async fn observe<'project>(
     }
     if let Some(state) = &state {
         inventory.renamed.clone_from(&state.moving);
-        let undeclared = crate::retirement::resources::undeclared(state, named, |address| candidates.dependencies.declares(address));
+        let undeclared = crate::retirement::resources::undeclared(state, named, |address| crate::ingress::declares(&candidates, address));
         inventory.undeclared = undeclared.into_iter().map(|address| (address.clone(), Stays::of(state, &address))).collect();
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));

@@ -343,7 +343,7 @@ impl fmt::Display for Retirement {
         writeln!(out, "Retirement plan for {}.{}", self.backend, self.environment)?;
         self.actions.iter().try_for_each(|(target, effect)| writeln!(out, "  {target}: {effect}"))?;
         self.outcomes.iter().try_for_each(|item| writeln!(out, "  {item}"))?;
-        writeln!(out, "Removing a Docker container preserves its mounts. The disks of a retired machine follow their declared disposition. State history stays in place.")
+        writeln!(out, "Every other volume stays. The disks of a retired machine follow their declared disposition. State history stays in place.")
     }
 }
 

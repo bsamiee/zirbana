@@ -40,7 +40,14 @@ pub struct Zones {
 impl Scope for Zones {
     fn provider(&self) -> Provider { PROVIDER }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(self.account.clone()) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> {
+        match &self.account {
+            Some(stated) => Ok(Some(stated.clone())),
+            None => Ok(self.client.accounts().await?.into_iter().exactly_one().ok().map(|account| account.id.simple().to_string())),
+        }
+    }
+
+    async fn reaches(&self, account: &str) -> Result<bool, ProviderError> { Ok(self.client.accounts().await?.into_iter().any(|reached| reached.id.simple().to_string() == account)) }
 }
 
 #[derive(Deserialize)]

@@ -16,10 +16,10 @@ use zirbana_registry::PinnedImage;
 
 use crate::client::Docker;
 use crate::containers::comparison::{Comparison, Difference};
-use crate::containers::{ContainerSpec, auto_removes, id_of, instant, is_active, is_completed, is_running, labels, name_of};
+use crate::containers::{ContainerSpec, id_of, instant, is_active, is_completed, is_running, labels, name_of};
 use crate::errors::{Conflict, ConflictOwner, DockerError, unclaimed};
 use crate::networks;
-use crate::projects::replacement::{Handover, Member, Named, Occupancy, Phase, Record, Transaction};
+use crate::projects::replacement::{Handover, Member, Named, Occupancy, Phase, Record, Transaction, inherit_storage};
 use crate::projects::{Label, Observation, Project};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -267,7 +267,7 @@ impl<'plan> Index<'plan> {
         let networks = spec.networks().filter_map(move |(name, _)| self.requests.get(name)).filter(move |request| !self.networks.contains_key(request.name.as_str()));
         let volumes = spec.volumes().filter(move |volume| !self.observed.volumes.iter().any(|held| held.name == *volume));
         let volumes = volumes.map(move |volume| {
-            let labels = self.project.labels().into_iter().chain(self.project.namespace.keyed([(Label::Name, &spec.identity)])).collect();
+            let labels = self.project.volume_labels(&spec.identity);
             Change::CreateVolume(Box::new(VolumeCreateRequest { name: Some(volume.to_owned()), labels: Some(labels), ..VolumeCreateRequest::default() }))
         });
         iter::once(Change::Pull(spec.image.clone())).chain(networks.map(|request| Change::CreateNetwork(Box::new(request.clone())))).chain(volumes)
@@ -298,8 +298,8 @@ impl<'plan> Index<'plan> {
 
     fn steps(&self, set: &[ContainerSpec], settlements: &[(&Transaction, Handover)]) -> Result<Vec<Step>, DockerError> {
         let mut steps = set.iter().map(|spec| self.step(spec, settlements)).collect::<Result<Vec<_>, _>>()?;
-        let is_durable = set.iter().all(|spec| spec.project.owner.is_none() && !auto_removes(spec.body.host_config.as_ref()));
-        let first = steps.iter().position(|step| is_durable && matches!(step.change, Change::Install(_)));
+        let is_lasting = !set.iter().any(ContainerSpec::is_temporary);
+        let first = steps.iter().position(|step| is_lasting && matches!(step.change, Change::Install(_)));
         let joined = first.and_then(|first| Step::joined(steps.drain(first..)));
         steps.extend(joined);
         let mut previous = None::<Resource>;
@@ -528,7 +528,8 @@ impl Docker {
             Change::CreateVolume(request) => Ok(vec![self.ensure_volume(&project.namespace, *request).await?.name]),
             Change::Install(members) => match members.as_ref().as_slice() {
                 [Member { spec, predecessor: None, .. }] if spec.uploads.is_empty() => {
-                    let id = self.create(spec).await?;
+                    let (body, declared) = self.container_body(spec).await?;
+                    let id = self.create_named(spec, &spec.name, inherit_storage(spec, body, &declared, &[])?).await?;
                     self.start(spec, &id).await?;
                     Ok(vec![id])
                 }

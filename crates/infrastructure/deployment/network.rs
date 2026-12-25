@@ -16,7 +16,7 @@ use zirbana::names::Name;
 use zirbana::network::{INTERNET, Subnet, Vpc};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
-use zirbana_accounts::{Lookup, Recorded, Scope, Supplier};
+use zirbana_accounts::{Lookup, Recorded, Supplier};
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_machine::sysctl::{self, forwarding_key};
 use zirbana_provisioning::execution::{Outputs, Step};
@@ -79,9 +79,16 @@ impl<'deployment> Topology<'deployment> {
 
     fn declared(&self, name: &Name) -> Option<&'deployment Vpc> { self.provided().find(|network| network.id.name() == name) }
 
-    async fn clients(&self) -> Vec<(&'deployment Vpc, Result<Arc<dyn Networks>, DeploymentError>)> {
+    async fn clients(&self, state: Option<&Snapshot>) -> Vec<(&'deployment Vpc, Result<Arc<dyn Networks>, DeploymentError>)> {
+        let opened = async |declared: &Vpc, provider| {
+            let networks = self.accounts.networks(provider, declared.id.name()).await?;
+            if let Some(held) = state.map(|state| state.held(&(&declared.id).into())).transpose()?.flatten() {
+                networks.verify_account(&held.identity.id, held.account.as_deref()).await?;
+            }
+            Ok::<_, DeploymentError>(networks)
+        };
         let clients = self.environment.networks.iter().map(async |declared| match &declared.provider {
-            Some(provider) => Some((declared, self.accounts.networks(provider, declared.id.name()).await.map_err(DeploymentError::from))),
+            Some(provider) => Some((declared, opened(declared, provider).await)),
             None => declared.subnets.iter().any(|subnet| !subnet.routes.is_empty()).then(|| (declared, Err(unsupported_by(declared.id.name(), "subnet-scoped routes need a provider")))),
         });
         join_all(clients).await.into_iter().flatten().collect()
@@ -128,7 +135,7 @@ impl<'deployment> Topology<'deployment> {
     }
 
     async fn open(&self, identities: Identities<'_>, rules: impl Fn(&Vpc) -> BTreeSet<IngressRule>) -> Result<topology::Topology, DeploymentError> {
-        let clients = self.clients().await.into_iter().map(|(declared, networks)| Ok((declared, networks?))).collect::<Result<_, DeploymentError>>()?;
+        let clients = self.clients(Some(identities.state)).await.into_iter().map(|(declared, networks)| Ok((declared, networks?))).collect::<Result<_, DeploymentError>>()?;
         self.native(clients, Some(identities), rules)
     }
 
@@ -143,7 +150,7 @@ impl<'deployment> Topology<'deployment> {
     // --- [OBSERVATION]
 
     pub(crate) async fn observe(&self, state: Option<&Snapshot>, ingress: Option<&Ingress>, bound: NonZero<usize>) -> Result<BTreeMap<Name, Result<Network, DeploymentError>>, DeploymentError> {
-        let (opened, unavailable): (Vec<_>, Vec<_>) = self.clients().await.into_iter().partition_map(|(declared, networks)| match networks {
+        let (opened, unavailable): (Vec<_>, Vec<_>) = self.clients(state).await.into_iter().partition_map(|(declared, networks)| match networks {
             Ok(networks) => itertools::Either::Left((declared, networks)),
             Err(error) => itertools::Either::Right((declared.id.name().clone(), Err(error))),
         });
@@ -288,14 +295,14 @@ impl<'deployment> Topology<'deployment> {
         if matches!(stated, Origin::Existing(_)) {
             let found = supplier.read(Lookup::Id("")).await?.filter(|found| found.ready);
             let found = found.ok_or_else(|| refused(address, "is not ready as declared, and `existing` never changes it. `adopt` takes it over"))?;
-            return Ok(object(&Recorded { identity: found.identity, owner: None }, stated)?);
+            return Ok(object(&supplier.record(found.identity, None).await?, stated)?);
         }
         let is_created = acquired.is_none()
             && origin == Some(&Origin::Create)
             && supplier.read(Lookup::Owner(step.request.id)).await?.is_none_or(|found| step.request.receipt.is_some() && !found.observed.is_default());
         let created = if is_created { Some(step.create(&self.group(native, address, Goal::Usable)? as &dyn Supplier<Members>, ()).await?.identity) } else { None };
-        let held = group.recorded(created.map(|identity| Recorded { identity, owner: None }).or(acquired), step.request.id);
-        let made = Recorded { identity: step.change(supplier, &held, (), None).await?.identity, ..held };
+        let held = group.recorded(created.map(|identity| Recorded { identity, owner: None, account: None }).or(acquired), step.request.id);
+        let made = supplier.record(step.change(supplier, &held, (), None).await?.identity, held.owner).await?;
         let is_adopted = state.output(address, ADOPTED)?.unwrap_or_else(|| origin.is_some() && !is_created);
         Ok(object(&made, stated)?.with(ADOPTED, &is_adopted)?)
     }
@@ -305,9 +312,11 @@ impl<'deployment> Topology<'deployment> {
     pub(crate) async fn find(&self, state: &Snapshot, address: &Address) -> Result<Option<String>, DeploymentError> {
         let (native, held) = (self.open(state.into(), |_| BTreeSet::new()).await?, state.held(address)?);
         let group = self.group(&native, address, Goal::Absent)?;
-        let found = (&group as &dyn Supplier<Members>).read(Lookup::Id(held.as_ref().map_or("", |held| &held.identity.id))).await?;
-        let is_same = found.as_ref().zip(held).is_none_or(|(found, held)| found.is(group.provider(), &held.identity));
-        is_same.ok_or_else(|| refused(address, "has a different native identity from the recorded one"))?;
+        let supplier = &group as &dyn Supplier<Members>;
+        let found = match held {
+            Some(held) => supplier.recorded(&Recorded { owner: None, ..held }).await?,
+            None => supplier.read(Lookup::Id("")).await?,
+        };
         Ok(found.map(|found| found.identity.id))
     }
 
@@ -318,7 +327,7 @@ impl<'deployment> Topology<'deployment> {
         let peerings = state.standing().filter(|held| held.kind() == Kind::Peering).flat_map(parts_of);
         let peerings = self.open(state.into(), |_| BTreeSet::new()).await?.observe(peerings).await?;
         let known = known.into_iter().chain(peerings.values().map(|found| Some(found.identity.id.clone()))).collect::<BTreeSet<_>>();
-        let client = self.clients().await.into_iter().find(|(declared, _)| declared.id.name() == name).ok_or_else(|| refused(address, "has no recorded declaration"))?.1?;
+        let client = self.clients(Some(state)).await.into_iter().find(|(declared, _)| declared.id.name() == name).ok_or_else(|| refused(address, "has no recorded declaration"))?.1?;
         let inside = client.contents(&network.identity.id).await?.into_iter().map(|found| found.identity.id);
         Ok(inside.filter(|id| !known.contains(&Some(id.clone()))).collect())
     }

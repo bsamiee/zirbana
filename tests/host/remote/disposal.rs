@@ -20,6 +20,8 @@ use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_postgres::server::PORT;
 
 use crate::database::server::{login, sqlstate};
+use crate::support::checkout::Checkout;
+use crate::support::endpoint::local_docker;
 use crate::support::machine::{Machine, app, with};
 use crate::support::services::recorded_port;
 use crate::support::succeeded;
@@ -347,5 +349,65 @@ async fn a_docker_that_stops_answering_after_the_release_leaves_the_result_of_th
     machine.disconnect()?;
     let report = applying.await?;
     assert_eq!((&report.released, report.failures.is_empty()), (&BTreeSet::from(["web".to_owned()]), false), "{report:?}");
+    Ok(())
+}
+
+// --- [CONTAINERS]
+
+#[tokio::test]
+async fn what_a_dropped_container_stored_stays_and_each_plan_names_it() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("dropped").await?;
+    let store = |name: &&str| json!({ "id": format!("container:{name}"), "image": ServiceEngine::Seaweedfs.image().to_string(), "command": ["master"] });
+    let declare = |names: &[&str]| machine.define(&json!([]), &json!({ "containers": names.iter().map(store).collect::<Vec<_>>() }));
+    declare(&["first", "second"])?;
+    machine.converge().await?;
+    let whole = machine.volumes().await?;
+    assert_eq!(whole.len(), 2, "each container stores in a volume of its own: {whole:?}");
+    let cases = [("first", &["second"][..], ["destroy", "production"].as_slice(), ["destroy", "production", "--apply"].as_slice()), ("second", &[], &["plan", "production"], &["apply", "production"])];
+    for (name, left, planning, removing) in cases {
+        let unit = machine.project.container_name(name);
+        let held = machine.docker.container(&unit).await?.ok_or("the container does not stand")?;
+        let volume = held.mounts.into_iter().flatten().find_map(|mount| mount.name).ok_or("the container stores in no volume")?;
+        declare(left)?;
+        let plan = printed(&machine.engine(planning).output().await?);
+        let removed = printed(&machine.engine(removing).output().await?);
+        assert_eq!((machine.docker.container(&unit).await?.is_some(), machine.volumes().await?), (false, whole.clone()), "{name} goes and both volumes stay: {removed}");
+        assert!(plan.contains(&volume), "{planning:?} names volume {volume}: {plan}");
+    }
+    declare(&["first"])?;
+    machine.converge().await?;
+    assert_eq!(machine.volumes().await?, whole, "a container that returns stores where it did");
+    Ok(())
+}
+
+// --- [EXPIRY]
+
+#[tokio::test]
+async fn a_plan_says_when_another_policy_deletes_what_a_bucket_or_stream_holds() -> Result<(), Box<dyn Error>> {
+    let checkout = Checkout::new(&local_docker().await?, "expiring")?;
+    let declare = |media: &Value, events: &Value| checkout.define(&json!({ "apps": [holding("web", &json!({ "media": { "bucket": media }, "events": { "stream": events } }))] }));
+    let policies = [
+        ("bucket:media", json!({ "expire": "30d" }), true),
+        ("bucket:media", json!({ "expire": "7d" }), true),
+        ("bucket:media", json!({ "expire": "30d" }), false),
+        ("bucket:media", json!({}), false),
+        ("bucket:media", json!({ "lock": true }), false),
+        ("bucket:media", json!({}), true),
+        ("stream:events", json!({ "retention": "3d" }), true),
+        ("stream:events", json!({ "retention": "9d" }), false),
+        ("stream:events", json!({ "retention": "9d", "size": "2GB" }), true),
+        ("stream:events", json!({ "retention": "9d", "size": "1GB" }), true),
+        ("stream:events", json!({}), true),
+    ];
+    let unlimited = json!({});
+    declare(&unlimited, &unlimited)?;
+    checkout.converge().await?;
+    for (resource, policy, deletes) in policies {
+        if resource == "bucket:media" { declare(&policy, &unlimited) } else { declare(&unlimited, &policy) }?;
+        let plan = succeeded(checkout.engine(&["plan"])?.output().await?)?;
+        let effect = plan.lines().skip_while(|line| !line.contains(&format!("app:web/{resource},"))).find(|line| line.contains("data: ")).ok_or_else(|| format!("no change of {resource}: {plan}"))?;
+        assert_eq!(effect.contains("data: deleted"), deletes, "the policy of {resource} becomes {policy}: {plan}");
+        checkout.converge().await?;
+    }
     Ok(())
 }

@@ -13,7 +13,6 @@ use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana::route::Visibility;
 use zirbana_accounts::{Recorded, Refusal};
 use zirbana_docker::Docker;
 use zirbana_placement::placement::Intent;
@@ -69,7 +68,7 @@ impl<'definition> Inputs<'definition> {
 
     // --- [DEFINITION]
 
-    pub(super) fn declares(&self, address: &Address) -> bool { self.placed.as_ref().is_some_and(|placed| placed.dependencies.declares(address)) }
+    pub(super) fn declares(&self, address: &Address) -> bool { self.placed.as_ref().is_some_and(|placed| crate::ingress::declares(placed, address)) }
 
     pub(super) fn protection<'held>(&'held self, state: &'held Snapshot, address: &Address) -> Option<&'held Address> {
         let release = match address.segments() {
@@ -166,7 +165,7 @@ impl<'definition> Inputs<'definition> {
         let dropped = allocated.iter().chain(&enrolled).chain(holding.keys()).filter(|machine| !known.contains(*machine)).collect::<BTreeSet<_>>();
         let dropped = dropped.into_iter().map(|machine| {
             let reason = match (state.held(machine)?, holding.get(machine)) {
-                (Some(Recorded { identity, owner: Some(_) }), _) => Reason::Unretired(identity.id),
+                (Some(Recorded { identity, owner: Some(_), .. }), _) => Reason::Unretired(identity.id),
                 (None, _) if allocated.contains(machine) => Reason::Ordered,
                 (_, Some(holding)) => Reason::Holding(holding.clone()),
                 (_, None) => Reason::Undeclared,
@@ -179,8 +178,7 @@ impl<'definition> Inputs<'definition> {
     // --- [OBSERVATION]
 
     async fn withdrawn(&self, state: &Snapshot, selection: &Selection, (machines, unread): (&BTreeMap<Name, Runtime>, &[Outcome]), bound: NonZero<usize>) -> Vec<Result<(Target, Effect), Outcome>> {
-        let served = self.placed.iter().flat_map(|placed| &placed.routes).filter(|route| route.route.visibility == Visibility::Public).map(|route| &route.address.fqdn).collect::<BTreeSet<_>>();
-        let obsolete = state.records.iter().filter(|(address, record)| !record.is_vacant() && matches!(address.segments(), [Segment::Route(host)] if !served.contains(host)));
+        let obsolete = state.records.iter().filter(|(address, record)| !record.is_vacant() && address.kind() == Kind::Route && !self.declares(address));
         let is_unread = |machine: &Id<{ Kind::Machine }>| unread.iter().any(|outcome| outcome.blocks_retirement() && outcome.target == Target::Resource(machine.into()));
         let gateway = |machine: &Id<{ Kind::Machine }>| match (selection, machines.get(machine.name())) {
             (_, None) if is_unread(machine) => Err(DeploymentError::from(RemovalError::refused(format!(

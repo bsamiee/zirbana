@@ -46,6 +46,7 @@ pub(crate) fn undeclared(state: &Snapshot, named: &Environment, declares: impl F
         [Segment::Zone(_)] => dns::adopted(named).any(|(zone, ..)| zone == *address),
         [Segment::Zone(_), Segment::Tunnel] => edge::tunnels(named).contains_key(address),
         [Segment::Machine(_), ..] | [Segment::App(_), Segment::Process(_)] => true,
+        [Segment::Route(_)] => declares(address),
         [owner, Segment::Runtime | Segment::Release | Segment::Ingress] => !stays(address) || declares(&owner.clone().into()),
         _ => !stays(address) || declares(address),
     };
@@ -63,7 +64,7 @@ impl Inputs<'_> {
         bound: NonZero<usize>,
     ) -> Result<(Vec<(Target, Effect)>, Vec<Outcome>), DeploymentError> {
         let servers = state.volumes.keys().map(|name| state.services.address(name)).filter(|address| !self.declares(address)).map(|address| address.child(Segment::Runtime));
-        let undeclared = undeclared(state, self.named, |address| self.declares(address)).into_iter().filter(|address| !state.is_borrowed(address));
+        let undeclared = undeclared(state, self.named, |address| self.declares(address)).into_iter().filter(|address| address.kind() != Kind::Route && !state.is_borrowed(address));
         let undeclared = undeclared.chain(servers.filter(|whole| data.contains(&whole.to_string()))).collect::<BTreeSet<_>>();
         let defaults = undeclared.iter().map(|address| Ok(self.is_default_subnet(state, address)?.then(|| address.clone()))).filter_map(Result::transpose);
         let defaults = defaults.collect::<Result<BTreeSet<_>, DeploymentError>>()?;

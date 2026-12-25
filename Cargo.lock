@@ -9920,6 +9920,7 @@ dependencies = [
  "shlex",
  "sqlx",
  "strum 0.28.0",
+ "temp-env",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",

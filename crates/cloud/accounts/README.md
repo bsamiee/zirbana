@@ -30,13 +30,13 @@ pub async fn adopt(token: &str, name: &str, owner: Uuid) -> Result<Option<Record
     let disks: &dyn Supplier<Disk> = &team;
     let named = disks.discover().try_filter(|disk| ready(disk.name.as_deref() == Some(name))).try_next().await?;
     let Some(disk) = named else { return Ok(None) };
-    let held = Recorded { identity: disk.identity, owner: Some(owner) };
+    let held = disks.record(disk.identity, Some(owner)).await?;
     disks.adopt(&held).await?;
     Ok(Some(held))
 }
 ```
 
-Store the `Recorded` it returns. Every later change or removal takes it, and is refused when the disk is no longer the one you recorded.
+Store the `Recorded` it returns. Every later change or removal takes it, and is refused when the disk is no longer the one you recorded. It also names the account. Finding nothing counts as gone only with a login of that account, and is a failure with any other. Hostinger names no account, so nothing found counts as gone there.
 
 ## [02]-[CREDENTIALS]
 
@@ -184,7 +184,7 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 
 `mutation` is what makes `rejected` true or false. An error without it counts as rejected, also after a lost reply.
 
-`Kind` works with the accounts of this package. For a part of another object, implement `Supplier` itself, and for an account type of your own also `Scope`. `Provider` is a closed list, so a company it does not name needs a new variant here.
+`Kind` works with the accounts of this package. For a part of another object, implement `Supplier` itself, and for an account type of your own also `Scope`. Where one login reaches more than one account, write `Scope::reaches` too. `Provider` is a closed list, so a company it does not name needs a new variant here.
 
 ## [06]-[OTHER_REQUESTS]
 

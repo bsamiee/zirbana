@@ -362,7 +362,7 @@ impl<'run> Deploying<'run> {
             let replaced = observed.containers.iter().filter(|held| name_of(held).is_some_and(|unit| replacing.contains(unit) && declared.contains(unit)));
             let settled = join_all(replaced.filter_map(|held| held.id.as_deref()).map(async |id| docker.settle(project, id, Handover::Complete).await)).await;
             DeploymentError::all(settled.into_iter().filter_map(Result::err).map(DeploymentError::from))?;
-            if self.has_undeclared(name) {
+            if !self.unclaimed(name).is_empty() {
                 let operations = self.drawn(host, &self.resolved(host).0, &self.connectivity()?, &BTreeSet::new(), Some(&BTreeSet::new())).await?;
                 docker.apply_plan(project, operations.plan.removals(), self.bound).await?;
             }

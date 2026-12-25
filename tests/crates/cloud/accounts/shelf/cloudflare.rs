@@ -59,7 +59,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         ("GET", [.., collection @ ("zones" | "cfd_tunnel" | "dns_records" | "accounts")]) => {
             let names = call.every("name").collect_vec();
             let is_asked = |held: &&Value| held["deleted_at"].is_null() && (names.is_empty() || held["name"].as_str().is_some_and(|name| names.contains(&name)));
-            let listed = if *collection == "accounts" { vec![json!({ "id": "699d98642c564d2e855e9661899b7252", "name": "Example" })] } else { objects.within(&place).filter(is_asked).cloned().collect() };
+            let listed = if *collection == "accounts" { vec![json!({ "id": "023e105f4ecef8ad9ca31a8372d0c353", "name": "Example" })] } else { objects.within(&place).filter(is_asked).cloned().collect() };
             let default = if *collection == "dns_records" { 100 } else { 20 };
             let [page, size] = [("page", 1), ("per_page", default)].map(|(field, stated)| call.asks(field).and_then(|count| count.parse().ok()).unwrap_or(stated));
             let shown = listed.iter().skip((page - 1) * size).take(size).collect_vec();
