@@ -46,9 +46,9 @@ async fn one_apply_brings_up_a_whole_backend_over_ssh_and_a_second_changes_nothi
     assert!(running.values().all(|id| made.iter().any(|event| event.starts_with(&format!("start {id}")))), "{made:?}");
 
     let (line, settled) = (Arc::new(Line::intact()), Timestamp::now());
-    machine.through(&line, |method, uri| *method != Method::GET && *method != Method::HEAD && !uri.path().contains("/containers/") && !uri.path().contains("/exec/"))?;
+    machine.through(&line, |method, uri| *method != Method::GET && *method != Method::HEAD && !uri.path().contains("/exec/") && (!uri.path().contains("/containers/") || uri.path().ends_with("/containers/create")))?;
     machine.converge().await?;
     assert_eq!((machine.running().await?, daemon()?), (running, supervised), "a second apply leaves every container and the daemon alone");
-    assert_eq!((machine.changes(settled)?, line.met()), (Vec::new(), 0), "it touches no container of the project and writes no image, network or volume");
+    assert_eq!((machine.changes(settled)?, line.met()), (Vec::new(), 0), "it touches no container of the project, starts no helper and writes no image, network or volume");
     Ok(())
 }

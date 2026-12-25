@@ -4,7 +4,7 @@ use core::time::Duration;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
-use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
+use bollard::models::RestartPolicyNameEnum;
 use itertools::{Itertools, izip};
 use jiff::Timestamp;
 use redis::aio::MultiplexedConnection;
@@ -16,7 +16,7 @@ use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::{ContainerSpec, Project};
-use zirbana_valkey::container::{Engine, PORT, SNAPSHOT, ServerConfig, Storage};
+use zirbana_valkey::container::{Engine, SNAPSHOT, ServerConfig, Storage};
 use zirbana_valkey::{Server, ValkeyError, copy_dataset};
 
 use crate::support::endpoint::local_docker;
@@ -281,11 +281,10 @@ async fn a_durable_server_starts_from_a_copy_once_and_rotates_its_administrator(
     own_project(&docker, &project.name)?;
     let config = ServerConfig { engine, storage: Storage::Durable, max_memory: None, administrator: &password };
     let snapshot = || Upload { path: SNAPSHOT.to_owned(), bytes: copy.clone().into(), .. };
-    let planned = config.container(&project, "restored", shared::cache_image(engine), PORT);
-    let loopback = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
-    let host_config = planned.body.host_config.map(|host| HostConfig { port_bindings: Some([(format!("{PORT}/tcp"), Some(vec![loopback]))].into()), ..host });
-    let spec = ContainerSpec { body: ContainerCreateBody { host_config, ..planned.body }, uploads: vec![config.users(), snapshot()], ..planned };
+    let spec = ContainerSpec { uploads: vec![config.users(), snapshot()], ..config.container(&project, "restored", shared::cache_image(engine), None) };
     let id = Box::pin(docker.converge(&spec)).await.map_err(|failures| format!("{failures:?}"))?;
+    let policy = docker.container(&id).await?.and_then(|server| server.host_config?.restart_policy?.name);
+    assert_eq!(policy, Some(RestartPolicyNameEnum::UNLESS_STOPPED), "a server comes back with its engine");
     let port = async || published(docker.container(&id).await?.as_slice()).into_iter().next().ok_or_else(|| Box::<dyn Error>::from("Docker published no port of the restored server"));
 
     let restored = login(port().await?, "default", &password).await?;

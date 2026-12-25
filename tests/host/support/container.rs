@@ -2,7 +2,7 @@ use core::time::Duration;
 use std::io::{self, ErrorKind};
 
 use bollard::container::LogOutput;
-use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfig, HostConfigLogConfig, PortBinding};
+use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfig, HostConfigLogConfig};
 use bollard::query_parameters::{CreateContainerOptions, LogsOptions};
 use futures::TryStreamExt;
 use tokio::time::timeout;
@@ -11,21 +11,6 @@ use zirbana_docker::projects::warn;
 use zirbana_docker_tests::Object;
 
 use super::{own, unique};
-
-// --- [SERVERS] --------------------------------------------------------------------------
-
-pub(crate) async fn published(docker: &Docker, purpose: &str, port: u16, body: ContainerCreateBody) -> Result<String, Box<dyn core::error::Error>> {
-    let (name, exposed) = (unique(purpose), format!("{port}/tcp"));
-    own(docker, &[Object::Named(&name)])?;
-    let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
-    let host = HostConfig { port_bindings: Some([(exposed.clone(), Some(vec![binding]))].into()), ..HostConfig::default() };
-    let body = ContainerCreateBody { exposed_ports: Some(vec![exposed]), host_config: Some(host), ..body };
-    docker.api().create_container(Some(CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() }), body).await?;
-    docker.api().start_container(&name, None).await?;
-    let ports = docker.api().inspect_container(&name, None).await?.network_settings.and_then(|settings| settings.ports).unwrap_or_default();
-    let bound = ports.into_values().flatten().flatten().find_map(|held| held.host_port).ok_or_else(|| io::Error::other(format!("Docker published no port of `{name}`")))?;
-    Ok(format!("127.0.0.1:{bound}"))
-}
 
 // --- [EXECUTION] -----------------------------------------------------------------------
 
