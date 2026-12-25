@@ -125,8 +125,7 @@ impl Docker {
 
     async fn candidate(&self, Member { spec, predecessor, .. }: Member, retention: Retention, receipt: String) -> Result<Candidate, DockerError> {
         let predecessor = self.predecessor(&spec, predecessor.as_deref(), retention).await?;
-        let (mut body, declared) = self.container_body(&spec).await?;
-        inherit_storage(&spec, &mut body, &declared, predecessor.as_ref().and_then(|held| held.mounts.as_deref()).unwrap_or_default())?;
+        let mut body = self.container_body(&spec, predecessor.as_ref().and_then(|held| held.mounts.as_deref()).unwrap_or_default()).await?;
         let names = predecessor.as_ref().map(aliased).filter(|names| !names.is_empty()).map(|names| serde_json::to_string(&names)).transpose()?;
         let receipts = [(Label::Replacement, Some(receipt)), (Label::Predecessor, names)].into_iter().filter_map(|(label, value)| Some((label, value?)));
         body.labels.get_or_insert_default().extend(spec.project.namespace.keyed(receipts));
@@ -146,13 +145,19 @@ impl Docker {
     }
 }
 
-fn inherit_storage(spec: &ContainerSpec, body: &mut ContainerCreateBody, declared: &[String], previous: &[MountPoint]) -> Result<(), DockerError> {
+pub(crate) fn inherit_storage(spec: &ContainerSpec, body: &mut ContainerCreateBody, declared: &[String], previous: &[MountPoint]) -> Result<(), DockerError> {
     let volumes = previous.iter().filter(|held| held.typ.as_deref() == Some("volume")).filter_map(|held| Some((held.name.as_deref()?, held.destination.as_deref()?, held.rw)));
     let volumes = volumes.collect::<Vec<_>>();
     let mounts = body.host_config.get_or_insert_default().mounts.get_or_insert_default();
-    let is_held = |mount: &Mount| mount.typ == Some(MountType::VOLUME) && volumes.iter().any(|(source, ..)| mount.source.as_deref() == Some(source));
-    for mount in mounts.iter_mut().filter(|mount| is_held(mount)) {
-        mount.volume_options.get_or_insert_default().no_copy = Some(true);
+    let held = |mount: &Mount| {
+        let is_held = |&&(source, target, _): &&(&str, &str, _)| mount.source.as_deref().map_or(mount.target.as_deref() == Some(target), |stated| stated == source);
+        volumes.iter().filter(|_| mount.typ == Some(MountType::VOLUME)).find(is_held).map(|(source, ..)| (*source).to_owned())
+    };
+    for mount in mounts.iter_mut() {
+        if let Some(source) = held(mount) {
+            mount.source = Some(source);
+            mount.volume_options.get_or_insert_default().no_copy = Some(true);
+        }
     }
     let stated = mounts.iter().filter_map(|mount| mount.target.clone()).collect::<BTreeSet<_>>();
     let inherited = volumes.iter().filter(|(_, target, _)| !stated.contains(*target) && declared.iter().any(|declared| declared == target));
@@ -164,6 +169,9 @@ fn inherit_storage(spec: &ContainerSpec, body: &mut ContainerCreateBody, declare
         volume_options: Some(MountVolumeOptions { no_copy: Some(true), ..MountVolumeOptions::default() }),
         ..Mount::default()
     }));
+    let is_mounted = |target: &String| mounts.iter().any(|mount| mount.target.as_ref() == Some(target));
+    let kept = declared.iter().filter(|target| !spec.is_temporary() && !is_mounted(target)).map(|target| spec.storage(target)).collect::<Vec<_>>();
+    mounts.extend(kept);
     let is_shared = |mount: &&Mount| previous.iter().any(|held| is_same_storage(mount.typ, mount.source.as_deref(), held));
     let shared = mounts.iter().filter(is_shared).filter_map(|mount| mount.target.as_deref()).collect::<Vec<_>>();
     let overwriting = spec.uploads.iter().find(|upload| shared.iter().any(|target| Path::new(&upload.path).starts_with(target)));

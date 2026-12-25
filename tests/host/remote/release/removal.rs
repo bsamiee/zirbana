@@ -319,8 +319,7 @@ async fn a_docker_that_stops_answering_after_the_release_leaves_the_result_of_th
 async fn what_a_dropped_container_stored_stays_and_both_plans_name_it() -> Result<(), Box<dyn Error>> {
     let web = json!([{ "id": "app:web", "source": source(), "processes": { "serve": { "entry": ENTRY } } }]);
     Box::pin(prepared("remove-container", (web, json!([]), None), async |trial| {
-        let command = ["sh", "-c", "hostname > /data/mark; exec sleep infinity"];
-        let stored = |name: &&str| json!({ "id": format!("container:{name}"), "image": ServiceEngine::Valkey.image().to_string(), "command": command });
+        let stored = |name: &&str| json!({ "id": format!("container:{name}"), "image": ServiceEngine::Seaweedfs.image().to_string(), "command": ["master"] });
         let declare = |names: &[&str]| trial.state_environment("containers", &names.iter().map(stored).collect());
         let volume = async |name: &str| {
             let held = trial.docker.container(&trial.project.container_name(name)).await?.ok_or("the container does not stand")?;
@@ -329,10 +328,11 @@ async fn what_a_dropped_container_stored_stays_and_both_plans_name_it() -> Resul
         declare(&["first", "second"])?;
         trial.converge().await?;
         let volumes = [volume("first").await?, volume("second").await?];
-        let [destroying, applying] = [("first", &["second"][..], ["destroy", trial.environment.as_ref(), "--apply"].as_slice()), ("second", &[], &["apply", trial.environment.as_ref()])];
-        for ((name, left, removal), volume) in [destroying, applying].into_iter().zip(&volumes) {
+        let environment = trial.environment.as_ref();
+        let [destroying, applying] = [&["destroy", environment, "--apply"][..], &["apply", environment]];
+        for (name, left, planning, removal, volume) in [("first", &["second"][..], "destroy", destroying, &volumes[0]), ("second", &[], "plan", applying, &volumes[1])] {
             declare(left)?;
-            let plan = trial.run(&[if name == "first" { "destroy" } else { "plan" }, trial.environment.as_ref()]).await?;
+            let plan = trial.run(&[planning, environment]).await?;
             let removed = trial.run(removal).await?;
             let printed = [&plan.stdout, &removed.stdout].map(|printed| String::from_utf8_lossy(printed));
             let stands = trial.docker.container(&trial.project.container_name(name)).await?.is_some();

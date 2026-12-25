@@ -176,7 +176,7 @@ impl<'plan> Planning<'plan> {
         self.machines.contains_key(name) && self.inventory.machines.get(name).is_some_and(|machine| machine.provision.is_none() && machine.host.is_some())
     }
 
-    pub(crate) fn has_undeclared(&self, machine: &Name) -> bool {
+    pub(crate) fn unclaimed(&self, machine: &Name) -> (BTreeSet<&str>, BTreeSet<&String>) {
         let on = |held: &Id<{ Kind::Machine }>| held.name() == machine;
         let instances = self.placement.resources.instances.iter().filter(|instance| instance.placed.machine().is_some_and(on)).map(|instance| instance.address().child(Segment::Runtime));
         let containers = self.placement.resources.containers.iter().filter(|container| on(&container.on)).map(|container| Address::from(&container.id));
@@ -186,7 +186,9 @@ impl<'plan> Planning<'plan> {
             self.operator.project.owns(labels) && [Label::Session, Label::Manager].into_iter().all(|label| labelled(labels, label).is_none())
         };
         let observed = self.machines.get(machine).and_then(|reached| reached.engine.as_ref());
-        observed.is_some_and(|(_, _, observed)| observed.containers.iter().filter(is_ours).filter_map(name_of).any(|name| !declared.contains(name)))
+        let left = observed.into_iter().flat_map(|(_, _, observed)| observed.containers.iter().filter(is_ours).filter_map(move |held| Some((name_of(held)?, observed.stored(held).0))));
+        let (removed, kept): (BTreeSet<_>, Vec<_>) = left.filter(|(name, _)| !declared.contains(*name)).unzip();
+        (removed, kept.into_iter().flatten().collect())
     }
 
     fn leaves(&self, address: &Address) -> bool {
@@ -414,8 +416,11 @@ impl<'plan> Relations<'plan> {
         };
         let shares = planning.placement.resources.instances.iter().filter(holds_unclaimed).map(|instance| Wanted::step(instance.address().child(Segment::Release), Action::Remove));
         let hosts = planning.hosts().filter_map(|name| {
-            let action = if planning.has_undeclared(name) { Action::Remove } else { Action::Check };
-            (action == Action::Remove || has_routes || retained.contains_key(name)).then(|| Wanted::step(machine(name, Some(Segment::Release)), action))
+            let release = machine(name, Some(Segment::Release));
+            match planning.unclaimed(name) {
+                (removed, _) if removed.is_empty() => (has_routes || retained.contains_key(name)).then(|| Wanted::step(release, Action::Check)),
+                (removed, kept) => Some(Wanted::new(release, Goal::Step(Action::Remove), json!({ "removes": removed, "keeps": kept }))),
+            }
         });
         let networks = planning.topology.provided().filter(|network| network.origin == Origin::Create);
         let networks = networks.map(|network| Wanted::step(Address::from(&network.id).child(Segment::Ingress).child(Segment::Release), Action::Check));

@@ -9,7 +9,7 @@ use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::models::{ContainerInspectResponse, ContainerSummary, Network, NetworkCreateRequest, Volume};
+use bollard::models::{ContainerInspectResponse, ContainerSummary, MountType, Network, NetworkCreateRequest, Volume};
 use bollard::query_parameters::ListNetworksOptions;
 use futures::{StreamExt, TryFutureExt, future, stream};
 use jiff::Timestamp;
@@ -171,6 +171,14 @@ pub struct Observation {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Observation {
+    #[must_use]
+    pub fn stored<'held>(&self, container: &'held ContainerInspectResponse) -> (BTreeSet<&'held String>, BTreeSet<&'held String>) {
+        let volumes = container.mounts.iter().flatten().filter(|mount| mount.typ.as_deref().is_some_and(|kind| kind.parse() == Ok(MountType::VOLUME)));
+        volumes.filter_map(|mount| mount.name.as_ref()).partition(|name| self.volumes.iter().any(|volume| volume.name == **name))
+    }
+}
 
 impl Docker {
     pub async fn project_containers(&self, project: &Project) -> Result<Vec<ContainerSummary>, DockerError> { self.containers(project.filter()).await }

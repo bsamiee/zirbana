@@ -1,9 +1,11 @@
 use core::assert_matches;
 
 use futures::{StreamExt, TryStreamExt};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use tokio::time::timeout;
 use zirbana_docker::containers::exec::Limits;
+use zirbana_docker::expiry::Lifetime;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{ContainerSpec, Docker, DockerError};
 
@@ -72,6 +74,8 @@ async fn a_removed_container_leaves_its_volume_and_one_that_ends_by_itself_takes
     let (engine, project) = (engine()?, project("storage")?);
     let image = imported(&engine, &format!("{}/stores", project.namespace), &["/data"]).await?.1.reference();
     let [dropped, named, ended] = ["dropped", "named", "ended"].map(|name| ContainerSpec { image: image.clone(), started: false, ..echoing(&project, name) });
+    let labels = Lifetime::new(SignedDuration::from_hours(1), false)?.labels(&project.namespace, Timestamp::now());
+    let ended = stated(ended, &json!({ "Labels": labels }))?;
     let mut stored = Vec::new();
     for spec in [&dropped, &named, &ended] {
         let id = engine.create(spec).await?;

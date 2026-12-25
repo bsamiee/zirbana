@@ -39,6 +39,8 @@ Leaving predecessors first give up their aliases and keep their addresses. New c
 
 Container names record each step. A caller that stops waiting, as at a deadline, leaves the replacement to itself: it returns to the predecessors, or goes forward once the first of them leaves. `Docker::finished` returns when that has ended. After a killed process, the next plan or `recover_replacements` settles what was interrupted. It finishes when the candidates have their names and are still ready, and brings the predecessors back otherwise.
 
+A container that stays gets a named volume for each path its image declares as `VOLUME`. The volume has the labels of the project and the container, outlives both, and serves the container again when it returns under the same name. Containers that end by themselves, with their session, at their deadline or through `auto_remove`, get anonymous volumes, which go with them.
+
 Files in the volume of an image move to the new version when it declares the same path. When it declares another one, the volume stays and a warning names it.
 
 ## [03]-[HEALTH]

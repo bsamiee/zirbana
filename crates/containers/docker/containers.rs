@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use bollard::container::StartContainerResult;
 use bollard::errors::Error;
 use bollard::models::{
-    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType,
+    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountPoint, MountType, MountVolumeOptions,
     NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
@@ -33,7 +33,7 @@ use self::ports::{PublishedPort, publish};
 use crate::client::Docker;
 use crate::errors::{Conflict, ConflictOwner, DockerError, found};
 use crate::projects::plan::Resource;
-use crate::projects::replacement::Retention;
+use crate::projects::replacement::{Retention, inherit_storage};
 use crate::projects::{Label, Project, warn};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -145,6 +145,22 @@ impl ContainerSpec {
         mounts.filter_map(|mount: &Mount| mount.source.as_deref()).unique()
     }
 
+    pub(crate) fn is_temporary(&self) -> bool {
+        let expires = self.project.namespace.value(self.body.labels.as_ref(), Label::Time).is_some();
+        self.project.owner.is_some() || expires || auto_removes(self.body.host_config.as_ref())
+    }
+
+    pub(crate) fn storage(&self, target: &str) -> Mount {
+        let labels = self.project.labels().into_iter().chain(self.project.namespace.keyed([(Label::Name, &self.identity)])).collect();
+        Mount {
+            typ: Some(MountType::VOLUME),
+            source: Some(format!("{}.{:.12}", self.name, sha256(target.as_bytes()).digest())),
+            target: Some(target.to_owned()),
+            volume_options: Some(MountVolumeOptions { labels: Some(labels), ..MountVolumeOptions::default() }),
+            ..Mount::default()
+        }
+    }
+
     pub(crate) fn owns_volume(&self, labels: &HashMap<String, String>) -> bool { self.project.shares(Some(labels)) && self.project.namespace.value(Some(labels), Label::Name) == Some(&self.identity) }
 }
 
@@ -160,11 +176,11 @@ impl Docker {
     pub async fn container(&self, name: &str) -> Result<Option<ContainerInspectResponse>, DockerError> { found(self.api().inspect_container(name, None).await) }
 
     pub async fn create(&self, spec: &ContainerSpec) -> Result<String, DockerError> {
-        let (body, _) = self.container_body(spec).await?;
+        let body = self.container_body(spec, &[]).await?;
         self.create_named(spec, &spec.name, body).await
     }
 
-    pub(crate) async fn container_body(&self, spec: &ContainerSpec) -> Result<(ContainerCreateBody, Vec<String>), DockerError> {
+    pub(crate) async fn container_body(&self, spec: &ContainerSpec, previous: &[MountPoint]) -> Result<ContainerCreateBody, DockerError> {
         let (image, probed) = future::join(self.acquire(&spec.image, None), self.acquire_probe(&spec.probe)).await;
         let image = probed.and(image)?;
         let (environment, volumes) = image.config.map_or_default(|config| (config.env, config.volumes.unwrap_or_default()));
@@ -176,7 +192,9 @@ impl Docker {
             None => entry,
         };
         let env = request.env.map(|env| env.into_iter().map(recorded).collect());
-        Ok((ContainerCreateBody { image: Some(id), labels: Some(labels), env, ..request }, volumes))
+        let mut body = ContainerCreateBody { image: Some(id), labels: Some(labels), env, ..request };
+        inherit_storage(spec, &mut body, &volumes, previous)?;
+        Ok(body)
     }
 
     pub(crate) async fn create_named(&self, spec: &ContainerSpec, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
