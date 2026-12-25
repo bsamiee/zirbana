@@ -39,8 +39,8 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(super) struct Own {
-    pub(super) ports: [NonZero<u16>; 2],
+pub(crate) struct Own {
+    pub(crate) ports: [NonZero<u16>; 2],
     docker: Docker,
     project: Project,
     image: PinnedImage,
@@ -48,7 +48,7 @@ pub(super) struct Own {
 }
 
 impl Own {
-    pub(super) async fn start(purpose: &str, image: &ImageDigest, settings: &BTreeMap<String, String>) -> Result<Self, Box<dyn Error>> {
+    pub(crate) async fn start(purpose: &str, image: &ImageDigest, settings: &BTreeMap<String, String>) -> Result<Self, Box<dyn Error>> {
         let (docker, project) = (local_docker().await?, Project::new(NAMESPACE, unique(purpose)));
         own_project(&docker, &project.to_string())?;
         let mut own = Self { ports: unused()?, docker, project, image: PinnedImage::new(&image.reference, image.digest.clone(), None), password: "zirbana\"trial".into() };
@@ -61,15 +61,15 @@ impl Own {
         }
     }
 
-    pub(super) const fn server(&self) -> Server<'_> {
+    pub(crate) const fn server(&self) -> Server<'_> {
         let [server, pooler] = self.ports;
         let container = Container { docker: &self.docker, project: &self.project, name: "postgres" };
         Server { endpoints: Endpoints { server, pooler: Some(pooler), password: &self.password, container: Some(container), .. }, owner: "tests", concurrency: const { NonZero::new(2).unwrap() }, .. }
     }
 
-    pub(super) const fn configuration<'held>(&'held self, settings: &'held BTreeMap<String, String>) -> Configuration<'held> { Configuration { image: &self.image, settings, memory: Some(MEMORY) } }
+    pub(crate) const fn configuration<'held>(&'held self, settings: &'held BTreeMap<String, String>) -> Configuration<'held> { Configuration { image: &self.image, settings, memory: Some(MEMORY) } }
 
-    pub(super) async fn login(&self, port: NonZero<u16>, database: &str) -> Result<PgConnection, sqlx::Error> { self.connected(port, "postgres", database).await }
+    pub(crate) async fn login(&self, port: NonZero<u16>, database: &str) -> Result<PgConnection, sqlx::Error> { self.connected(port, "postgres", database).await }
 
     async fn connected(&self, port: NonZero<u16>, role: &str, database: &str) -> Result<PgConnection, sqlx::Error> { login(port, role, &self.password, database).await }
 
