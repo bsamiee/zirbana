@@ -9560,7 +9560,6 @@ name = "zirbana-backup"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "aws-lc-rs",
  "aws-sdk-s3",
  "aws-smithy-types-convert",
  "fs-err",
@@ -9576,6 +9575,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-filesystem",
  "zirbana-object-storage",
 ]
 
@@ -9667,6 +9667,7 @@ dependencies = [
  "zirbana-docker",
  "zirbana-filesystem",
  "zirbana-registry",
+ "zirbana-terminal",
 ]
 
 [[package]]
@@ -9688,14 +9689,13 @@ dependencies = [
  "futures",
  "hex",
  "http",
+ "hyper",
  "idna_adapter",
  "itertools 0.16.0",
  "jiff 1.1.1",
- "jsonrpsee-types",
  "microlp",
  "nonempty-collections",
  "object_store",
- "oci-client",
  "oci-spec",
  "plist",
  "proptest",
@@ -9972,10 +9972,11 @@ dependencies = [
  "async-trait",
  "aws-sdk-route53",
  "azure_core",
- "backon",
+ "base64 0.23.1",
  "derive_more",
  "futures",
  "google-cloud-dns-v1",
+ "google-cloud-gax",
  "hickory-resolver",
  "itertools 0.16.0",
  "jiff 1.1.1",
@@ -10060,7 +10061,6 @@ name = "zirbana-edge"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "backon",
  "futures",
  "itertools 0.16.0",
  "proptest",
@@ -10098,10 +10098,10 @@ dependencies = [
  "flate2",
  "fs-err",
  "hex",
- "hmac-sha256",
  "itertools 0.16.0",
  "reqwest",
  "rustix",
+ "sha2",
  "tar",
  "tempfile",
  "thiserror 2.0.24",

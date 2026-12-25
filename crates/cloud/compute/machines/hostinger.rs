@@ -38,7 +38,7 @@ pub struct Account {
     plans: Arc<OnceCell<Vec<Plan>>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub price: String,
     pub template: NonZero<u64>,

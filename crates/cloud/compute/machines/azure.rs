@@ -30,7 +30,7 @@ pub(crate) const NETWORK_INTERFACES: ResourceType = ResourceType { namespace: "M
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub image: Image,
     pub network_interface: Option<String>,
@@ -38,7 +38,7 @@ pub struct Launch {
     pub user: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Image {
     Id(String),
     Marketplace { publisher: String, offer: String, sku: String, version: String },

@@ -39,7 +39,7 @@ pub(crate) type Properties = BTreeMap<String, String>;
 
 pub(crate) type Devices = BTreeMap<String, Properties>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub image: String,
     pub remote: Option<Url>,

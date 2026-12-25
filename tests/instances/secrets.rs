@@ -79,7 +79,7 @@ fn at(address: &str) -> Result<Subject, InvalidValue> { address.parse::<Address>
                 "id": "environment:production",
                 "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
                 "machines": [{ "id": "machine:web", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } } }],
-                "backup": { "store": { "backblaze.b2": { "bucket": "tools-backup" } } },
+                "backup": { "store": { "backblaze.b2": { "bucket": "tools-backup" } }, "schedule": { "every": "1d", "keep": 7 } },
                 "apps": ["app:worker"]
             }
         ]
