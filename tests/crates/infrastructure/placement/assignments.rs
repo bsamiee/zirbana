@@ -192,7 +192,7 @@ fn fleets() -> impl Strategy<Value = (Fleet, Vec<Host>)> {
 #[property_test]
 fn an_answer_keeps_every_limit_and_no_better_one_exists(#[strategy = fleets()] (fleet, later): (Fleet, Vec<Host>)) {
     let document = fleet.document()?;
-    let environment = document.environments.first().ok_or(Failure::Environment)?;
+    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
     let schedule = placed(&document, environment, &NativeNames::default()).map_err(PlanError::Refused)?.schedule(&document, environment, Change::default(), fleet.evidence()?);
     let best = |chosen: &BTreeSet<usize>| fleet.answers(chosen).iter().map(|placed| fleet.merit(placed)).max();
 
@@ -245,7 +245,7 @@ fn a_price_that_cannot_be_compared_decides_nothing(#[case] prices: [Option<(&'st
         let hosts = stated.map(|price| Host { is_available: true, capacity: [Some(1); 3], domain: None, price });
         let fleet = Fleet { hosts: hosts.to_vec(), work: vec![Work { demand: [1, 0, 0], port: None, copies: Some(1), on: vec![0, 1], calls: Vec::new(), running: vec![0, 0] }] };
         let document = fleet.document()?;
-        let placement = solved(&document, document.environments.first().ok_or(Failure::Environment)?, fleet.evidence()?)?;
+        let placement = solved(&document, document.environments.first().ok_or(Failure::Missing("environment"))?, fleet.evidence()?)?;
         Ok::<_, Failure>(placement.processes.iter().flat_map(|run| run.on.keys().into_iter().map(ToString::to_string)).collect::<Vec<_>>())
     };
     let [first, second] = prices;

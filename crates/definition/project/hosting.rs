@@ -11,9 +11,10 @@ use crate::app::App;
 use crate::decoding::{Either, OneOrMore};
 use crate::environment::Environment;
 use crate::errors::{Refusal, Site, Subject, listed, repeated};
-use crate::names::VariableName;
+use crate::names::{Name, VariableName};
 use crate::provider::{ObjectStorage, aws, azure, digitalocean, google};
 use crate::reference::{Address, Id, Kind, Origin, ProcessReference, ResourceOptions, Segment};
+use crate::resource::queue::Role;
 use crate::schema::{Annotation, builder, record, words};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -216,54 +217,67 @@ impl Default for Replicas {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) fn check_services(root: &Site, hosted: &[HostedService], self_hosted: &[SelfHostedService]) -> impl Iterator<Item = Refusal> {
+    let supplied = root.rows("hosted", hosted).map(|(at, offering)| (offering.serves(), at));
+    let supplied = repeated(supplied, |category| format!("more than one hosted service supplies `{category}`"));
+    supplied.into_iter().chain(listed(&root.key("selfHosted"), self_hosted))
+}
+
 pub(crate) fn check_local(instances: &[Instance], apps: &[App]) -> Vec<Refusal> {
     let root = Site::from(Subject::Local);
     let hosted = root.rows("instances", instances).filter(|(_, instance)| instance.hosted.is_some()).map(|(at, _)| at.key("hosted").refuse("an instance on this computer runs here"));
-    let serving = served(&root, instances, |serve| match serve.segments() {
-        [Segment::App(_)] if apps.iter().all(|app| Address::from(&app.id) != *serve) => Some(format!("`{serve}` is not declared")),
-        _ => unrequested(apps, serve),
-    });
+    let serving = served(&root, instances, apps, |app| apps.iter().all(|held| held.id.name() != app).then(|| format!("`{}:{app}` is not declared", Kind::App)));
     serving.chain(hosted).collect()
 }
 
-fn unrequested<'app>(apps: impl IntoIterator<Item = &'app App>, serve: &Address) -> Option<String> {
-    let queued = |app: &App| app.resources.iter().any(|(key, request)| request.queue_role().is_some() && request.address(&app.id, key) == *serve);
-    match serve.segments() {
-        [Segment::App(_)] => None,
-        [Segment::Queue(_)] => (!apps.into_iter().any(queued)).then(|| format!("no app requests `{serve}`")),
-        _ => Some(format!("an instance serves apps and named queues, and `{serve}` is neither")),
-    }
-}
-
-fn served(root: &Site, instances: &[Instance], refusal: impl Fn(&Address) -> Option<String>) -> impl Iterator<Item = Refusal> {
-    let rows = root.rows("instances", instances).flat_map(|(at, instance)| at.rows("serves", instance.serves.iter().flatten()));
-    let twice = root.rows("instances", instances).flat_map(|(at, instance)| listed(&at.key("serves"), instance.serves.iter().flatten())).collect_vec();
-    rows.filter_map(move |(at, serve)| Some(at.refuse(refusal(serve)?))).chain(twice)
+fn served<'app>(root: &Site, instances: &[Instance], apps: impl IntoIterator<Item = &'app App, IntoIter: Clone>, absent: impl Fn(&Name) -> Option<String>) -> impl Iterator<Item = Refusal> {
+    let apps = apps.into_iter();
+    let queued = |queue: &Address| {
+        let mut requests = apps.clone().flat_map(|app| app.queues().map(move |(key, role, address)| (app, key, role, address))).filter(|(.., address)| address == queue).peekable();
+        requests.peek().ok_or_else(|| format!("no app requests `{queue}`"))?;
+        Ok(requests.filter(|&(_, _, role, _)| role == Role::Receiver).find_map(|(app, key, ..)| app.address(app.publishing_database(key).ok()??)))
+    };
+    let rows = root.rows("instances", instances).flat_map(|(at, instance)| at.rows("serves", instance.serves.iter().flatten()).map(move |(at, serve)| (at, instance.service, serve)));
+    let refused = rows.clone().filter_map(|(at, service, serve)| {
+        let reason = match serve.segments() {
+            [Segment::App(app)] => absent(app),
+            [Segment::Queue(_)] if service != ResourceKind::Postgres => Some(format!("PostgreSQL stores `{serve}`, and this instance is `{service}`")),
+            [Segment::Queue(_)] => queued(serve).map_or_else(Some, |home| home.map(|home| format!("`{serve}` lives in `{home}` of the app that receives it. Serve that app"))),
+            _ => Some(format!("an instance serves apps and named queues, and `{serve}` is neither")),
+        };
+        Some(at.refuse(reason?))
+    });
+    let twice = repeated(rows.clone().map(|(at, service, serve)| ((service, serve), at)), |(service, serve)| format!("`{serve}` is assigned to more than one `{service}` instance"));
+    let general = root.rows("instances", instances).filter(|(_, instance)| instance.serves.is_none()).map(|(at, instance)| (instance.service, at));
+    let general = repeated(general, |service| format!("another `{service}` instance already takes what no `serves` names"));
+    refused.collect_vec().into_iter().chain(twice).chain(general)
 }
 
 pub(crate) fn check(root: &Site, environment: &Environment, apps: &[App], declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
-    let serving = served(root, &environment.instances, |serve| match serve.segments() {
-        [Segment::App(app)] => Id::try_from(app.clone()).map_err(|invalid| invalid.to_string()).and_then(|app| environment.app(declared, &app).map(drop)).err(),
-        _ => unrequested(apps.iter().filter(|app| environment.runs(&app.id)), serve).map(|reason| format!("{reason} in `{}`", environment.id)),
-    });
+    let running = apps.iter().filter(|app| environment.runs(&app.id));
+    let serving = served(root, &environment.instances, running, |app| Id::try_from(app.clone()).map_err(|invalid| invalid.to_string()).and_then(|app| environment.app(declared, &app).map(drop)).err());
     let instances = root.rows("instances", &environment.instances).flat_map(|(at, Instance { service, hosted, volume, .. })| {
         let unhosted = hosted.as_ref().filter(|offering| offering.serves() != ServiceKind::from(*service).server());
         let absent = volume.as_ref().and_then(|volume| environment.absent(volume));
         [unhosted.map(|offering| at.key("hosted").refuse(format!("{offering} does not serve `{service}`"))), absent.map(|reason| at.key("volume").refuse(reason))].into_iter().flatten()
     });
     let places = root.rows("place", &environment.place);
-    let placing = places.clone().flat_map(|(at, Place { workload, on, .. })| {
-        let missing = match workload {
-            Workload::Service(_) => None,
+    let placing = places.clone().flat_map(|(at, Place { workload, on, replicas })| {
+        let found = match workload {
+            Workload::Service(_) => Ok(false),
             Workload::Declared(address) => match address.segments() {
-                [Segment::App(_), Segment::Process(_)] =>
-                    ProcessReference::try_from(address).map_err(|invalid| invalid.to_string()).and_then(|reference| environment.process(declared, &reference).map(drop)).err(),
-                [Segment::Container(_) | Segment::Daemon(_) | Segment::Instance(_)] => environment.absent(address.clone()),
-                _ => Some(format!("`{address}` is no process, container, daemon or instance")),
+                [Segment::App(_), Segment::Process(_)] => ProcessReference::try_from(address)
+                    .map_err(|invalid| invalid.to_string())
+                    .and_then(|reference| environment.process(declared, &reference))
+                    .map(|found| found.is_none_or(|(_, process)| !process.run.is_task())),
+                [Segment::Container(_) | Segment::Daemon(_) | Segment::Instance(_)] => environment.absent(address.clone()).map_or(Ok(false), Err),
+                _ => Err(format!("`{address}` is no process, container, daemon or instance")),
             },
         };
+        let copied = (found == Ok(false) && *replicas != Replicas::default()).then(|| at.key("replicas").refuse(format!("{workload} runs once. A process that runs continuously can have copies")));
         let misplaced = on.iter().flatten().filter_map(|id| Some(at.key("on").refuse(environment.absent(id)?)));
-        missing.map(|reason| at.key("workload").refuse(reason)).into_iter().chain(misplaced).chain(listed(&at.key("on"), on.iter().flatten())).collect_vec()
+        let missing = found.err().map(|reason| at.key("workload").refuse(reason));
+        missing.into_iter().chain(copied).chain(misplaced).chain(listed(&at.key("on"), on.iter().flatten())).collect_vec()
     });
     let twice = repeated(places.map(|(at, place)| (&place.workload, at)), |workload| format!("{workload} is placed more than once"));
     serving.chain(instances).chain(placing).chain(twice).collect()

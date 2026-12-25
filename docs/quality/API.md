@@ -30,7 +30,7 @@ Publish complete operations with the choices, results and recovery a caller need
 
 ## [04]-[DISTRIBUTIONS]
 
-Rust definition types own the document schema and builder annotations. `cargo xtask generate` renders TypeScript and Python declarations through `definition/bindings`. From .NET, `Zirbana.Engine` runs the engine and `Zirbana` supplies the connection types generated C# code shares with libraries. [App configuration](../design/definition.md)
+Rust definition types own the document schema and builder annotations. `cargo xtask generate` renders TypeScript and Python declarations through `definition/bindings`, and the connection types of Rust and .NET through `definition/configuration`. From .NET, `Zirbana.Engine` runs the engine and `Zirbana` supplies the connection types generated C# code shares with libraries. [App configuration](../design/definition.md)
 
 - Emit the same document shape across languages, preserving optional fields, tags, references and each declaration's source location
 - Change a generated declaration at its schema or generator. Keep each language's evaluation and process API with that SDK

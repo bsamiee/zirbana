@@ -8,7 +8,7 @@ use bytes::Bytes;
 use hmac_sha256::Hash;
 use jiff::Timestamp;
 use object_store::path::Path;
-use object_store::{Result, UpdateVersion};
+use object_store::{Error, Result, UpdateVersion};
 use tokio::task;
 use walkdir::WalkDir;
 use zirbana_filesystem::locks::{Access, Lock};
@@ -29,8 +29,10 @@ impl Files {
 
     async fn blocking<T: Send + 'static>(&self, key: &Path, work: impl FnOnce(&std::path::Path, PathBuf) -> io::Result<T> + Send + 'static) -> Result<T> {
         let (root, file) = (Arc::clone(&self.root), self.root.join(key.as_ref()));
-        let named = file.clone();
-        task::spawn_blocking(move || work(&root, file)).await?.map_err(|source| failed("file", io::Error::new(source.kind(), format!("`{}`: {source}", named.display()))))
+        task::spawn_blocking(move || work(&root, file)).await?.map_err(|source| match source.kind() {
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Error::PermissionDenied { path: key.to_string(), source: source.into() },
+            _ => failed("file", source),
+        })
     }
 }
 
