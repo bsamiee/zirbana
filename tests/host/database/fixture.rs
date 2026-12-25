@@ -21,7 +21,7 @@ use zirbana::app::App;
 use zirbana_configuration::Target;
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::{Docker, Label};
-use zirbana_placement::postgres::POOLER;
+use zirbana_postgres::pgbouncer;
 
 use super::server::sqlstate;
 use crate::support::endpoint::{docker_host, local_docker};
@@ -147,7 +147,7 @@ async fn borrowers_share_a_server_and_no_row_and_the_last_one_killed_leaves_noth
     let remaining = standing(&docker, &scope).await?;
     assert_eq!(remaining.len(), 3, "{remaining:?} where one server is shared");
 
-    let pooler = remaining.iter().find(|name| name.ends_with(&format!("-{POOLER}"))).ok_or("the shared server has no pooler")?;
+    let pooler = remaining.iter().find(|name| name.ends_with(&format!("-{}", pgbouncer::NAME))).ok_or("the shared server has no pooler")?;
     docker.api().remove_container(pooler.trim_start_matches('/'), Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await?;
     let mut third = start(PYTHON, "shared", group.as_raw_pid())?;
     let [late, last] = third.answer::<[Borrowed; 2]>().await?;

@@ -1,11 +1,9 @@
 use core::fmt;
 use std::collections::BTreeMap;
-use std::io;
 
-use bollard::models::{ContainerSummary, ContainerSummaryStateEnum, ExecConfig};
+use bollard::models::{ContainerSummary, ContainerSummaryStateEnum};
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
-use jiff::Timestamp;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use serde::{Serialize, Serializer};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
@@ -14,10 +12,11 @@ use zirbana_docker::statistics::ContainerUsage;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::postgres::{POOLER, POOLER_PORT};
+use zirbana_postgres::pgbouncer;
 use zirbana_postgres::pgbouncer::PoolerSample;
 use zirbana_postgres::statistics::ServerSample as PostgresSample;
 use zirbana_valkey::ServerSample as ValkeySample;
+use zirbana_valkey::container::Engine;
 
 use super::Sampling;
 use crate::DeploymentError;
@@ -72,8 +71,10 @@ impl ContainerSamples {
         let pools = record
             .into_iter()
             .flat_map(|record| &record.instances)
-            .filter(|(_, instance)| instance.postgres.is_some() || instance.ports.contains_key(&POOLER_PORT))
-            .filter_map(|(name, instance)| Some((unit(project, name, Some(POOLER)).ok()?, ServiceTarget { docker, project, stored: InstanceRecord { name, instance }, bound: sampling.parallel })))
+            .filter(|(_, instance)| instance.postgres.is_some() || instance.ports.contains_key(&pgbouncer::PORT))
+            .filter_map(|(name, instance)| {
+                Some((unit(project, name, Some(pgbouncer::NAME)).ok()?, ServiceTarget { docker, project, stored: InstanceRecord { name, instance }, bound: sampling.parallel }))
+            })
             .collect::<BTreeMap<_, _>>();
         let sampled = stream::iter(held.into_iter().filter(|container| project.runs_currently(container)))
             .map(|container| read(docker, container, &pools, sampling))
@@ -138,12 +139,11 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
         [ServiceEngine::Postgres, ServiceEngine::Redis, ServiceEngine::Valkey].into_iter().find(|&engine| is_running && labelled(labels, WorkloadLabel::ServiceEngine) == Some(engine.into()));
     let server = OptionFuture::from(run_engine.map(async |engine| {
         let sampled = async {
-            if engine == ServiceEngine::Postgres {
-                return Ok(ServerSample::Postgres(Box::new(zirbana_postgres::docker::sample(docker, id).await?)));
-            }
-            let command = [format!("{engine}-cli"), "-e".to_owned(), "--raw".to_owned(), "INFO".to_owned(), "ALL".to_owned()];
-            let output = docker.output(id, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?;
-            Ok::<_, DeploymentError>(ServerSample::Redis(Box::new(ValkeySample::from_info(core::str::from_utf8(&output).map_err(io::Error::other)?, Timestamp::now()))))
+            Ok::<_, DeploymentError>(match engine {
+                ServiceEngine::Postgres => ServerSample::Postgres(Box::new(zirbana_postgres::docker::sample(docker, id).await?)),
+                ServiceEngine::Valkey => ServerSample::Redis(Box::new(Engine::Valkey.sample(docker, id).await?)),
+                _ => ServerSample::Redis(Box::new(Engine::Redis.sample(docker, id).await?)),
+            })
         };
         sampling.within("sample the service", sampled).await.map_err(|error| failure(&engine.to_string(), error))
     }));

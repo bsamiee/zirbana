@@ -2,6 +2,7 @@ use core::assert_matches;
 use core::error::Error;
 use core::fmt::Debug;
 use core::time::Duration;
+use std::error::Report;
 
 use jiff::Timestamp;
 use proptest::collection::vec;
@@ -43,6 +44,12 @@ CREATE TABLE sold (required text NOT NULL, optional text);
 CREATE TABLE unchecked (required text, optional text);
 CREATE TABLE parent (required text, optional text, CONSTRAINT own NOT NULL required NO INHERIT);
 CREATE TABLE child () INHERITS (parent);
+CREATE TABLE ruled (required text NOT NULL, optional text);
+CREATE RULE elsewhere AS ON INSERT TO ruled DO INSTEAD INSERT INTO sold VALUES ('r') RETURNING NULL::text, optional;
+CREATE EXTENSION postgres_fdw;
+DO $$ BEGIN EXECUTE format('CREATE SERVER here FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', dbname %L)', current_database()); END $$;
+CREATE USER MAPPING FOR CURRENT_USER SERVER here;
+CREATE FOREIGN TABLE remote (required text NOT NULL, optional text) SERVER here OPTIONS (table_name 'unchecked');
 CREATE VIEW shown AS SELECT sold.required, sold.optional FROM sold RIGHT JOIN (VALUES (1)) one ON false;
 INSERT INTO sold VALUES ('a');
 INSERT INTO unchecked VALUES (NULL);
@@ -50,7 +57,7 @@ INSERT INTO child VALUES (NULL);
 ALTER TABLE unchecked ADD CONSTRAINT late NOT NULL required NOT VALID;
 ";
 
-const TABLES: &[(&str, bool)] = &[("sold", true), ("unchecked", false), ("parent", false), ("shown", false)];
+const TABLES: &[(&str, bool)] = &[("sold", true), ("unchecked", false), ("parent", false), ("remote", false), ("shown", false)];
 const JOINS: &[&str] = &["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"];
 const WRAPS: &[(&str, bool)] = &[
     ("(SELECT * FROM @ s)", true),
@@ -59,6 +66,7 @@ const WRAPS: &[(&str, bool)] = &[
     ("(SELECT required, optional FROM @ s GROUP BY ROLLUP (required, optional))", false),
 ];
 const CHANGES: &[(&str, bool)] = &[
+    ("INSERT INTO ruled VALUES ('c') RETURNING required, optional", false),
     ("UPDATE sold SET optional = NULL RETURNING required, optional", true),
     ("DELETE FROM sold RETURNING new.required, new.optional", false),
     ("INSERT INTO sold VALUES ('b') RETURNING old.required, optional", false),
@@ -206,6 +214,11 @@ async fn a_generation_that_fails_for_one_app_changes_the_file_of_none() -> Resul
 
     search("catalog", SIMILAR)?;
     search("shop", SIMILAR)?;
+    let wrong = host.root.join("shop/queries/wrong.sql");
+    fs_err::write(&wrong, "SELECT author FROM title")?;
+    let refused = generated().await.err().map_or_default(|failure| Report::new(failure).pretty(true).to_string());
+    assert_eq!(["search", "wrong"].map(|name| refused.contains(name)), [true; 2], "each refused statement of a folder is named in {refused}");
+    fs_err::remove_file(wrong)?;
     assert_matches!(
         generated().await,
         Err(DeploymentError::QueryFiles { app, source: deref!(DeploymentError::Postgres(PostgresError::Statement(DescribeError::Rejected { name, position, error }))), .. })

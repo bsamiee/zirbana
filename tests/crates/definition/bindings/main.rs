@@ -165,46 +165,44 @@ fn a_type_checker_refuses_each_misuse_and_nothing_else(#[values(Language::TypeSc
 #[case::several_processes(
     "const api = app('api', node('api'), { processes: { web: { port: 1 }, admin: { port: 2 } } });\nexport default backend('studio', api, environment('live', route(api)));",
     "api = app('api', node('api'), processes={'web': {'port': 1}, 'admin': {'port': 2}})\nproject = backend('studio', api, environment('live', route(api)))",
-    ["app:api has several processes. Choose web or admin"; 2]
+    "app:api has several processes. Choose web or admin"
 )]
 #[case::request_under_no_key(
     "export default backend('studio', app('api', node('api'), { resources: { jobs: queue({ database: postgres() }) } }));",
     "project = backend('studio', app('api', node('api'), resources={'jobs': queue(database=postgres())}))",
-    ["`['apps'][0]['resources']['jobs']['queue']['database']` holds a request its app declares under no key", "backend.py:2: the value at `apps[0].resources.jobs.queue.database` holds postgres(...), which app:api declares under no key"]
+    "<file>:2: the value at `apps[0].resources.jobs.queue.database` holds postgres(...), which app:api declares under no key"
 )]
 #[case::request_under_two_keys(
     "const db = postgres();\nexport default backend('studio', app('api', node('api'), { resources: { db, copy: db, jobs: queue({ database: db }) } }));",
     "db = postgres()\nproject = backend('studio', app('api', node('api'), resources={'db': db, 'copy': db, 'jobs': queue(database=db)}))",
-    ["`['apps'][0]['resources']['jobs']['queue']['database']` holds a request its app declares as db and copy", "backend.py:3: the value at `apps[0].resources.jobs.queue.database` holds postgres(...), which app:api declares as db and copy"]
+    "<file>:3: the value at `apps[0].resources.jobs.queue.database` holds postgres(...), which app:api declares as db and copy"
 )]
 #[case::record_no_builder_returned(
     "export default backend('studio', postgres() as never, app('web', node('web')));",
     "project = backend('studio', {'id': 'app:api'}, app('web', node('web')))",
-    ["backend() takes app, environment, local, or telemetry as its builder returns it"; 2]
+    "backend() takes app, environment, local, or telemetry as its builder returns it"
 )]
-#[case::second_of_a_single_part("export default backend('studio', local(), local());", "project = backend('studio', local(), local())", ["backend() takes one local"; 2])]
+#[case::second_of_a_single_part("export default backend('studio', local(), local());", "project = backend('studio', local(), local())", "backend() takes one local")]
 #[case::record_holding_itself(
     "const settings: Record<string, unknown> = {};\nsettings['loop'] = settings;\nexport default backend('studio', app('api', node('api'), { settings: settings as never }));",
     "settings = {}\nsettings['loop'] = settings\nproject = backend('studio', app('api', node('api'), settings=settings))",
-    ["`['apps'][0]['settings']['loop']` holds itself", "backend.py:4: the value at `apps[0].settings.loop` holds itself"]
+    "<file>:4: the value at `apps[0].settings.loop` holds itself"
 )]
 #[case::whole_number_past_what_javascript_holds(
     "export default backend('studio', app('api', node('api'), { settings: { limit: 9007199254740993 } }));",
     "project = backend('studio', app('api', node('api'), settings={'limit': float('inf')}))",
-    ["declares a backend JSON cannot hold", "backend.py:2: the value at `apps[0].settings.limit` holds inf"]
+    "<file>:2: the value at `apps[0].settings.limit` holds "
 )]
-fn what_no_document_can_say_is_refused_in_each_language_by_its_place(#[case] typescript: &str, #[case] python: &str, #[case] refusals: [&str; 2]) -> Result<(), Failure> {
-    for ((language, text), refusal) in [
+fn what_no_document_can_say_is_refused_in_each_language_by_its_place(#[case] typescript: &str, #[case] python: &str, #[case] refusal: &str) -> Result<(), Failure> {
+    for (language, text) in [
         (Language::TypeScript, format!("import {{ app, backend, environment, local, node, postgres, queue, route }} from 'zirbana';\n{typescript}\n")),
         (Language::Python, format!("from zirbana import app, backend, environment, local, node, postgres, queue, route\n{python}\n")),
-    ]
-    .into_iter()
-    .zip(refusals)
-    {
+    ] {
         let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
         fs_err::write(project.path().join(language.file("backend")), text)?;
         let printed = language.evaluated(project.path()).err().map(|error| error.to_string().replace('"', "'"));
-        assert!(printed.as_ref().is_some_and(|found| found.contains(refusal)), "{language:?} printed {printed:?}");
+        let refusal = refusal.replace("<file>", &language.file("backend"));
+        assert!(printed.as_ref().is_some_and(|found| found.contains(&refusal)), "{language:?} printed {printed:?}");
     }
     Ok(())
 }
