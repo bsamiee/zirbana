@@ -8,7 +8,7 @@ use url::{Host, Origin, ParseError, Url};
 use validated::Validated;
 use zirbana::app::App;
 use zirbana::errors::Subject;
-use zirbana::hosting::{HostedService, ServiceKind};
+use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::ProcessReference;
@@ -30,11 +30,6 @@ pub use bindings::{Binding, Bindings, ServiceBinding};
 pub use endpoints::{Access, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-pub enum Connection<'share> {
-    Database { native_name: &'share str, login: &'share str, password: &'share SecretString, reader: &'share SecretString },
-}
 
 #[derive(Debug, Clone, Copy)]
 pub enum Credential<'kept> {
@@ -93,7 +88,7 @@ impl Account<'_> {
             Property::Database | Property::Bucket => Some(self.object.to_owned()),
             Property::Prefix => Some(key_prefix(self.login)),
             Property::Url => {
-                let database = (!matches!(self.category, ServiceKind::Cache | ServiceKind::KeyValue)).then_some(self.object);
+                let database = (!matches!(self.category, ServiceKind::Resource(ResourceKind::Cache | ResourceKind::Kv))).then_some(self.object);
                 Some(self.url((host, *port), self.login, database)?)
             }
             Property::PoolUrl => {
@@ -180,17 +175,15 @@ impl<P: ServicePlacement> Bindings<'_, P> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn outputs(
-    connection: Connection<'_>,
     category: ServiceKind,
     instance: &Name,
     engine: ServiceEngine,
     loopback: &BTreeMap<NonZero<u16>, NonZero<u16>>,
+    (login, object): (&str, &str),
+    credentials: &BTreeMap<&str, Credential<'_>>,
 ) -> Result<Vec<(Property, SecretString)>, PlanError> {
-    let Connection::Database { native_name, login, password, reader } = connection;
-    let reading = engine_role(login, EngineRole::Reader);
-    let credentials = BTreeMap::from([(login, Credential::Password(password)), (reading.as_str(), Credential::Password(reader))]);
     let endpoint = Cow::Owned(Access::Loopback.service(category, instance, engine, loopback)?);
-    let account = Account { instance, category, endpoint, provider: None, credentials: &credentials, login, object: native_name, message: None, app: None };
+    let account = Account { instance, category, endpoint, provider: None, credentials, login, object, message: None, app: None };
     properties(category).iter().map(|&property| account.value(property).map(|value| (property, value))).collect()
 }
 

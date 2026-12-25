@@ -112,7 +112,6 @@ This package keeps no earlier version of a value. `release` merges the writes in
 
 - Buckets: turn on versioning. Every write and every renewal leaves an old version, so let a lifecycle rule delete those after some weeks
 - To go back, stop every program and restore one version of `head` with the objects it names: `checkpoints/<id>` and all of `claims/<id>/`
-- PostgreSQL: back up the database that holds the table
 - Files: copy the folder while no program holds a claim
 
 Older state does not know what was made since. Compare it with the real servers before a program acts on it.
@@ -175,6 +174,5 @@ When a person reviews a plan before it runs, nobody should hold a claim meanwhil
 
 - Every claim and every `inspect` reads the whole environment. Keep files and logs elsewhere
 - If one stored value no longer fits your type, they all fail with `Unread` and change nothing. Give a new field `#[serde(default)]`
-- Each write costs one write and one read at the store, however much state there is
 
 [Releases](../../../docs/design/releases.md#04-claims_and_state) describes what a Zirbana deployment does with claims, and [`zirbana-provisioning`](../provisioning/README.md) runs changes that survive an interruption on top of them.
