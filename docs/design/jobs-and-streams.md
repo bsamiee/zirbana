@@ -1,10 +1,10 @@
 # [JOBS_AND_STREAMS]
 
-Queues hand each job to one worker. Streams keep their records and give every record to each reader. Both are tables in PostgreSQL, and an app sends to them inside its own transaction. Outside a Zirbana project, a Rust program can use the same store through the [jobs library](../../crates/messaging/jobs/README.md).
+Queues hand each job to one worker. Streams keep their records and give every record to each reader. Both are tables in PostgreSQL, and an app sends to them inside its own transaction.
 
 ## [01]-[DECLARATION]
 
-In this backend the shop records orders and sends a job for each receipt. Its mail app handles those jobs in a process of its own.
+Here the shop sends a job for the receipt of each order, and the mail app handles these jobs in a process of its own.
 
 ```ts
 import { app, backend, node, postgres, queue, receive } from 'zirbana';
@@ -18,12 +18,12 @@ const mail = app('mail', node('./mail'), {
 export default backend('orders', shop, mail);
 ```
 
-- Named queues have one receiving app and any number of sending apps. Replicas of the receiving process share the jobs
+- Named queues have one receiving app and any number of sending apps
 - `queue()` without a name belongs to its app, which sends and receives
 - Jobs are stored in the receiving app's PostgreSQL database. An app without one gets a database for the queue
 - Apps with more than one PostgreSQL database state which, as in `receive(receipts, { database: 'db' })`
 
-Shop and mail have separate databases, and no transaction covers both. Sends therefore commit to an outbox in the shop's database, and a relay delivers them. Named environments run this relay on the machine as the daemon `outbox-relay`, and `zirbana up` runs it for the session. After a local `zirbana apply`, messages wait in the outbox until the next `up`. Both databases must be on one machine, or the deployment is refused. [Managed PostgreSQL](../SHAPE.md) takes no queues or streams.
+Shop and mail have separate databases, so sends commit to an outbox in the shop's database, and a relay delivers them. Named environments run this relay on the machine as the daemon `outbox-relay`, and `zirbana up` runs it for the session. After a local `zirbana apply`, messages wait in the outbox until the next `up`. Both databases must be on one machine, or the deployment is refused.
 
 Sending apps without a PostgreSQL database need no relay. Their `getReceipts()` connects to the database of the queue, with a login that can send and signal but not read.
 
@@ -45,10 +45,36 @@ const submit = (id: string) => sql.begin(async transaction => {
 
 `key` suppresses duplicates only while a job with that key waits or runs. Once it ended, the same key adds a new job. `send` returns the job's ID, which stays the same in the receiving database unless `key` met a duplicate there.
 
-If the receiving database is down, messages wait in the outbox without a limit, and those for other databases continue. A single message that its queue refuses is set aside with the reason, and the ones behind it go on. After a lost connection the relay retries at least every 30 seconds. After a refusal, such as a rejected login, its waits grow to an hour, so restart it once you fixed the cause.
+If the receiving database is down, messages wait in the outbox without a limit, and those for other databases continue. After a lost connection the relay retries at least every 30 seconds. After a refusal, such as a rejected login, its waits grow to an hour, so restart it once you fixed the cause.
 
 ```sh
 zirbana daemon restart daemon:outbox-relay production
+```
+
+### [02.1]-[MESSAGES_SET_ASIDE]
+
+This concerns Rust handlers that send in `complete_in_transaction` or `step_in_transaction`. Their messages take their ID from the job, so the receiver recognizes them when the sending database was restored and the job runs again. If the handler builds other content that time, such as a new timestamp, the relay sets the message aside. The receiver keeps the first version, and the messages behind it go on.
+
+Relays write `Outbox messages conflict with earlier receipts` to the journal of their machine once, and no command shows the message. It stays until you resolve it, and until then its queue cannot [change its database](#08-retention_and_removal). Open the sending database with `zirbana connect app:shop/database:db production`:
+
+```sql
+SELECT id, queue, key, signal, conflicted_at, message FROM jobs.outbox WHERE conflicted_at IS NOT NULL;
+```
+
+When the first version is enough, discard this one.
+
+```sql
+UPDATE jobs.outbox SET conflicted_at = NULL, accepted_position = NULL, acknowledged_at = clock_timestamp()
+WHERE id = '019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77' AND conflicted_at IS NOT NULL;
+```
+
+To deliver it as well, give it a new ID. The relay sends it within 30 seconds, and the receiver handles both versions.
+
+```sql
+UPDATE jobs.outbox o SET conflicted_at = NULL, accepted_position = NULL, id = n.id,
+    digest = jobs.digest(o.queue, n.id, o.signal, o.key, o.delay, o.message, o.headers)
+FROM (SELECT uuidv7() AS id) n
+WHERE o.id = '019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77' AND o.conflicted_at IS NOT NULL;
 ```
 
 ## [03]-[HANDLING]
@@ -67,21 +93,20 @@ await work(getReceipts(), async (job, signal) => {
 Jobs run at least once. A worker can die after the mail left and before the database recorded it, and then the job runs again. No setting prevents this, so write each handler to stand a repeat:
 - For an outside service, pass `job.id` as its idempotency key. Every attempt and every replay has the same ID
 - For your own rows, insert `job.id` into a unique column in the same transaction. A repeat then finds it there
-- In Rust, `complete_in_transaction` commits rows and completion together when the app's database holds the queue
+- In Rust, `complete_in_transaction` commits rows, sends and completion together when the app's database holds the queue
 - For more than one effect, record each as a [step](#05-workflows)
-- Jobs that the handler sends are sent again, each with a new ID. Give them a `key`, or let their receiver look for the repeat
+- Jobs that the handler sends in any other way are sent again, each with a new ID. Give them a `key`, or let their receiver look for the repeat
 
 Workers hold a job by a lease of 30 seconds and renew it as long as the handler runs.
 
-| [INDEX] | [EVENT]                      | [RESULT]                                              | [ATTEMPT]   |
-| :-----: | :--------------------------- | :---------------------------------------------------- | :---------- |
-|  [01]   | Handler throws               | Job runs again after a wait                           | Counted     |
-|  [02]   | `timeout` passes             | Signal aborts, job runs again after a wait            | Counted     |
-|  [03]   | App process dies             | Job runs again after a wait                           | Counted     |
-|  [04]   | Container or machine dies    | Another worker takes the job within 30 seconds        | Counted     |
-|  [05]   | Database is unreachable      | Handler continues, result is recorded once it is back | Continues   |
-|  [06]   | Another worker took the job  | Signal aborts, result of this attempt is discarded    | Counted     |
-|  [07]   | `grace` ends during shutdown | Signal aborts, job is free for another worker at once | Not counted |
+| [INDEX] | [EVENT]                             | [RESULT]                                              | [ATTEMPT]   |
+| :-----: | :---------------------------------- | :---------------------------------------------------- | :---------- |
+|  [01]   | Handler throws, or its process dies | Job runs again after a wait                           | Counted     |
+|  [02]   | `timeout` passes                    | Signal aborts, job runs again after a wait            | Counted     |
+|  [03]   | Container or machine dies           | Another worker takes the job within 30 seconds        | Counted     |
+|  [04]   | Database is unreachable             | Handler continues, result is recorded once it is back | Continues   |
+|  [05]   | Another worker took the job         | Signal aborts, result of this attempt is discarded    | Counted     |
+|  [06]   | `grace` ends during shutdown        | Signal aborts, job is free for another worker at once | Not counted |
 
 Attempts of one job can overlap. When a worker loses its database for longer than the lease, another worker that reaches it takes the job, while the first handler still runs. Handlers that ignore their signal also run on beside the next attempt.
 
@@ -106,7 +131,7 @@ WHERE queue = 'receipts' AND outcome >= 'failed' ORDER BY finished_at;
 SELECT jobs.replay('019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77');
 ```
 
-`outcome` is `failed` when the handler ended the job, `attempts` when they ran out and `diverged` after a [changed workflow](#05-workflows). `failure` holds the last reported error. `jobs.replay` gives the job all its attempts again and keeps its ID and recorded steps. It returns `key_in_use` when a newer job has the same key. `jobs.cancel('receipts', '<id>')` ends an unfinished job, and a running handler gets its signal within 15 seconds.
+`outcome` is `failed` when the handler ended the job, `attempts` when they ran out and `diverged` after a [changed workflow](#05-workflows). `jobs.replay` gives the job all its attempts again and keeps its ID and recorded steps. It returns `key_in_use` when a newer job has the same key. `jobs.cancel('receipts', '<id>')` ends an unfinished job, and a running handler gets its signal within 15 seconds.
 
 Jobs start in the order they are due, but slots, replicas and retries let a later one overtake. Where order matters, use a [stream](#07-streams) with a key.
 
@@ -162,17 +187,30 @@ await subscribe(getEvents(), 'thumbnails', async (record, signal) => {
 Each name has its own position and reads every record, and workers of one name share them. New names begin with the oldest record unless `from` states otherwise. Repeats, retries, steps and dead letters work as in a queue.
 
 - Records with one `key` are handled one after another, all others side by side
-- Failing records hold back their key until they succeed or become a dead letter. Then the next record of that key runs
-- Records get their position after the commit. One that commits late is placed behind the others, so no reader misses it
+- Failing records hold back their key until they succeed or become a dead letter, and at worst [the whole reader](#071-readers_behind)
 - Transactions open at the same time can swap their order. Lock the row that `key` stands for before you send
 
-Slow readers can lose records. `retention` counts from the send, whether a record was read or not, and `size` can delete the oldest ones earlier. The reader then continues with the oldest record left, and its handler sees a gap in `record.position` but no error. State a longer `retention` than the longest outage of a reader. `zirbana connect app:shop/stream:events production` opens the database that counts lost records.
+### [07.1]-[READERS_BEHIND]
+
+Slow readers can lose records. `retention` counts from the send, whether a record was read or not, and `size` can delete the oldest ones earlier. The reader then continues with the oldest record left, and its handler sees a gap in `record.position` but no error. State a longer `retention` than the longest outage of a reader.
+
+One record can stop a reader. Each name reads at most 200,000 records beyond its oldest unfinished one. After that its workers get no new records of any key until the old one ends, while `retention` goes on deleting what they have not read. The old record can be one that retries, sleeps or waits for long, that hangs without a `timeout`, or a dead letter you replayed.
+
+No command reports either case, and the workers log nothing. Open the stream with `zirbana connect app:shop/stream:events production`. Streams and unnamed queues are stored under the app and key, here `shop_events`.
 
 ```sql
-SELECT name, position, dropped_records FROM jobs.consumer_group WHERE stream = 'shop_events';
+SELECT DISTINCT ON (g.name) g.name, g.position, g.dropped_records, j.stream_position, j.id, j.attempt, j.failure
+FROM jobs.consumer_group g LEFT JOIN jobs.job j ON j.queue = g.stream AND j.stream_group = g.name AND j.finished_at IS NULL
+WHERE g.stream = 'shop_events' ORDER BY g.name, j.stream_position;
 ```
 
-Streams and unnamed queues are stored under the app and key, here `shop_events`.
+`dropped_records` counts what the reader lost. `position` is the next record it reads, and `stream_position` its oldest unfinished one. If they are 200,000 apart, the reader stands still until that record ends. To end it by hand:
+
+```sql
+SELECT jobs.cancel('shop_events', '019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77');
+```
+
+Its reader goes on at once. Cancelled records cannot be replayed, so read the `message` of that row in `jobs.job` first if you need it. When records have to wait this long, raise the limit with `partition` in `stream()`.
 
 ## [08]-[RETENTION_AND_REMOVAL]
 
@@ -184,6 +222,7 @@ Streams and unnamed queues are stored under the app and key, here `shop_events`.
 |  [04]   | Signal                | `retention` of the queue, longer while an older job or dead letter is kept |
 |  [05]   | Stream record         | `retention` of the stream from its send, 7 days by default, or `size`      |
 |  [06]   | Message in the outbox | Until delivered, and 1 day after                                           |
+|  [07]   | Message set aside     | Until you [resolve it](#021-messages_set_aside)                            |
 
 Restoring one database takes it back in time alone, and the other keeps what came later:
 - Receiving database: jobs that ended after the backup run again. The relay sends again what it delivered within the last day
@@ -192,37 +231,22 @@ Restoring one database takes it back in time alone, and the other keeps what cam
 
 Queues that leave the definition refuse new sends, and their jobs stay in the database. Remove the sending side first, and the receiving side once the queue is empty. Declaring the same name again continues with what is left.
 
-Queues change their database only when they are empty. If you change the receiving app or its `database` earlier, `apply` refuses with `PostgreSQL work cannot move while messages, receipts or progress remain`. Remove the queue and wait until its jobs ended, its dead letters and signals expired and a day passed since the last delivery. Then declare it in its new place.
+Queues change their database only when they are empty. If you change the receiving app or its `database` earlier, `apply` refuses. Remove the queue, resolve messages that were set aside, and wait until its jobs ended, its dead letters and signals expired and a day passed since the last delivery. Then declare it in its new place.
 
 `apply` updates the `jobs` schema to the release of the engine that runs it, and jobs that run at that moment can repeat. Workers use the engine of the SDK in their image, so update both together.
 
 ## [09]-[LANGUAGES]
 
-| [INDEX] | [OPERATION]                     | [RUST]                    | [TYPESCRIPT]    | [PYTHON]          | [CSHARP]    |
-| :-----: | :------------------------------ | :------------------------ | :-------------- | :---------------- | :---------- |
-|  [01]   | Send to a queue or stream       | `Sender::send`            | `send`          | `send`            | `SendAsync` |
-|  [02]   | Handle jobs                     | `Receiver::worker`        | `work`          | `work`            | `WorkAsync` |
-|  [03]   | Choose retry or dead letter     | `Outcome`                 | Returned object | `Retry`, `Failed` | `Outcome`   |
-|  [04]   | Limit an attempt                | `WorkerConfig::timeout`   | `timeout`       | `handler_timeout` | `Timeout`   |
-|  [05]   | Step, sleep and wait            | `Delivery::step`          | `job.step`      | `job.step`        | None        |
-|  [06]   | Signal a waiting job            | `Schema::signal`          | `signal`        | `signal`          | None        |
-|  [07]   | Send on a schedule              | `WorkerConfig::schedules` | `schedules`     | `schedules`       | None        |
-|  [08]   | Read a stream                   | `Subscriber::subscribe`   | `subscribe`     | `subscribe`       | None        |
-|  [09]   | Commit rows with the completion | `complete_in_transaction` | None            | None              | None        |
-|  [10]   | Pause, inspect, replay and seek | `Schema`                  | None            | None              | None        |
+TypeScript and Python have the calls of this page. C# has no steps, signals, schedules or streams. Rust alone commits rows together with the completion, and its `Schema` can also pause a queue, list dead letters, resolve messages set aside and move the position of a reader.
 
-Each package describes its calls: [Rust](../../crates/messaging/jobs/README.md), [TypeScript](../../sdks/typescript/zirbana/README.md), [Python](../../sdks/python/zirbana/README.md), and for C# [sending](../../sdks/dotnet/Zirbana/README.md) and [handling](../../sdks/dotnet/Zirbana.Engine/README.md). Where a call is missing, any PostgreSQL client can run `SELECT jobs.send('receipts', '{"order":"A-1"}')` or `SELECT jobs.signal('receipts', 'approved ch_1', 'true')`. Handlers in other languages use the [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
+Each package describes its calls: [Rust](../../crates/messaging/jobs/README.md), also for programs outside a Zirbana project, [TypeScript](../../sdks/typescript/zirbana/README.md), [Python](../../sdks/python/zirbana/README.md), and for C# [sending](../../sdks/dotnet/Zirbana/README.md) and [handling](../../sdks/dotnet/Zirbana.Engine/README.md). Where a call is missing, any PostgreSQL client can run `SELECT jobs.send('receipts', '{"order":"A-1"}')` or `SELECT jobs.signal('receipts', 'approved ch_1', 'true')`. Handlers in other languages use the [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
 
 ## [10]-[NOT_BUILT]
 
 - Queues at another supplier (SQS, NATS): `send` keeps writing to the outbox, as no broker joins the app's transaction
-- Brokers confirm that they hold a message. The worker records the completion of its job, which no broker can know
 - Delays longer than a broker allows wait in the outbox. Receipts in the receiving database catch duplicates after its window
 - Streams at another supplier keep the order of each key across replicas, and a retry holds back that key alone
-- Device messages count as accepted once the app's stream holds them. MQTT acknowledgement covers the broker alone
-- Devices get topic rights from the identity they proved, so none can publish as another
-- Moving a queue with its jobs takes outbox, receipts, delays, steps, dead letters and positions along. Without receipts, jobs repeat
 - Child workflows take their ID from the parent's job and step, so a repeated parent finds the child it started
-- Incoming webhooks are verified over the bytes as received and stored before the reply, by account, mode and event ID
-- Outgoing webhooks keep one event ID over all attempts, and each attempt signs its own time, so receivers can drop repeats and old requests
+- Incoming webhooks are stored before the reply, by account, mode and event ID
+- Each attempt of an outgoing webhook signs its own time, so receivers can drop old requests
 - Usage for billing is counted in rows of the company's database and sent from there. Suppliers forget duplicates, and a late repeat bills twice

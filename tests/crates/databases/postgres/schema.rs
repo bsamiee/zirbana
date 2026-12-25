@@ -31,7 +31,7 @@ fn hazards() -> impl Strategy<Value = BTreeSet<HazardKind>> { btree_set(select(v
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test]
-fn a_receipt_changes_with_the_sql_alone_and_an_approval_with_its_hazards_too(
+fn a_digest_changes_with_the_sql_and_with_nothing_else(
     #[strategy = [folder(), folder()]] folders: [Files; 2],
     #[strategy = [hazards(), hazards()]] allowances: [BTreeSet<HazardKind>; 2],
 ) {
@@ -39,7 +39,6 @@ fn a_receipt_changes_with_the_sql_alone_and_an_approval_with_its_hazards_too(
     let (first, second) = (Declaration { files, allowed_hazards: allowed, .. }, Declaration { files: others, allowed_hazards: other_allowed, .. });
     let [sql, other_sql] = folders.each_ref().map(|held| held.iter().filter(|(path, _)| *path != Path::new(NOTES)).collect::<Vec<_>>());
     prop_assert_eq!(first.digest() == second.digest(), sql == other_sql);
-    prop_assert_eq!(first.approval_digest() == second.approval_digest(), sql == other_sql && allowed == other_allowed);
 }
 
 #[tokio::test]

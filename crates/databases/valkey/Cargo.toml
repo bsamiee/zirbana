@@ -32,6 +32,7 @@ nonempty-collections.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
+percent-encoding.workspace = true
 redis = { workspace = true, features = ["acl"] }
 secrecy.workspace = true
 serde.workspace = true

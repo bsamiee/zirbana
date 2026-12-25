@@ -17,6 +17,7 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
+use zirbana::quantities::Duration;
 use zirbana::reference::{Address, Segment};
 use zirbana_backup::{Archive, ArchiveFormat, Capture, Repository, RepositoryError, Subject, Unread};
 use zirbana_docker::{Docker, DockerError};
@@ -210,9 +211,9 @@ async fn saved(
     for database in databases {
         let failures = match DeploymentError::contained(save(&database).await)? {
             Ok(saved) => {
-                let swept = OptionFuture::from(schedule.map(async |BackupSchedule { every, keep }| {
+                let swept = OptionFuture::from(schedule.map(async |BackupSchedule { every, keep, .. }| {
                     let retained = storage.retain(&saved.subject, keep, bound).await;
-                    let abandoned = Timestamp::now().saturating_sub(*every.as_ref()).unwrap_or(Timestamp::MIN);
+                    let abandoned = Timestamp::now().saturating_sub(*Duration::from(every).as_ref()).unwrap_or(Timestamp::MIN);
                     [retained.err(), storage.discard_unfinished(&saved.subject, |_, received| received < abandoned, bound).await.err()]
                 }));
                 let left = swept.await.into_iter().flatten().flatten().map(DeploymentError::from).collect::<Vec<_>>();
@@ -337,7 +338,7 @@ async fn restore(docker: &Docker, snapshot: &Snapshot, file: &NamedTempFile, cre
     let (reference, platform) = (portable(snapshot)?, docker.daemon().await?.platform);
     let image = match docker.image(&snapshot.image, Some(&platform)).await? {
         Some(found) => found,
-        None => docker.acquire(&Client::new(credentials).inspect(&reference).await?.image, Some(&platform)).await?,
+        None => docker.acquire(&Client::new(credentials).resolve(&reference).await?.0, Some(&platform)).await?,
     };
     Ok(Box::pin(rehearse(docker, &NAMESPACE, image.id.as_ref(), snapshot, tokio::fs::File::from_std(file.reopen()?))).await?)
 }

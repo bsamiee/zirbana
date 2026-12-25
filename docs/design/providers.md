@@ -1,6 +1,6 @@
 # [PROVIDERS]
 
-Zirbana works in your own accounts, with your credentials. This page says how it selects an account, what each supplier offers a deployment, and what happens when a supplier does not answer.
+Zirbana works in your own accounts, with your credentials.
 
 ## [01]-[ACCOUNTS]
 
@@ -31,15 +31,13 @@ Credentials are environment variables of the process that runs `zirbana`. The en
 - `R2_ENDPOINT` is `https://<account>.r2.cloudflarestorage.com`
 - `hosted` with R2 also needs `CLOUDFLARE_API_TOKEN`, as Cloudflare's own API alone tells who reads a bucket
 - `AZURE_AUTHORITY_HOST` selects the Azure cloud of the US government or of China
-- Incus servers on a Unix socket need no credential
 
-When none of its variables is set, these suppliers use the login of the computer. One variable of a pair alone turns that off, and the command names what is missing. Empty variables count as unset.
-
+When none of its variables is set, these suppliers use the login of the computer. One variable of a pair alone turns that off.
 - AWS uses the default chain of its SDK, such as a profile or an instance role
 - Azure uses the managed identity of the host, or else the login of its command line tools
 - Google Cloud uses Application Default Credentials
 
-[Compute](../../crates/cloud/compute/README.md#02-providers) lists the rights each credential needs.
+[Compute](../../crates/cloud/compute/README.md#02-providers) lists the rights each credential needs. Grant those for quotas too, as an order waits until the engine has read them.
 
 With `doppler.project()` as the secret store, credentials come from the Doppler config alone, and no login is used. Only the credential of the [state store](definition.md#05-stores) can still come from the environment or a login.
 
@@ -52,9 +50,7 @@ import { digitalocean } from 'zirbana/digitalocean';
 export const web = machine('web', digitalocean.droplet({ region: 'fra1', size: 's-1vcpu-1gb', credential: 'CLIENT_A' }));
 ```
 
-This machine reads `CLIENT_A_DIGITALOCEAN_TOKEN`, then `CLIENT_A_DIGITALOCEAN_ACCESS_TOKEN`, and nothing else. Names without the prefix and logins are never used for it. Disks and addresses take the prefix of their machine, and can attach only to a machine with the same one. Renaming the prefix of an ordered machine counts as [another account](machines.md#04-changes) and is refused.
-
-Orders wait until the engine has read your quotas. On AWS, the credential needs read access to Service Quotas for that, and to all instances and capacity reservations of the region. On Google Cloud, newer machine families need Cloud Monitoring.
+This machine reads `CLIENT_A_DIGITALOCEAN_TOKEN` or `CLIENT_A_DIGITALOCEAN_ACCESS_TOKEN`. Names without the prefix and logins are never used for it. Another prefix on an ordered machine counts as another account and is refused, so keep the first one.
 
 ## [02]-[SUPPORT]
 
@@ -70,17 +66,15 @@ Deployments use this much of each supplier:
 |  [06]   | Incus        |    Yes     |   Yes   |     No      |     No     |  No   | No                  | No         |
 |  [07]   | Cloudflare   |     No     |   No    |     No      |  Tunnels   |  Yes  | R2                  | No         |
 
-Definitions also accept RDS, Azure Flexible Server, Cloud SQL and hosted buckets. `plan` prints the price of such a database, and `apply` [withholds what depends on it](../SHAPE.md#02-unsupported_choices). The [managed databases](../../crates/databases/managed-databases/README.md) and [object storage](../../crates/storage/object-storage/README.md) packages can create them from Rust code.
+Definitions also accept RDS, Azure Flexible Server, Cloud SQL and hosted buckets, which a deployment [does not create](../SHAPE.md#02-unsupported_choices). The packages for [managed databases](../../crates/databases/managed-databases/README.md) and [object storage](../../crates/storage/object-storage/README.md) do so from Rust code.
 
 ## [03]-[OWNERSHIP]
 
-Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. Hostinger has no tags, and the server gets the host name `vm-<id>.internal`. Renaming it there takes the mark away.
+Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. Hostinger has no tags, and the server gets the host name `vm-<id>.internal`. DNS records hold it in their comment at Cloudflare, and in their metadata at Azure.
 
-Before a change or removal, the engine reads the object. It refuses when the native ID now belongs to another object, or when the mark is missing or names another order. Leave the mark in place, or the engine can no longer change its own object.
+Leave the mark in place, and the host name at Hostinger too. The engine changes and removes only an object that still has the recorded ID and mark, as anything else can belong to somebody else.
 
 Some objects take no mark, such as reserved addresses of DigitalOcean and networks of Google Cloud. Their recorded ID alone identifies them. When you adopt such an address, `destroy` never deletes it.
-
-`state inspect` lists what an environment owns. Before the first `existing` or `adopt` in an account, `plan` lists [what that account holds](definition.md#03-existing_objects).
 
 ## [04]-[LOST_REPLIES]
 
@@ -101,23 +95,16 @@ Suppliers can accept an order and lose the reply. The engine saves the ID of an 
 |  [11]   | Cloudflare          | Tunnel                                 | Name         | Sent again                                  |
 |  [12]   | All                 | Network, subnet, peering, NAT gateway  | Mark or name | Waits for you                               |
 
-Orders are sent again only where that cannot make a second object. AWS answers the same token with the first server or disk. Every other supplier refuses a second object of the same name.
+Orders are sent again only where that cannot make a second object, as the supplier returns the first one or refuses its name.
 
 Where `apply` waits, it prints the ID of the order. Look for that ID in the supplier's console, where names spell it without dashes. For a reserved address, compare creation times. Then record the result with [`state settle`](../../cli/README.md#043-order_without_answer).
 
 At Hostinger, a server whose order lost its reply can wait for setup in hPanel. Set it up there with the host name `vm-<id>.internal`, and the next `apply` continues with it.
 
-`--absent` is the one way to pay twice. It lets `apply` order again. If the first order did succeed, you own both objects, and the engine knows only the second.
-
-- Orders that the supplier refused made nothing, and the next `apply` sends a new one
-- Other changes, such as a new size or an attachment, need no decision. The next `apply` reads the object and sends what is missing
+`--absent` is the one way to pay twice. If the first order did succeed, you own both objects, and the engine knows only the second.
 
 ## [05]-[COSTS]
 
 `zirbana cost production` prints the price of each declared size. With `--billed-from` and `--billed-until`, it also reads what the accounts were charged. That statement covers the whole account, subscription or project, other systems included.
 
-- Google Cloud says whether billing is enabled and lists no charges
-- Hostinger lists subscriptions with their renewal price and date, and no charges
-- SSH and Incus machines have no statement
-
-AWS bills $0.01 for each page of the report. The [costs package](../../crates/cloud/costs/README.md) says how far each supplier breaks its charges down.
+Google Cloud and Hostinger list no charges, and AWS bills $0.01 for each page of the report. The [costs package](../../crates/cloud/costs/README.md) says how far each supplier breaks its charges down.

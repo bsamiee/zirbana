@@ -20,7 +20,7 @@ use crate::names::{Key, Name};
 use crate::network::{Subnet, Vpc};
 use crate::project::{Declaration, Document, cycles};
 use crate::provider::{DnsZone, Store};
-use crate::quantities::Duration;
+use crate::quantities::{Duration, Interval};
 use crate::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
 use crate::resource::queue::Role;
 use crate::resource::{Request, postgres};
@@ -236,9 +236,16 @@ pub struct Backups {
 #[schemars(description = "An explicit schedule and retention policy for database recovery copies in the selected bucket.")]
 pub struct BackupSchedule {
     #[schemars(description = "Time between scheduled backup attempts for one database.")]
-    pub every: Duration,
+    pub every: Interval,
+    #[schemars(description = "Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed.")]
+    pub within: Option<Duration> = None,
     #[schemars(description = "Number of completed recovery copies kept for each database.")]
     pub keep: NonZero<usize>,
+}
+
+impl BackupSchedule {
+    #[must_use]
+    pub fn limit(&self) -> Duration { self.within.unwrap_or(self.every.into()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -266,6 +273,8 @@ fn check_environment(scope: &Scope<'_>, receivers: &BTreeSet<Address>) -> Vec<Re
     let ingress = environment.ingress.iter().map(|ingress| (root.keys(&["ingress", "machine"]), &ingress.machine));
     let volumes = root.rows("volumes", &environment.volumes).filter_map(|(at, volume)| Some((at.key("on"), volume.on.as_ref()?)));
     let unlocated = ingress.chain(volumes).filter_map(|(at, machine)| Some(at.refuse(scope.absent(machine)?)));
+    let overlong = environment.backup.iter().filter_map(|backups| backups.schedule).filter(|schedule| schedule.limit() > schedule.every.into());
+    let overlong = overlong.map(|BackupSchedule { every, .. }| root.keys(&["backup", "schedule", "within"]).refuse(format!("is longer than the {every} between two runs")));
     let retirements = root.rows("retireMachines", &environment.retire_machines).filter_map(|(at, retired)| match (scope.machine(&retired.machine), &retired.capacity) {
         (Some(live), _) => Some(Refusal { related: Box::new([Site::from(&live.id)]), ..at.key("machine").refuse("a machine to retire is still declared") }),
         (None, Capacity::Ssh(_)) => Some(at.key("capacity").refuse("a machine reached over SSH alone has no provider to retire it")),
@@ -283,6 +292,7 @@ fn check_environment(scope: &Scope<'_>, receivers: &BTreeSet<Address>) -> Vec<Re
         .chain(scraped("service", |scrape| scrape.service.to_string()))
         .chain(scraped("endpoint", |scrape| scrape.endpoint.to_string()))
         .chain(listed(&root.key("retireMachines"), environment.retire_machines.iter().map(|retired| &retired.machine)))
+        .chain(overlong)
         .chain(retirements)
         .chain(machines)
         .chain(unlocated)

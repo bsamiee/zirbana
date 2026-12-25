@@ -143,6 +143,12 @@ impl Kind<Subscription> for Network {
         };
         account.edit(NETWORKS, &found.identity.id, attempt, change).await
     }
+
+    async fn check_removal(account: &Subscription, found: &Observation<Self>) -> Result<(), ProviderError> {
+        let held = account.fetch(NETWORKS, &found.identity.id).await?.map(|native| native.decode::<VirtualNetwork>()).transpose()?;
+        let is_empty = held.is_none_or(|held| held.subnets.is_empty() && held.peerings.is_empty());
+        is_empty.ok_or_else(|| PROVIDER.refuse(&found.identity.id, Refusal::State("its subnets and peerings would go with it")))
+    }
 }
 
 #[async_trait]

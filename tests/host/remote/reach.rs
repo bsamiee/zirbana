@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use zirbana_accounts_tests::{Bytes, Cloud, Reply, Request, connected, reply};
 
-use crate::support::machine::{Machine, app, routed, with};
+use crate::support::machine::{Machine, app, with};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -50,7 +50,7 @@ fn stopped_first(events: &[String], former: &str, next: &str) -> bool {
 async fn a_plan_says_who_reaches_a_route_and_refuses_one_that_nobody_can() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("reach").await?;
     let apps = Value::from(vec![app("web", &json!({ "files": { "bucket": { "public": true } } }), &json!({ "serve": answering("first", 8080) }))]);
-    let private = routed("app:web/process:serve", &machine.private);
+    let private = machine.routed("app:web/process:serve");
     let everybody = json!({ "routes": [{ "target": "app:web/process:serve" }] });
     let refusal = |plan: &Value| texts(plan, "failures").into_iter().filter(|failure| failure.contains("the route example.org")).count();
     let mut planned = Vec::new();
@@ -74,7 +74,7 @@ fn a_private_route_is_served_over_a_mesh_alone() -> Result<(), Box<dyn Error>> {
     let started = beside.block_on(Machine::start("mesh"))?;
     let served = |runtime: &Runtime| {
         runtime.block_on(async {
-            let environment = with(routed("app:web/process:serve", &started.private), &json!({ "networks": [] }));
+            let environment = with(started.routed("app:web/process:serve"), &json!({ "networks": [] }));
             started.define_in(&json!({ "netbird.network": { "endpoint": "https://netbird.example/api" } }), &Value::from(vec![app("web", &json!({}), &json!({ "serve": answering("a page", 8080) }))]), &environment)?;
             let plan = started.plan().await?;
             assert_eq!(plan.pointer("/reach/private"), Some(&json!([started.private])), "{:?} {plan}", texts(&plan, "notes"));
@@ -102,7 +102,7 @@ async fn a_plan_announces_an_interruption_exactly_where_the_old_copy_stops_first
         let processes = [("web", answering(word, 8080)), ("fixed", answering(word, 18_080)), ("limited", limited)];
         Value::from(processes.into_iter().map(|(name, process)| app(name, &json!({}), &json!({ "serve": process }))).chain([stored]).collect::<Vec<_>>())
     };
-    let environment = with(routed("app:web/process:serve", &machine.private), &json!({ "place": [] }));
+    let environment = with(machine.routed("app:web/process:serve"), &json!({ "place": [] }));
     machine.define(&apps("first", "64MiB"), &environment)?;
     machine.converge().await?;
     let before = machine.running().await?;

@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_untagged::UntaggedEnumVisitor;
 
 use crate::app::process::{IMPLIED, Process, Trigger};
-use crate::app::source::{Base, SOURCE, SOURCE_DATE_EPOCH, Source};
+use crate::app::source::{Base, SOURCE_DATE_EPOCH, Source};
 use crate::environment::Environment;
 use crate::errors::{Refusal, Site, Subject, grouped, repeated};
 use crate::names::{Key, Name, VariableName};
@@ -230,7 +230,7 @@ pub(crate) fn check(apps: &[App]) -> Vec<Refusal> {
             .filter(|(_, value)| matches!((&app.source, value), (Source::Files(_), Setting::Secret {})))
             .map(|(key, _)| setting(key).refuse("a file server only publishes public settings"));
         let unsafe_numbers = app.settings.iter().filter_map(|(key, value)| if let Setting::Plain(value) = value { Some(setting(key).refuse(app.unreadable(value)?)) } else { None });
-        let owned = app.source.base().into_iter().flat_map(|base| base.package().env.keys()).filter(|name| [SOURCE, SOURCE_DATE_EPOCH].contains(&name.as_ref()));
+        let owned = app.source.base().into_iter().flat_map(|base| base.package().env.keys()).filter(|name| name.as_ref() == SOURCE_DATE_EPOCH);
         let owned = owned.map(|name| root.key("source").refuse(format!("the engine sets `{name}` in every build")));
         variables.into_iter().chain(keys).chain(members).chain(owned).chain(databases).chain(tasks).chain(kept).chain(served).chain(requests).chain(unpublished).chain(unsafe_numbers).collect_vec()
     });

@@ -62,6 +62,7 @@ __all__ = [
     "ImageRepository",
     "Ingress",
     "Instance",
+    "Interval",
     "IpNet",
     "Ipv4Net",
     "Ipv6Net",
@@ -279,6 +280,10 @@ type ImageRepository = str
 """Repository of an image registry without a tag or digest, such as `ghcr.io/acme/shop`."""
 
 
+type Interval = str
+"""Time between two runs that every day or every week repeats, so that no restart moves it. Accepts whole minutes that divide a day, such as `15m` and `6h`, and whole hours that divide a week, such as `7d`."""
+
+
 type IpNet = Ipv4Net | Ipv6Net
 """An IPv4 or IPv6 address with prefix length"""
 
@@ -338,7 +343,7 @@ type Scheduling = Literal["machine", "cluster"]
 """Scheduling mode for environment workloads."""
 
 
-type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence"]
+type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence", "expose-rows"]
 
 
 type Scope = Literal["user", "system"]
