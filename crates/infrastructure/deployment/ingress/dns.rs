@@ -129,7 +129,7 @@ pub(crate) fn drifted(state: &Snapshot, host: &Domain, origins: Option<&BTreeSet
     let wanted = origins.filter(|origins| !origins.is_empty()).map(|origins| addresses(host, origins, ttl)).transpose()?;
     let differs = changes_entrance || wanted.is_some_and(|wanted| wanted != held);
     let interruption = if changes_entrance { Interruption::Service } else { Interruption::None };
-    Ok(differs.then(|| Live { standing: Standing::Differs(BTreeSet::from(["records".to_owned()])), effects: (interruption, DataEffect::None), shown: json!({ "addresses": origins }) }))
+    Ok(differs.then(|| Live { standing: Standing::Differs(BTreeSet::from(["addresses".to_owned()])), effects: (interruption, DataEffect::None), shown: json!({ "addresses": origins }) }))
 }
 
 pub(crate) fn expiry(state: &Snapshot, concerns: impl Fn(&Address) -> bool) -> Result<Option<Duration>, DeploymentError> {

@@ -5,10 +5,11 @@ use std::collections::{BTreeSet, HashMap};
 use async_trait::async_trait;
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ExecConfig, HostConfig, Mount, MountType, VolumeCreateRequest};
 use futures::future::OptionFuture;
+use itertools::Itertools;
 use serde_json::Value;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
-use zirbana::route::{Acme, Ingress};
+use zirbana::route::Ingress;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::{Check, Probe};
@@ -16,7 +17,7 @@ use zirbana_docker::containers::ports::{PublishedPort, publish};
 use zirbana_docker::containers::{is_running, labels, name_of, ports};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Change, Plan};
-use zirbana_docker::projects::replacement::{Handover, Member, Retention};
+use zirbana_docker::projects::replacement::{Handover, Retention};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Label, Project};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_provisioning::graph::{DataEffect, Interruption};
@@ -125,12 +126,12 @@ impl<'deployment> Gateway<'deployment> {
         &self,
         observed: &Observation,
         reach: &Reach,
-        certificates: Option<&Acme>,
+        public: Option<&Ingress>,
         account: Option<&[u8]>,
     ) -> Result<(String, LoadedConfiguration), DeploymentError> {
         let answered = async {
-            let proxy = self.container(observed, reach, certificates).await?;
-            if let Some(account) = account.filter(|_| certificates.is_some()) {
+            let proxy = self.container(observed, reach, public).await?;
+            if let Some(account) = account.filter(|_| public.is_some_and(|public| public.certificates.is_some())) {
                 self.adopt(&proxy, account).await?;
             }
             let loaded = serving(self.docker, &proxy).answering(LOADS_WITHIN).await?;
@@ -156,7 +157,7 @@ impl<'deployment> Gateway<'deployment> {
 
     fn held<'observed>(&self, observed: &'observed Observation) -> Option<&'observed ContainerInspectResponse> { observed.containers.iter().find(|held| name_of(held) == Some(&self.name)) }
 
-    async fn container(&self, observed: &Observation, reach: &Reach, certificates: Option<&Acme>) -> Result<String, DeploymentError> {
+    async fn container(&self, observed: &Observation, reach: &Reach, public: Option<&Ingress>) -> Result<String, DeploymentError> {
         let volume = state_volume(&self.name);
         if !observed.volumes.iter().any(|held| held.name == volume) {
             self.held(observed).is_none().ok_or_else(|| refused(self.owner.name(), format!("retained ingress state {volume} is missing")))?;
@@ -164,34 +165,28 @@ impl<'deployment> Gateway<'deployment> {
             let labels = self.project.labels().into_iter().chain(marks).collect();
             self.docker.ensure_volume(&self.project.namespace, VolumeCreateRequest { name: Some(volume.clone()), labels: Some(labels), ..VolumeCreateRequest::default() }).await?;
         }
-        Ok(self.docker.converge_from(&self.spec(reach, certificates), observed).await?)
+        Ok(self.docker.converge_from(&self.spec(reach, public), observed).await?)
     }
 
-    pub(crate) fn planned(&self, observed: &Observation, reach: &Reach, certificates: Option<&Acme>) -> Result<Live, DeploymentError> {
-        let plan = Plan::new(self.project, &[self.spec(reach, certificates)], &[], observed)?;
-        let installed = plan.steps.into_iter().find_map(|step| if let Change::Install(members) = step.change { members.into_iter().find(|member| member.spec.name == self.name) } else { None });
-        let stops = self.held(observed).is_some_and(is_running);
-        let (standing, interruption) = match installed {
-            None => (Standing::Differs(BTreeSet::new()), Interruption::None),
-            Some(Member { predecessor: None, .. }) => (Standing::Absent, Interruption::None),
-            Some(Member { reasons, .. }) => (Standing::Differs(reasons.iter().map(ToString::to_string).collect()), if stops { Interruption::Service } else { Interruption::None }),
+    pub(crate) fn planned(&self, observed: &Observation, reach: &Reach, public: Option<&Ingress>) -> Result<Live, DeploymentError> {
+        let plan = Plan::new(self.project, &[self.spec(reach, public)], &[], observed)?;
+        let replacing = plan.steps.into_iter().find_map(|step| if let Change::Install(members) = step.change { Some(members) } else { None });
+        let (standing, interruption) = match (self.held(observed), replacing) {
+            (None, _) => (Standing::Absent, Interruption::None),
+            (Some(held), _) if !is_running(held) => (Standing::Differs(BTreeSet::from(["State.Status".to_owned()])), Interruption::None),
+            (Some(_), Some(members)) => (Standing::Differs(members.iter().flat_map(|member| &member.reasons).map(ToString::to_string).collect()), Interruption::Service),
+            (Some(_), None) => (Standing::Same, Interruption::None),
         };
         Ok(Live { standing, effects: (interruption, DataEffect::Retained), shown: Value::Null })
     }
 
-    fn spec(&self, Reach { public, private, .. }: &Reach, certificates: Option<&Acme>) -> ContainerSpec {
-        let public = public
-            .iter()
-            .map(|address| match address {
-                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            })
-            .collect::<BTreeSet<_>>();
-        let (http, https) = ((!public.is_empty()).then_some(Entry::Public), certificates.map(|_| Entry::Tls));
-        let ports = [(Some(Entry::Private), private), (http, &public), (https, &public)]
-            .into_iter()
-            .filter_map(|(entry, addresses)| Some((NonZero::new(entry?.port())?, addresses)))
-            .flat_map(|(port, addresses)| addresses.iter().map(move |&address| PublishedPort::tcp(port, address, Some(port))));
+    fn spec(&self, Reach { public: addresses, private, .. }: &Reach, public: Option<&Ingress>) -> ContainerSpec {
+        let certificates = public.and_then(|public| public.certificates.as_ref());
+        let (http, https) = (public.map(|_| Entry::Public), certificates.map(|_| Entry::Tls));
+        let families = [Some(Ipv4Addr::UNSPECIFIED.into()), addresses.iter().any(IpAddr::is_ipv6).then_some(Ipv6Addr::UNSPECIFIED.into())];
+        let open = [http, https].into_iter().flatten().cartesian_product(families.into_iter().flatten());
+        let ports = private.iter().map(|&address| (Entry::Private, address)).chain(open);
+        let ports = ports.filter_map(|(entry, address)| NonZero::new(entry.port()).map(|port| PublishedPort::tcp(port, address, Some(port))));
         let directory = certificates.and_then(|account| account.directory.as_ref()).map(ToString::to_string);
         let startup = Startup {
             administration: ADMINISTRATION,

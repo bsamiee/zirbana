@@ -76,7 +76,7 @@ pub(crate) struct Planning<'plan> {
 
 impl<'plan> Planning<'plan> {
     pub(crate) fn new(assignment: &'plan Assignment<'plan>, inventory: &'plan Inventory, state: &'plan Snapshot) -> Result<Self, DeploymentError> {
-        let gateway = crate::ingress::owner(assignment.named, &assignment.placement, state)?;
+        let gateway = crate::ingress::owner(&assignment.placement, state)?;
         Ok(Self { assignment, topology: assignment.operator.topology(assignment.named), inventory, state, gateway })
     }
 
@@ -163,17 +163,19 @@ impl<'plan> Planning<'plan> {
     }
 
     fn stopping(&self) -> BTreeSet<Address> {
-        let observed = self.machines.values().filter_map(|reached| reached.engine.as_ref()).flat_map(|(_, _, observed)| &observed.containers);
-        let running = observed.filter_map(|held| Some((name_of(held)?, held))).collect::<BTreeMap<_, _>>();
-        let held = |address: &Address| self.units(address).into_iter().filter_map(|unit| running.get(unit.as_str()).copied()).collect::<Vec<_>>();
+        let held = |address: &Address, on: &Name| {
+            let (units, engine) = (self.units(address), self.machines.get(on).and_then(|reached| reached.engine.as_ref()));
+            engine.into_iter().flat_map(|(_, _, observed)| &observed.containers).filter(move |held| name_of(held).is_some_and(|name| units.contains(name)))
+        };
         let processes = self.placement.processes.iter().filter(|run| !run.trigger.is_task()).filter_map(|run| {
             let address = Address::from(&run.process);
             let ports = run.port.zip(run.published).map(|(port, published)| publish([PublishedPort::tcp(port, Ipv4Addr::LOCALHOST.into(), Some(published))]));
             let next = |host: HostConfig| HostConfig { port_bindings: ports.clone(), device_requests: host.device_requests.filter(|_| run.gpus.is_some()), ..host };
-            held(&address).into_iter().any(|held| stops_first(held, next)).then_some(address)
+            run.on.keys().into_iter().any(|on| held(&address, on.name()).any(|held| stops_first(held, next))).then_some(address)
         });
-        let containers = self.placement.resources.containers.iter().map(|container| Address::from(&container.id));
-        processes.chain(containers.filter(|address| held(address).into_iter().any(|held| stops_first(held, |host| host)))).collect()
+        let containers = self.placement.resources.containers.iter().map(|container| (Address::from(&container.id), container.on.name()));
+        let containers = containers.filter(|(address, on)| held(address, on).any(|held| stops_first(held, |host| host)));
+        processes.chain(containers.map(|(address, _)| address)).collect()
     }
 
     pub(crate) fn units(&self, address: &Address) -> BTreeSet<String> {
@@ -404,7 +406,9 @@ impl<'plan> Relations<'plan> {
             let hosts = routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| {
                 let zone = Address::from(&route.address.zone);
                 let tunnel = route.route.edge.is_some().then(|| zone.child(Segment::Tunnel).child(Segment::Runtime));
-                let work = json!({ "zone": zone, "edge": route.route.edge, "at": named.ingress.as_ref().map(|ingress| &ingress.addresses) });
+                let entry = named.ingress.as_ref().filter(|_| route.route.edge.is_none());
+                let (machine, addresses, ttl) = (entry.map(|entry| &entry.machine), entry.map(|entry| &entry.addresses), entry.and_then(|entry| entry.ttl));
+                let work = json!({ "zone": zone, "edge": route.route.edge, "machine": machine, "addresses": addresses, "ttl": ttl });
                 Wanted::new(Segment::Route(route.address.fqdn.clone()).into(), Goal::Recorded, work).needing(tunnel.into_iter().chain([zone, owner.child(Segment::Ingress)]))
             });
             hosts.chain([Wanted::new(owner.child(Segment::Ingress), goal, json!({ "routes": stated }))]).collect::<Vec<_>>()

@@ -24,10 +24,12 @@ use zirbana_placement::services::{BucketPolicy, ShareKind};
 use super::{Demand, Inventory, Machine, Provision, Reached, ssh, unread};
 use crate::DeploymentError;
 use crate::accounts::compute::provider;
-use crate::ingress::{Gateway, Reach, Seen, certificates, dns};
+use crate::application::launching;
+use crate::ingress::{Gateway, Reach, dns};
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::plan::{Planner, works};
 use crate::state::Snapshot;
+use crate::storage::reserved;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -173,11 +175,6 @@ impl Inventory {
     ) -> Option<Placement> {
         let Planner { operator, named, .. } = planner;
         let (observed, shared) = evidence(self.machines.iter().filter_map(|(name, machine)| Some((name, machine.host.as_ref()?))), &self.peers);
-        let entrance = named.ingress.as_ref().map(|ingress| &ingress.machine).filter(|_| !requested.routes.is_empty());
-        let seen = entrance.and_then(|entrance| {
-            let server = self.machines.get(entrance.name())?.server.as_ref().map(|server| &server.observed);
-            Seen::of(entrance.name(), &observed, server, reached.get(entrance.name())?.connection.host())
-        });
         let serving = requested.processes.iter().filter(|run| !run.trigger.is_task()).map(|run| &run.process);
         let is_unseen = |name: &Name| self.machines.get(name).is_some_and(|machine| machine.host.as_ref().and_then(ssh::Observation::containers).is_none());
         let recorded = state.map_or_default(|state| recorded(state, serving, is_unseen));
@@ -220,24 +217,27 @@ impl Inventory {
         let demands = included.map(|allocation| (allocation.machine.name(), demand(&allocation))).into_grouping_map().sum();
         self.machines.iter_mut().for_each(|(name, machine)| machine.requested = demands.get(name).copied().unwrap_or_default());
         self.notes.extend(placement.termination.map(|_| "the time for placement ran out, so another assignment may keep more workloads where they run, spread them wider or cost less".to_owned()));
-        (!planner.is_whole()).then(|| self.narrow(|subject| works::concerns(&placement.selection, true, named, subject)));
         self.failures.extend(placement.refused.iter().map(|(address, conflicts)| DeploymentError::from(PlanError::Conflicts(conflicts.clone())).at(address.clone())));
         self.failures.extend(crate::ingress::unreachable(named, &placement).into_iter().map(|(subject, error)| error.at(subject)));
         self.failures.extend(state.into_iter().flat_map(|state| works::unusable(&placement, state, &operator.topology(named))));
         self.notes.extend(unrouted_buckets(&placement));
-        match (entrance.filter(|_| !placement.routes.is_empty()), seen) {
-            (Some(entrance), Some(seen)) => self.enter(planner, &placement, Reach::new(named, &placement, entrance, &seen), state, reached.get(entrance.name())),
-            (Some(entrance), None) => self.notes.push(format!("who reaches the routes shows once {entrance} runs and reports its addresses")),
-            (None, _) => (),
-        }
+        self.enter(planner, &placement, state, reached);
+        (!planner.is_whole()).then(|| self.narrow(|subject| works::concerns(&placement.selection, true, named, subject)));
         Some(placement)
     }
 
-    fn enter(&mut self, Planner { operator, named, .. }: &Planner<'_>, placement: &Placement, reach: Reach, state: Option<&Snapshot>, reached: Option<&Reached>) {
+    fn enter(&mut self, Planner { operator, named, .. }: &Planner<'_>, placement: &Placement, state: Option<&Snapshot>, reached: &BTreeMap<Name, Reached>) {
+        let Some(entrance) = placement.ingress.as_ref().filter(|_| !placement.routes.is_empty()) else { return };
+        let ip = |address: Address| self.assets.iter().find(|(held, _)| *held == address)?.1.as_ref()?.observed.ip();
+        let seen = self.machines.get(entrance.name()).zip(reached.get(entrance.name())).and_then(|(machine, reached)| {
+            let reserved = reserved(named, entrance).map(ip).collect();
+            Reach::of((named, placement), entrance, (machine.host.as_ref()?, &self.peers), (machine.server.as_ref(), reached.connection.host()), reserved).map(|reach| (reach, &reached.engine))
+        });
+        let Some((reach, engine)) = seen else { return self.notes.push(format!("who reaches the routes shows once {entrance} runs and has its addresses")) };
         self.failures.extend(reach.refusals(placement).map(|(subject, error)| error.at(subject)));
-        let entered = Address::from(&reach.machine).child(Segment::Ingress);
-        if let Some((docker, _, observed)) = reached.and_then(|reached| reached.engine.as_ref()) {
-            let planned = Gateway::new(docker, &operator.project, &reach.machine).planned(observed, &reach, certificates(named, placement));
+        let entered = Address::from(entrance).child(Segment::Ingress);
+        if let Some((docker, _, observed)) = engine {
+            let planned = Gateway::new(docker, &operator.project, entrance).planned(&launching(observed.clone(), BTreeSet::new()), &reach, named.public_ingress(&placement.routes));
             let planned = self.settle(entered.clone(), planned);
             self.live.extend(planned.map(|planned| (entered, planned)));
         }
@@ -276,7 +276,7 @@ impl Inventory {
 
 fn unrouted_buckets(placement: &Placement) -> impl Iterator<Item = String> {
     let stored = placement.resources.instances.iter().filter_map(|instance| Some((instance.placed.machine()?, &instance.shares)));
-    let public = stored.flat_map(|(on, shares)| shares.iter().filter(|share| !share.is_read() && matches!(share.kind, ShareKind::Bucket(BucketPolicy { public: true, .. }))).map(move |share| (on, share)));
+    let public = stored.flat_map(|(on, shares)| shares.iter().filter(|share| placement.selection.role(&share.owner) == Some(Role::Included) && !share.is_read() && matches!(share.kind, ShareKind::Bucket(BucketPolicy { public: true, .. }))).map(move |share| (on, share)));
     public.map(|(on, share)| format!("{} is public, and {on} serves it on its private addresses alone, as no route leads to a bucket. Nobody on the internet reads it", share.owner))
 }
 

@@ -6,33 +6,21 @@ use itertools::Itertools;
 use serde::Serialize;
 use zirbana::environment::Environment;
 use zirbana::errors::Subject;
-use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Addressed, Visibility};
+use zirbana_accounts::Observation;
 use zirbana_compute::machines;
+use zirbana_mesh_networks::peers::Peer;
+use zirbana_placement::network::private_address;
 use zirbana_placement::placement::Placement;
-use zirbana_placement::scheduling::Evidence;
 
 use super::gateway::Entry;
 use super::{refused, target};
 use crate::DeploymentError;
+use crate::inventory::{demand, ssh};
 use crate::state::claimed;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Default)]
-pub(crate) struct Seen {
-    active: BTreeSet<IpAddr>,
-    mesh: BTreeSet<IpAddr>,
-    supplied: BTreeSet<IpAddr>,
-}
-
-impl Seen {
-    pub(crate) fn of(machine: &Name, evidence: &Evidence, server: Option<&machines::Machine>, connected: &str) -> Option<Self> {
-        let supplied = server.into_iter().flat_map(|server| server.public.iter().copied()).chain(connected.parse());
-        Some(Self { active: evidence.addresses.get(machine)?.clone(), mesh: evidence.overlay_addresses.get(machine).cloned().unwrap_or_default(), supplied: supplied.collect() })
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Reach {
@@ -42,15 +30,29 @@ pub struct Reach {
 }
 
 impl Reach {
-    pub(crate) fn new(environment: &Environment, placement: &Placement, machine: &Id<{ Kind::Machine }>, Seen { active, mesh, supplied }: &Seen) -> Self {
+    pub(crate) fn of(
+        (environment, placement): (&Environment, &Placement),
+        machine: &Id<{ Kind::Machine }>,
+        (host, peers): (&ssh::Observation, &[Observation<Peer>]),
+        (server, connected): (Option<&Observation<machines::Machine>>, &str),
+        reserved: Option<BTreeSet<IpAddr>>,
+    ) -> Option<Self> {
+        let (mut seen, _) = demand::evidence([(machine.name(), host)], peers);
+        let (active, mesh) = (seen.addresses.remove(machine.name())?, seen.overlay_addresses.remove(machine.name()).unwrap_or_default());
+        let public = match environment.public_ingress(&placement.routes).map(|ingress| ingress.addresses.as_slice()) {
+            None => BTreeSet::new(),
+            Some([]) => {
+                let reserved = reserved?;
+                let supplied = server.map_or_else(|| connected.parse().into_iter().collect(), |server| server.observed.public.clone());
+                let own = active.iter().copied().chain(supplied).map(|address| address.to_canonical()).filter(IpAddr::is_global);
+                own.filter(|address| reserved.iter().all(|held| held.is_ipv4() != address.is_ipv4())).chain(reserved.iter().copied()).collect()
+            }
+            Some(stated) => stated.iter().copied().collect(),
+        };
         let subnets = environment.subnets_for(machine).map(|(_, subnet)| subnet.cidr).collect::<Vec<_>>();
-        let is_private = |address: &&IpAddr| mesh.contains(*address) || subnets.iter().any(|subnet| subnet.contains(*address));
-        let public = environment.public_ingress(&placement.routes).map(|ingress| match ingress.addresses.as_slice() {
-            [] => active.union(supplied).map(IpAddr::to_canonical).filter(IpAddr::is_global).collect(),
-            stated => stated.iter().copied().collect(),
-        });
         let has_private = placement.routes.iter().any(|route| route.route.visibility == Visibility::Private);
-        Self { machine: machine.clone(), public: public.unwrap_or_default(), private: active.iter().filter(|_| has_private).filter(is_private).copied().collect() }
+        let is_joined = |address: &IpAddr| private_address(*address) && (mesh.contains(address) || subnets.iter().any(|subnet| subnet.contains(address)));
+        Some(Self { machine: machine.clone(), public, private: active.into_iter().filter(|address| has_private && is_joined(address)).collect() })
     }
 
     pub(super) fn refusal(&self, Addressed { address, route }: &Addressed) -> Option<DeploymentError> {

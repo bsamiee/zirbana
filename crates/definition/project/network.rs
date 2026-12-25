@@ -75,8 +75,7 @@ pub struct Vpc {
 }
 
 impl Vpc {
-    #[must_use]
-    pub fn contains(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.subnets.iter().any(|subnet| subnet.machines.contains(machine)) }
+    pub(crate) fn contains(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.subnets.iter().any(|subnet| subnet.machines.contains(machine)) }
 
     pub fn ingress_ports(&self, ingress: Option<&Ingress>) -> impl Iterator<Item = u16> + Clone + use<> {
         ingress.filter(|gateway| self.contains(&gateway.machine)).map(Ingress::ports).into_iter().flatten()
@@ -207,7 +206,7 @@ pub fn check_operators(root: &Site, environment: &Environment, ingress: Option<&
         let refuse = |reason: &str| vec![at.key("operators").refuse(reason)];
         match (managed, network.operators.as_slice()) {
             (false, [_, ..]) => refuse("public SSH ranges require a provider network this environment creates"),
-            (true, []) if environment.public_ssh_ports(network).next().is_some() => refuse("a machine in this network exposes SSH. State the source ranges that reach it"),
+            (true, []) if environment.public_ssh(network).next().is_some() => refuse("a machine in this network exposes SSH. State the source ranges that reach it"),
             (true, [_, ..]) if public.clone().next().is_some() && IpNet::aggregate(&network.operators) != INTERNET => {
                 let exposed = environment.public_ssh(network).filter(|(_, port)| public.clone().contains(&port.get()));
                 let refused = exposed.map(|(machine, port)| {

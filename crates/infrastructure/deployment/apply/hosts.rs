@@ -34,7 +34,7 @@ use crate::application::{application, launching};
 use crate::changes::{self, within};
 use crate::containers::{ContainerHost, Routed};
 use crate::hosted::{Shared, share};
-use crate::ingress::{Gateway, Reach, Seen, retained_backends};
+use crate::ingress::{Gateway, Reach, retained_backends};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
 use crate::machines::bootstrap::{Destination, destination, install_remote};
@@ -47,7 +47,7 @@ use crate::release::{Running, kept};
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, settle, start};
-use crate::storage::refused;
+use crate::storage::{acquired_ip, refused, reserved};
 use crate::{DeploymentError, continuity, worker};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -128,14 +128,15 @@ impl<'run> Deploying<'run> {
         read(&Paths { environment: self.named, placement: &self.placement, routes: &routes, interfaces, attachments: &attachments, peerings: &peerings })
     }
 
-    pub(super) async fn reach(&self, host: &Host<'_>) -> Result<Option<Reach>, DeploymentError> {
+    pub(super) async fn reach(&self, host: &Host<'_>) -> Result<Reach, DeploymentError> {
         let (id, state) = (&host.machine.id, self.claim.state());
-        let held = state.held(&id.into())?;
-        let lookup = held.as_ref().map(|held| held.identity.id.as_str()).or(host.machine.origin.id()).filter(|_| !matches!(host.machine.capacity, Capacity::Ssh(_)));
-        let server = OptionFuture::from(lookup.map(|server| servers::located(&self.operator.accounts, &host.machine.capacity, server, held.as_ref()))).await.transpose()?;
-        let (evidence, _) = demand::evidence(host.facts().map(|facts| (id.name(), facts)), &self.inventory.peers);
-        let seen = Seen::of(id.name(), &evidence, server.as_ref().map(|server| &server.observed), host.ready()?.connection.host());
-        Ok(seen.map(|seen| Reach::new(self.named, &self.placement, id, &seen)))
+        let held = state.held(&id.into())?.filter(|_| !matches!(host.machine.capacity, Capacity::Ssh(_)));
+        let server = held.as_ref().map(|held| servers::located(&self.operator.accounts, &host.machine.capacity, &held.identity.id, Some(held)));
+        let server = OptionFuture::from(server).await.transpose()?;
+        let reserved = reserved(self.named, id).map(|address| acquired_ip(&state, &address)).collect::<Result<_, _>>()?;
+        let supplied = (server.as_ref(), host.ready()?.connection.host());
+        let reach = host.facts().and_then(|facts| Reach::of((self.named, &self.placement), id, (facts, &self.inventory.peers), supplied, reserved));
+        reach.ok_or_else(|| servers::unsupported(host.machine, "did not report the addresses its routes would answer on"))
     }
 
     pub(super) fn connectivity(&self) -> Result<Connectivity, DeploymentError> { self.paths(|paths| Ok(Connectivity::observe(self.operator.document, paths))) }

@@ -16,7 +16,7 @@ use zirbana::errors::{Subject, grouped};
 use zirbana::names::{Domain, Name};
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana::route::{Acme, Edge, Target, Visibility};
+use zirbana::route::{Edge, Target, Visibility};
 use zirbana_accounts::Recorded;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
@@ -45,7 +45,6 @@ mod reach;
 pub(crate) use gateway::{Gateway, ProxyContainer, account, close};
 pub(crate) use publication::{Publication, Published, ROUTES, detach, file, live_backends, occupied, publications, retained_backends};
 pub use reach::Reach;
-pub(crate) use reach::Seen;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -142,17 +141,14 @@ fn destinations<'deployment>(environment: &'deployment Environment, placement: &
 }
 
 pub(crate) fn unreachable(environment: &Environment, placement: &Placement) -> Vec<(Subject, DeploymentError)> {
-    let gateway = placement.ingress.as_ref().filter(|gateway| environment.machines.iter().any(|machine| machine.id == **gateway));
-    let is_reachable = |machine: &Id<{ Kind::Machine }>| gateway.is_some_and(|gateway| machine == gateway || placement.path(gateway, machine).is_some());
+    let Some(gateway) = &placement.ingress else { return Vec::new() };
+    let is_reachable = |machine: &Id<{ Kind::Machine }>| machine == gateway || placement.path(gateway, machine).is_some();
     let unplaced = placement.routes.iter().filter_map(|route| {
         let Some(address) = target(route) else {
             return Some((Subject::from(&environment.id), refused(environment.id.name(), "identity service routes require a deployed directory")));
         };
         let is_placed = Served::at(placement, address).is_some_and(|served| served.machines().all(is_reachable));
-        let refusal = || match gateway {
-            None => refused(environment.id.name(), "no ingress gateway has been assigned"),
-            Some(gateway) => refused(gateway.name(), format!("no durable private network from the ingress machine to all backends of {}", route.address.fqdn)),
-        };
+        let refusal = || refused(gateway.name(), format!("no durable private network from the ingress machine to all backends of {}", route.address.fqdn));
         (!is_placed).then(|| (claimed(address).into(), refusal()))
     });
     let disputed = destinations(environment, placement).into_iter().filter_map(|(host, agreed)| Some((Segment::Route(host.clone()).into(), agreed.err()?)));
@@ -165,9 +161,8 @@ pub(crate) fn origin(paths: &Paths<'_>, machine: &Id<{ Kind::Machine }>) -> Resu
     Ok(gateway.map(|gateway| paths.between(gateway, machine)).transpose()?.map(|addresses| *addresses.first()))
 }
 
-pub(crate) fn owner(environment: &Environment, placement: &Placement, state: &Snapshot) -> Result<Option<Id<{ Kind::Machine }>>, DeploymentError> {
+pub(crate) fn owner(placement: &Placement, state: &Snapshot) -> Result<Option<Id<{ Kind::Machine }>>, DeploymentError> {
     match &placement.ingress {
-        None if !placement.routes.is_empty() => Err(refused(environment.id.name(), "no ingress gateway has been assigned")),
         None => Ok(publications(state)?.into_iter().find(|(_, held)| !held.is_empty()).map(|(_, held)| held.gateway)),
         assigned => Ok(assigned.clone()),
     }
@@ -179,9 +174,9 @@ impl<'deployment> Ingress<'deployment> {
     pub(crate) async fn open(&self, reach: Reach, account: Option<&[u8]>) -> Result<(), DeploymentError> {
         let opening = self.proxy.get_or_try_init(async || {
             let agreed = destinations(self.environment, self.placement).into_iter().filter_map(|(host, agreed)| Some((host, agreed.ok()?))).collect::<BTreeMap<_, _>>();
-            let certificates = certificates(self.environment, self.placement);
-            let (container, loaded) = self.gateway.listening(self.observed, &reach, certificates, account).await?;
-            Ok::<_, DeploymentError>(Opened { container, loaded, reach, destinations: agreed, is_certified: certificates.is_some() })
+            let public = self.environment.public_ingress(&self.placement.routes);
+            let (container, loaded) = self.gateway.listening(self.observed, &reach, public, account).await?;
+            Ok::<_, DeploymentError>(Opened { container, loaded, reach, destinations: agreed, is_certified: public.is_some_and(|public| public.certificates.is_some()) })
         });
         opening.await.map(drop)
     }
@@ -254,9 +249,9 @@ impl<'deployment> Ingress<'deployment> {
 
     // --- [NAMES]
 
-    pub(crate) async fn announce(&self, host: &Domain, origins: &BTreeSet<IpAddr>, accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
+    pub(crate) async fn announce(&self, host: &Domain, accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let Gateway { project, owner, .. } = self.gateway;
-        let Opened { container, destinations, is_certified, .. } = self.opened()?;
+        let Opened { container, reach, destinations, is_certified, .. } = self.opened()?;
         let &Destination { zone, edge } = destinations.get(host).ok_or_else(|| refused(owner.name(), format!("no public route leads {host} here")))?;
         let bound = accounts.zone_client(zone).await?;
         let names = dns::Names { accounts, host, declared: zone, zone: &bound, gateway: owner, owner: ownership::owner(project) };
@@ -266,7 +261,7 @@ impl<'deployment> Ingress<'deployment> {
             return Ok(names.publish(vec![entrance.record(host)?], step, state).await?.0.outputs()?);
         }
         let ttl = self.environment.ingress.as_ref().and_then(|entry| entry.ttl);
-        let (published, replaced) = names.publish(dns::addresses(host, origins, ttl)?, step, state).await?;
+        let (published, replaced) = names.publish(dns::addresses(host, &reach.public, ttl)?, step, state).await?;
         if *is_certified {
             let certified = serving(self.gateway.docker, container).certify(RESOLVER, &BTreeSet::from([host.to_string()]), step.remaining()? / 2).await;
             if let Err(error) = certified {
@@ -278,10 +273,6 @@ impl<'deployment> Ingress<'deployment> {
         names.leave_edge(&replaced, state).await?;
         Ok(published.outputs()?)
     }
-}
-
-pub(crate) fn certificates<'environment>(environment: &'environment Environment, placement: &Placement) -> Option<&'environment Acme> {
-    environment.public_ingress(&placement.routes)?.certificates.as_ref()
 }
 
 fn configured(routes: &[&Addressed], upstreams: &BTreeMap<&Address, Upstream>, is_certified: bool) -> Result<Routes, DeploymentError> {

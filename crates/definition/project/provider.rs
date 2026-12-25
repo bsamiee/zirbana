@@ -208,6 +208,9 @@ impl DnsZone {
     #[must_use]
     pub const fn managed(&self) -> Option<(&Origin, &ResourceOptions)> { self.parts().2 }
 
+    #[must_use]
+    pub const fn chooses_ttl(&self) -> bool { matches!(self, Self::Cloudflare(_) | Self::External { .. }) }
+
     const fn parts(&self) -> (&ZoneId, Option<&VariableName>, Option<(&Origin, &ResourceOptions)>) {
         match self {
             Self::Cloudflare(Zone { id, credential, origin, options, .. })

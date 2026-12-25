@@ -518,12 +518,12 @@ impl Inventory {
     }
 
     fn shut_out(&self, named: &Environment) -> impl Iterator<Item = DeploymentError> {
-        let members = self.networks.iter().flat_map(|network| named.machines.iter().filter(|machine| network.contains(&machine.id)).map(move |machine| (network, machine)));
-        members.filter_map(|(network, machine)| {
+        let exposed = named.networks.iter().flat_map(|network| named.public_ssh(network).map(move |(machine, port)| (network, &machine.id, port)));
+        exposed.filter_map(|(network, machine, port)| {
             let access = self.connectivity.get(network.id.name())?.internet_access.as_ref()?;
-            let (caller, port) = (self.machines.get(machine.id.name())?.host.as_ref()?.caller?, machine.server_connection()?.port);
+            let caller = self.machines.get(machine.name())?.host.as_ref()?.caller?;
             let closing = Address::from(&network.id).child(Segment::Ingress).child(Segment::Release);
-            let reason = format!("closing its former rules would shut out {caller}, from where this run logs in to {}. Add it to `operators`, or run `apply` from an address in them", machine.id);
+            let reason = format!("closing its former rules would shut out {caller}, from where this run logs in to {machine}. Add it to `operators`, or run `apply` from an address in them");
             access.shuts_out(caller, port).then(|| unread(closing, reason))
         })
     }

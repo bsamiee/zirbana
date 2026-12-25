@@ -3,7 +3,7 @@ mod hosts;
 mod releases;
 
 use core::future::pending;
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,7 +61,6 @@ struct Deploying<'run> {
     apps: BTreeMap<Name, AppRelease<'run>>,
     databases: BTreeMap<&'run Name, OnceCell<HostedEndpoint>>,
     ingress: OnceCell<Ingress<'run>>,
-    origins: OnceCell<BTreeSet<IpAddr>>,
     checksums: OnceCell<Vec<u8>>,
 }
 
@@ -144,7 +143,6 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
         apps: releases,
         databases: hosted.map(|instance| (instance.name(), OnceCell::new())).collect(),
         ingress: OnceCell::new(),
-        origins: OnceCell::new(),
         checksums: OnceCell::new(),
     };
     let limits = BTreeMap::from([(None, NonZero::<usize>::MAX)]);
