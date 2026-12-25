@@ -269,7 +269,6 @@ fn check_unchanged(expected: &[Observation<Record>], now: &[Observation<Record>]
     moved.map_or(Ok(()), |row| Err(DnsError::Stale(row.observed.key.to_string())))
 }
 
-#[expect(clippy::result_large_err, reason = "`coalesce` takes back both sets that stay apart")]
 fn merged<'set>(parts: impl IntoIterator<Item = &'set RecordSet>) -> Vec<RecordSet> {
     parts.into_iter().sorted().fold(Vec::new(), |mut sets: Vec<RecordSet>, part| {
         match sets.last_mut() {
