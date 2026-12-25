@@ -15,7 +15,8 @@ use zirbana::reference::{Id, Kind, Segment};
 use zirbana_docker::Project;
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::Plan;
-use zirbana_service_manager::{Folders, Observation, Readiness, Service, ServiceError, ServiceId, ServiceManager, readiness, supervision};
+use zirbana_service_manager::supervision;
+use zirbana_service_manager::{Folders, Observation, Readiness, Service, ServiceError, ServiceId, ServiceManager, readiness};
 
 use super::bootstrap::engine_path;
 use crate::DeploymentError;
@@ -171,7 +172,7 @@ pub fn resolve_programs(
                 Ok(absolute) => Ok(Daemon { command: CommandLine { program: absolute, ..daemon.command }, ..daemon }),
                 Err(reason) => Err(Site::from(&daemon.id).key("command").index(0).refuse(reason)),
             },
-            (..) => Ok(daemon),
+            (_, _) => Ok(daemon),
         })
         .partition_result();
     NEVec::try_from_vec(refused).map_or(Ok(located), Err)

@@ -220,8 +220,7 @@ impl Publications {
                 let stated = requested(Some(host)).collect::<BTreeSet<_>>();
                 let additional = stated.iter().filter_map(|published| Some((published, published.port?))).flat_map(|(&published, port)| {
                     let addresses = if category == ServiceKind::ReverseProxy { proxied.get(&port) } else { self.bindings.get(name) };
-                    let retained =
-                        held.iter().filter(move |held| (held.container, held.port) == (published.container, published.port)).filter_map(|held| held.address).filter(|&ip| self.is_active(ip));
+                    let retained = held.iter().filter(move |held| (held.container, held.port) == (published.container, published.port)).filter_map(|held| held.address).filter(|&ip| self.is_active(ip));
                     addresses.into_iter().flatten().copied().chain(retained).map(move |ip| PublishedPort { address: Some(ip), ..published })
                 });
                 host.port_bindings = Some(publish(&stated | &additional.collect()));

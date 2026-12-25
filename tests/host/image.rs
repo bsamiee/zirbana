@@ -8,7 +8,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
 use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
 use zirbana_build::{Application, Build, BuildError, Capture, Content, Destination, Ecosystem, Image, WorkingTree};
-use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel};
+use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::{Docker, Label, Namespace, Project};
 use zirbana_docker_tests::Object;
 use zirbana_filesystem::Cache;
@@ -42,7 +42,7 @@ async fn captured(docker: &Docker, case: &str, content: Content, generated: &[(&
         content,
         platforms: NEVec::new(platform.clone()),
         generated: generated.iter().map(|&(path, text)| (path.to_owned(), text.to_owned())).collect(),
-        labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Build), label.to_owned())]),
+        labels: BTreeMap::from([(NAMESPACE.key("build"), label.to_owned())]),
     };
     Ok(working(case).await?.capture(&image, evaluating(docker, &platform)?).await?)
 }

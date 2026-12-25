@@ -95,12 +95,10 @@ pub fn timer(services: &ServiceManager, home: EngineHome<'_>) -> Result<Service,
     let text = |path: &Path| path.to_str().map(str::to_owned).ok_or_else(|| ServiceError::from(io::Error::new(io::ErrorKind::InvalidFilename, path.display().to_string())));
     let unit = services.unit_path(&id, Start::Login);
     let (script, owned) = match services.manager {
-        Manager::Launchd => (r#"test -e "$5" || { rm -f "$1" "$2"; rmdir "$3" "$4"; exec launchctl remove "$0"; }; shift 4; exec "$@""#, vec![
-            unit,
-            services.log_path(&id),
-            home.path(Location::Directory(Directory::Logs)),
-            home.path(Location::Data),
-        ]),
+        Manager::Launchd => (
+            r#"test -e "$5" || { rm -f "$1" "$2"; rmdir "$3" "$4"; exec launchctl remove "$0"; }; shift 4; exec "$@""#,
+            vec![unit, services.log_path(&id), home.path(Location::Directory(Directory::Logs)), home.path(Location::Data)],
+        ),
         Manager::Systemd => (
             r#"test -e "$4" || { systemctl "$1" disable --now "$0.timer"; systemctl "$1" clean --what=state "$0.timer"; rm -f "$2" "$3"; exec systemctl "$1" daemon-reload; }; shift 3; exec "$@""#,
             vec![PathBuf::from(format!("--{}", home.scope())), unit.with_extension("timer"), unit],
@@ -210,7 +208,11 @@ pub(crate) async fn install_remote(
     let Release { version, digest, asset, is_portable } = released(machine, target, &destination.architecture, engine, checksums).await?;
     for &scope in scopes {
         let acquire = async |copy: &Path, privilege| {
-            if is_portable { machine.upload(&engine.path, copy, 0o755, privilege).await } else { machine.install(&Download { url: &asset, sha256: digest }, copy, privilege).await }
+            if is_portable {
+                machine.upload(&engine.path, copy, 0o755, privilege).await
+            } else {
+                machine.install(&Download { url: &asset, sha256: digest }, copy, privilege).await
+            }
         };
         Installation::install(&services, scope, &version, &digest, acquire).await?;
     }

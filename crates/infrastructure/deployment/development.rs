@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use serde_json::Value;
+use serde::{Serialize, Serializer};
+use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use validated::Validated;
 use zirbana::container;
@@ -81,21 +82,31 @@ pub(crate) struct LocalEnvironment<'run> {
     bound: NonZero<usize>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize)]
 pub struct Session {
+    #[serde(skip)]
     held: Option<Client<UnixStream>>,
+    #[serde(skip)]
     relays: Option<RelayGroup<String>>,
+    #[serde(skip)]
     home: PathBuf,
     pub files: Vec<PathBuf>,
     pub processes: Vec<Launch>,
     pub ports: BTreeMap<Name, BTreeMap<NonZero<u16>, NonZero<u16>>>,
+    #[serde(serialize_with = "relocated")]
     pub moved: BTreeMap<(Name, NonZero<u16>), NonZero<u16>>,
+    #[serde(skip)]
     pub(crate) record: Record,
+    #[serde(flatten)]
     pub outcome: Outcome,
 }
 
 impl fmt::Debug for Session {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Session").field("ports", &self.ports).field("processes", &self.processes.len()).finish_non_exhaustive() }
+}
+
+fn relocated<S: Serializer>(moved: &BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(moved.iter().map(|((instance, port), before)| json!({ "instance": instance, "port": port, "from": before })))
 }
 
 impl fmt::Display for Session {

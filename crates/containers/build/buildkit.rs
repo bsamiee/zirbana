@@ -59,6 +59,7 @@ impl Progress<'_> {
     }
 
     fn finish(mut self, answer: Result<Response<SolveResponse>, Status>) -> Result<SolveResponse, BuildError> {
+        const SHOWN: usize = 64 * 1024;
         match answer {
             Ok(answer) => {
                 self.failed.iter().for_each(|step| tracing::warn!(build = self.name, step = %step.name, error = %step.error, "BuildKit finished the build without this step"));
@@ -67,7 +68,8 @@ impl Progress<'_> {
             Err(status) => {
                 let step = self.failed.into_iter().rev().find(|step| status.message().contains(&step.error));
                 let output = step.as_ref().and_then(|step| self.output.remove(&step.digest)).unwrap_or_default();
-                Err(BuildError::Solve { name: self.name.to_owned(), step: step.map(|step| step.name), output: String::from_utf8_lossy(&output).trim().into(), status: Box::new(status) })
+                let end = &output[output.len().saturating_sub(SHOWN)..];
+                Err(BuildError::Solve { name: self.name.to_owned(), step: step.map(|step| step.name), output: String::from_utf8_lossy(end).trim().into(), status: Box::new(status) })
             }
         }
     }
