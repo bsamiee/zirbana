@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana::machine::Docker;
+use zirbana::local::Docker;
 use zirbana::quantities::Size;
 use zirbana_deployment::development::guest::configuration;
 use zirbana_deployment::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
