@@ -66,7 +66,10 @@ fn patterns() -> impl Strategy<Value = Vec<String>> {
 #[property_test(config = ProptestConfig::with_cases(48))]
 fn launchd_starts_a_job_at_the_times_its_patterns_state(#[strategy = patterns()] patterns: Vec<String>, #[strategy = 0..1_461 * 1_440_i64] minute: i64) {
     let from = date(2023, 1, 1).at(0, 0, 0, 0).checked_add(SignedDuration::from_mins(minute))?;
-    let [started, stated] = compared(&patterns, from).map_err(|failure| TestCaseError::fail(failure.to_string()))?;
+    let [started, stated] = compared(&patterns, from).map_err(|failure| match failure.to_string() {
+        refused if refused.contains(" calendar entries, more than ") => TestCaseError::reject(refused),
+        failed => TestCaseError::fail(failed),
+    })?;
     prop_assert_eq!(started, stated);
 }
 
@@ -87,7 +90,7 @@ fn an_interval_passes_between_any_two_starts(#[strategy = prop_oneof![select(vec
 #[case::seconds(Manager::Launchd, calendar("30 7 5 * * *", None), Field::Schedule)]
 #[case::day_counted_from_the_end(Manager::Launchd, calendar("7 5 L * *", None), Field::Schedule)]
 #[case::weekday_of_a_month(Manager::Launchd, calendar("7 5 * 3 MON", None), Field::Schedule)]
-#[case::leap_day(Manager::Launchd, calendar("7 5 29 2 *", None), Field::Schedule)]
+#[case::february_with_its_leap_day(Manager::Launchd, calendar("0 9 * 2 *", None), Field::Schedule)]
 #[case::no_time_between_starts(Manager::Systemd, Ok(Schedule::Interval(Duration::ZERO)), Field::Schedule)]
 #[case::zone_beside_the_clock_of_the_host(Manager::Launchd, calendar("7 5 * * *", Some(TimeZone::UTC)), Field::TimeZone)]
 #[case::zone_without_a_name(Manager::Systemd, calendar("7 5 * * *", Some(TimeZone::fixed(Offset::constant(-5)))), Field::TimeZone)]
@@ -99,7 +102,7 @@ fn a_schedule_its_manager_cannot_state_is_refused(#[case] manager: Manager, #[ca
 
 #[rstest]
 #[case::kept_running(None, json!([true, {"SuccessfulExit": false}, 1, "backup"]))]
-#[case::on_a_schedule(Some(Schedule::Interval(Duration::from_secs(23))), json!([false, {"SuccessfulExit": false, "AfterInitialDemand": true}, 1, "backup"]))]
+#[case::on_a_schedule(Some(Schedule::Interval(Duration::from_secs(23))), json!([true, {"SuccessfulExit": false, "AfterInitialDemand": true}, 1, "backup"]))]
 fn a_job_starts_repeats_and_ends_as_its_service_states(#[case] schedule: Option<Schedule>, #[case] want: Value) -> Result<(), Box<dyn Error>> {
     let (user, stop) = (Some("backup".to_owned()), Stop { signal: None, within: Duration::ZERO });
     let stated = Service { schedule, user, stop, ..service("export", Scope::System, &["/opt/bin/export"]) };

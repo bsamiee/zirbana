@@ -50,14 +50,14 @@ async fn each_request_gets_its_own_answer_and_each_resource_goes_back_once_and_i
     let calling = async {
         let (mut client, _) = Client::attach(&mut near, limit).await?;
         for (polls, request) in (0..).zip(100..) {
-            let answers = abandoned(polls, client.acquire::<_, u32>((0..6).map(shared))).await;
-            let next = client.acquire::<_, u32>([shared(request)]).await.pop().ok_or("one request has one answer")??;
+            let answers = abandoned(polls, client.acquire::<_, u32>((0..6).map(shared))).await.transpose()?;
+            let next = client.acquire::<_, u32>([shared(request)]).await?.pop().ok_or("one request has one answer")??;
             assert_eq!(next.values, request, "after a call dropped at {polls} polls");
             if let Some(answers) = answers {
                 let given = answers.into_iter().map(|answer| answer.map(|lease| lease.values)).collect::<Result<Vec<_>, _>>()?;
                 assert_eq!(given, [0, 1, 2, 3, 4, 5]);
 
-                client.acquire::<_, u32>([LeaseRequest { ttl_ms: NonZero::new(30_000), ..shared(timed) }, shared(stuck)]).await;
+                client.acquire::<_, u32>([LeaseRequest { ttl_ms: NonZero::new(30_000), ..shared(timed) }, shared(stuck)]).await?;
                 let begun = Instant::now();
                 assert_matches!(timeout(patience, client.acquire::<_, u32>([slow; 2].map(shared))).await, Err(_));
                 client.return_lease(next.handle).await?;

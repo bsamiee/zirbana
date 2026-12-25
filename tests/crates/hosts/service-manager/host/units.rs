@@ -60,7 +60,7 @@ fn started() -> impl Strategy<Value = Service> {
 #[tokio::test]
 async fn a_process_receives_what_its_service_states_to_the_byte() -> Result<(), Box<dyn Error>> {
     const SETTINGS: &str = "Type=exec\nMemoryMax=1073741824\nCPUQuotaPerSecUSec=2s\nLimitNOFILE=4096\nNice=1\nIOSchedulingClass=3\nUnitFileState=enabled
-KillSignal=1\nTimeoutStartUSec=1min 40s\nTimeoutStopUSec=1us\nRestart=always\nRestartUSec=1s\nRestartSteps=5\nRestartMaxDelayUSec=32s";
+KillSignal=1\nTimeoutStartUSec=1min 50s\nTimeoutStopUSec=1us\nRestart=always\nRestartUSec=1s\nRestartSteps=5\nRestartMaxDelayUSec=32s";
     const PLACES: &str = r#"while test $# -gt 0; do mkdir "$1" && ln -s /bin/sh "$2" || exit; shift 2; done"#;
     const RECEIVED: &str = r#"cd "/proc/$1" && test -e cwd/ready && cat cmdline && printf '\1' && cat environ && printf '\1' && readlink -n cwd"#;
     let (_container, client) = Container::start().await?;

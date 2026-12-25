@@ -71,6 +71,7 @@ async fn served(socket: TcpSocket, replies: Option<&[&str]>) -> io::Result<()> {
 #[case::ipv6_port(Some(&[][..]), None, None, None)]
 #[case::redirect_after_refusals_and_silence(None, Some(&[REFUSAL, "", REDIRECT][..]), PAGE, None)]
 #[case::beside_another_program_on_ipv6(Some(&[REFUSAL][..]), Some(&[REDIRECT][..]), PAGE, None)]
+#[case::beside_a_silent_program_on_ipv6(Some(&[""][..]), Some(&[REFUSAL, REDIRECT][..]), PAGE, None)]
 #[case::silence_after_refusals(None, Some(&[REFUSAL, ENDLESS][..]), PAGE, Some((503, "index")))]
 #[tokio::test]
 async fn a_port_is_ready_at_its_first_good_answer_and_reported_by_its_last(

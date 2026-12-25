@@ -5,8 +5,8 @@ use serde::Serialize;
 use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
-use zirbana_docker::{ConnectionError, DockerError};
 use zirbana_docker::devices::DeviceError;
+use zirbana_docker::{ConnectionError, DockerError};
 use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
@@ -118,8 +118,7 @@ pub(super) fn service(error: &ServiceError) -> FailureClass {
 pub(super) fn lima(error: &LimaError) -> FailureClass {
     match error {
         LimaError::Io(source) => source.into(),
-        LimaError::Machine(source) => machine(source),
-        LimaError::Restart { failure, .. } => lima(failure),
+        LimaError::Busy { .. } => FailureClass::Retry,
         LimaError::UnsupportedPlatform => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
@@ -143,12 +142,10 @@ pub(super) fn export(error: &DeliveryError) -> FailureClass {
     }
 }
 
-pub(super) fn removal(error: &RemovalError) -> FailureClass {
+pub(super) const fn removal(error: &RemovalError) -> FailureClass {
     match error {
-        RemovalError::ProviderPending | RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
-        RemovalError::Account(source) => account(source),
-        RemovalError::Docker(source) => docker(source),
-        _ => FailureClass::Refused,
+        RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
+        RemovalError::Deploying(_) | RemovalError::Refused(_) => FailureClass::Refused,
     }
 }
 
@@ -191,9 +188,10 @@ pub(super) fn provider(error: &ProviderError) -> FailureClass {
     }
 }
 
-pub(super) const fn ssh(error: &SshError) -> FailureClass {
+pub(super) fn ssh(error: &SshError) -> FailureClass {
     match error {
         SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => FailureClass::Forbidden,
+        SshError::Disconnected { source, .. } => ssh(source),
         SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::Argument { .. } => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }

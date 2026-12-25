@@ -9,6 +9,7 @@ use nonempty_collections::nev;
 use proptest::array::uniform2;
 use proptest::prelude::{Strategy, any};
 use proptest::sample::select;
+use proptest::test_runner::TestCaseError;
 use proptest::{option, prop_assert, prop_assert_eq, property_test};
 use rstest::rstest;
 use zirbana_machine::files::Entry;
@@ -144,7 +145,8 @@ fn a_plan_brings_each_service_of_its_owner_to_what_is_stated_and_touches_no_othe
     let retired = retired.map(|(id, (files, _))| (id, Action::Remove(files.keys().cloned().collect()))).collect::<BTreeMap<_, _>>();
     let removed = plan.stages().flatten().filter(|change| !is_stated(&change.service)).map(|change| (&change.service, change.action.clone()));
     prop_assert_eq!(removed.collect::<BTreeMap<_, _>>(), retired, "what `{}` no longer states leaves, and nothing else", prefix);
-    prop_assert_eq!(plan.interrupted().filter_map(|journal| journal.file_stem()?.to_str()).collect_vec(), owned, "interrupted changes of `{}`", prefix);
+    let interrupted = plan.interrupted().map(|service| service.name.as_str()).collect::<BTreeSet<_>>();
+    prop_assert_eq!(interrupted, owned.iter().copied().collect::<BTreeSet<_>>(), "interrupted changes of `{}`", prefix);
 
     let stages = plan.stages().map(Itertools::collect_vec).collect_vec();
     let stage = |name: &str| stages.iter().position(|changes| changes.iter().any(|change| change.service.name == name));
@@ -167,27 +169,26 @@ fn a_plan_brings_each_service_of_its_owner_to_what_is_stated_and_touches_no_othe
         let is_settled = is_current && *former == files && (is_manual || is_offline || (is_loaded && status.enabled != Some(false)));
 
         let changes = stages.iter().flatten().filter(|change| change.service == service.id).collect_vec();
-        let (is_due, written) = match changes.last().map(|change| &change.action) {
-            Some(Action::Unchanged) => (is_settled, None),
-            Some(Action::Start(written)) => (!is_settled && !is_manual && !is_offline, Some(written)),
-            Some(Action::Restart(written)) => (is_loaded && !is_current, Some(written)),
-            Some(Action::Install(written)) => (!is_settled && (is_manual || is_offline), Some(written)),
-            Some(Action::Remove(_) | Action::Overridden(_)) | None => (false, None),
+        let change = changes.iter().copied().exactly_one().map_err(|found| TestCaseError::fail(format!("{} has {} changes", service.id, found.len())))?;
+        let (is_due, written) = match &change.action {
+            Action::Unchanged => (is_settled, None),
+            Action::Start(written) => (!is_settled && !is_manual && !is_offline, Some(written)),
+            Action::Restart(written) => (is_loaded && !is_current, Some(written)),
+            Action::Install(written) => (!is_settled && (is_manual || is_offline), Some(written)),
+            Action::Remove(_) | Action::Overridden(_) => (false, None),
         };
         prop_assert!(is_due && written.is_none_or(|written| *written == files), "{:?} for {:?} of {:?}", changes, status, former);
         let compared = services.compare(service, &observed)?;
         prop_assert_eq!(compared.is_installed && compared.differences.is_empty(), is_settled, "{:?} beside {:?}", compared, changes);
 
-        let is_restarted = changes.iter().any(|change| matches!(change.action, Action::Remove(_) | Action::Restart(_)));
+        let is_restarted = !change.removed.is_empty() || matches!(change.action, Action::Restart(_));
         prop_assert!(!is_loaded || is_restarted != is_current, "a process ends for what it reads alone: {:?} for {:?}", changes, former);
         let folder = services.folders(service.id.scope).programs.join(&service.id.name);
-        let is_emptied = changes.iter().any(|change| matches!(&change.action, Action::Remove(paths) if paths.contains(&folder)));
-        prop_assert_eq!(is_emptied, former_copy.is_some() && *former_copy != copy, "a program leaves with its last reader: {:?}", changes);
+        prop_assert_eq!(change.removed.contains(&folder), former_copy.is_some() && *former_copy != copy, "a program leaves with its last reader: {:?}", changes);
         let is_inside = files.values().any(|entry| matches!(entry, Entry::File(text) if text.windows(14).any(|part| part == b"ExecStartPost=")));
-        let is_left = !is_inside && changes.iter().any(|change| matches!(change.action, Action::Start(_) | Action::Restart(_)));
-        let last = changes.last().map(|change| (change.upload.clone(), change.readiness.as_deref()));
+        let is_left = !is_inside && matches!(change.action, Action::Start(_) | Action::Restart(_));
         let sent = copy.filter(|_| is_sent).zip(service.upload.clone());
-        prop_assert_eq!(last, Some((sent, service.readiness.as_ref().filter(|_| is_left))), "its program is sent once, and its unit or the manager awaits it");
+        prop_assert_eq!((&change.upload, change.readiness.as_deref()), (&sent, service.readiness.as_ref().filter(|_| is_left)), "its program is sent once, and its unit or the manager awaits it");
     }
 }
 

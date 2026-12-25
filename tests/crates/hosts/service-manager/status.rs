@@ -25,7 +25,7 @@ async fn launchd_tells_how_each_job_of_an_owner_runs_or_ended() -> Result<(), Bo
     let reply = move |command: &str| match command {
         "launchctl list" => (0, jobs.into()),
         "launchctl print-disabled gui/501" => (0, settings.into()),
-        domain if domain.contains("launchctl print ") => (0, b"gui/501".into()),
+        "id -u" => (0, b"501\n".into()),
         read if read.starts_with("sh -c ") => (0, Vec::new()),
         other => (127, other.into()),
     };

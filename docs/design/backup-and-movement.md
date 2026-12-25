@@ -1,62 +1,150 @@
 # [BACKUP_AND_MOVEMENT]
 
-Retained copies and transfers preserve data, service identity and access. Today `backups(store)` names the bucket or container that holds logical copies of machine-hosted PostgreSQL databases, including the queues and streams stored in them. Its `schedule` sets the interval and retained archive count per database. The plan and apply report list the covered databases and identify excluded hosted PostgreSQL, durable key-value stores and application buckets. Schedules require at least one eligible database. A bucket alone lets operators list and test earlier archives after a database leaves the definition.
+Zirbana archives the PostgreSQL databases that run on your machines. It archives no bucket, no key-value store and no database at a provider, and no command moves data to another machine or supplier. An environment without `backups` archives nothing, and its plan does not mention that.
 
-`backup test` restores a retained archive or a live machine-hosted PostgreSQL database into an isolated PostgreSQL instance. It starts that instance with the captured server settings, so preloaded extensions restore. It compares locale, sequence positions and row and large-object counts, reports extension objects and materialized views that differ, then runs PostgreSQL consistency checks. Retained archive trials report the archive UUID used. The [PostgreSQL package](../../crates/databases/postgres/README.md#02-recovery) also restores an archive beside the original with its owners and grants, names the copy once it is complete, then exchanges both names in one transaction. No command exposes either operation yet. See the [archive](../../crates/storage/backup/README.md) and [deployment](../../crates/infrastructure/deployment/README.md) packages for current operations. The remaining sections describe the target for cross-store recovery and cutover.
+```ts
+import { app, backend, backups, environment, machine, node, postgres, ssh } from 'zirbana';
+import { aws } from 'zirbana/aws';
 
-## [01]-[BACKUP_POLICY]
+const shop = app('shop', node('./web'), { resources: { db: postgres() } });
+const web = machine('web', ssh({ host: '203.0.113.7' }));
+const archives = backups(aws.s3('archives'), { schedule: { every: '6h', keep: 28 } });
 
-`backup` sets the schedule, retention, destination and recovery requirements. A service can override it. Durable production data gets a backup by default. Use independently owned local storage when no destination is stated. Prefer another eligible machine if available and report any shared disk, host or site failure domain. A requirement for an independent copy or locked retention needs an eligible destination. Local sessions and previews can use ephemeral data. Their disposition remains explicit.
+export default backend('shop', shop, environment('production', web, archives));
+```
 
-Application buckets, deployment state and backup repositories have separate owners, credentials and retention policies. Repositories record format, native source identity, completed copy, timeline or snapshot point and dependencies. A partial copy cannot evict a recoverable one. Schedules run with the data or the hosted controller, independently of the initiating connection.
+`backups` takes an existing bucket or container of a [store](definition.md#05-stores). `plan` and `apply` then list each covered database, and each hosted database, key-value store and bucket left out. Schedules need at least one covered database, or the plan stays unresolved.
 
-## [02]-[METHODS]
+## [01]-[COVERAGE]
 
-| [INDEX] | [STORE]                 | [COPY_AND_RECOVERY_BOUNDARY]                                   |
-| :-----: | :---------------------- | :------------------------------------------------------------- |
-|  [01]   | Self-hosted PostgreSQL  | Physical base and continuous WAL, with logical export option   |
-|  [02]   | Hosted PostgreSQL       | Native recovery window and independent logical export          |
-|  [03]   | Durable key-value       | RDB, AOF-compatible image or provider snapshot                 |
-|  [04]   | ClickHouse              | Native backups with table and shard consistency boundaries     |
-|  [05]   | Bucket                  | Manifest of selected keys and versions at a consistent point   |
-|  [06]   | Mounted filesystem      | Snapshot with an explicit application consistency level        |
-|  [07]   | Embedded database       | Native online backup or application quiesce and file copy      |
-|  [08]   | Cache or derived index  | Rebuild from its recorded input                                |
-|  [09]   | Work and retained log   | Native store copy with job state, receipts and cursors         |
-|  [10]   | Directory and relations | Native export with principals, group and relationship mappings |
+| [INDEX] | [DATA]                                    | [ARCHIVED]             | [OTHERWISE]                                           |
+| :-----: | :---------------------------------------- | :--------------------- | :---------------------------------------------------- |
+|  [01]   | Database on a machine, queues and streams | Yes                    |                                                       |
+|  [02]   | Its settings, grants and extensions       | Yes                    |                                                       |
+|  [03]   | Roles it uses                             | Yes, without passwords | Deployment state holds passwords                      |
+|  [04]   | Settings of its server                    | For `backup test`      | Definition holds them                                 |
+|  [05]   | Database at a provider                    | No                     | Backups of that provider, which no command restores   |
+|  [06]   | `kv()`                                    | No                     | By [library](../../crates/databases/valkey/README.md) |
+|  [07]   | `bucket()`                                | No                     | Copy with any S3 client                               |
+|  [08]   | `cache()` and files inside containers     | No, and not listed     |                                                       |
 
-SQLite uses its online backup API or an equivalent consistent copy. A filesystem snapshot can capture an intermediate application state. Paginated object listings can observe different states under concurrent writes. Use native versions, a consistent inventory with a change log, or a write fence. ClickHouse exports record source cutoff and position per shard. Read PostgreSQL native recovery windows from the supplier. Retained dumps provide discrete restore points.
+Each archive holds one database at one moment, and archives of different databases have no moment in common. With a lost disk goes every write since the last archive, up to `every` and the time of one run. Nothing restores to a moment between archives.
 
-Self-hosted PostgreSQL archives WAL with pgBackRest where selected. A continuous recovery interval needs every segment and unexpired base. Report archive lag and gaps, with the most recent confirmed recoverable position. A gap changes the recovery window until a newer recoverable base completes. Retention follows dependency chains through incrementals, archived WAL and timelines. [pgBackRest user guide](https://pgbackrest.org/user-guide.html)
+## [02]-[RUNS]
 
-## [03]-[RETENTION_AND_RESTORE]
+With `schedule`, `apply` installs a systemd timer on each machine that hosts a covered database. It runs there without your computer. New databases, schedules and credentials reach the timer with the next `apply`.
 
-Write credentials can create archives under their scope. Separate credentials manage retention and recovery. A lock protects the completed archive and dependencies for the requested interval. A mutable backup index needs a format or storage area compatible with the destination policy. Observed lock, archive age, size and checksum are separate facts. Calculate expiration against the final archive that depends on an object.
+- First run comes with the next slot of the timer. Run `zirbana backup create production` for an archive at once
+- State an interval that divides a day, or whole hours that divide a week, such as `6h`, `24h` or `7d`. Its slots are fixed in UTC
+- Slots missed while the machine was off run once after it starts
+- Any other interval, such as `36h`, counts from the last run, and a run also follows 15 minutes after each start of the machine
+- Databases of a machine follow one another. Runs end after `every`, and a database they did not reach gets no archive
+- Each archive needs free disk for a compressed copy in Docker's storage and another in the temporary folder
 
-Restore verification starts on isolated capacity, reads only the destination and disables outbound work and publication. Compare the content the backup format guarantees, including native catalog, role and extension state, object versions and source position. Report skipped, failed and successful restores separately. Schedule them under the recovery policy and alert when its evidence expires. Report an unverified restore when the destination or machine cannot hold a trial copy.
+`apply` copies the credential variables of the store to the machine. Use a credential that does not expire. If none of them is set, the machine signs in to AWS, Google or Azure as itself, and not as your computer.
 
-Operator restores plan a new target and recovered position before replacing a live service. Preserve former data through its retention period. Stop writers, reconcile replays and publish the recovered target after observing its result. Report recovered time and position per store. List later commits in independent stores and external effects such as mail, payments and queued work for reconciliation.
+`backup create` takes an archive now, with or without a schedule. The copy in the temporary folder is then on the computer that runs the command. If the command was interrupted after its upload, the next one finishes that archive and captures nothing new. Read the time it prints, and run it again if that time is old.
 
-## [04]-[CUTOVER]
+## [03]-[FAILURE_AND_RETENTION]
 
-| [INDEX] | [STEP]  | [EFFECT]                                                |
-| :-----: | :------ | :------------------------------------------------------ |
-|  [01]   | Prepare | Create target with compatible API, schema and access    |
-|  [02]   | Copy    | Capture a consistent position and follow later writes   |
-|  [03]   | Fence   | Pause source writers and obtain the final position      |
-|  [04]   | Compare | Bring target to that position and reconcile differences |
-|  [05]   | Switch  | Change bindings and allow writes at the target          |
-|  [06]   | Retain  | Keep source recoverable until its declared retirement   |
+When a database fails, its former archives stay and the run continues with the next database. Nothing repeats the failed one before the next slot. Only the journal of that machine records the failure, as no plan, metric or alert reports it. Look at the age of the newest archive, and read the journal when it is too old.
 
-Plans state transfer size, catch-up evidence, target headroom, transfer charge, expected write pause and coverage gaps. Lossless moves preserve all data and metadata required by their contract. Keep the original usable until a supported move is ready. Resume interrupted moves from observed positions and fence receipts. If comparison fails before target writes begin, lift the source fence. After target writes begin, reversal requires a reverse transfer or restore.
+```sh
+zirbana backup list production
+zirbana connect machine:web production -- sudo journalctl --unit zirbana.backup-shop.production.service --lines 50
+```
 
-## [05]-[POSTGRESQL_TRANSFER]
+Its unit name ends in `<backend>.<environment>`. `backup list` prints service, database, archive ID, moment of capture and size, newest first.
 
-| [INDEX] | [PAIR]                              | [METHOD]                               |
-| :-----: | :---------------------------------- | :------------------------------------- |
-|  [01]   | Compatible physical targets         | Base copy and WAL follow               |
-|  [02]   | Different suppliers or versions     | Logical publication and subscription   |
-|  [03]   | Objects outside logical replication | Separate copy under the final fence    |
-|  [04]   | Target without logical access       | Consistent dump and restore with pause |
+After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones. Unfinished uploads older than `every` go as well.
 
-Logical moves coordinate schema, roles, extensions, collations, large objects, unlogged tables, replica identity, sequences and job state. Refresh published sequences at cutover where supported. Otherwise transfer their exact final values under the write fence. Compatible SQL alone cannot prove that both providers support the required replication mode. Apply final schema and privilege changes before enabling the target. [PostgreSQL logical replication restrictions](https://www.postgresql.org/docs/19/logical-replication-restrictions.html)
+- Databases with failing runs lose no archive
+- Without a schedule, nothing is deleted. The same holds once the database or its schedule leaves the definition
+- No command deletes an archive. Delete it at the store, under `<backend>/<environment>/backups/<service>/`
+- Archives carry no lock, so the credential on a machine can delete them. Set a default retention on the bucket to prevent that
+- Archives under such a retention stay past `keep`, until a run after their hold ends
+
+## [04]-[TEST]
+
+`backup test` restores an archive into a PostgreSQL server without network and removes that server afterwards. It changes neither archive nor live database. Take service and database from `backup list`, and an archive ID for another one than the newest.
+
+```sh
+zirbana backup test production main-app-shop-db shop_db
+zirbana backup test production main-app-shop-db shop_db 019b5b0c-6f0e-7c4e-9d0e-3f8d2c7b1a55 --machine machine:web
+zirbana backup test production --live app:shop/database:db
+```
+
+Tests use Docker on your computer, or on the machine you name. `--live` captures the running database and tests that copy without storing it.
+
+Passing proves that the archive is undamaged and loads into the server image it came from. Row counts of each table, large objects, sequence positions and locale match the moment of capture, and `pg_amcheck` finds no broken table or index. `--json` lists extensions, materialized views and subscriptions that differ, under `restored.changed`. The test compares counts and no values, and it does not start your app. No schedule runs it.
+
+## [05]-[RECOVERY]
+
+No command puts an archive back into service. The library does, with [`recover` and `switch`](../../crates/databases/postgres/README.md#02-recovery). Run a program like this one on the machine that hosts the database:
+
+```rust
+#![feature(default_field_values)]
+
+use std::error::Error;
+use std::num::NonZero;
+use std::path::Path;
+use std::sync::Arc;
+
+use secrecy::SecretString;
+use tempfile::NamedTempFile;
+use uuid::Uuid;
+use zirbana_backup::{ArchiveFormat, Repository, S3, Subject};
+use zirbana_docker::projects::Namespace;
+use zirbana_docker::{Docker, Host, Project};
+use zirbana_object_storage::ObjectStorage;
+use zirbana_postgres::docker::Container;
+use zirbana_postgres::{Endpoints, Server};
+
+async fn recover_shop(storage: ObjectStorage, id: Uuid, port: NonZero<u16>, password: &SecretString) -> Result<(), Box<dyn Error>> {
+    let format = ArchiveFormat { content_type: "application/x-tar", metadata_name: "snapshot" };
+    let archives = Repository::new(Arc::new(S3 { storage, bucket: "archives".into() }), "shop/production/backups/".into(), format);
+    let shop = Subject { service: "main-app-shop-db".into(), name: "shop_db".into() };
+    let archive = archives.find(&shop, id).await?.ok_or("no archive has this ID")?;
+    let file = NamedTempFile::new()?;
+    archives.open(&archive, file.reopen()?).await?;
+
+    let docker = Docker::connect(Host::socket(Path::new("/var/run/docker.sock")))?;
+    let project = Project::new(Namespace::new("zirbana"), "shop.production");
+    let container = Some(Container { docker: &docker, project: &project, name: &shop.service });
+    let server = Server { endpoints: Endpoints { server: port, password, container, .. }, owner: "zirbana", concurrency: NonZero::new(4).unwrap(), .. };
+    server.recover(tokio::fs::File::open(file.path()).await?, "shop_db_recovered").await?;
+    server.switch("shop_db_recovered", "shop_db", "shop_db_before").await?;
+    Ok(())
+}
+```
+
+`docker port zirbana.shop.production.main-app-shop-db 5432` prints the port. The password is `POSTGRES_PASSWORD` in the environment of that container, which `docker inspect` shows.
+
+- `recover` builds the copy beside the live database, which keeps serving. It refuses a server without room for both
+- `switch` ends open sessions and exchanges the names. App logins and passwords stay as they are
+- Writes since the archive are in `shop_db_before` alone. Copy what you need, then drop it by hand
+- Schema of the archive comes back with it. If it is older than the definition, the next `apply` changes it
+- `destroy --delete` keeps the volume while that database is on it, as nobody recorded it
+
+Without the library, unpack the archive with `tar`. `pg_restore` of PostgreSQL 19 reads the folder `postgres-snapshot/data`.
+
+When the disk itself is lost, `apply` refuses to start an empty server in place of the recorded volume. The [CLI guide](../../cli/README.md#049-machine_gone) has the steps that give the old volume up and start an empty database. Recover into it before users return.
+
+## [06]-[MOVES]
+
+Servers with a volume stay on their machine, those of databases, buckets, key-value stores and caches alike. Placement keeps them there, and `plan` refuses a `place` rule, an `instance` or a `hosted` supplier that would put their data elsewhere.
+
+To move data, copy it out, take the app out of the definition, apply and delete the data with `destroy --delete`. Then put the app back in its new place, apply and copy the data in. The app is offline from before the copy until the end. For a database on a machine, that is `backup create` and the recovery above. For a bucket, use an S3 client, which leaves versions and locks behind. No operation of a deployment loads a copied key-value store, so your app has to write those keys again.
+
+## [07]-[NOT_BUILT]
+
+- Recovery commands restore beside the original and exchange names. The original stays, as it holds writes the archive lacks
+- Key-value archives come from `copy_dataset`, which reads a live server and keeps the expiry of each key
+- Recovery to a chosen time uses pgBackRest base copies and WAL, beside the archives above
+- Base copies stay while any WAL or increment needs them. A gap in the WAL ends the recoverable range until the next base copy
+- Credentials on a machine create archives and delete none, so whoever takes over the machine cannot delete its archives
+- Production data gets a backup by default, on another machine if there is one. The plan names a disk, host or site they share
+- Moves prepare the target, copy, follow later writes, stop writers, compare, switch and keep the source
+- Until the target accepts writes, a move is undone by letting the source write again. Afterwards, only a transfer back undoes it
+- PostgreSQL moves between versions or suppliers use logical replication. Equal versions on your machines use a base copy and WAL
+- Logical replication leaves out roles, large objects and unlogged tables. They are copied while writers are stopped
