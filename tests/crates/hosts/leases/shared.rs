@@ -305,7 +305,7 @@ async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders(
         };
         let ((), failed) = tokio::join!(release, fail_cleanup);
         failed?;
-        assert_eq!(independent.status().await?.leases.get(&fixture), Some(&LeaseState::Failed { attempts: 1, retry_in_ms: None, reason: cause.to_owned() }));
+        assert_eq!(independent.status().await?.leases.get(&fixture), Some(&LeaseState::Failed { attempts: 1, reason: cause.to_owned() }));
 
         let mut retry = waiting_for_hold(listener, "retry", &fixture).await?;
         let retry_cleanup = next_cleanup(cleaning).await?;
@@ -332,8 +332,7 @@ async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders(
         Ok(())
     })
     .await?;
-    let failures = outcome.failed_cleanups.into_iter().map(|(label, error)| (label, error.kind(), error.to_string())).collect::<Vec<_>>();
-    assert_eq!((outcome.stop?, failures, outcome.remaining.len()), (Stop::Idle, vec![(fixture, ErrorKind::ResourceBusy, cause.to_owned())], 0));
+    assert_eq!((outcome.stop?, outcome.failed_cleanups.len(), outcome.remaining.len()), (Stop::Idle, 0, 0), "a failure that a later cleanup repaired is none");
     Ok(())
 }
 
@@ -414,8 +413,8 @@ async fn shutdown_drains_started_and_queued_cleanups_and_reports_remaining_owner
             Stop::Shutdown,
             BTreeMap::from([(alpha.clone(), (ErrorKind::ResourceBusy, "alpha still busy".to_owned())), (queued.clone(), (ErrorKind::DirectoryNotEmpty, "queued data remains".to_owned())),]),
             BTreeMap::from([
-                (alpha, LeaseState::Failed { attempts: 1, retry_in_ms: None, reason: "alpha still busy".to_owned() }),
-                (queued, LeaseState::Failed { attempts: 1, retry_in_ms: None, reason: "queued data remains".to_owned() }),
+                (alpha, LeaseState::Failed { attempts: 1, reason: "alpha still busy".to_owned() }),
+                (queued, LeaseState::Failed { attempts: 1, reason: "queued data remains".to_owned() }),
                 (live, LeaseState::Held { holders: 1, expires_in_ms: None }),
             ]),
         )

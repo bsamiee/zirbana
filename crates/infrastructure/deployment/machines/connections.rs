@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use russh::keys::agent::AgentIdentity;
-use russh::keys::agent::client::AgentClient;
 use russh::keys::{Certificate, PublicKey};
 use russh::{Preferred, keys};
 use secrecy::SecretString;
 use tokio::sync::Mutex;
+use tokio::time::timeout;
 use zirbana::environment::Environment;
 use zirbana::machine::{Algorithms, Capacity, Connection, HostIdentity, Identity, Machine, ServerConnection, Ssh};
 use zirbana::names::Name;
@@ -18,7 +18,7 @@ use zirbana::reference::{Id, Kind};
 use zirbana_accounts::Observation;
 use zirbana_compute::machines::{self, PowerState};
 use zirbana_docker::Project;
-use zirbana_ssh::authentication::{Auth, private_key};
+use zirbana_ssh::authentication::{Auth, agent_identities, private_key};
 use zirbana_ssh::host_keys::HostKeyPolicy;
 use zirbana_ssh::{Client, ClientConfig};
 
@@ -74,37 +74,30 @@ impl<'environment> Connections<'environment> {
     }
 
     async fn dial(&self, machine: &Machine, endpoint: &Ssh, state: &Snapshot) -> Result<Client, DeploymentError> {
-        let opening = async {
-            let connect = || self.connect(machine, endpoint, state);
-            match self.jumps.get(machine.id.name()) {
-                Some(shared) => {
-                    let mut held = shared.lock().await;
-                    match held.as_ref() {
-                        Some(client) if !client.is_closed() && client.host() == endpoint.host.as_ref() && client.port() == endpoint.port && client.user() == endpoint.user.as_ref() =>
-                            Ok(client.clone()),
-                        _ => connect().await.inspect(|client| *held = Some(client.clone())),
-                    }
+        let connect = || self.connect(machine, endpoint, state);
+        match self.jumps.get(machine.id.name()) {
+            Some(shared) => {
+                let mut held = shared.lock().await;
+                match held.as_ref() {
+                    Some(client) if !client.is_closed() && client.host() == endpoint.host.as_ref() && client.port() == endpoint.port && client.user() == endpoint.user.as_ref() =>
+                        Ok(client.clone()),
+                    _ => connect().await.inspect(|client| *held = Some(client.clone())),
                 }
-                None => connect().await,
             }
-        };
-        tokio::time::timeout(machine.connection.timeout.into(), opening).await.map_err(|source| zirbana_ssh::SshError::Unreached {
-            host: endpoint.host.to_string(),
-            port: endpoint.port,
-            source: source.into(),
-        })?
+            None => connect().await,
+        }
     }
 
     async fn connect(&self, machine: &Machine, Ssh { host, port, user }: &Ssh, state: &Snapshot) -> Result<Client, DeploymentError> {
         let Connection { host: identity, jump, timeout, keepalive, unanswered, sessions, algorithms, .. } = &machine.connection;
         let trusted = match identity {
-            Some(HostIdentity::Key(key)) => HostKeyPolicy::Known(vec![public_key(machine, key)?]),
-            Some(HostIdentity::Authority(key)) => HostKeyPolicy::CertificateAuthority(vec![public_key(machine, key)?]),
+            Some(HostIdentity::Key(key)) => HostKeyPolicy { keys: vec![public_key(machine, key)?], .. },
+            Some(HostIdentity::Authority(key)) => HostKeyPolicy { authorities: vec![public_key(machine, key)?], .. },
             None => match state.hosts.get(machine.id.name()) {
-                Some(key) => HostKeyPolicy::Known(vec![public_key(machine, key)?]),
+                Some(key) => HostKeyPolicy { keys: vec![public_key(machine, key)?], .. },
                 None => {
                     let files = [self.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()];
-                    HostKeyPolicy::known_hosts(files, host.as_ref().into(), *port, HostKeyPolicy::AcceptNew).await?
+                    HostKeyPolicy { accepts_new: true, .. }.with_known_hosts(files, host.as_ref().into(), *port).await?
                 }
             },
         };
@@ -142,7 +135,8 @@ impl<'environment> Connections<'environment> {
             }
             Some(Identity::Agent { key: stated, socket }) => {
                 let stated = stated.as_deref().map(|text| public_key(machine, text)).transpose()?;
-                let held = held_identities(socket.as_deref()).await.map_err(|error| unsupported(machine, format!("the SSH agent did not list its identities: {error}")))?;
+                let listing = timeout(machine.connection.timeout.into(), agent_identities(socket.as_deref().map(Path::new))).await;
+                let held = listing.unwrap_or_else(|elapsed| Err(std::io::Error::from(elapsed).into())).map_err(|error| unsupported(machine, format!("the SSH agent did not list its identities: {error}")))?;
                 let matching = held.into_iter().filter(|identity| stated.as_ref().is_none_or(|stated| stated.key_data() == identity.public_key().key_data()));
                 let mut matching = matching.sorted_by_key(|identity| matches!(identity, AgentIdentity::PublicKey { .. })).collect::<Vec<_>>();
                 let keys = matching.iter().map(|identity| identity.public_key().key_data().clone()).unique().count();
@@ -157,13 +151,6 @@ impl<'environment> Connections<'environment> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-async fn held_identities(socket: Option<&str>) -> Result<Vec<AgentIdentity>, keys::Error> {
-    match socket {
-        Some(path) => AgentClient::connect_uds(path).await?.request_identities().await,
-        None => AgentClient::connect_env().await?.request_identities().await,
-    }
-}
 
 pub(crate) fn login_key(login: &Auth) -> Cow<'_, PublicKey> {
     match login {

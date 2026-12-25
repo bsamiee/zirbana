@@ -96,9 +96,9 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
         (
             Some(&json!(true)),
             &json!({
-                "exitCode":23, "signal":null, "inputError":null, "waitError":null, "interruption":null,
-                "stdout":{"value":"--verbatim argument|piped line|from declaration\n","omittedBytes":0,"error":null},
-                "stderr":{"value":"diagnostic\n","omittedBytes":0,"error":null}
+                "exitCode":23, "signal":null, "interruption":null,
+                "stdout":{"value":"--verbatim argument|piped line|from declaration\n","omittedBytes":0},
+                "stderr":{"value":"diagnostic\n","omittedBytes":0}
             })
         ),
         "{done}"
@@ -129,10 +129,7 @@ fn structured_tools_return_json_and_large_streams_keep_both_ends() -> io::Result
     let omitted = stdout.get("omittedBytes").and_then(Value::as_u64).ok_or(ErrorKind::InvalidData)?;
     let expected = ["begin\n".to_owned(), "café€\n".repeat(610_007), "end\n".to_owned()].concat();
     let total = usize::try_from(omitted).map_err(io::Error::other)? + first.len() + last.len();
-    assert_eq!(
-        (done.pointer("/result/isError"), done.pointer("/result/structuredContent/stderr/value"), stdout.get("error"), total),
-        (Some(&json!(false)), Some(&json!("separate\n")), Some(&Value::Null), expected.len())
-    );
+    assert_eq!((done.pointer("/result/isError"), done.pointer("/result/structuredContent/stderr/value"), total), (Some(&json!(false)), Some(&json!("separate\n")), expected.len()));
     assert!(first.starts_with("begin\ncafé€\n") && expected.starts_with(first), "stdout's prefix has {} UTF-8 bytes", first.len());
     assert!(last.ends_with("café€\nend\n") && expected.ends_with(last), "stdout's suffix has {} UTF-8 bytes", last.len());
     assert!(omitted > 0 && serde_json::to_vec(&done)?.len() < DEFAULT_MAX_LINE_LENGTH, "the captured result fits in a transport frame");

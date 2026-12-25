@@ -51,6 +51,6 @@ async fn status(machine: &Machine) -> Result<CloudInit, MachineError> {
         ExitStatus::Exited(0) => Ok(CloudInit::Complete),
         ExitStatus::Exited(2) => Ok(CloudInit::Degraded { detail }),
         ExitStatus::Exited(127) if detail.is_empty() => Ok(CloudInit::Absent),
-        status => Err(MachineError::Command { host: machine.host().into_owned(), source: CommandError { command: "cloud-init status --wait --long".to_owned(), status, stderr: detail } }),
+        status => Err(MachineError::Command { host: machine.host().into_owned(), source: CommandError { command: "cloud-init status --wait --long".to_owned(), status, diagnostic: detail } }),
     }
 }

@@ -28,8 +28,8 @@ async fn a_partial_linux_report_retains_independent_capacity_and_network_observa
         assert_matches!(observed.boot_id.0.as_ref().map_err(Arc::as_ref),
             Err(MachineError::Malformed { host: observed, subject, source: Some(_) }) if observed == &name && subject == "reply to `cat /proc/sys/kernel/random/boot_id`");
         assert_matches!(observed.pressure.get(&PressureResource::Io).and_then(|pressure| pressure.0.as_ref().err()).map(Arc::as_ref),
-            Some(MachineError::Command { host: observed, source: CommandError { command, status: ExitStatus::Exited(4), stderr } })
-                if observed == &name && command == "cat /proc/pressure/io" && stderr == "pressure accounting unavailable");
+            Some(MachineError::Command { host: observed, source: CommandError { command, status: ExitStatus::Exited(4), diagnostic } })
+                if observed == &name && command == "cat /proc/pressure/io" && diagnostic == "pressure accounting unavailable");
         let report = serde_json::to_string(&observed)?.parse::<serde_json::Value>()?;
         assert_eq!(
             ["architecture", "operatingSystem", "kernel", "cpus", "memory", "distribution", "load"].map(|key| report.get(key).unwrap_or(&serde_json::Value::Null)),

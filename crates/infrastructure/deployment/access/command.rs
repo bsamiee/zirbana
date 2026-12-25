@@ -14,7 +14,7 @@ use zirbana::project::Document;
 use zirbana::reference::{Kind, LOCAL};
 use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::Resources;
-use zirbana_terminal::process::{ExitStatus, Group, Output};
+use zirbana_terminal::process::{ExitStatus, Group};
 use zirbana_terminal::pty;
 
 use crate::accounts::credentials::is_app_variable;
@@ -49,7 +49,7 @@ impl requests::Command for Exec {
         .await
     }
 
-    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Output<Cancel>, DeploymentError> {
+    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
         Box::pin(defined(lifetime, host, async |run, definition| {
             let (mut command, mut session) = Box::pin(prepare(run, definition.document(), self.app.name(), &self.command, host)).await?;
             let mut lost = None;

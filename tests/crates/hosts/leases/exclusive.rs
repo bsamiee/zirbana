@@ -64,7 +64,7 @@ async fn fixture_pipeline_preserves_input_order_and_releases_each_binding_on_its
                 LeaseRequest::new("fast", Isolation::Shared),
                 LeaseRequest::new("retained", Isolation::Shared),
             ])
-            .await;
+            .await?;
         let [Ok(slow), Err(LeaseError::Refused(unavailable)), Ok(fast), Ok(retained)] = results.as_slice() else {
             return Err(io::Error::other(format!("fixture results are out of order: {results:?}")).into());
         };
@@ -97,18 +97,56 @@ async fn fixture_pipeline_preserves_input_order_and_releases_each_binding_on_its
 async fn requests_past_the_bound_wait_for_their_turn() -> Result<(), Failure> {
     let label = LeaseKey::try_new("catalog")?;
     let (transport, stream) = duplex(4096);
-    let server = Exclusive { concurrency: NonZero::<usize>::MIN, max_pending: NonZero::<usize>::MIN, .. };
+    let limit = NonZero::<usize>::MIN.saturating_add(255);
+    let server = Exclusive { concurrency: NonZero::<usize>::MIN, frame_limit: limit, max_pending: NonZero::<usize>::MIN };
     let drive = server.serve(stream, &label, pending(), decode, async |request, _| Ok::<_, io::Error>((request.request.clone(), request.request)), async |_: &mut String| Ok(()));
     let consume = async {
-        let (mut client, _) = Client::attach(transport, NonZero::<usize>::MIN.saturating_add(4095)).await?;
+        let (mut client, _) = Client::attach(transport, limit).await?;
         let wanted = (0..45).map(|index| index.to_string()).collect::<Vec<_>>();
-        let leased = client.acquire::<_, String>(wanted.iter().map(|name| LeaseRequest::new(name, Isolation::Shared))).await;
+        let leased = client.acquire::<_, String>(wanted.iter().map(|name| LeaseRequest::new(name, Isolation::Shared))).await?;
         assert_eq!(leased.into_iter().map(|lease| lease.map(|held| held.values)).collect::<Result<Vec<_>, _>>()?, wanted);
         Ok::<_, Failure>(())
     };
     let (outcome, consumed) = timeout(DEADLINE, async { tokio::join!(drive, consume) }).await?;
     consumed?;
     Ok(outcome.result?)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancellation_behind_every_waiting_request_is_read() -> Result<(), Failure> {
+    let label = LeaseKey::try_new("catalog")?;
+    let (transport, stream) = duplex(4096);
+    let (lost, owner) = oneshot::channel::<()>();
+    let server = Exclusive { concurrency: NonZero::<usize>::MIN, max_pending: NonZero::<usize>::MIN, .. };
+    let drive = server.serve(
+        stream,
+        &label,
+        async {
+            drop(owner.await);
+            LeaseError::Closed
+        },
+        decode,
+        async |_, token: CancellationToken| {
+            token.cancelled().await;
+            Err::<(String, String), _>(io::Error::other("the caller left"))
+        },
+        async |_: &mut String| Ok(()),
+    );
+    let consume = async {
+        let mut peer = BufReader::new(transport);
+        assert_eq!(response(&mut peer).await?, json!({"jsonrpc":"2.0", "id":0, "result":"catalog"}));
+        for id in 1..=20 {
+            send(&mut peer, &json!({"jsonrpc":"2.0", "id":id, "method":"fixture", "params":{"request":"ledger"}})).await?;
+        }
+        send(&mut peer, &json!({"jsonrpc":"2.0", "method":"$/cancel", "params":{"id":20}})).await?;
+        assert_eq!(response(&mut peer).await?, json!({"jsonrpc":"2.0", "id":20, "error":{"code":-32800, "message":"Request cancelled"}}));
+        drop(lost);
+        Ok::<_, Failure>(())
+    };
+    let (outcome, consumed) = timeout(DEADLINE, async { tokio::join!(drive, consume) }).await?;
+    consumed?;
+    assert_matches!(outcome.result, Err(LeaseError::LeaseLost(_)));
+    Ok(())
 }
 
 // --- [CANCELLATION] --------------------------------------------------------------------

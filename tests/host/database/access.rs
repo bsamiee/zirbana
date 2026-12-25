@@ -112,8 +112,8 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
         let exec = Exec { app: format!("app:{app}").parse()?, command: ["node", "--input-type=module", "-e", &script].map(Into::into).into(), stdin: None };
         let (host, mut stdout, mut stderr) = (self.host(), Vec::new(), Vec::new());
         let ended = Box::pin(exec.capture(&Run::new(Exec::NAME, host.started), &host, Streams { stdout: &mut stdout, stderr: &mut stderr })).await?;
-        match ended.status {
-            Some(ExitStatus::Exited(0)) => Ok(zirbana::decoding::read(&stdout)?),
+        match ended {
+            Ok(ExitStatus::Exited(0)) => Ok(zirbana::decoding::read(&stdout)?),
             _ => Err(format!("{app} printed no connections: {ended:?}\n{}", String::from_utf8_lossy(&stderr)).into()),
         }
     }
@@ -163,8 +163,8 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
             "00000" => Ok(rows.join("\n")),
             refused => Err(refused.to_owned()),
         });
-        match (&ended.status, <[_; N]>::try_from(outcomes.collect::<Vec<_>>())) {
-            (Some(ExitStatus::Exited(0)), Ok(outcomes)) => Ok(outcomes),
+        match (&ended, <[_; N]>::try_from(outcomes.collect::<Vec<_>>())) {
+            (Ok(ExitStatus::Exited(0)), Ok(outcomes)) => Ok(outcomes),
             (_, outcomes) => Err(format!("{request} answered {outcomes:?} and ended {ended:?}\n{}", String::from_utf8_lossy(&stderr)).into()),
         }
     }

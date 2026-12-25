@@ -2,12 +2,16 @@ use core::error::Error;
 use core::future::pending;
 use core::time::Duration;
 use std::io;
+use std::net::Ipv4Addr;
 
 use rstest::rstest;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+use rustix::process::{Pid, test_kill_process_group};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex, sink, split};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::time::timeout;
-use zirbana_terminal::process::{CommandError, ExitStatus, Group, Process};
+use tokio::time::{sleep, timeout};
+use zirbana_terminal::capture::Capture;
+use zirbana_terminal::process::{CommandError, ExitStatus, Group, Process, line};
 use zirbana_terminal::pty::Pty;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -23,16 +27,22 @@ pub(super) fn shell(script: &str) -> Command {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::that_ends_at_once("sleep 60 & echo; wait", 15)]
-#[case::of_a_deaf_leader("trap '' TERM; sleep 60 & echo; wait; sleep 60", 9)]
-#[case::of_a_deaf_descendant("(trap '' TERM; echo; exec sleep 60) & wait", 15)]
+#[case::that_ends_at_once("sleep 60 & echo $$; wait")]
+#[case::of_a_deaf_leader("trap '' TERM; sleep 60 & echo $$; wait; sleep 60")]
+#[case::of_a_deaf_descendant("(trap '' TERM; echo $$; exec sleep 60) & wait")]
 #[tokio::test]
-async fn an_interrupted_group_ends_with_every_process_it_started(#[case] script: &str, #[case] signal: i32) -> Result<(), Box<dyn Error>> {
-    let (mut started, stdout) = duplex(64);
-    let output = Group::capture(&mut shell(script), None, (stdout, Vec::new()), GRACE, started.read_u8()).await?;
-    let interruption = output.interruption.transpose()?;
-    assert_eq!((interruption, output.status), (Some(b'\n'), Some(ExitStatus::Signalled(signal))));
-    assert!(output.stdout_error.is_none() && output.stderr_error.is_none(), "a process still held the output: {:?} {:?}", output.stdout_error, output.stderr_error);
+async fn an_interrupted_group_ends_with_every_process_it_started(#[case] script: &str) -> Result<(), Box<dyn Error>> {
+    let (stdout, mut started) = duplex(64);
+    let (mut leader, mut started) = (String::new(), BufReader::new(&mut started));
+    let ended = Group::capture(&mut shell(script), None, (stdout, Vec::new()), GRACE, started.read_line(&mut leader)).await?;
+    assert!(ended.is_err(), "the interruption is the outcome: {ended:?}");
+    let group = Pid::from_raw(leader.trim_end().parse()?).ok_or("a group has a leader")?;
+    let ending = async {
+        while test_kill_process_group(group).is_ok() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), ending).await?;
     Ok(())
 }
 
@@ -42,8 +52,7 @@ async fn a_command_takes_its_input_and_ends_while_a_descendant_holds_its_output(
     let mut command = shell("cat; echo failed >&2; sleep 60 & exit 7");
     let run = Group::capture(&mut command, Some(b"input\0\n"), (&mut stdout, &mut stderr), GRACE, pending::<()>());
     let output = timeout(Duration::from_secs(10), run).await??;
-    assert_eq!((output.status, stdout.as_slice(), stderr.as_slice()), (Some(ExitStatus::Exited(7)), b"input\0\n".as_slice(), b"failed\n".as_slice()));
-    assert!(output.stdout_error.is_some(), "the output the descendant still holds is reported as open");
+    assert_eq!((output, stdout.as_slice(), stderr.as_slice()), (Ok(ExitStatus::Exited(7)), b"input\0\n".as_slice(), b"failed\n".as_slice()));
     Ok(())
 }
 
@@ -52,19 +61,49 @@ async fn a_command_takes_its_input_and_ends_while_a_descendant_holds_its_output(
 #[case::reader_who_did_not(false)]
 #[tokio::test]
 async fn a_failed_command_ends_its_stream_in_failure_only_for_a(#[case] is_checked: bool) -> Result<(), Box<dyn Error>> {
-    let mut command = shell("cat; echo diagnostic >&2; exit 37");
-    let process = Process::spawn(&mut command, "compile".to_owned(), |failure| failure, io::Error::other)?;
+    const SCRIPT: &str = "cat; echo diagnostic >&2; exit 37";
+    let mut command = shell(SCRIPT);
+    let process = Process::spawn(&mut command)?;
     let mut process = if is_checked { process.fail_on_exit_status() } else { process };
     process.write_all(b"source\0\n").await?;
     process.shutdown().await?;
     let mut output = Vec::new();
     let ended = process.read_to_end(&mut output).await;
     assert_eq!((output.as_slice(), ended.is_err()), (b"source\0\n".as_slice(), is_checked));
-    let want = CommandError { command: "compile".to_owned(), status: ExitStatus::Exited(37), stderr: "diagnostic".to_owned() };
+    let want = CommandError { command: line(["sh", "-c", SCRIPT]), status: ExitStatus::Exited(37), diagnostic: "diagnostic".to_owned() };
     match ended {
         Err(failure) => assert_eq!(failure.downcast::<io::Error>()?.downcast::<CommandError>()?, want),
         Ok(_) => assert_eq!(process.output(tokio::io::empty()).await?.status, want.status),
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reader_receives_what_arrives_after_another_task_wrote() -> Result<(), Box<dyn Error>> {
+    let ((output, mut peer), (answer, answered)) = (duplex(64), tokio::sync::oneshot::channel::<u8>());
+    let ending = async move {
+        peer.write_u8(answered.await.map_err(io::Error::other)?).await?;
+        Ok((ExitStatus::Exited(0), Capture::default()))
+    };
+    let (mut read, mut write) = split(Process::new("bridge".to_owned(), sink(), output, ending, io::Error::other));
+    let reading = tokio::spawn(async move { read.read_u8().await });
+    tokio::task::yield_now().await;
+    write.write_all(b"call").await?;
+    answer.send(7).map_err(|_| "the process has gone")?;
+    assert_eq!(timeout(Duration::from_secs(5), reading).await???, 7);
+    Ok(())
+}
+
+#[tokio::test]
+async fn input_that_breaks_off_is_the_failure_of_the_command() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let (connected, accepted) = tokio::join!(TcpStream::connect(listener.local_addr()?), listener.accept());
+    let (mut peer, (input, _)) = (connected?, accepted?);
+    peer.write_all(b"row\n").await?;
+    peer.set_zero_linger()?;
+    drop(peer);
+    let failed = Process::spawn(&mut shell("cat"))?.output(input).await;
+    assert_eq!(failed.map_err(|failure| failure.kind()), Err(io::ErrorKind::ConnectionReset));
     Ok(())
 }
 

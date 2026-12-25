@@ -40,7 +40,7 @@ impl Machine {
         install
             .retry(ExponentialBuilder::default().without_max_times())
             .when(|failure| {
-                matches!(failure, MachineError::Command { source: CommandError { status: ExitStatus::Exited(100), stderr, .. }, .. } if stderr.lines().any(|line| {
+                matches!(failure, MachineError::Command { source: CommandError { status: ExitStatus::Exited(100), diagnostic, .. }, .. } if diagnostic.lines().any(|line| {
                     line.starts_with("E: Could not get lock ") && (line.contains(". It is held by process ") || line.ends_with(": Resource temporarily unavailable)"))
                 }))
             })
