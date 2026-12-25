@@ -26,7 +26,7 @@ impl Language {
 
     fn unchecked(self, value: &str) -> String {
         match self {
-            Self::TypeScript => format!("({value} as never)"),
+            Self::TypeScript => format!("({value} as any)"),
             Self::Python => format!("cast(Any, {value})"),
         }
     }
