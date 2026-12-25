@@ -9,7 +9,6 @@ use zirbana_jobs::{DeadLetter, Envelope, JobStatus, JobsError, Lease, MemoryQueu
 mod model;
 pub mod schedules;
 
-
 pub use model::{Command, Counts, Leased, commands, follows};
 
 // --- [TYPES] ---------------------------------------------------------------------------

@@ -5,7 +5,7 @@ use core::time::Duration;
 
 use proptest::prelude::{ProptestConfig, TestCaseError};
 use proptest::test_runner::TestRunner;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgConnectOptions;
 use sqlx::{PgConnection, PgPool};
 use tokio::runtime::Builder;
 use tokio::sync::OnceCell;
@@ -23,7 +23,9 @@ const GROUP: &str = "mail";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(super) fn local(name: &str) -> QueueDefinition { QueueDefinition { name: name.to_owned(), stream: None, location: QueueLocation::Local { retention: PositiveDuration::week(), senders: Vec::new() } } }
+pub(super) fn local(name: &str) -> QueueDefinition {
+    QueueDefinition { name: name.to_owned(), stream: None, location: QueueLocation::Local { retention: PositiveDuration::week(), senders: Vec::new() } }
+}
 
 pub(super) fn remote(name: &str) -> QueueDefinition {
     let destination = RemoteQueue { app: "mail".to_owned(), database: None };
@@ -31,8 +33,7 @@ pub(super) fn remote(name: &str) -> QueueDefinition {
 }
 
 pub(super) async fn installed(server: &Shared, purpose: &str, queues: &[QueueDefinition]) -> Result<PgPool, Box<dyn Error>> {
-    let database = server.created(purpose).await?;
-    let (pool, schema) = (PgPoolOptions::new().max_connections(8).connect_lazy_with(server.login(&database)), Schema::default());
+    let (pool, schema) = (server.pool(purpose).await?, Schema::default());
     schema.install(&mut *pool.acquire().await?).await?;
     for queue in queues {
         schema.define(&pool, queue).await?;
@@ -40,10 +41,10 @@ pub(super) async fn installed(server: &Shared, purpose: &str, queues: &[QueueDef
     Ok(pool)
 }
 
-struct Held {
-    pool: PgPool,
-    jobs: Postgres,
-    name: String,
+pub(super) struct Held {
+    pub(super) pool: PgPool,
+    pub(super) jobs: Postgres,
+    pub(super) name: String,
 }
 
 impl Held {
@@ -92,7 +93,14 @@ impl Store for Held {
     async fn counts(&self) -> Result<Option<Counts>, JobsError> {
         let held = self.jobs.schema().statistics(&self.pool).await?.queues.into_iter().find(|queue| queue.name == self.name);
         let count = |number| usize::try_from(number).unwrap_or(usize::MAX);
-        Ok(held.map(|held| Counts { ready: count(held.ready), delayed: count(held.delayed), leased: count(held.leased), suspended: count(held.suspended), dead: count(held.dead), ..Counts::default() }))
+        Ok(held.map(|held| Counts {
+            ready: count(held.ready),
+            delayed: count(held.delayed),
+            leased: count(held.leased),
+            suspended: count(held.suspended),
+            dead: count(held.dead),
+            ..Counts::default()
+        }))
     }
 }
 
@@ -132,17 +140,23 @@ impl Store for Streamed {
             u64::MAX => InitialPosition::End,
             position => InitialPosition::At(position),
         });
-        self.0.twice(async |connection| match target {
-            Some(target) => schema.seek(connection, stream, GROUP, target).await,
-            None => schema.delete_group(connection, stream, GROUP).await,
-        })
-        .await
+        self.0
+            .twice(async |connection| match target {
+                Some(target) => schema.seek(connection, stream, GROUP, target).await,
+                None => schema.delete_group(connection, stream, GROUP).await,
+            })
+            .await
     }
 
     async fn counts(&self) -> Result<Option<Counts>, JobsError> {
         let held = self.0.jobs.schema().statistics(&self.0.pool).await?.consumer_groups.into_iter().find(|group| group.stream == self.0.name);
         let count = |number| usize::try_from(number).unwrap_or(usize::MAX);
-        Ok(Some(held.map_or_else(Counts::default, |held| Counts { position: usize::try_from(held.position).unwrap_or(usize::MAX), lag: count(held.lag), leased: count(held.leased), ..Counts::default() })))
+        Ok(Some(held.map_or_else(Counts::default, |held| Counts {
+            position: usize::try_from(held.position).unwrap_or(usize::MAX),
+            lag: count(held.lag),
+            leased: count(held.leased),
+            ..Counts::default()
+        })))
     }
 }
 
@@ -194,8 +208,7 @@ fn modelled<S: Store>(cases: u32, store: impl AsyncFn(&Shared, Held) -> Result<S
             Ok(follows(&store, &commands).await?)
         })
     })?;
-    let database = pool.connect_options().get_database().unwrap_or_default().to_owned();
-    Ok(runtime.block_on(server.dropped(&database))?)
+    Ok(runtime.block_on(server.dropped(&pool))?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

@@ -147,9 +147,7 @@ async fn a_handler_that_listens_has_the_grace_period_to_finish(#[case] reason: C
     let _id = queue.send(NewJob::new(&1)?);
     let worker = queue.worker(WorkerConfig { timeout: (reason == CancellationReason::Timeout).then_some(seconds(2)), ..config() });
     let (told, started, ended) = (Cell::new(None), Notify::new(), Notify::new());
-    let stop = async {
-        if reason == CancellationReason::Shutdown { started.notified().await } else { ended.notified().await }
-    };
+    let stop = async { if reason == CancellationReason::Shutdown { started.notified().await } else { ended.notified().await } };
     let run = worker.run(ONE, stop, async |delivery| {
         let _ending = core::mem::DropGuard::new(&ended, Notify::notify_one);
         started.notify_one();

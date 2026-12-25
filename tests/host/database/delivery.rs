@@ -1,0 +1,285 @@
+use core::error::Error;
+use core::future::pending;
+use core::net::Ipv4Addr;
+use core::num::NonZero;
+use core::pin::pin;
+use core::time::Duration;
+use std::io;
+
+use rstest::rstest;
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use zirbana_faults::{Fault, sweep, wire};
+use zirbana_jobs::postgres::schema::Schema;
+use zirbana_jobs::{JobStatus, JobsError, MissedTimes, NewJob, Outcome, PositiveDuration, Postgres, RetryPolicy, SignalResult, StepError, Worker, WorkerConfig};
+use zirbana_jobs_tests::schedules::replicas_send_missed_times_once;
+use zirbana_jobs_tests::work;
+
+use super::queue::{Held, installed, local};
+use super::server::until;
+use crate::support::{shared, unique};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const ORDERS: &str = "orders";
+
+const fn seconds(count: u64) -> PositiveDuration { PositiveDuration::new(Duration::from_secs(count)).unwrap() }
+
+fn impatient() -> WorkerConfig {
+    let moment = const { PositiveDuration::new(Duration::from_millis(20)).unwrap() };
+    WorkerConfig { lease: seconds(1), poll_interval: moment, retry: RetryPolicy { attempts: NonZero::<u32>::MAX, initial: moment, cap: moment, ..RetryPolicy::default() }, ..WorkerConfig::default() }
+}
+
+fn reached(pool: &PgPool, port: u16) -> PgConnectOptions { PgConnectOptions::clone(&pool.connect_options()).port(port) }
+
+async fn charged(worker: Worker, observer: &PgPool, queue: &str) -> Result<(), Box<dyn Error>> {
+    let settled = until(observer, format!("NOT EXISTS (SELECT FROM jobs.job WHERE queue = '{queue}' AND finished_at IS NULL)"));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let run = worker.run(const { NonZero::new(3).unwrap() }, async { drop(stopped.await) }, async |delivery| {
+        let first = delivery.envelope().lease.attempt.get() == 1;
+        let kind = delivery.envelope().decode::<&str>().unwrap_or_default();
+        let reserved = delivery.step_in_transaction("reserve", async |connection| {
+            sqlx::query_scalar::<_, i64>("INSERT INTO reserved (queue, kind) VALUES ($1, $2) RETURNING id").bind(queue).bind(kind).fetch_one(connection).await
+        });
+        let Ok(receipt) = reserved.await else { return Outcome::Retry { delay: None } };
+        let charging = delivery.complete_in_transaction(async |connection| {
+            sqlx::query("INSERT INTO charged (queue, kind, receipt) VALUES ($1, $2, $3)").bind(queue).bind(kind).bind(receipt).execute(&mut *connection).await?;
+            match kind {
+                "fails" if first => Err(sqlx::Error::RowNotFound),
+                "outlasts its lease" => sqlx::query("SELECT pg_sleep(3)").execute(connection).await.map(drop),
+                _ => Ok(()),
+            }
+        });
+        charging.await.map_or(Outcome::Retry { delay: None }, |()| Outcome::Completed)
+    });
+    let ending = async {
+        let settled = settled.await;
+        drop(stop);
+        settled
+    };
+    let (ran, settled) = tokio::join!(run, ending);
+    settled?;
+    Ok(ran?)
+}
+
+async fn ledger(pool: &PgPool, queue: &str) -> Result<Vec<(String, i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT r.kind, count(DISTINCT r.id), count(c.receipt) FROM reserved r LEFT JOIN charged c ON c.receipt = r.id AND c.kind = r.kind WHERE r.queue = $1 GROUP BY r.kind ORDER BY r.kind",
+    )
+    .bind(queue)
+    .fetch_all(pool)
+    .await
+}
+
+const LEDGER: &str = "CREATE TABLE reserved (id bigint GENERATED ALWAYS AS IDENTITY, queue text, kind text); CREATE TABLE charged (queue text, kind text, receipt bigint)";
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [TRANSACTIONS]
+
+#[rstest]
+#[tokio::test]
+async fn a_handlers_rows_and_its_completion_commit_once_whichever_answer_is_lost(#[values(Fault::Unanswered, Fault::KilledAfter)] fault: Fault) -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let pool = installed(&server, "charges", &[]).await?;
+    sqlx::raw_sql(LEDGER).execute(&pool).await?;
+    let upstream = format!("127.0.0.1:{}", server.port);
+    let swept = sweep(fault, 12, async |line| {
+        let queue = unique(ORDERS);
+        Schema::default().define(&pool, &local(&queue)).await?;
+        let id = Schema::default().send(&pool, &queue, &NewJob::new(&"plain")?).await?;
+        let (port, _proxy) = wire::postgres(upstream.clone(), line).await?;
+        let open = |options| PgPoolOptions::new().max_connections(2).connect_lazy_with(options);
+        let first = Postgres::new(open(reached(&pool, port)), Schema::default()).queue(queue.clone(), impatient());
+        let ended = line.until_killed(charged(first, &pool, &queue)).await.transpose()?;
+        if ended.is_none() {
+            charged(Postgres::new(open(reached(&pool, server.port.get())), Schema::default()).queue(queue.clone(), impatient()), &pool, &queue).await?;
+        }
+        assert_eq!(ledger(&pool, &queue).await?, [("plain".to_owned(), 1, 1)], "one reservation and its charge, {line}");
+        let status = Schema::default().status(&pool, &queue, &id).await?;
+        assert!(matches!(status, Some(JobStatus::Completed { .. })), "{status:?}, {line}");
+        Ok::<_, Box<dyn Error>>(())
+    });
+    swept.await.map_err(|broken| broken.to_string())?;
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn every_finished_job_has_its_rows_once_beside_failing_effects_and_rival_workers() -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let pool = installed(&server, "rivals", &[local(ORDERS)]).await?;
+    sqlx::raw_sql(LEDGER).execute(&pool).await?;
+    let kinds = ["fails", "outlasts its lease", "plain"];
+    for kind in kinds {
+        Schema::default().send(&pool, ORDERS, &NewJob::new(&kind)?).await?;
+    }
+    let worker = || Postgres::new(PgPoolOptions::new().max_connections(3).connect_lazy_with(reached(&pool, server.port.get())), Schema::default()).queue(ORDERS.to_owned(), impatient());
+    let (one, two) = tokio::join!(charged(worker(), &pool, ORDERS), charged(worker(), &pool, ORDERS));
+    one?;
+    two?;
+    assert_eq!(ledger(&pool, ORDERS).await?, kinds.map(|kind| (kind.to_owned(), 1, 1)), "reservations and charges of each job");
+    let attempts = sqlx::query_as::<_, (String, i32)>("SELECT message #>> '{}', attempt FROM jobs.job ORDER BY 1").fetch_all(&pool).await?;
+    assert_eq!(attempts, [("fails".to_owned(), 2), ("outlasts its lease".to_owned(), 1), ("plain".to_owned(), 1)], "attempts of each job");
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn a_handler_whose_job_was_taken_over_commits_none_of_its_rows() -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let pool = installed(&server, "taken", &[local(ORDERS)]).await?;
+    sqlx::raw_sql("CREATE TABLE charge (attempt int)").execute(&pool).await?;
+    Schema::default().send(&pool, ORDERS, &NewJob::new(&1)?).await?;
+    let jobs = Postgres::new(pool.clone(), Schema::default());
+    let (former, latter) = (jobs.queue(ORDERS.to_owned(), WorkerConfig::default()), jobs.queue(ORDERS.to_owned(), impatient()));
+    let (stop, refusal) = (CancellationToken::new(), core::cell::RefCell::new(None));
+    let run = former.run(NonZero::<u16>::MIN, stop.cancelled(), async |delivery| {
+        let charged = delivery.complete_in_transaction(async |connection| {
+            sqlx::query("INSERT INTO charge VALUES (1)").execute(connection).await?;
+            sqlx::query("UPDATE jobs.job SET visible_at = jobs.now()").execute(&pool).await?;
+            let taken = work(&latter).await.map_err(|failure| sqlx::Error::Protocol(failure.to_string()))?;
+            latter.complete(taken.lease.completion(Outcome::Completed)).await.map_err(|failure| sqlx::Error::Protocol(failure.to_string()))
+        });
+        refusal.replace(charged.await.err());
+        stop.cancel();
+        Outcome::Completed
+    });
+    run.await?;
+    let refusal = refusal.into_inner();
+    assert!(matches!(&refusal, Some(StepError::Worker(JobsError::Store { .. }))), "{refusal:?} for a job another worker finished");
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM charge").fetch_one(&pool).await?, 0, "charges of the former holder");
+    Ok(server.dropped(&pool).await?)
+}
+
+// --- [LOCKS]
+
+#[tokio::test]
+async fn a_row_held_past_its_lease_delays_its_own_settlement_alone() -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let pool = installed(&server, "held", &[local(ORDERS)]).await?;
+    let jobs = Postgres::new(pool.clone(), Schema::default());
+    for number in 0..3 {
+        Schema::default().send(&pool, ORDERS, &NewJob::new(&number)?).await?;
+    }
+    let (holder, rival) = (jobs.queue(ORDERS.to_owned(), impatient()), jobs.queue(ORDERS.to_owned(), impatient()));
+    let [locked, sibling, renewed] = [work(&holder).await?, work(&holder).await?, work(&holder).await?];
+    let mut transaction = pool.begin().await?;
+    sqlx::query("SELECT FROM jobs.job WHERE id = $1::uuid FOR UPDATE").bind(&locked.lease.id).execute(&mut *transaction).await?;
+    let mut completing = pin!(holder.complete(locked.lease.completion(Outcome::Completed)));
+    let beside = async {
+        holder.complete(sibling.lease.completion(Outcome::Completed)).await?;
+        until(&pool, format!("(SELECT visible_at + interval '1 s' < jobs.now() FROM jobs.job WHERE id = '{}')", locked.lease.id)).await?;
+        let stolen = timeout(Duration::from_millis(500), rival.poll(1)).await;
+        assert!(stolen.is_err(), "{stolen:?} went to a rival while its holder lives");
+        Ok::<_, Box<dyn Error>>(())
+    };
+    tokio::select! {
+        early = &mut completing => return Err(format!("{early:?} while another transaction held the row").into()),
+        beside = beside => beside?,
+    }
+    transaction.rollback().await?;
+    completing.await?;
+    holder.complete(renewed.lease.completion(Outcome::Completed)).await?;
+    let ended = sqlx::query_as::<_, (String, i32)>("SELECT outcome::text, attempt FROM jobs.job").fetch_all(&pool).await?;
+    assert_eq!(ended, [("done".to_owned(), 1), ("done".to_owned(), 1), ("done".to_owned(), 1)], "each job ends in its first attempt");
+    Ok(server.dropped(&pool).await?)
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_wait_past_its_deadline_is_decided_by_the_signal_that_was_open_then(#[values(true, false)] commits: bool) -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let pool = installed(&server, "signal", &[local(ORDERS)]).await?;
+    let schema = Schema::default();
+    schema.send(&pool, ORDERS, &NewJob::new(&1)?).await?;
+    let worker = Postgres::new(pool.clone(), Schema::default()).queue(ORDERS.to_owned(), WorkerConfig::default());
+    let mut paying = pool.begin().await?;
+    schema.signal(&mut *paying, ORDERS, "paid", &"in full").await?;
+    let waited = async || Ok::<_, Box<dyn Error>>(worker.wait(&work(&worker).await?.lease, "paid", seconds(1)).await?);
+    let open = waited().await?;
+    until(&pool, "(SELECT deadline < jobs.now() FROM jobs.workflow_step)").await?;
+    let undecided = waited().await?;
+    assert!(open.is_none() && undecided.is_none(), "{open:?} and {undecided:?} while the signal is uncommitted");
+    if commits {
+        paying.commit().await?
+    } else {
+        paying.rollback().await?
+    }
+    let decided = waited().await?;
+    let is_expected = match &decided {
+        Some(SignalResult::Signal(payment)) => commits && payment.get() == r#""in full""#,
+        Some(SignalResult::Timeout) => !commits,
+        None => false,
+    };
+    assert!(is_expected, "{decided:?} where committing is {commits}");
+    Ok(server.dropped(&pool).await?)
+}
+
+// --- [WAKING]
+
+#[tokio::test]
+async fn a_listening_worker_wakes_for_each_send_and_each_due_time_without_polling() -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let pool = installed(&server, "wakes", &[local(ORDERS)]).await?;
+    let config = WorkerConfig { poll_interval: seconds(3_600), ..WorkerConfig::default() };
+    let worker = Postgres::new(pool.clone(), Schema::default()).with_notifications(PgConnectOptions::clone(&pool.connect_options())).queue(ORDERS.to_owned(), config);
+    for (number, delay) in [None, None, PositiveDuration::new(Duration::from_secs(1)), None].into_iter().enumerate() {
+        let sending = async { Schema::default().send(&pool, ORDERS, &NewJob { delay, ..NewJob::new(&number)? }).await.map_err(Box::<dyn Error>::from) };
+        let (handed, sent) = tokio::join!(work(&worker), sending);
+        let handed = handed?;
+        assert_eq!(handed.lease.id, sent?, "the job handed over for send {number}");
+        worker.complete(handed.lease.completion(Outcome::Completed)).await?;
+    }
+    Ok(server.dropped(&pool).await?)
+}
+
+async fn falling_silent(port: u16, silent: CancellationToken) -> io::Result<u16> {
+    let entrance = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let published = entrance.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = entrance.accept().await {
+            let lost = if silent.is_cancelled() { CancellationToken::new() } else { silent.clone() };
+            tokio::spawn(async move {
+                let mut upstream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+                match lost.run_until_cancelled(copy_bidirectional(&mut client, &mut upstream)).await {
+                    Some(copied) => copied,
+                    None => pending().await,
+                }
+            });
+        }
+    });
+    Ok(published)
+}
+
+#[tokio::test]
+async fn a_worker_whose_connections_fall_silent_takes_the_next_job_over_new_ones() -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let (pool, silent) = (installed(&server, "silent", &[local(ORDERS)]).await?, CancellationToken::new());
+    let through = reached(&pool, falling_silent(server.port.get(), silent.clone()).await?);
+    let working = PgPoolOptions::new().max_connections(1).connect_lazy_with(through.clone());
+    let worker = Postgres::new(working, Schema::default()).with_notifications(through).queue(ORDERS.to_owned(), WorkerConfig { lease: seconds(4), ..WorkerConfig::default() });
+    let mut receiving = pin!(work(&worker));
+    tokio::select! {
+        early = &mut receiving => return Err(format!("{early:?} from an empty queue").into()),
+        listening = until(&pool, "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'LISTEN%')") => listening?,
+    }
+    silent.cancel();
+    let sent = Schema::default().send(&pool, ORDERS, &NewJob::new(&1)?).await?;
+    assert_eq!(receiving.await?.lease.id, sent);
+    Ok(server.dropped(&pool).await?)
+}
+
+// --- [SCHEDULES]
+
+#[rstest]
+#[tokio::test]
+async fn replicas_in_postgresql_send_missed_times_once(#[values(MissedTimes::All, MissedTimes::Newest, MissedTimes::Skip)] missed: MissedTimes) -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let pool = installed(&server, "schedule", &[local(ORDERS)]).await?;
+    let store = Held { jobs: Postgres::new(pool.clone(), Schema::default()), pool: pool.clone(), name: ORDERS.to_owned() };
+    replicas_send_missed_times_once(&store, missed).await?;
+    Ok(server.dropped(&pool).await?)
+}

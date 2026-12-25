@@ -38,7 +38,12 @@ fn the_newest_time_includes_its_instant_and_nothing_lies_between_it_and_the_foll
 #[case::repeated_by_the_autumn_fold("30 1 * * *", "2026-10-31T05:31:00Z", "2026-11-01T05:30:00Z", "2026-11-02T06:30:00Z")]
 #[case::interval_over_the_spring_gap("*/30 * * * *", "2026-03-08T06:29:00Z", "2026-03-08T06:30:00Z", "2026-03-08T07:00:00Z")]
 #[case::interval_over_the_autumn_fold("*/30 * * * *", "2026-11-01T05:15:00Z", "2026-11-01T05:30:00Z", "2026-11-01T06:00:00Z")]
-fn a_fixed_time_runs_once_a_day_and_an_interval_keeps_running_where_clocks_change(#[case] expression: &str, #[case] after: Timestamp, #[case] first: Timestamp, #[case] second: Timestamp) -> Result<(), Failed> {
+fn a_fixed_time_runs_once_a_day_and_an_interval_keeps_running_where_clocks_change(
+    #[case] expression: &str,
+    #[case] after: Timestamp,
+    #[case] first: Timestamp,
+    #[case] second: Timestamp,
+) -> Result<(), Failed> {
     let cron = format!("{expression} [{EASTERN}]").parse::<Cron>()?;
     assert_eq!([after, first].map(|at| cron.following(at)), [first, second].map(Some), "{cron}");
     Ok(())

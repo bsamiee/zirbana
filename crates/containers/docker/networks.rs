@@ -2,7 +2,9 @@ use core::net::Ipv6Addr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::models::{ContainerInspectResponse, ContainerSummary, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect};
+use bollard::models::{
+    ContainerInspectResponse, ContainerSummary, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect,
+};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
@@ -124,7 +126,7 @@ impl Docker {
         let before = self.containers(joining.clone()).await?;
         let Some(held) = self.network(id).await? else { return Ok(None) };
         let after = self.containers(joining).await?;
-        let is_listed = |name: Option<&str>| before.iter().chain(&after).flat_map(|container| container.names.iter().flatten()).any(|listed| Some(listed.trim_start_matches('/')) == name);
+        let is_listed = |endpoint: Option<&str>| before.iter().chain(&after).flat_map(|container| container.names.iter().flatten()).any(|listed| Some(listed.trim_start_matches('/')) == endpoint);
         let attached = held.containers.into_iter().flatten().filter(|(key, endpoint)| !(key.starts_with("ep-") && is_listed(endpoint.name.as_deref())));
         let has_joined = |container: &&ContainerSummary| {
             let networks = container.network_settings.iter().flat_map(|settings| settings.networks.iter().flat_map(HashMap::values));

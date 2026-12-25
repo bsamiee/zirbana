@@ -8,8 +8,7 @@ use proptest::sample::{Index, select};
 use serde::Deserialize;
 use serde_json::value::to_raw_value;
 use tokio::time::{sleep, timeout};
-use zirbana_jobs::{DeadLetterCause, ErrorCode, JobStatus, Lease, NewJob, Operation, OperationKind, Outcome, PositiveDuration, Replay, RetryPolicy, SignalResult, Worker, WorkerConfig,
-};
+use zirbana_jobs::{DeadLetterCause, ErrorCode, JobStatus, Lease, NewJob, Operation, OperationKind, Outcome, PositiveDuration, Replay, RetryPolicy, SignalResult, Worker, WorkerConfig};
 
 use crate::{Failed, Store, work};
 
@@ -410,7 +409,11 @@ impl<S: Store> Run<'_, S> {
         let next = self.store.worker(config());
         let Some(former) = self.workers.get_mut(worker).map(|held| core::mem::replace(held, next)) else { return Ok(()) };
         let now = self.model.now;
-        if is_killed { drop(former) } else { former.close().await? }
+        if is_killed {
+            drop(former)
+        } else {
+            former.close().await?
+        }
         for (_, lease) in self.leases.iter().filter(|(holder, _)| *holder == worker) {
             if self.in_hand.remove(&lease.delivery) && !is_killed {
                 self.model.holder(&lease.delivery).into_iter().for_each(|job| job.released(now));

@@ -8,12 +8,17 @@ use zirbana_jobs::bindings::WorkerOptions;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn decoded<'text, T: serde::Deserialize<'text>>(text: &'text str) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text)) }
+fn decoded<'text, T: serde::Deserialize<'text>>(text: &'text str) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
+    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text))
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test]
-fn a_length_holds_whole_microseconds_up_to_what_a_store_counts(#[strategy = prop_oneof![0_u64..3_000, (i64::MAX.cast_unsigned() - 2)..(i64::MAX.cast_unsigned() + 3), any::<u64>()]] micros: u64, #[strategy = prop_oneof![0_u64..1, 0_u64..1_000]] nanos: u64) {
+fn a_length_holds_whole_microseconds_up_to_what_a_store_counts(
+    #[strategy = prop_oneof![0_u64..3_000, (i64::MAX.cast_unsigned() - 2)..(i64::MAX.cast_unsigned() + 3), any::<u64>()]] micros: u64,
+    #[strategy = prop_oneof![0_u64..1, 0_u64..1_000]] nanos: u64,
+) {
     let length = Duration::from_micros(micros) + Duration::from_nanos(nanos);
     let held = PositiveDuration::new(length);
     prop_assert_eq!(held.map(PositiveDuration::get), (nanos == 0 && (1..=i64::MAX.cast_unsigned()).contains(&micros)).then_some(length));

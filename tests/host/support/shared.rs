@@ -4,11 +4,11 @@ use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use bollard::models::{ContainerCreateBody, EndpointSettings, HostConfig, NetworkingConfig, PortBinding};
+use bollard::models::{ContainerCreateBody, EndpointSettings, ExecConfig, HostConfig, NetworkingConfig, PortBinding};
 use nonempty_collections::NonEmptyArrayExt;
 use secrecy::SecretString;
-use sqlx::postgres::{PgConnectOptions, PgSslMode};
-use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::net::UnixStream;
 use zirbana::app::process::Ready;
 use zirbana_deployment::host::Engine;
@@ -86,12 +86,24 @@ impl Shared {
         Ok(name)
     }
 
-    pub(crate) async fn dropped(&self, name: &str) -> Result<(), sqlx::Error> { self.administered(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).await }
+    pub(crate) fn connected(&self, database: &str) -> PgPool { PgPoolOptions::new().max_connections(8).connect_lazy_with(self.login(database)) }
+
+    pub(crate) async fn pool(&self, purpose: &str) -> Result<PgPool, sqlx::Error> { self.created(purpose).await.map(|name| self.connected(&name)) }
+
+    pub(crate) async fn dump(&self, database: &str, schema: &str) -> Result<String, Box<dyn Error>> {
+        let command = ["pg_dump", "--username=postgres", "--schema-only", "--restrict-key=tests", "--schema", schema, database].map(str::to_owned);
+        let dump = ExecConfig { cmd: Some(command.into()), env: Some(vec![format!("PGPASSWORD={PASSWORD}")]), ..ExecConfig::default() };
+        Ok(String::from_utf8(self.docker.output(&self.project.container_name("postgres"), dump).await?)?)
+    }
+
+    pub(crate) async fn dropped(&self, pool: &PgPool) -> Result<(), sqlx::Error> {
+        self.administered(format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", pool.connect_options().get_database().unwrap_or_default())).await
+    }
 
     pub(crate) async fn with_database<T, E: From<sqlx::Error>>(&self, purpose: &str, run: impl AsyncFnOnce(&str) -> Result<T, E>) -> Result<T, E> {
         let name = self.created(purpose).await?;
         let outcome = run(&name).await;
-        self.dropped(&name).await?;
+        self.administered(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).await?;
         outcome
     }
 }
