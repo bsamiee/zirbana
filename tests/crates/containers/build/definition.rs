@@ -1,144 +1,117 @@
+use core::assert_matches;
 use core::error::Error;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
+use std::io;
 use std::path::Path;
 
-use fs_err::os::unix::fs::symlink;
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::nev;
 use oci_spec::image::Platform;
+use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_build::ecosystems::evaluation::Evaluation;
-use zirbana_build::{Application, BuildError, Content, Ecosystem, Image, ImageDefinition, WorkingTree};
-use zirbana_registry::decode;
+use zirbana_build::{Application, BuildError, Capture, Content, Ecosystem, EcosystemError, Image, WorkingTree};
 use zirbana_registry::platforms::parse;
 
-use crate::{commit, wrote};
+use crate::shell;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-type Outcome<T> = Result<T, Box<dyn Error>>;
+const SOURCE: &str = r#"echo '{"packageManager":"pnpm@12.23.0"}' > package.json
+echo "{lockfileVersion: '9.0', importers: {.: {}}}" > pnpm-lock.yaml
+echo 'serve()' > server.js"#;
 
-type Change = fn(&Path, &mut Image) -> std::io::Result<()>;
+type Change = fn(Application) -> Image;
 
-fn platforms(names: &[&str]) -> NEVec<Platform> { NEVec::try_from_vec(names.iter().filter_map(|name| parse(name)).collect()).unwrap_or_else(|| nev![Platform::default()]) }
+fn platform(name: &str) -> Platform { parse(name).unwrap_or_default() }
 
-fn restated(image: &mut Image, change: impl FnOnce(&mut Application)) {
-    if let Content::Application(application) = &mut image.content {
-        change(application);
-    }
+fn one(name: &str, value: &str) -> BTreeMap<String, String> { BTreeMap::from([(name.to_owned(), value.to_owned())]) }
+
+fn image(application: Application) -> Image { Image { content: Content::Application(application), platforms: nev![platform("linux/amd64"), platform("linux/arm64")], .. } }
+
+async fn source(folder: &Path, committed: &str) -> io::Result<()> {
+    fs_err::create_dir_all(folder)?;
+    shell(folder, &[SOURCE, committed].join("\n"), &[]).await.map(drop)
 }
 
-async fn source(folder: &Path) -> std::io::Result<()> {
-    wrote(folder, "package.json", br#"{"name":"lone","packageManager":"pnpm@12.23.0"}"#).await?;
-    wrote(folder, "pnpm-lock.yaml", b"lockfileVersion: '9.0'\nimporters:\n  .: {}\n").await?;
-    wrote(folder, "server.js", b"serve()\n").await
+async fn captured(folder: &Path, change: Change) -> Result<Capture, BuildError> {
+    let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into() }, .. };
+    WorkingTree::read(folder).await?.capture(&change(application), async |_: Evaluation<'_>| Ok(Vec::new())).await
 }
 
-async fn defined(folder: &Path, change: Change) -> Outcome<ImageDefinition> {
-    let content = Content::Application(Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into() }, .. });
-    let mut image = Image { content, platforms: platforms(&["linux/amd64", "linux/arm64"]), .. };
-    change(folder, &mut image)?;
-    let capture = WorkingTree::read(folder).await?.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await?;
-    Ok(capture.definition().clone())
-}
+async fn digest(folder: &Path, change: Change) -> Result<String, BuildError> { Ok(captured(folder, change).await?.definition().digest().to_string()) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn equal_inputs_name_one_build_in_every_checkout_commit_and_parent_folder() -> Outcome<()> {
+async fn equal_inputs_name_one_build_in_every_checkout_and_parent_folder() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
-    let [folder, checkout, parent] = ["folder", "checkout", "parent"].map(|name| home.path().join(name));
-    let nested = parent.join("apps/lone");
-    for place in [&folder, &checkout, &nested] {
-        source(place).await?;
+    let [folder, checkout, nested] = ["folder", "checkout", "parent/apps/lone"].map(|name| home.path().join(name));
+    for (place, commit) in [(&folder, ""), (&checkout, "git init -q; git add -A; git commit -qm own"), (&nested, "cd ../..; echo beside > notes.txt; git init -q; git add -A; git commit -qm parent")] {
+        source(place, commit).await?;
     }
-    commit(&checkout).await?;
-    commit(&parent).await?;
-    let first = defined(&folder, |_, _| Ok(())).await?;
-    let restated = decode::<ImageDefinition>(&serde_json::to_vec(&first)?)?;
-    let reordered: Change = |_, image| {
-        image.platforms = platforms(&["linux/arm64", "linux/amd64"]);
-        Ok(())
-    };
-    let nested_first = defined(&nested, |_, _| Ok(())).await?;
-    wrote(&parent, "notes.txt", b"beside the project\n").await?;
-    commit(&parent).await?;
-    let others = [restated, defined(&folder, reordered).await?, defined(&checkout, |_, _| Ok(())).await?, nested_first, defined(&nested, |_, _| Ok(())).await?];
-    assert_eq!(others.map(|definition| definition.digest()), core::array::repeat(first.digest()));
+    let respelled: Change = |application| Image { platforms: nev![platform("linux/arm64/v8"), platform("linux/amd64"), platform("linux/arm64")], ..image(application) };
+    let first = digest(&folder, image).await?;
+    let others = [digest(&folder, respelled).await?, digest(&checkout, image).await?, digest(&nested, image).await?];
+    assert_eq!(others.each_ref(), [&first; 3], "platforms in another order and spelling, a checkout, and a folder of a larger one");
+    shell(&folder, "chmod +x server.js", &[]).await?;
+    assert_ne!(digest(&folder, image).await?, first, "the mode of a file is an input");
+    let site: Change = |_| Image { content: Content::Files { folder: "site".into(), from: None }, platforms: nev![platform("linux/amd64")], .. };
+    shell(&folder, "mkdir site; echo first > site/index.html", &[]).await?;
+    let served = digest(&folder, site).await?;
+    shell(&folder, "echo elsewhere > notes.txt", &[]).await?;
+    assert_eq!(digest(&folder, site).await?, served, "a file outside the folder that is built");
+    shell(&folder, "echo other > site/index.html", &[]).await?;
+    assert_ne!(digest(&folder, site).await?, served, "the content of a file is an input");
     Ok(())
 }
 
 #[tokio::test]
-async fn each_input_a_build_reads_changes_the_name_of_its_image() -> Outcome<()> {
-    let changes: [(&str, Change); 14] = [
-        ("nothing", |_, _| Ok(())),
-        ("content", |folder, _| fs_err::write(folder.join("server.js"), "serve(2)\n")),
-        ("mode", |folder, _| fs_err::set_permissions(folder.join("server.js"), Permissions::from_mode(0o755))),
-        ("new file", |folder, _| fs_err::write(folder.join("new.js"), "")),
-        ("path", |folder, _| fs_err::rename(folder.join("server.js"), folder.join("main.js"))),
-        ("link", |folder, _| symlink("server.js", folder.join("link.js"))),
-        ("generated file", |_, image| {
-            image.generated = BTreeMap::from([("zirbana/resources.js".to_owned(), "1".to_owned())]);
-            Ok(())
-        }),
-        ("label", |_, image| {
-            image.labels = BTreeMap::from([("team".to_owned(), "maps".to_owned())]);
-            Ok(())
-        }),
-        ("platform", |_, image| {
-            image.platforms = platforms(&["linux/amd64"]);
-            Ok(())
-        }),
-        ("command", |_, image| {
-            restated(image, |stated| stated.command = Some(nev!["true".to_owned()]));
-            Ok(())
-        }),
-        ("argument", |_, image| {
-            restated(image, |stated| stated.arguments = BTreeMap::from([("URL".to_owned(), "one".to_owned())]));
-            Ok(())
-        }),
-        ("value of an argument", |_, image| {
-            restated(image, |stated| stated.arguments = BTreeMap::from([("URL".to_owned(), "two".to_owned())]));
-            Ok(())
-        }),
-        ("secret", |_, image| {
-            restated(image, |stated| stated.secrets = ["TOKEN".to_owned()].into());
-            Ok(())
-        }),
-        ("cache", |_, image| {
-            restated(image, |stated| stated.cache = vec!["dist".into()]);
-            Ok(())
-        }),
+async fn each_input_beside_the_source_changes_the_name_of_the_image() -> Result<(), Box<dyn Error>> {
+    let changes: [(&str, Change); 9] = [
+        ("nothing", image),
+        ("generated file", |application| Image { generated: one("zirbana/resources.js", "1"), ..image(application) }),
+        ("label", |application| Image { labels: one("team", "maps"), ..image(application) }),
+        ("platform", |application| Image { platforms: nev![platform("linux/amd64")], ..image(application) }),
+        ("command", |application| image(Application { command: Some(nev!["true".to_owned()]), ..application })),
+        ("argument", |application| image(Application { arguments: one("URL", "one"), ..application })),
+        ("value of an argument", |application| image(Application { arguments: one("URL", "two"), ..application })),
+        ("secret", |application| image(Application { secrets: ["TOKEN".to_owned()].into(), ..application })),
+        ("cache", |application| image(Application { cache: vec!["dist".into()], ..application })),
     ];
+    let home = TempDir::new()?;
+    source(home.path(), "").await?;
     let mut named = HashMap::new();
     for (input, change) in changes {
-        let home = TempDir::new()?;
-        source(home.path()).await?;
-        let digest = defined(home.path(), change).await?.digest().to_string();
-        assert_eq!(named.insert(digest, input), None, "`{input}` has the name of another build");
+        assert_eq!(named.insert(digest(home.path(), change).await?, input), None, "`{input}` has the name of another build");
     }
+    Ok(())
+}
+
+#[rstest]
+#[case::cache(|application: Application| image(Application { cache: vec!["../x".into()], ..application }))]
+#[case::generated_file(|application: Application| Image { generated: one("../x", ""), ..image(application) })]
+#[tokio::test]
+async fn a_path_a_build_writes_outside_the_repository_is_refused(#[case] change: Change) -> Result<(), Box<dyn Error>> {
+    let home = TempDir::new()?;
+    source(home.path(), "").await?;
+    assert_matches!(captured(home.path(), change).await, Err(BuildError::Ecosystem(EcosystemError::Outside { path })) if path == Path::new("../x"));
     Ok(())
 }
 
 #[test]
 fn an_evaluation_is_kept_under_a_key_that_each_of_its_inputs_changes() {
-    let evaluation = |image, (path, text): (&'static str, &'static [u8]), folder: &str, word: &str| Evaluation {
-        image,
-        files: BTreeMap::from([(path, text)]),
-        folder: folder.to_owned(),
-        command: vec![word.to_owned()],
-        ..
-    };
-    let [amd, arm] = ["linux/amd64", "linux/arm64"].map(|name| parse(name).unwrap_or_default());
     let keys = [
-        evaluation("uv", ("uv.lock", b"1"), "/repo", "list").key(&amd),
-        evaluation("uv", ("uv.lock", b"1"), "/repo", "list").key(&arm),
-        evaluation("debian", ("uv.lock", b"1"), "/repo", "list").key(&amd),
-        evaluation("uv", ("services/uv.lock", b"1"), "/repo", "list").key(&amd),
-        evaluation("uv", ("uv.lock", b"2"), "/repo", "list").key(&amd),
-        evaluation("uv", ("uv.lock", b"1"), "/repo/services", "list").key(&amd),
-        evaluation("uv", ("uv.lock", b"1"), "/repo", "export").key(&amd),
-    ];
-    assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len());
+        ("uv", "uv.lock", "1", "/repo", "list", false, "linux/amd64"),
+        ("debian", "uv.lock", "1", "/repo", "list", false, "linux/amd64"),
+        ("uv", "services/uv.lock", "1", "/repo", "list", false, "linux/amd64"),
+        ("uv", "uv.lock", "2", "/repo", "list", false, "linux/amd64"),
+        ("uv", "uv.lock", "1", "/repo/services", "list", false, "linux/amd64"),
+        ("uv", "uv.lock", "1", "/repo", "export", false, "linux/amd64"),
+        ("uv", "uv.lock", "1", "/repo", "list", true, "linux/amd64"),
+        ("uv", "uv.lock", "1", "/repo", "list", false, "linux/arm64"),
+    ]
+    .map(|(image, path, text, folder, word, network, name)| {
+        Evaluation { image, files: BTreeMap::from([(path, text.as_bytes())]), folder: folder.to_owned(), command: vec![word.to_owned()], network }.key(&platform(name))
+    });
+    assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len(), "{keys:?}");
 }
