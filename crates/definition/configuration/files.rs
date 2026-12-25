@@ -1,3 +1,4 @@
+use core::iter;
 use std::io::{self, Write};
 use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
@@ -21,14 +22,10 @@ impl SourceTree<'_> {
     pub async fn write<'app>(&self, files: impl IntoIterator<Item = (&'app Name, impl AsRef<Path>, String)>) -> Result<Vec<PathBuf>, (Name, ProjectError)> {
         let files = files.into_iter().map(|(app, path, text)| (app.clone(), self.root.join(path), text)).collect::<Vec<_>>();
         let writing = spawn_blocking(move || {
-            let planned = files.into_iter().map(|(app, file, text)| match edits(&file, text) {
-                Ok(edits) => Ok((app, file, edits)),
-                Err(error) => Err((app, error)),
-            });
-            let planned = planned.collect::<Result<Vec<_>, _>>()?;
-            let written = planned.into_iter().map(|(app, file, edits)| match edits.iter().try_for_each(|(path, text)| replace(path, text).map_err(unread(path))) {
-                Ok(()) => Ok(file),
-                Err(error) => Err((app, error)),
+            let planned = files.into_iter().map(|(app, file, text)| edits(&file, text).map_err(|error| (app.clone(), error)).map(|edits| (app, file, edits)));
+            let written = planned.collect::<Result<Vec<_>, _>>()?.into_iter().map(|(app, file, edits)| {
+                let replaced = edits.iter().try_for_each(|(path, text)| replace(path, text).map_err(unread(path)));
+                replaced.map(|()| file).map_err(|error| (app, error))
             });
             written.collect::<Result<Vec<_>, _>>()
         });
@@ -44,15 +41,11 @@ fn edits(file: &Path, text: String) -> Result<Vec<(PathBuf, String)>, ProjectErr
         let own = names.process_results(|names| names.filter(|name| name != "__pycache__" && !name.as_encoded_bytes().starts_with(b".")).min())?;
         Ok::<_, io::Error>((held, existing(fs_err::read(&mark))?, own))
     };
-    match observe().map_err(unread(file))? {
-        (Some(held), ..) if held == text => Ok(Vec::new()),
-        (_, Some(rule), _) if rule.trim_ascii() == MARK.trim_ascii().as_bytes() => Ok(vec![(file.to_owned(), text)]),
-        (Some(held), ..) if held.lines().take(3).any(|line| line.contains(SIGNATURE)) => Ok(vec![(file.to_owned(), text)]),
-        (_, None, None) => Ok(vec![(mark, MARK.to_owned()), (file.to_owned(), text)]),
-        (_, rule, own) => {
-            let held = rule.and(mark.file_name()).or(own.as_deref()).unwrap_or_default();
-            Err(ProjectError::Taken { target: folder.to_owned(), holder: format!("a folder with the app's own `{}`", held.display()) })
-        }
+    let (held, rule, own) = observe().map_err(unread(file))?;
+    let is_ours = rule.as_deref() == Some(MARK.as_bytes()) || held.as_ref().is_some_and(|held| held.lines().take(3).any(|line| line.contains(SIGNATURE)));
+    match rule.and(mark.file_name()).or(own.as_deref()) {
+        Some(other) if !is_ours => Err(ProjectError::Taken { target: folder.to_owned(), holder: format!("a folder with the app's own `{}`", other.display()) }),
+        _ => Ok(iter::chain((!is_ours).then(|| (mark, MARK.to_owned())), (held.as_ref() != Some(&text)).then(|| (file.to_owned(), text))).collect()),
     }
 }
 

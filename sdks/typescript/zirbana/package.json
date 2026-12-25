@@ -50,9 +50,9 @@
     }
   },
   "devDependencies": {
-    "@opentelemetry/api": "1.10.0",
-    "@types/node": "26.6.12",
-    "postgres": "4.3.0",
-    "typescript": "7.2.0-dev.20261217.1"
+    "@opentelemetry/api": "catalog:",
+    "@types/node": "catalog:",
+    "postgres": "catalog:",
+    "typescript": "catalog:"
   }
 }
