@@ -7,6 +7,7 @@ use google_cloud_auth::credentials::{self, CacheableResource, Credentials, exter
 use google_cloud_gax::client_builder::ClientBuilder;
 use google_cloud_gax::client_builder::internal::ClientFactory;
 use google_cloud_gax::error::rpc::Code;
+use google_cloud_gax::error::{CredentialsError, Error};
 use google_cloud_gax::paginator::ItemPaginator;
 use google_cloud_gax::paginator::internal::PageableResponse;
 use google_cloud_gax::retry_policy::{Aip194Strict, RetryPolicyExt};
@@ -19,8 +20,8 @@ use crate::cache::Cache;
 use crate::cloud_sql;
 #[cfg(feature = "google-compute")]
 use crate::compute_engine;
-use crate::errors::{Answer, ProviderError};
-use crate::http::parse;
+use crate::errors::{Answer, ProviderError, present};
+use crate::http::{parse, retry_after};
 use crate::provider::{Operation, Progress, Provider};
 use crate::resource::Location;
 use crate::supplier::Scope;
@@ -127,20 +128,14 @@ impl Scope for Project {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn optional<T>(answer: Result<T, google_cloud_gax::error::Error>, operation: &'static str) -> Result<Option<T>, ProviderError> {
-    match answer {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if status(&error) == Some(StatusCode::NOT_FOUND) => Ok(None),
-        Err(error) => Err(ProviderError::sdk(Provider::Google, operation)(error)),
-    }
-}
+pub fn optional<T>(answer: Result<T, Error>, operation: &'static str) -> Result<Option<T>, ProviderError> { present(answer.map_err(ProviderError::sdk(Provider::Google, operation))) }
 
-pub fn items<Page>(pages: impl ItemPaginator<Page, google_cloud_gax::error::Error>) -> impl Stream<Item = Result<Page::PageItem, google_cloud_gax::error::Error>> + Send
+pub fn items<Page>(pages: impl ItemPaginator<Page, Error>) -> impl Stream<Item = Result<Page::PageItem, Error>> + Send
 where Page: PageableResponse {
     stream::unfold(pages, async |mut held| held.next().await.map(|item| (item, held)))
 }
 
-pub fn write_error(operation: &'static str) -> impl Fn(google_cloud_gax::error::Error) -> ProviderError { move |source| ProviderError::sdk(Provider::Google, operation)(source).mutation() }
+pub fn write_error(operation: &'static str) -> impl Fn(Error) -> ProviderError { move |source| ProviderError::sdk(Provider::Google, operation)(source).mutation() }
 
 #[cfg(any(feature = "google-compute", feature = "google-sql"))]
 pub(crate) fn submitted(project: &str, service: &Service, name: Option<String>) -> Result<Operation, ProviderError> {
@@ -148,12 +143,17 @@ pub(crate) fn submitted(project: &str, service: &Service, name: Option<String>) 
     name.filter(|name| !name.is_empty()).map(|name| Operation::new(Provider::Google, serde_json::json!((project, service, name)))).ok_or_else(missing)
 }
 
-pub(crate) fn answer(source: &(dyn error::Error + 'static)) -> Option<Answer> {
-    let failure = source.downcast_ref::<google_cloud_gax::error::Error>()?;
-    Some(Answer { status: status(failure), unsent: failure.is_binding() || failure.is_serialization() || failure.is_connect() || failure.is_authentication(), ..Answer::default() })
+pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
+    let issue = |failure: &CredentialsError| Answer::unissued(!failure.is_transient());
+    let call = |failure: &Error| Answer {
+        status: status(failure),
+        after: retry_after(|name| failure.http_headers()?.get(name)?.to_str().ok()),
+        is_unsent: failure.is_binding() || failure.is_serialization() || failure.is_connect(),
+    };
+    cause.downcast_ref().map(issue).or_else(|| cause.downcast_ref().filter(|failure: &&Error| !failure.is_exhausted() && !failure.is_authentication()).map(call))
 }
 
-fn status(failure: &google_cloud_gax::error::Error) -> Option<StatusCode> {
+fn status(failure: &Error) -> Option<StatusCode> {
     failure.http_status_code().and_then(|status| StatusCode::from_u16(status).ok()).or_else(|| match failure.status()?.code {
         Code::InvalidArgument | Code::OutOfRange => Some(StatusCode::BAD_REQUEST),
         Code::Unauthenticated => Some(StatusCode::UNAUTHORIZED),

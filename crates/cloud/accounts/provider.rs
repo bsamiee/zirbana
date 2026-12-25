@@ -3,6 +3,7 @@ use core::fmt;
 use core::num::NonZero;
 use core::time::Duration;
 
+use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use itertools::Itertools;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -93,6 +94,17 @@ pub enum Progress {
 impl Progress {
     #[must_use]
     pub const fn is_pending(&self) -> bool { matches!(self, Self::Pending { .. }) }
+}
+
+#[derive(Debug)]
+pub struct Looks(ExponentialBackoff);
+
+impl Default for Looks {
+    fn default() -> Self { Self(ExponentialBuilder::default().with_jitter().with_max_delay(Duration::from_secs(15)).without_max_times().build()) }
+}
+
+impl Looks {
+    pub fn after(&mut self, asked: Option<Duration>) -> Duration { asked.or_else(|| self.0.next()).unwrap_or_default() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
