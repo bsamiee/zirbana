@@ -68,6 +68,7 @@ declare
     idle constant interval := '30 seconds';
     most int;
     appended int;
+    expired regclass[];
 begin
     if not pg_try_advisory_xact_lock(hashtextextended('jobs.maintain', 0)) then
         return idle;
@@ -77,7 +78,7 @@ begin
     appended := (select sum(jobs.append_records(h.name)) from jobs.stream h);
     begin
         perform set_config('lock_timeout', '100ms', true);
-        perform jobs.drop_partitions(array(
+        expired := array(
             select z.relation
             from (select p.*, h.next_position, h.max_bytes, q.retention,
                          sum(case when h.max_bytes is not null then pg_total_relation_size(p.relation) end) over (partition by p.stream order by p.first_position desc) as newer_bytes
@@ -85,7 +86,8 @@ begin
             where z.end_position <= z.next_position
               and (z.newer_bytes > z.max_bytes
                    or (select r.position from jobs.stream_record r where r.stream = z.stream and r.position >= z.first_position and r.position < z.end_position
-                         and r.sent_at >= statement_timestamp() - z.retention order by r.position desc limit 1) is null)));
+                         and r.sent_at >= statement_timestamp() - z.retention order by r.position desc limit 1) is null));
+        perform jobs.drop_partitions(expired);
     exception when lock_not_available then
         null;
     end;
