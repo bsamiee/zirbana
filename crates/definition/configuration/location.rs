@@ -134,8 +134,7 @@ impl Target {
     #[must_use]
     pub fn render(&self, app: &App) -> String {
         match self {
-            Self::TypeScript => crate::typescript::render(app, true, None),
-            Self::JavaScript => crate::typescript::render(app, false, None),
+            Self::TypeScript | Self::JavaScript => crate::typescript::render(app, *self == Self::TypeScript, None),
             Self::Python => crate::python::render(app, None),
             Self::Rust { library } => crate::rust::render(app, *library),
             Self::CSharp { library } => crate::csharp::render(app, *library),

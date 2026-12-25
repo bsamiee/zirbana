@@ -1,4 +1,3 @@
-use core::iter;
 use std::collections::HashSet;
 
 use genco::lang::python;
@@ -41,8 +40,7 @@ fn operation(query: &Query<'_>, names: &HashSet<String>) -> python::Tokens {
         let classes = paths.split(" | ").map(|path| class(path, names));
         quote!($(for held in classes join ($[' ']|$[' ']) => $(if is_array { Array[$held] } else { $held }))$(if is_nullable { $[' ']| None }))
     };
-    let Description { name, parameters, columns } = &query.description;
-    let numbered = &(1..=parameters.len()).map(|index| format!("p{index}")).collect::<Vec<_>>();
+    let (Description { name, columns, .. }, parameters) = (&query.description, &query.parameters('p'));
     let last = columns.iter().enumerate().filter(|(index, column)| columns.iter().skip(index + 1).all(|later| later.name != column.name));
     let statement = query.statement.replace('\\', r"\\").replace('\r', r"\r").replace(r#"""""#, r#"""\""#);
     quote! {
@@ -61,13 +59,12 @@ fn operation(query: &Query<'_>, names: &HashSet<String>) -> python::Tokens {
         )
         @$(class("staticmethod", names))
         def $(python_identifier(name))(
-            $(for (number, data_type) in iter::zip(numbered, parameters) =>
-                $(let Values { python: [accepted, _], is_array, .. } = data_type.into())
-                $number: $(union(accepted, is_array, true)),
+            $(for (number, Values { python: [accepted, _], is_array, .. }) in parameters =>
+                $number: $(union(accepted, *is_array, true)),
                 $['\r']
             )
-            $(if !numbered.is_empty() => /,)
+            $(if !parameters.is_empty() => /,)
         ) -> Statement:
-            return $(format!("\"\"\"\\\n{statement}\\\n\"\"\"")), [$(numbered.join(", "))]
+            return $(format!("\"\"\"\\\n{statement}\\\n\"\"\"")), [$(parameters.iter().map(|(number, _)| number).join(", "))]
     }
 }

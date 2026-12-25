@@ -91,7 +91,6 @@ cp /tmp/sources "$built""#;
         stores: &["/cargo"],
         outputs: &["/target"],
         build: exec_form(["sh", "-ec", INCREMENTAL, "sh"].into_iter().chain(words)),
-        output: folder.to_owned(),
         runtime: iter::chain(application.trusted("/etc/ssl/certs/ca-certificates.crt"), [runtime]).join("\n"),
         ..
     }

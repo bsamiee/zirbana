@@ -84,9 +84,9 @@ pub(super) fn read(application: &Application, project: &Path, held: &BTreeMap<St
 }
 
 fn steps(application: &Application, workspace: &Workspace<'_>, unpackaged: bool) -> Result<Steps, EcosystemError> {
-    let (project, output, path) = (workspace.quoted()?, in_repository(&workspace.folder), "ENV PATH=/venv/bin:$PATH");
+    let (project, path) = (workspace.quoted()?, "ENV PATH=/venv/bin:$PATH");
     let compiled = |folder: &str| format!(" && {{ python -I -m compileall -qfj0 --invalidation-mode unchecked-hash {folder} || :; }}");
-    let (compiling, copied) = if unpackaged { (compiled(&project), Some(packaged(&output))) } else { (String::new(), None) };
+    let (compiling, copied) = if unpackaged { (compiled(&project), Some(packaged(&in_repository(&workspace.folder)))) } else { (String::new(), None) };
     let sync = format!(
         "UV_COMPILE_BYTECODE=0 uv sync --project {project} --locked --no-install-local --no-dev \
          && uv export -q --project {project} --frozen --no-dev --no-hashes --no-editable --only-emit-local -o /tmp/local \
@@ -106,7 +106,6 @@ fn steps(application: &Application, workspace: &Workspace<'_>, unpackaged: bool)
         stores: &["/root/.cache/uv"],
         build,
         package,
-        output,
         runtime: installed.into_iter().chain([path.to_owned()]).chain(copied).chain(application.trusted("/etc/ssl/cert.pem")).join("\n"),
         ..
     })

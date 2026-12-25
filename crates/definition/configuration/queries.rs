@@ -13,6 +13,10 @@ pub struct Query<'app> {
 }
 
 impl Query<'_> {
+    pub(crate) fn parameters(&self, prefix: char) -> Vec<(String, Values)> {
+        self.description.parameters.iter().zip(1..).map(|(data_type, number)| (format!("{prefix}{number}"), data_type.into())).collect()
+    }
+
     pub(crate) fn refused(&self, reason: String) -> QueryError { QueryError { resource: self.resource.to_owned(), query: self.description.name.clone(), reason } }
 }
 

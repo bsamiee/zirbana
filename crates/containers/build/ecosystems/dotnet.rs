@@ -120,17 +120,15 @@ pwsh -NoProfile -CommandWithArgs "$1" "$sdk" "$2" "$3""#;
 }
 
 fn steps(application: &Application, workspace: &Workspace<'_>, aot: bool) -> Result<Steps, EcosystemError> {
-    let (custom, member) = (application.command.is_some(), workspace.quoted()?);
-    let output = if custom { in_repository(folder(&workspace.folder)) } else { "/out".to_owned() };
-    let runtime = packaged(&output);
+    let (output, member) = (application.command.is_none().then_some("/out"), workspace.quoted()?);
     Ok(Steps {
         native: !aot,
         prelude: Some("ENV NUGET_SCRATCH=/root/.nuget/scratch".to_owned()),
-        install: Some(format!("dotnet restore {member} -a $TARGETARCH{}", if custom { "" } else { " -p:SelfContained=true -p:Configuration=Release" })),
+        install: Some(format!("dotnet restore {member} -a $TARGETARCH{}", if output.is_some() { " -p:SelfContained=true -p:Configuration=Release" } else { "" })),
         stores: &["/root/.nuget"],
         build: application.custom().unwrap_or_else(|| format!("dotnet publish {member} -a $TARGETARCH --self-contained -o /out")),
         output,
-        runtime,
+        runtime: output.map_or_else(|| packaged(&in_repository(folder(&workspace.folder))), packaged),
         ..
     })
 }

@@ -253,16 +253,16 @@ impl<'held> Project<'held> {
     }
 
     fn steps(&self, application: &Application) -> Result<Steps, EcosystemError> {
-        let (workspace, manager, custom) = (&self.workspace, self.manager, application.custom());
+        let (workspace, manager) = (&self.workspace, self.manager);
         let Workspace { root, folder, member, .. } = workspace;
-        let (output, is_root) = (in_repository(folder), member.is_empty());
+        let is_root = member.is_empty();
         let package = if manager == PackageManager::Yarn { "@yarnpkg/cli-dist".to_owned() } else { manager.to_string() };
         let mount = cache_mount("/root/.npm", &self.images.builder.digest, false);
         let installed = self.release.as_ref().map(|release| format!("RUN {mount} npm install --global --force --allow-scripts={package} {package}@{release}"));
         let without_scripts = |install: &str| Some(format!("{{ npm pkg delete scripts --include-workspace-root --workspaces 2>/dev/null || npm pkg delete scripts; }} && {install}"));
         let built = |folders: &[String], option: &str| folders.iter().map(|at| format!("{manager} {option}{at} run --if-present build")).join(" && ");
         let placed = |copying: &str| format!("WORKDIR {}\n{copying}", escaped(&join("/app", folder)));
-        Ok(match manager {
+        let steps = match manager {
             PackageManager::Pnpm => {
                 let filter = format!("./{member}");
                 let closure = shlex::try_quote(&format!("{{{filter}}}..."))?.into_owned();
@@ -270,22 +270,20 @@ impl<'held> Project<'held> {
                 let selected = format!("{}--filter {closure}", if is_root_installed { "--filter '{.}' " } else { "" });
                 let trusted = escaped(&join(&in_repository(root), ".npmrc"));
                 let (packing, packaged) = if is_root {
-                    ("pnpm prune --prod --ignore-scripts --config.confirm-modules-purge=false".to_owned(), &*output)
+                    ("pnpm prune --prod --ignore-scripts --config.confirm-modules-purge=false".to_owned(), in_repository(folder))
                 } else {
                     let deploy = "--prod --config.deploy-all-files=true --config.inject-workspace-packages=true deploy /out --prefer-offline";
-                    (format!("pnpm --filter {} {deploy}", shlex::try_quote(&filter)?), "/out")
+                    (format!("pnpm --filter {} {deploy}", shlex::try_quote(&filter)?), "/out".to_owned())
                 };
-                let runtime = placed(&copy("build", packaged, "."));
                 Steps {
                     lockfile_only: true,
-                    prelude: installed.map(|step| format!("{step}\nENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project PNPM_CONFIG_NPMRC_AUTH_FILE={trusted}")),
+                    prelude: Some(format!("ENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project PNPM_CONFIG_NPMRC_AUTH_FILE={trusted}")),
                     install: is_root_installed.then(|| format!("pnpm fetch {selected}")),
                     prepare: Some(format!("pnpm install {selected} --prefer-offline --frozen-lockfile")),
                     stores: &["/root/.local/share/pnpm/store"],
-                    build: custom.unwrap_or_else(|| format!("pnpm --filter {closure} run --if-present build")),
+                    build: format!("pnpm --filter {closure} run --if-present build"),
                     package: Some(packing),
-                    output,
-                    runtime,
+                    runtime: placed(&copy("build", &packaged, ".")),
                     ..
                 }
             }
@@ -294,13 +292,11 @@ impl<'held> Project<'held> {
                 let install = format!("bun install --frozen-lockfile --filter ./ --filter {}", folders.iter().format(" --filter "));
                 let program = "/usr/local/bin/bun";
                 Steps {
-                    prelude: installed,
                     install: without_scripts(&install),
                     prepare: Some(install),
                     stores: &["/root/.bun/install/cache"],
-                    build: custom.unwrap_or_else(|| built(&folders, "--cwd=")),
+                    build: built(&folders, "--cwd="),
                     package: Some("mkdir -p node_modules && bun prune --production".to_owned()),
-                    output,
                     runtime: format!("{}\n{}", copy("build", program, program), placed(&self.copied()?)),
                     ..
                 }
@@ -309,13 +305,12 @@ impl<'held> Project<'held> {
                 let quoted = |at: &str| Ok::<_, EcosystemError>(shlex::try_quote(self.names.get(at).ok_or_else(|| workspace.unlisted())?)?);
                 let focused = quoted(if is_root { "." } else { member })?;
                 Steps {
-                    prelude: installed.map(|step| format!("{step}\nENV YARN_ENABLE_GLOBAL_CACHE=1 YARN_ENABLE_TELEMETRY=0 YARN_NODE_LINKER=node-modules")),
+                    prelude: Some("ENV YARN_ENABLE_GLOBAL_CACHE=1 YARN_ENABLE_TELEMETRY=0 YARN_NODE_LINKER=node-modules".to_owned()),
                     install: Some("yarn install --immutable --mode=skip-build".to_owned()),
                     prepare: Some(format!("yarn workspaces focus {} {focused}", quoted(".")?)),
                     stores: &["/root/.yarn/berry"],
-                    build: custom.unwrap_or_else(|| format!("yarn workspaces foreach --recursive --parallel --topological-dev --from {focused} run build")),
+                    build: format!("yarn workspaces foreach --recursive --parallel --topological-dev --from {focused} run build"),
                     package: Some(format!("mkdir -p node_modules && yarn workspaces focus --production {focused}")),
-                    output,
                     runtime: placed(&self.copied()?),
                     ..
                 }
@@ -325,18 +320,18 @@ impl<'held> Project<'held> {
                 let selected = format!("--no-audit --no-fund --include-workspace-root{focused}");
                 let folders = self.dependencies_first()?;
                 Steps {
-                    prelude: installed,
                     install: without_scripts(&format!("npm ci {selected}")),
                     prepare: Some(format!("npm install {selected}")),
                     stores: &["/root/.npm"],
-                    build: custom.unwrap_or_else(|| built(&folders, "--prefix ")),
+                    build: built(&folders, "--prefix "),
                     package: Some(format!("mkdir -p node_modules && npm prune --omit=dev --ignore-scripts {selected}")),
-                    output,
                     runtime: placed(&self.copied()?),
                     ..
                 }
             }
-        })
+        };
+        let prelude = installed.into_iter().chain(steps.prelude).reduce(|installing, setting| format!("{installing}\n{setting}"));
+        Ok(Steps { prelude, build: application.custom().unwrap_or(steps.build), ..steps })
     }
 }
 

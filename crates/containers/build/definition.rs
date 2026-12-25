@@ -89,7 +89,7 @@ pub(crate) struct Steps {
     pub(crate) outputs: &'static [&'static str] = &[],
     pub(crate) build: String,
     pub(crate) package: Option<String> = None,
-    pub(crate) output: String,
+    pub(crate) output: Option<&'static str> = None,
     pub(crate) runtime: String,
 }
 
@@ -103,7 +103,7 @@ impl Recipe {
 
     pub(crate) fn application(application: &Application, inputs: BuildInputs, folder: Option<&Path>) -> Result<Self, EcosystemError> {
         let BuildInputs { root, files, manifests, sources, placeholders, images: BaseImages { builder, runtime }, package_manager, steps } = inputs;
-        let Application { project, command, cache, arguments, secrets, .. } = application;
+        let Application { project, ecosystem, command, cache, arguments, secrets, .. } = application;
         let toolchain = (builder.digest.to_string(), package_manager.as_ref().map(ToString::to_string));
         let stores = steps.stores.iter().map(|target| cache_mount(target, &identity(&(&toolchain, target)), false));
         let mounts = stores.chain(secrets.iter().map(|name| format!("--mount=type=secret,id={name},env={name},required=true"))).collect::<Vec<_>>();
@@ -119,7 +119,13 @@ impl Recipe {
 
         let early = files.iter().chain(manifests.iter().filter(|_| !steps.lockfile_only)).collect::<BTreeSet<_>>();
         let (package, last) = match folder {
-            Some(folder) => (None, served("build", &join(&steps.output, &join_within("", folder)?))),
+            Some(folder) => {
+                let output = match steps.output {
+                    Some(stated) => stated.to_owned(),
+                    None => in_repository(&join_within("", ecosystem.folder())?),
+                };
+                (None, served("build", &join(&output, &join_within("", folder)?)))
+            }
             None => (steps.package, format!("FROM {}\n{}", runtime.reference, steps.runtime)),
         };
         let native = if steps.native { "--platform=$BUILDPLATFORM " } else { "" };

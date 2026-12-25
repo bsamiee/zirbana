@@ -1,5 +1,4 @@
 use core::cmp::Ordering;
-use core::convert::identity;
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -8,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::{OptionFuture, join_all};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use http::StatusCode;
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use nonempty_collections::{NEVec, NonEmptyIterator, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
@@ -186,9 +185,9 @@ impl Builds<'_> {
                 (None, Some(error)) => Err(Arc::clone(error).into()),
                 (None, None) => builds.captured(app, platforms, engine, saves).await,
             };
-            named(app.id.name(), planned)
+            planned.map(|planned| (app.id.name().clone(), planned)).map_err(|error| (app.id.name().clone(), error))
         });
-        let (planned, failed) = planning.buffered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_map(identity);
+        let (planned, failed) = planning.buffered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
         self.planned = planned;
         failed
     }
@@ -210,10 +209,7 @@ impl Builds<'_> {
         let capture = source.definition().digest();
         let finding = self.repository.map(async |repository| self.registry.find(&source.definition().published_in(repository)).await);
         let published = OptionFuture::from(finding).await.transpose()?.flatten();
-        if saves
-            && published.is_none()
-            && let Some(repository) = self.repository
-        {
+        if let Some(repository) = self.repository.filter(|_| saves && published.is_none()) {
             source.publish(&self.registry, repository).await?;
         }
         Ok(Some(Planned { capture, artifact: published.map_or_else(|| Artifact::Capture(Box::new(source)), Artifact::Image) }))
@@ -234,30 +230,31 @@ impl Builds<'_> {
     where
         E: IntoIterator<Item = (&'held Name, Option<(&'held Docker, &'held Platform)>)>,
     {
+        let apps = apps.into_iter().collect::<Vec<_>>();
+        let (registry, repository) = (&self.registry, self.repository);
+        let published = apps.iter().flat_map(|(_, (_, running), _)| running.images.values()).unique().filter_map(|digest| {
+            let reference = repository?.clone_with_digest(digest.to_string());
+            Some((digest, async move { registry.resolve(&reference).await.map_err(Arc::new) }.shared()))
+        });
+        let published = published.collect::<HashMap<_, _>>();
         let restoring = apps.into_iter().map(async |(app, (contents, running), engines)| {
-            let searching = engines.into_iter().map(async |(machine, engine)| {
+            let settling = engines.into_iter().map(async |(machine, engine)| {
+                let at = |error: DeploymentError| error.at(Segment::Machine(machine.clone()));
                 let digests = running.images.get(machine).into_iter().chain(running.images.values()).unique().collect::<Vec<_>>();
                 let looking = engine.map(|(docker, platform)| join_all(digests.iter().map(|digest| docker.image(digest.as_ref(), Some(platform)))));
-                let found = OptionFuture::from(looking).await.map(|answers| answers.into_iter().collect::<Result<Vec<_>, _>>()).transpose();
-                let held = found.map(|found| found.into_iter().flatten().flatten().next().map(|image| image.reference()));
-                (machine, engine.map(|(_, platform)| platform.clone()).or_else(|| offered(machine)), digests, held)
-            });
-            let searched = join_all(searching).await;
-            let unheld = running.images.values().unique().filter(|_| searched.iter().any(|(.., held)| matches!(held, Ok(None))));
-            let resolving = unheld.filter_map(|digest| Some((digest, self.repository?.clone_with_digest(digest.to_string()))));
-            let resolving = resolving.map(async |(digest, reference)| (digest, self.registry.resolve(&reference).await.map_err(Arc::new)));
-            let published = join_all(resolving).await.into_iter().collect::<HashMap<_, _>>();
-            let settled = searched.into_iter().map(|(machine, platform, digests, held)| {
-                let at = |error: DeploymentError| error.at(Segment::Machine(machine.clone()));
-                let (kept, failed): (Vec<_>, Vec<_>) = digests.iter().filter_map(|digest| published.get(digest)).map(Result::as_ref).partition_result();
+                let found = OptionFuture::from(looking).await.into_iter().flatten().collect::<Result<Vec<_>, _>>().map_err(|error| at(error.into()))?;
+                if let Some(image) = found.into_iter().flatten().next() {
+                    return Ok((machine.clone(), image.reference()));
+                }
+                let platform = engine.map(|(_, platform)| platform.clone()).or_else(|| offered(machine));
                 let runs = |variant: &Platform| platform.as_ref().is_none_or(|own| platforms::compare(own, variant).is_some_and(Ordering::is_ge));
-                let pulled = kept.iter().find(|(_, variants)| variants.iter().any(runs)).map(|(image, _)| image.clone());
-                match (held.map_err(|error| at(error.into()))?.or(pulled), failed.into_iter().find(|error| error.status() != Some(StatusCode::NOT_FOUND))) {
-                    (Some(image), _) => Ok((machine.clone(), image)),
-                    (None, Some(unread)) => Err(at(Arc::clone(unread).into())),
+                let (kept, failed): (Vec<_>, Vec<_>) = join_all(digests.iter().filter_map(|digest| published.get(digest).cloned())).await.into_iter().partition_result();
+                match (kept.iter().find(|(_, variants)| variants.iter().any(runs)), failed.into_iter().find(|error| error.status() != Some(StatusCode::NOT_FOUND))) {
+                    (Some((image, _)), _) => Ok((machine.clone(), image.clone())),
+                    (None, Some(unread)) => Err(at(unread.into())),
                     (None, None) => {
                         let variants = kept.iter().flat_map(|(_, variants)| variants).map(|variant| platforms::display(variant).to_string()).unique().join(", ");
-                        let reason = match self.repository {
+                        let reason = match repository {
                             None => "the definition names no `registry`, which keeps every image".to_owned(),
                             Some(repository) if variants.is_empty() => format!("`{}/{}` does not hold it either", repository.registry(), repository.repository()),
                             Some(repository) => format!("`{}/{}` holds it for {variants} alone", repository.registry(), repository.repository()),
@@ -266,10 +263,10 @@ impl Builds<'_> {
                     }
                 }
             });
-            let (images, failed): (BTreeMap<_, _>, Vec<_>) = settled.partition_result();
-            named(app, DeploymentError::all(failed).map(|()| (contents.clone(), images)))
+            let (images, failed): (BTreeMap<_, _>, Vec<_>) = join_all(settling).await.into_iter().partition_result();
+            DeploymentError::all(failed).map(|()| (app.clone(), (contents.clone(), images))).map_err(|error| (app.clone(), error))
         });
-        let (restored, failed) = join_all(restoring).await.into_iter().partition_map(identity);
+        let (restored, failed) = join_all(restoring).await.into_iter().partition_result();
         self.restored = restored;
         failed
     }
@@ -360,11 +357,4 @@ async fn loaded(capture: &Capture, registry: &Client, (project, app): (&Project,
     let folder = format!("{NAMESPACE}/{}/{}", project.name, app.id.name());
     let repository = &Reference::with_tag(zirbana_registry::Host::DOCKER_HUB.to_string(), folder, String::new());
     Ok(Box::pin(capture.build(&Build { registry, repository, destination: Destination::Engines(engines), secrets: held, .. })).await?)
-}
-
-fn named<T>(app: &Name, outcome: Result<T, DeploymentError>) -> Either<(Name, T), (Name, DeploymentError)> {
-    match outcome {
-        Ok(held) => Either::Left((app.clone(), held)),
-        Err(error) => Either::Right((app.clone(), error)),
-    }
 }
