@@ -295,8 +295,8 @@ async fn an_unreachable_home_stops_a_move_until_postgres_accepts_connections_aga
     admin.close().await?;
     assert_eq!(queues.rows().await?, before, "apply returned {outcome:?}");
     let failure = deployment_failure(outcome);
-    assert_matches!(&failure, Some(DeploymentError::At { source: deref!(DeploymentError::Postgres(PostgresError::Session { database, source, .. })), .. })
-        if database == "media_db" && source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("55000"));
+    assert_matches!(&failure, Some(DeploymentError::At { source: deref!(DeploymentError::Postgres(PostgresError::Session { database, error, .. })), .. })
+        if database == "media_db" && error.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("55000"));
     queues.move_to_archive().await?;
     let sent = queues.source.send("uploads", 29).await?;
     assert_eq!(relay(&queues.source.mover, &queues.archive.mover).await?, ["accepted"], "api_db forwards {sent}");
