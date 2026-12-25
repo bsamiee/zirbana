@@ -42,6 +42,23 @@ static void Report(string app, string form, string entry, Func<object> read)
 
 static void Print(params string[] cells) => Console.Write(string.Join('\x1F', cells) + '\x1E');
 
+class Resource<T>;
+
+namespace _3d.my_api.System
+{
+    enum Clock;
+}
+
+namespace _3d.my_api.Zirbana
+{
+    enum Client;
+}
+
+namespace _3d.my_api.@event.server.Resources
+{
+    enum Messages;
+}
+
 namespace _3d.my_api.@event.server
 {
     enum Connections;
@@ -49,6 +66,8 @@ namespace _3d.my_api.@event.server
     enum Environment;
 
     enum Fault;
+
+    enum RelationalDatabaseConnection;
 
     enum Secret;
 
