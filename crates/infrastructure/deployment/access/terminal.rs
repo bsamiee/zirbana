@@ -14,6 +14,7 @@ use zirbana_terminal::process::ExitStatus;
 use zirbana_terminal::raw_mode::Terminal;
 
 use crate::DeploymentError;
+use crate::requests::Streams;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -25,7 +26,7 @@ enum Mode {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn print(messages: impl Stream<Item = Result<LogOutput, Error>>, (stdout, stderr): (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<(), DeploymentError> {
+pub(super) async fn print(messages: impl Stream<Item = Result<LogOutput, Error>>, Streams { stdout, stderr }: Streams<'_>) -> Result<(), DeploymentError> {
     relay(messages, &mut OutputStreams::new(stdout, stderr), Mode::Logs).await
 }
 
@@ -56,10 +57,11 @@ async fn relay(messages: impl Stream<Item = Result<LogOutput, Error>>, output: &
             }
             outcome => outcome?,
         }
-        if match mode {
+        let is_closed = match mode {
             Mode::Logs => output.any_closed(),
             Mode::Exec { tty } => !tty && output.all_closed(),
-        } {
+        };
+        if is_closed {
             break;
         }
     }

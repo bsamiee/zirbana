@@ -181,7 +181,7 @@ impl Studio {
     async fn apply(&self, project: &Project) -> Result<Applied, DeploymentError> { self.apply_until(project, CancellationToken::new()).await }
 
     async fn apply_until(&self, project: &Project, token: CancellationToken) -> Result<Applied, DeploymentError> {
-        let proposal = Proposal::prepare(&Run::new("plan", Timestamp::now()), project.document(), (&self.environment, &BTreeSet::new()), &self.host).await?;
+        let proposal = Proposal::prepare(&Run::new("plan", Timestamp::now()), project.document(), &self.environment, &BTreeSet::new(), &self.host).await?;
         Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()).with_cancellation(token), None)).await
     }
 

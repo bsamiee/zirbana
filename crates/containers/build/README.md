@@ -10,11 +10,12 @@ use oci_spec::distribution::Reference;
 use zirbana_build::ecosystems::evaluation::Evaluator;
 use zirbana_build::{Build, BuildError, Builder, Content, Destination, Image, WorkingTree};
 use zirbana_docker::{Docker, Namespace};
+use zirbana_filesystem::Cache;
 use zirbana_registry::{Client, PinnedImage};
 
 async fn publish(docker: &Docker, registry: &Client, repository: &Reference) -> Result<PinnedImage, NEVec<BuildError>> {
     let platform = docker.daemon().await.map_err(BuildError::from)?.platform;
-    let evaluator = Evaluator::new(".cache/evaluations".into(), Namespace::new("site"), registry.credentials().clone());
+    let evaluator = Evaluator::new(Cache::new(".cache/evaluations".into(), ".".into()), Namespace::new("site"), registry.credentials().clone());
     let working = WorkingTree::read(Path::new(".cache/snapshots"), Path::new(".")).await?;
     let image = Image { content: Content::Files { folder: "public".into(), from: None }, platforms: NEVec::new(platform.clone()), .. };
     let capture = working.capture(&image, async |evaluation| evaluator.run(docker, &platform, evaluation).await).await?;
@@ -29,7 +30,7 @@ Runners without a checkout or a builder start the result with `Docker::acquire`.
 
 `WorkingTree::read` takes a Git or Jujutsu checkout, including uncommitted changes, submodule files and the content of Git LFS files, and leaves its index alone. A folder outside version control follows its ignore files. Reading reports each path that is unmerged, holds an LFS pointer or belongs to a submodule with uncommitted work.
 
-`WorkingTree::capture` selects the files a build reads and adds generated files to them. Python, .NET and Rust ask uv, MSBuild and Cargo through an `Evaluator`, which reuses results. The `Capture` holds those files and this definition, which serializes as JSON:
+`WorkingTree::capture` selects the files a build reads and adds generated files to them. Python, .NET and Rust ask uv, MSBuild and Cargo through an `Evaluator`, which reuses results. Its cache keeps the latest result of each question for as long as the checkout exists, and `Cache::prune` removes the others. The `Capture` holds those files and this definition, which serializes as JSON:
 
 | [INDEX] | [FIELD]      | [CONTENT]                                                        |
 | :-----: | :----------- | :--------------------------------------------------------------- |

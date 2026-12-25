@@ -21,8 +21,8 @@ required-features = ["cache", "downloads"]
 
 [features]
 async-locks = ["dep:backon", "dep:tokio", "tokio/time"]
-cache = ["async-locks", "dep:itertools", "dep:jiff", "fs-err/tokio"]
-downloads = ["async-locks", "dep:flate2", "dep:hex", "dep:hmac-sha256", "dep:reqwest", "dep:rustix", "dep:tar", "dep:tempfile", "dep:thiserror", "dep:tokio", "dep:walkdir"]
+cache = ["async-locks", "dep:hex", "dep:hmac-sha256", "dep:itertools", "dep:jiff", "fs-err/tokio"]
+downloads = ["async-locks", "dep:flate2", "dep:hex", "dep:hmac-sha256", "dep:reqwest", "dep:rustix", "dep:tar", "dep:thiserror", "dep:tokio", "dep:walkdir"]
 
 [dependencies]
 atomic-write-file.workspace = true
@@ -36,13 +36,12 @@ jiff = { workspace = true, features = ["std"], optional = true }
 reqwest = { workspace = true, features = ["rustls"], optional = true }
 rustix = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
-tempfile = { workspace = true, optional = true }
+tempfile.workspace = true
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync"], optional = true }
 walkdir = { workspace = true, optional = true }
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "time"] }
 
 [lints]

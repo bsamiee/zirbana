@@ -11,6 +11,8 @@ use zirbana::network::{Mesh, Provider};
 use zirbana::provider::{DnsZone, Store, incus};
 use zirbana::reference::{Id, Kind};
 
+use super::providers::Place;
+
 // --- [VALUES] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -81,27 +83,13 @@ impl Secret {
     pub fn credential(scope: Option<&VariableName>, sets: CredentialSets) -> Self { Self::Credential { scope: scope.cloned(), sets } }
 
     pub(crate) fn of_capacity(capacity: &Capacity, scope: Option<&VariableName>) -> Option<Self> {
-        let sets = match capacity {
-            Capacity::Ssh(_) | Capacity::Incus(incus::Machine { endpoint: incus::Endpoint::Unix(_), .. }) => return None,
-            Capacity::Aws(_) => AWS,
-            Capacity::Azure(_) => AZURE,
-            Capacity::Digitalocean(_) => DIGITALOCEAN,
-            Capacity::Google(_) => GOOGLE,
-            Capacity::Hostinger(_) => HOSTINGER,
-            Capacity::Incus(_) => INCUS,
-        };
-        Some(Self::credential(scope.or(capacity.credential_scope()), sets))
+        let is_local = matches!(capacity, Capacity::Incus(incus::Machine { endpoint: incus::Endpoint::Unix(_), .. }));
+        let place = Place::of_capacity(capacity, None).filter(|_| !is_local)?;
+        Some(Self::credential(scope.or(capacity.credential_scope()), sets_of(&place)))
     }
 
     pub(crate) fn of_zone(zone: &DnsZone) -> Option<Self> {
-        let sets = match zone {
-            DnsZone::External { .. } => return None,
-            DnsZone::Aws(_) => AWS,
-            DnsZone::Azure(_) => AZURE,
-            DnsZone::Cloudflare(_) => CLOUDFLARE,
-            DnsZone::Digitalocean(_) => DIGITALOCEAN,
-            DnsZone::Google(_) => GOOGLE,
-        };
+        let sets = if matches!(zone, DnsZone::Cloudflare(_)) { CLOUDFLARE } else { sets_of(&Place::of_zone(zone)?) };
         Some(Self::credential(zone.credential_scope(), sets))
     }
 
@@ -147,39 +135,21 @@ impl From<&Store> for Secret {
 
 impl From<&HostedService> for Secret {
     fn from(offering: &HostedService) -> Self {
-        let sets = match offering {
-            HostedService::AwsRds(_) | HostedService::AwsObjectStorage(_) => AWS,
-            HostedService::AzurePostgres(_) => AZURE,
-            HostedService::GoogleCloudSql(_) => GOOGLE,
-            HostedService::DigitaloceanPostgres(_) => DIGITALOCEAN,
-            HostedService::DigitaloceanSpaces(_) => SPACES,
-            HostedService::CloudflareR2 {} => R2,
-            HostedService::DopplerProject {} => DOPPLER,
+        let sets = match (offering, Place::of_service(offering)) {
+            (HostedService::CloudflareR2 {}, _) => R2,
+            (HostedService::DopplerProject {}, _) => DOPPLER,
+            (_, place) => place.as_ref().map_or(SPACES, sets_of),
         };
         Self::credential(offering.credential_scope(), sets)
     }
 }
 
 impl From<&Mesh> for Secret {
-    fn from(mesh: &Mesh) -> Self {
-        let sets = match mesh {
-            Mesh::Netbird { .. } => NETBIRD,
-            Mesh::Tailscale { .. } => TAILSCALE,
-        };
-        Self::credential(mesh.credential_scope(), sets)
-    }
+    fn from(mesh: &Mesh) -> Self { Self::credential(mesh.credential_scope(), if matches!(mesh, Mesh::Netbird { .. }) { NETBIRD } else { TAILSCALE }) }
 }
 
 impl From<&Provider> for Secret {
-    fn from(provider: &Provider) -> Self {
-        let sets = match provider {
-            Provider::Aws { .. } => AWS,
-            Provider::Azure { .. } => AZURE,
-            Provider::Digitalocean { .. } => DIGITALOCEAN,
-            Provider::Google { .. } => GOOGLE,
-        };
-        Self::credential(provider.credential_scope(), sets)
-    }
+    fn from(provider: &Provider) -> Self { Self::credential(provider.credential_scope(), sets_of(&provider.into())) }
 }
 
 impl fmt::Display for Secret {
@@ -193,6 +163,17 @@ impl fmt::Display for Secret {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+const fn sets_of(place: &Place<'_>) -> CredentialSets {
+    match place {
+        Place::Aws { .. } => AWS,
+        Place::Azure { .. } => AZURE,
+        Place::Digitalocean { .. } => DIGITALOCEAN,
+        Place::Google { .. } => GOOGLE,
+        Place::Hostinger { .. } => HOSTINGER,
+        Place::Incus { .. } => INCUS,
+    }
+}
 
 pub(crate) fn credential_variable<'variable>(scope: Option<&VariableName>, name: &'variable str) -> Cow<'variable, str> {
     scope.map_or(Cow::Borrowed(name), |scope| Cow::Owned(format!("{scope}_{name}")))

@@ -1,12 +1,15 @@
+use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeMap;
+use std::error::Report;
 
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use oci_spec::image::Digest;
-use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
-use serde_with::{DisplayFromStr, serde_as};
+use serde_with::{DisplayFromStr, SerializeAs, serde_as};
 use zirbana::app::App;
 use zirbana::app::process::{Ready, Restart, Start, Supervision};
 use zirbana::app::source::Source;
@@ -32,7 +35,6 @@ use zirbana_registry::PinnedImage;
 use zirbana_state::records::Fingerprint;
 
 use self::local::observed;
-use self::outcomes::ErrorReport;
 use crate::accounts::credentials::app_variable;
 use crate::application::image::Builds;
 use crate::continuity::Coverage;
@@ -41,7 +43,33 @@ use crate::services::postgres::queues;
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::services::readiness;
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod display;
+pub mod local;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+pub(crate) struct ErrorReport;
+
+impl<E: Error> SerializeAs<E> for ErrorReport {
+    fn serialize_as<S: Serializer>(error: &E, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&Report::new(error)) }
+}
+
+pub(crate) struct Outcome;
+
+impl<T: Serialize, E: Error> SerializeAs<Result<T, E>> for Outcome {
+    fn serialize_as<S: Serializer>(outcome: &Result<T, E>, serializer: S) -> Result<S::Ok, S::Error> {
+        match outcome {
+            Ok(value) => value.serialize(serializer),
+            Err(error) => {
+                let mut failure = serializer.serialize_map(Some(1))?;
+                failure.serialize_entry("error", &format_args!("{}", Report::new(error)))?;
+                failure.end()
+            }
+        }
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct Plan {
@@ -174,7 +202,7 @@ pub struct Service {
     pub roles: BTreeMap<String, BTreeMap<&'static str, Vec<String>>>,
 }
 
-// --- [PROJECTION] ----------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Plan {
     #[must_use]
@@ -191,7 +219,7 @@ impl Plan {
     #[must_use]
     pub fn partial(&self) -> bool {
         let withheld = match &self.scope {
-            Scope::Local { .. } => self.changes.iter().flat_map(|changes| changes.iter()).any(|change| change.work.get(local::Action::Blocked.to_string()).is_some()),
+            Scope::Local { .. } => self.changes.iter().flat_map(|changes| changes.iter()).any(|change| change.work.get(local::BLOCKED).is_some()),
             Scope::Named { inventory, .. } => inventory.partial(),
         };
         let unconnected =
@@ -200,7 +228,7 @@ impl Plan {
     }
 
     pub(crate) fn backup_unavailable(&self) -> bool {
-        matches!(&self.scope, Scope::Named { backup: Some(backups), backup_coverage, .. } if backups.schedule.is_some() && backup_coverage.as_ref().is_none_or(|coverage| coverage.databases.is_empty()))
+        matches!(&self.scope, Scope::Named { backup: Some(backups), backup_coverage: held, .. } if backups.schedule.is_some() && held.as_ref().is_none_or(|coverage| coverage.databases.is_empty()))
     }
 
     pub(crate) fn record_inputs(&mut self, state: Option<Fingerprint>, builds: &Builds<'_>, definitions: &SchemaInputs) {
@@ -381,9 +409,3 @@ fn roles(share: &Share) -> BTreeMap<&'static str, Vec<String>> {
     let single = [("writer", Some(name.clone())), ("reader", Some(engine_role(name, EngineRole::Reader))), ("migration", migrator), ("mover", relays.next())];
     single.map(|(purpose, role)| (purpose, role.into_iter().collect())).into_iter().chain([("senders", relays.collect::<Vec<_>>())]).filter(|(_, roles)| !roles.is_empty()).collect()
 }
-
-// --- [COMPOSITION] ---------------------------------------------------------------------
-
-mod display;
-pub mod local;
-pub(crate) mod outcomes;

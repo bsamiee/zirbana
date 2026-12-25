@@ -73,6 +73,7 @@ Callers that record each step use one `ResourceKey` at a time:
 - `apply` sends one change and `status` follows its operation. Repeat both until `action` returns nothing
 - `closings` lists firewall rules to close. Remove them once their traffic moved
 - `delete` removes one resource, and `is_absent` answers whether anything of it remains
+- `Group` is a `Supplier` over the keys that one recorded request covers, such as both sides of a peering or a firewall with its rules
 - `ProviderError::rejected` is false after a lost reply. Read the key again before sending the change again
 
 ## [04]-[FIREWALLS]

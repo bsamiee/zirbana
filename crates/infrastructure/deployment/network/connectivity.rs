@@ -1,10 +1,11 @@
+use core::error::Error;
 use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bollard::models::PortBinding;
-use ipnet::IpNet;
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::SecretString;
@@ -18,15 +19,15 @@ use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::{ContainerSpec, Docker, DockerError, Project};
+use zirbana_docker::{ContainerSpec, Docker, Project};
 use zirbana_machine::MachineError;
 use zirbana_machine::facts::network::Interface;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Routing, interface, ports};
-use zirbana_placement::connection::{Access, Binding, HostedEndpoint, ServiceEndpoint, Serving};
+use zirbana_placement::connection::{Access, Binding, Bindings, HostedEndpoint, ServiceEndpoint, Serving};
 use zirbana_placement::network::{PathKind, PrivatePath, Routes, private_address};
 use zirbana_placement::placement::Placement;
-use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
+use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement};
 
 use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
@@ -37,8 +38,6 @@ use crate::services::serving;
 // --- [MODELS] --------------------------------------------------------------------------
 
 pub(crate) struct Connectivity {
-    instances: Vec<Instance<InstancePlacement>>,
-    machines: BTreeMap<Name, Id<{ Kind::Machine }>>,
     links: BTreeMap<(Id<{ Kind::Machine }>, Id<{ Kind::Machine }>), Result<NEVec<IpAddr>, Arc<PathError>>>,
     publications: BTreeMap<Id<{ Kind::Machine }>, Publications>,
 }
@@ -58,158 +57,80 @@ pub(crate) struct Publications {
     active: Option<BTreeSet<IpAddr>>,
 }
 
-type Candidates = BTreeMap<Name, Vec<(IpAddr, Vec<SocketAddr>)>>;
-
 #[derive(Debug, thiserror::Error)]
-pub enum PathError {
-    #[error("no private path from {source_machine} to {destination}")]
-    Missing { source_machine: Id<{ Kind::Machine }>, destination: Id<{ Kind::Machine }> },
-    #[error("the provider attachment does not support the private path from {source_machine} to {destination} on {network}")]
-    Attachment { source_machine: Id<{ Kind::Machine }>, destination: Id<{ Kind::Machine }>, network: Name },
-    #[error("{machine} is unavailable for private connectivity")]
-    Unavailable { machine: Id<{ Kind::Machine }> },
-    #[error("could not observe active interfaces on {machine}")]
-    Interfaces {
-        machine: Id<{ Kind::Machine }>,
-        #[source]
-        source: Arc<MachineError>,
-    },
-    #[error("{machine} has no uniquely observed private address in {subnet}")]
-    Address { machine: Id<{ Kind::Machine }>, subnet: IpNet },
-    #[error("could not observe connections from the application network on {machine}")]
-    Probe {
-        machine: Id<{ Kind::Machine }>,
-        #[source]
-        source: Box<DeploymentError>,
-    },
-    #[error("{machine} could not reach {endpoint} from the application network")]
-    Connection {
-        machine: Id<{ Kind::Machine }>,
-        endpoint: SocketAddr,
-        #[source]
-        source: Arc<DockerError>,
-    },
+#[error("{machine} {reason}")]
+pub struct PathError {
+    machine: Id<{ Kind::Machine }>,
+    reason: String,
+    source: Option<Box<dyn Error + Send + Sync>>,
 }
+
+impl PathError {
+    fn new(machine: &Id<{ Kind::Machine }>, reason: impl Into<String>) -> Arc<Self> { Arc::new(Self { machine: machine.clone(), reason: reason.into(), source: None }) }
+
+    fn caused(machine: &Id<{ Kind::Machine }>, reason: impl Into<String>, source: impl Into<Box<dyn Error + Send + Sync>>) -> Arc<Self> {
+        Arc::new(Self { machine: machine.clone(), reason: reason.into(), source: Some(source.into()) })
+    }
+
+    fn missing(source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Arc<Self> { Self::new(source, format!("has no private path to {destination}")) }
+}
+
+// --- [PATHS] ---------------------------------------------------------------------------
 
 impl Paths<'_> {
     pub(crate) fn active(&self, machine: &Id<{ Kind::Machine }>) -> Result<impl Iterator<Item = IpAddr> + '_, Arc<PathError>> {
-        let interfaces = self
-            .interfaces
-            .get(machine.name())
-            .ok_or_else(|| Arc::new(PathError::Unavailable { machine: machine.clone() }))?
-            .as_ref()
-            .map_err(|source| Arc::new(PathError::Interfaces { machine: machine.clone(), source: Arc::clone(source) }))?;
+        let interfaces = self.interfaces.get(machine.name()).ok_or_else(|| PathError::new(machine, "is unavailable for private connectivity"))?;
+        let interfaces = interfaces.as_ref().map_err(|source| PathError::caused(machine, "did not report its active interfaces", Arc::clone(source)))?;
         Ok(interfaces.iter().flat_map(Interface::routable_addresses))
     }
 
     pub(crate) fn between(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Result<NEVec<IpAddr>, Arc<PathError>> {
-        let mut failed = None;
-        let addresses = self
-            .routes
-            .between(source, destination)
-            .iter()
-            .filter_map(|path| match self.address(path, source, destination) {
-                Ok(address) => Some(address),
-                Err(error) => {
-                    failed.get_or_insert(error);
-                    None
-                }
-            })
-            .unique()
-            .collect();
-        NEVec::try_from_vec(addresses).ok_or_else(|| failed.unwrap_or_else(|| Arc::new(PathError::Missing { source_machine: source.clone(), destination: destination.clone() })))
+        let paths = self.routes.between(source, destination).iter().map(|path| self.address(path, source, destination));
+        let (addresses, failed): (Vec<_>, Vec<_>) = paths.partition_result();
+        NEVec::try_from_vec(addresses.into_iter().unique().collect()).ok_or_else(|| failed.into_iter().next().unwrap_or_else(|| PathError::missing(source, destination)))
     }
 
     fn address(&self, path: &PrivatePath, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Result<IpAddr, Arc<PathError>> {
-        let source_attachment = self.attachments.get(source.name());
-        let destination_attachment = self.attachments.get(destination.name());
-        let belongs = |other: Option<&NetworkAttachment>| source_attachment.zip(other).is_some_and(|(local, other)| local.provider == other.provider && local.network == other.network);
-        let declared = self.environment.networks.iter().find(|network| Some(network.id.name()) == path.network.as_ref());
-        let routed = match &path.kind {
-            None => declared.is_some_and(|network| network.provider.is_none() || belongs(destination_attachment)),
-            Some(PathKind::Peering { destination_network }) => declared.is_some_and(|source_network| {
-                let source_network = source_network.id.name();
-                let pair = (source_network.min(destination_network).clone(), source_network.max(destination_network).clone());
-                self.peerings.contains(&pair) && source_attachment.zip(destination_attachment).is_some_and(|(left, right)| left.provider == right.provider && left.network != right.network)
-            }),
-            Some(PathKind::Gateway { machine }) => {
-                let gateway = self.attachments.get(machine.name());
-                match declared {
-                    Some(network) if belongs(gateway) && belongs(destination_attachment) && gateway.is_some_and(|gateway| gateway.ip_forwarding) => self.active(machine)?.any(|address| {
-                        private_address(address)
-                            && address.is_ipv4() == path.source.addr().is_ipv4()
-                            && network.subnets.iter().any(|subnet| subnet.machines.contains(machine) && subnet.cidr.contains(&address))
-                    }),
-                    _ => false,
-                }
+        let attached = |machine: &Id<{ Kind::Machine }>| self.attachments.get(machine.name());
+        let shares = |other| attached(source).zip(attached(other)).is_some_and(|(left, right)| (left.provider, &left.network) == (right.provider, &right.network));
+        let is_routed = match (&path.kind, self.environment.networks.iter().find(|network| Some(network.id.name()) == path.network.as_ref())) {
+            (Some(PathKind::Overlay), _) => true,
+            (_, None) => false,
+            (None, Some(network)) => network.provider.is_none() || shares(destination),
+            (Some(PathKind::Peering { destination_network }), Some(network)) => {
+                let (local, peer) = (network.id.name(), destination_network);
+                self.peerings.contains(&(local.min(peer).clone(), local.max(peer).clone()))
+                    && attached(source).zip(attached(destination)).is_some_and(|(left, right)| left.provider == right.provider && left.network != right.network)
             }
-            Some(PathKind::Overlay) => true,
+            (Some(PathKind::Gateway { machine }), Some(network)) => {
+                let is_gateway = |address: IpAddr| network.subnets.iter().any(|subnet| subnet.machines.contains(machine) && subnet.cidr.contains(&address));
+                let forwards = shares(machine) && shares(destination) && attached(machine).is_some_and(|gateway| gateway.ip_forwarding);
+                forwards && self.active(machine)?.any(|address| private_address(address) && address.is_ipv4() == path.source.addr().is_ipv4() && is_gateway(address))
+            }
         };
-        routed.ok_or_else(|| {
-            Arc::new(match &path.network {
-                Some(network) => PathError::Attachment { source_machine: source.clone(), destination: destination.clone(), network: network.clone() },
-                None => PathError::Missing { source_machine: source.clone(), destination: destination.clone() },
-            })
-        })?;
-        self.active(source)?.any(|address| path.accepts_source(address)).ok_or_else(|| Arc::new(PathError::Address { machine: source.clone(), subnet: path.source }))?;
-        path.address(self.active(destination)?).ok_or_else(|| Arc::new(PathError::Address { machine: destination.clone(), subnet: path.destination }))
+        let unrouted = |network: &Name| PathError::new(source, format!("has a provider attachment that does not support the private path to {destination} on {network}"));
+        is_routed.ok_or_else(|| path.network.as_ref().map_or_else(|| PathError::missing(source, destination), unrouted))?;
+        let unseen = |machine, subnet| PathError::new(machine, format!("has no uniquely observed private address in {subnet}"));
+        self.active(source)?.any(|address| path.accepts_source(address)).ok_or_else(|| unseen(source, path.source))?;
+        path.address(self.active(destination)?).ok_or_else(|| unseen(destination, path.destination))
     }
 }
 
+// --- [CONNECTIONS] ---------------------------------------------------------------------
+
 impl Connectivity {
     pub(crate) fn observe(document: &Document, paths: &Paths<'_>) -> Self {
-        let placement = paths.placement;
-        let machines = placement
-            .resources
-            .instances
-            .iter()
-            .filter_map(|source| match &source.placed.hosting {
-                Hosting::Machine { on, .. } => Some((source.name().clone(), on.clone())),
-                Hosting::Provider(_) => None,
-            })
-            .collect::<BTreeMap<_, _>>();
-        let sources = grouped::<_, _, BTreeSet<_>>(placement.processes.iter().map(|run| (&run.process.app, run.on.iter().map(|(machine, _)| machine))));
-        let resolver = zirbana_placement::connection::Bindings::new(&placement.resources.instances);
-        let pairs = grouped::<_, _, BTreeSet<_>>(document.apps.iter().flat_map(|app| {
-            let placed = sources.get(&app.id).into_iter().flatten().copied();
-            let machines = &machines;
-            resolver
-                .resolve(app)
-                .filter_map(|(_, _, row)| match row {
-                    Ok(Binding::Service(row)) => Some(row.instance.name()),
-                    _ => None,
-                })
-                .flat_map(move |instance| {
-                    let target = machines.get(instance);
-                    target.into_iter().flat_map({
-                        let placed = placed.clone();
-                        move |destination| placed.clone().filter(move |&source| source != destination).map(move |source| ((source, destination), [instance]))
-                    })
-                })
-        }));
-        let mut publications = paths
-            .environment
-            .machines
-            .iter()
-            .map(|machine| {
-                let active = paths.active(&machine.id).ok().map(|addresses| addresses.filter(|&ip| private_address(ip)).collect());
-                (machine.id.clone(), Publications { bindings: BTreeMap::new(), active })
-            })
-            .collect::<BTreeMap<_, _>>();
-        let links = pairs
-            .into_iter()
-            .map(|((source, destination), names)| {
-                let link = paths.between(source, destination);
-                if let Ok(addresses) = &link {
-                    let host = publications.entry(destination.clone()).or_default();
-                    names.into_iter().for_each(|instance| {
-                        host.bindings.entry(instance.clone()).or_default().extend(addresses.iter().copied());
-                    });
-                }
-                ((source.clone(), destination.clone()), link)
-            })
-            .collect();
-        Self { instances: placement.resources.instances.clone(), machines, links, publications }
+        let connections = paths.placement.connections(&document.apps);
+        let links = connections.keys().map(|&[source, destination]| ((source.clone(), destination.clone()), paths.between(source, destination))).collect::<BTreeMap<_, _>>();
+        let reached = connections.iter().zip(links.values()).filter_map(|((&[_, destination], instances), link)| Some((destination, instances, link.as_ref().ok()?)));
+        let bindings = reached.flat_map(|(destination, instances, addresses)| instances.iter().map(move |&instance| (destination, [(instance.clone(), addresses.iter().copied())])));
+        let mut bindings = grouped::<_, _, Vec<_>>(bindings);
+        let publications = paths.environment.machines.iter().map(|machine| {
+            let active = paths.active(&machine.id).ok().map(|addresses| addresses.filter(|&ip| private_address(ip)).collect());
+            (machine.id.clone(), Publications { bindings: grouped(bindings.remove(&machine.id).unwrap_or_default()), active })
+        });
+        let publications = publications.collect();
+        Self { links, publications }
     }
 
     pub(crate) fn publications(&self, machine: &Id<{ Kind::Machine }>) -> Option<&Publications> { self.publications.get(machine) }
@@ -222,27 +143,36 @@ impl Connectivity {
         secrets: &BTreeMap<String, SecretString>,
         bound: NonZero<usize>,
     ) -> Result<Vec<(VariableName, SecretString)>, DeploymentError> {
-        let proxy = placement.resources.instances.iter().find_map(|instance| match &instance.placed.hosting {
-            Hosting::Machine { on, .. } if on == machine && instance.category == ServiceKind::ReverseProxy => Some(instance.name()),
-            _ => None,
-        });
+        let instances = &placement.resources.instances;
+        let is_local = |instance: &&Instance<InstancePlacement>| instance.placed.machine() == Some(machine);
+        let proxy = instances.iter().filter(is_local).find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::name);
         let mut stored = serving(record);
         for (name, endpoint) in hosted {
-            if let Some(service) = stored.get_mut(*name) {
-                service.endpoint = ServiceEndpoint::Hosted(endpoint);
-            }
+            stored.get_mut(*name).into_iter().for_each(|service| service.endpoint = ServiceEndpoint::Hosted(endpoint));
         }
-        let resolver = zirbana_placement::connection::Bindings::new(&self.instances);
-        let candidates = self.candidates(machine, (&resolver, app), &stored)?;
-        let endpoints = candidates.values().flatten().flat_map(|(_, endpoints)| endpoints).copied().collect::<BTreeSet<_>>();
-        let failed = if endpoints.is_empty() {
-            BTreeMap::new()
-        } else {
-            let reached = docker.reachable(project, &endpoints, bound, Ready::within().into()).await;
-            let reached = reached.map_err(|source| Arc::new(PathError::Probe { machine: machine.clone(), source: Box::new(source.into()) }))?;
-            reached.into_iter().filter_map(|(endpoint, outcome)| Some((endpoint, Arc::new(outcome.err()?)))).collect()
-        };
-        let hosts = candidates.into_iter().map(|(service, candidates)| self.reached(machine, service, candidates, &failed)).collect::<Result<_, _>>()?;
+        let resolver = Bindings::new(instances);
+        let services = resolver.resolve(app).filter_map(|(_, _, binding)| match binding {
+            Ok(Binding::Process(_)) => None,
+            Ok(Binding::Service(binding)) => self.candidates(machine, binding.instance, &stored).transpose(),
+            Err(error) => Some(Err(error.into())),
+        });
+        let services = services.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
+        let endpoints = services.values().flat_map(|(_, addresses)| addresses).flat_map(|(_, endpoints)| endpoints).copied().collect::<BTreeSet<_>>();
+        let probing = (!endpoints.is_empty()).then(|| docker.reachable(project, &endpoints, bound, Ready::within().into()));
+        let reached = OptionFuture::from(probing).await.transpose().map_err(|source| PathError::caused(machine, "did not report connections from its application network", source))?;
+        let reached = reached.into_iter().flatten().collect::<BTreeMap<_, _>>();
+        let hosts = services.into_iter().map(|(service, (target, addresses))| {
+            let failure = |listening: &[SocketAddr]| listening.iter().find_map(|endpoint| Some((*endpoint, reached.get(endpoint)?.as_ref().err()?)));
+            let refused = || {
+                addresses
+                    .iter()
+                    .find_map(|(_, listening)| failure(listening))
+                    .map(|(endpoint, source)| PathError::caused(machine, format!("could not reach {endpoint} from its application network"), source.to_string()))
+            };
+            let open = addresses.iter().find(|(_, listening)| failure(listening).is_none()).map(|(address, _)| *address);
+            open.map(|address| (service.clone(), address)).ok_or_else(|| refused().unwrap_or_else(|| PathError::missing(machine, target)))
+        });
+        let hosts = hosts.collect::<Result<_, _>>()?;
         let single = placement.runs_on(machine).filter(|(_, copies)| *copies == NonZero::<usize>::MIN);
         let names = hostnames(project, single.map(|(run, copies)| (&run.process, Some(copies))));
         let bindings = resolver.connect(document, app, &stored, Access::Private { proxy, hosts: &hosts }, &names)?;
@@ -251,54 +181,26 @@ impl Connectivity {
         Ok(bindings.into_iter().chain(settings).collect())
     }
 
-    fn candidates(
+    #[expect(clippy::type_complexity, reason = "One service maps its machine and each candidate address to the endpoints there")]
+    fn candidates<'placed>(
         &self,
         machine: &Id<{ Kind::Machine }>,
-        (resolver, app): (&zirbana_placement::connection::Bindings<'_, InstancePlacement>, &App),
+        instance: &'placed Instance<InstancePlacement>,
         stored: &BTreeMap<Name, Serving<'_>>,
-    ) -> Result<Candidates, DeploymentError> {
-        let mut hosts = BTreeMap::new();
-        for (_, _, binding) in resolver.resolve(app) {
-            let Binding::Service(binding) = binding? else { continue };
-            let service = binding.instance.name();
-            let unrecorded = || PlanError::unrecorded(service);
-            let endpoint = stored.get(service).map(|serving| &serving.endpoint);
-            let engine = match (&binding.instance.placed.hosting, endpoint) {
-                (Hosting::Machine { engine, .. }, _) => *engine,
-                (Hosting::Provider(_), Some(ServiceEndpoint::Hosted(_))) => continue,
-                (Hosting::Provider(_), _) => return Err(unrecorded().into()),
-            };
-            let target = self.machines.get(service).ok_or_else(unrecorded)?;
-            if machine == target {
-                continue;
-            }
-            let missing = || Arc::new(PathError::Missing { source_machine: machine.clone(), destination: target.clone() });
-            let link = self.links.get(&(machine.clone(), target.clone())).ok_or_else(missing)?.as_ref().map_err(Arc::clone)?;
-            let Some(ServiceEndpoint::Machine(published)) = endpoint else { return Err(unrecorded().into()) };
-            let published = ports(engine).iter().map(|&port| published.get(&port).copied().ok_or_else(|| PlanError::unpublished(service, &[port])));
-            let published = published.collect::<Result<Vec<_>, _>>()?;
-            hosts.insert(service.clone(), link.iter().map(|&address| (address, published.iter().map(|port| SocketAddr::new(address, port.get())).collect())).collect());
-        }
-        Ok(hosts)
-    }
-
-    fn reached(
-        &self,
-        machine: &Id<{ Kind::Machine }>,
-        service: Name,
-        candidates: Vec<(IpAddr, Vec<SocketAddr>)>,
-        failed: &BTreeMap<SocketAddr, Arc<DockerError>>,
-    ) -> Result<(Name, IpAddr), Arc<PathError>> {
-        let mut failures = None;
-        let accepted = candidates.into_iter().find_map(|(address, endpoints)| match endpoints.into_iter().find_map(|endpoint| Some((endpoint, failed.get(&endpoint)?))) {
-            Some((endpoint, source)) => {
-                failures.get_or_insert_with(|| Arc::new(PathError::Connection { machine: machine.clone(), endpoint, source: Arc::clone(source) }));
-                None
-            }
-            None => Some(address),
-        });
-        let missing = || Arc::new(PathError::Missing { source_machine: machine.clone(), destination: self.machines.get(&service).unwrap_or(machine).clone() });
-        accepted.ok_or_else(|| failures.unwrap_or_else(missing)).map(|address| (service, address))
+    ) -> Result<Option<(Name, (&'placed Id<{ Kind::Machine }>, Vec<(IpAddr, Vec<SocketAddr>)>))>, DeploymentError> {
+        let service = instance.name();
+        let published = match (instance.placed.machine(), stored.get(service).map(|serving| &serving.endpoint)) {
+            (None, Some(ServiceEndpoint::Hosted(_))) => return Ok(None),
+            (Some(target), _) if target == machine => return Ok(None),
+            (Some(target), Some(ServiceEndpoint::Machine(published))) => Some((target, published)),
+            _ => None,
+        };
+        let (target, published) = published.ok_or_else(|| PlanError::unrecorded(service))?;
+        let link = self.links.get(&(machine.clone(), target.clone())).ok_or_else(|| PathError::missing(machine, target))?.as_ref().map_err(Arc::clone)?;
+        let listening = instance.placed.engine().map_or_default(ports).iter().map(|&port| published.get(&port).copied().ok_or_else(|| PlanError::unpublished(service, &[port])));
+        let listening = listening.collect::<Result<Vec<_>, _>>()?;
+        let addresses = link.iter().map(|&address| (address, listening.iter().map(|port| SocketAddr::new(address, port.get())).collect())).collect();
+        Ok(Some((service.clone(), (target, addresses))))
     }
 }
 
