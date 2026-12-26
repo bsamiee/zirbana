@@ -27,15 +27,15 @@ Host suites use a real Docker Engine with API 1.57 or later. All other Cargo tes
 
 ## [02]-[SANDBOXES]
 
-On a host with a configured Boat account, when an agent calls `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `tsc` or `oxlint`, Navgan runs the program in the checkout's sandbox and returns changed files. `devSandbox` in [`flake.nix`](../../flake.nix) defines the sandbox.
+On Ogden, Navgan runs linked commands such as `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `tsc` and `oxlint` in the checkout's sandbox and returns changed files. Macs run them locally. Edit `devSandbox` in [`flake.nix`](../../flake.nix) to change the sandbox. Forge generates the ignored `navgan.toml` link at shell entry.
 
 - Type each command as usual. `node`, `ruff` and `git` run on this machine, and so do calls that need sources alone, such as `cargo fmt`
 - Run the commands of a checkout in turn. A second one at the same time can take another sandbox and build from nothing there
 - `docker` is the exception. It goes to the sandbox that holds the checkout's containers, also while another command runs there
-- Variables set in front of a command never reach the sandbox
-- Run a whole shell line in the sandbox with `navgan run --sh '<line>'`
+- Pass variables to the sandbox with `navgan run env NAME=value <command>`
+- Use `navgan run sh -c '<line>'` to run a shell line with the project's tools. `navgan run --sh '<line>'` skips `flakenv`
 - In a plain `sh -c '<line>'`, only the programs above go there. The rest of the line changes this machine
-- After you merge a change of `flake.nix` or `flake.lock`, the first command can still use the old sandbox file. The second uses the new one
+- After a change to `flake.nix` or `flake.lock`, use `flakenv exec --current -- <command>` to refresh the shell before running the command
 - Read the last line of a failed run. Above 30% CPU steal, repeat a case that failed on time before you look for a defect
 - Run `navgan release` when the work in a checkout is finished
-- Run a command on this machine with `env -u BOATPARTY_ROUTE flakenv exec -- <command>`
+- Run a command on this machine with `BOATPARTY=1 flakenv exec -- <command>`
