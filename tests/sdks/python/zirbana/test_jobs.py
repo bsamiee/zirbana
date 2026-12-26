@@ -51,8 +51,7 @@ def span(text: str) -> timedelta:
 
 def scripted(folder: Path, **exchange: object) -> Engine:
     """Return an engine that plays an exchange and notes its process and the answers to each of its turns."""
-    note = "import { writeFileSync } from 'node:fs';\nwriteFileSync('pid', String(process.pid));\n"
-    (folder / "internal").write_text(note + (SDKS / "engine.js").read_text(encoding="utf-8"), encoding="utf-8")
+    (folder / "internal").write_bytes((SDKS / "engine.js").read_bytes())
     (folder / "work.json").write_text(json.dumps(exchange), encoding="utf-8")
     return Engine(directory=folder, executable="node")
 
