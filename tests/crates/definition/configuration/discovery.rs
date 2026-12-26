@@ -59,7 +59,7 @@ fn source(project: &str) -> Value {
 async fn located(files: &[(&str, &str)], source: &Value) -> Result<GeneratedFile, Failure> {
     let (_temp, root) = tree(files)?;
     let app = app("portfolio", source)?;
-    let file = source_tree(&root).locate([&app]).await?.pop().map(|(_, file)| file).transpose()?;
+    let file = source_tree(&root).locate([&app], |_| None).await?.pop().map(|(_, file)| file).transpose()?;
     file.ok_or(Failure::Unplaced { project: root })
 }
 
@@ -107,7 +107,7 @@ async fn located(files: &[(&str, &str)], source: &Value) -> Result<GeneratedFile
 #[tokio::test]
 async fn a_node_app_finds_its_file_where_its_project_compiles_it(#[case] files: &[(&str, &str)], #[case] want: &str, #[case] config: Option<&str>) -> Result<(), Failure> {
     let ((_temp, root), app) = (tree(files)?, app("portfolio", &source("tsconfig.json"))?);
-    let GeneratedFile { path, target } = source_tree(&root).locate([&app]).await?.pop().map(|(_, file)| file).transpose()?.ok_or_else(|| Failure::Unplaced { project: root.clone() })?;
+    let GeneratedFile { path, target } = source_tree(&root).locate([&app], |_| None).await?.pop().map(|(_, file)| file).transpose()?.ok_or_else(|| Failure::Unplaced { project: root.clone() })?;
     assert_eq!(path, Path::new(FOLDER).join(want), "{files:?}");
     let path = root.join(path);
     fs_err::create_dir_all(path.with_file_name(""))?;
@@ -262,7 +262,7 @@ async fn a_rust_app_that_uses_the_name_of_the_module_is_told_who_holds_it(#[case
 async fn a_missing_tool_is_named_with_the_way_to_get_it(#[case] project: &str, #[case] text: &str, #[case] path: Option<&str>, #[case] advice: &str) -> Result<(), Failure> {
     let (_temp, root) = tree(&[(project, text)])?;
     let app = app("portfolio", &source(project))?;
-    let located = SourceTree { root: &root, toolchain: Toolchain { path: path.map(OsStr::new), .. }, .. }.locate([&app]).await?;
+    let located = SourceTree { root: &root, toolchain: Toolchain { path: path.map(OsStr::new), .. }, .. }.locate([&app], |_| None).await?;
     assert_matches!(located.as_slice(), [(_, Err(ProjectError::Unavailable { reason, .. }))] if reason.contains(advice));
     Ok(())
 }
@@ -283,7 +283,7 @@ async fn one_app_that_cannot_be_placed_hides_no_other_file() -> Result<(), Failu
     let node = |name: &str, folder: &str| app(name, &json!({ "node": { "path": format!("{FOLDER}/{folder}") } }));
     let rust = |bin: &str| app(bin, &json!({ "rust": { "path": format!("{FOLDER}/bins"), "bin": bin } }));
     let apps = [node("broken", "broken")?, node("refused", "refused")?, node("whole", "whole")?, node("alias", "linked")?, rust("first")?, rust("second")?];
-    let located = source_tree(&root).locate(&apps).await?;
+    let located = source_tree(&root).locate(&apps, |_| None).await?;
     let [(_, broken), (_, refused), (_, whole), (_, alias), (_, first), (_, second)] = located.as_slice() else { return Err(Failure::Unplaced { project: root }) };
     assert_matches!(broken, Err(ProjectError::Unavailable { reason, .. }) if reason.contains("no compiler here"));
     assert_matches!(refused, Err(ProjectError::Refused { project, .. }) if project == Path::new("apps/portfolio/refused/tsconfig.json"));
@@ -367,7 +367,7 @@ async fn a_folder_above_a_linked_app_is_found_behind_the_link() -> Result<(), Fa
         tree(&[("../../services/api/pyproject.toml", "[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-root = \"../shared/src\""), ("../../services/shared/src/api/__init__.py", "")])?;
     fs_err::os::unix::fs::symlink("../services/api", root.join("apps/api"))?;
     let api = app("api", &json!({ "python": { "path": "apps/api" } }))?;
-    let files = source_tree(&root).locate([&api]).await?;
+    let files = source_tree(&root).locate([&api], |_| None).await?;
     assert_matches!(files.as_slice(), [(_, Ok(GeneratedFile { path, .. }))] if path == Path::new("services/shared/src/api/app_resources/__init__.py"));
     Ok(())
 }

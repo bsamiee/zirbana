@@ -61,7 +61,7 @@ impl Recorded {
 impl Allowance for Project {
     async fn quotas(&self, order: Order<'_>, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
         match order {
-            Order::Machine(size) => Box::pin(machine_quotas(self, size.name(PROVIDER)?, at)).await,
+            Order::Machine(size) => machine_quotas(self, size.name(PROVIDER)?, at).await,
             Order::Disk(disk) => {
                 let pools: &[_] = match disk.kind.map_or("pd-standard", |kind| kind.name.as_str()) {
                     "pd-standard" => &["DISKS_TOTAL_GB"],
@@ -120,7 +120,7 @@ async fn machine_quotas(project: &Project, name: &str, at: Timestamp) -> Result<
         let read = future::join_all(families.map(|family| family_quotas(project, [region, zone], family, at))).await;
         Ok::<_, ProviderError>((demand, read.into_iter().flat_map(|quotas| quotas.unwrap_or_else(|error| vec![Err(error)])).collect::<Vec<_>>()))
     };
-    let (everywhere, regional, measured) = future::join3(Recorded::read(project, None), Recorded::read(project, Some(region)), measured).await;
+    let (everywhere, regional, measured) = Box::pin(future::join3(Recorded::read(project, None), Recorded::read(project, Some(region)), measured)).await;
     let (demand, measured) = measured?;
     let reserved = |quota: Quota| Quota { counts_reservations: true, ..quota };
     let shared = everywhere.map(|held| held.find(demand.everywhere, demand.count)).transpose().map(|quota| quota.flatten().map(reserved));

@@ -20,18 +20,19 @@ path = "../../../tests/crates/networking/mesh-networks/suppliers.rs"
 required-features = ["netbird", "tailscale"]
 
 [features]
-netbird = []
-tailscale = ["dep:serde_with"]
+netbird = ["dep:reqwest", "dep:serde_json"]
+tailscale = ["dep:reqwest", "dep:serde_json", "dep:serde_with", "reqwest/form"]
 
 [dependencies]
 async-trait.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 ipnet = { workspace = true, features = ["serde"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-reqwest = { workspace = true, features = ["form"] }
+reqwest = { workspace = true, optional = true }
+schemars = { workspace = true, features = ["derive", "std"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }
 uuid.workspace = true
 zirbana-accounts.workspace = true

@@ -19,6 +19,7 @@ name = "terminal"
 path = "../../../tests/crates/hosts/terminal/main.rs"
 
 [features]
+schema = ["serde", "dep:schemars"]
 serde = ["dep:serde"]
 program = ["dep:clap", "dep:sysexits", "dep:tracing-subscriber", "tokio/rt-multi-thread"]
 
@@ -27,6 +28,7 @@ clap = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["debug", "display"] }
 rlimit.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "param", "pipe", "process", "pty", "termios"] }
+schemars = { workspace = true, features = ["derive", "std"], optional = true }
 serde = { workspace = true, optional = true }
 shlex.workspace = true
 sysexits = { workspace = true, optional = true }

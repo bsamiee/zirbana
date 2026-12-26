@@ -33,7 +33,7 @@ pub(crate) struct Checkout {
 
 impl Checkout {
     pub(crate) fn new(docker: &Docker, purpose: &str) -> io::Result<Self> {
-        let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, home()?);
+        let (root, home) = (TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?, home()?);
         let backend = Name::try_new(unique(purpose)).map_err(io::Error::other)?;
         let project = checkout(&backend, &fs_err::canonicalize(root.path())?);
         own_project(docker, &project.name)?;

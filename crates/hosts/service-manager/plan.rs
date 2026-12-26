@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use petgraph::{algo::tarjan_scc, graphmap::DiGraphMap};
-use zirbana_machine::files::Entry;
+use zirbana_machine::files::{Entry, assignments};
 
 use crate::service::{FileKind, Readiness, Service, ServiceId, grouped};
 use crate::status::{ActiveState, Observation, ProcessState, ServiceStatus};
@@ -31,6 +31,7 @@ pub struct Change {
     pub removed: BTreeSet<PathBuf> = BTreeSet::new(),
     pub upload: Option<(PathBuf, PathBuf)> = None,
     pub readiness: Option<Box<Readiness>> = None,
+    pub stop: bool = false,
 }
 
 impl Change {
@@ -85,19 +86,39 @@ pub struct Comparison {
     pub program: Option<[u8; 32]>,
     pub is_installed: bool,
     pub differences: BTreeSet<Difference>,
+    pub settings: BTreeMap<String, [Option<Vec<String>>; 2]>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ServiceManager {
+    fn read_settings(&self, id: &ServiceId, files: &BTreeMap<PathBuf, Entry>) -> Result<BTreeMap<Difference, Vec<String>>, ServiceError> {
+        self.owned_paths(id).keys().filter_map(|path| Some(settings(path, files.get(path)?))).process_results(|rows| grouped(rows.flatten()))
+    }
+
+    pub fn settings(&self, service: &Service) -> Result<BTreeMap<String, Vec<String>>, ServiceError> {
+        let entries = self.read_settings(&service.id, &self.files(service)?)?;
+        Ok(entries
+            .into_iter()
+            .filter_map(|(difference, entries)| match difference {
+                Difference::Setting(name) => Some((name, entries)),
+                _ => None,
+            })
+            .collect())
+    }
+
     pub fn compare(&self, service: &Service, observation: &Observation) -> Result<Comparison, ServiceError> {
         let Observation { files: held, services, digests, offline, .. } = observation;
         let (id, wanted, status) = (&service.id, self.files(service)?, services.get(&service.id));
-        let settings = |files: &BTreeMap<PathBuf, Entry>| grouped::<_, _, Vec<_>>(self.owned_paths(id).keys().filter_map(|path| Some(settings(path, files.get(path)?))).flatten());
-        let (stated, found) = (settings(&wanted), settings(held));
-        let program = PathBuf::from(self.execution(service)?.0);
+        let (stated, found) = (self.read_settings(id, &wanted)?, self.read_settings(id, held)?);
+        let program = PathBuf::from(self.program_path(service)?);
         let is_copied = service.upload.as_ref().is_none_or(|source| digests.get(source).is_some_and(|sent| digests.get(&program) == Some(sent)));
-        let is_running = offline.contains(&id.scope) || service.start == Start::Manual || status.is_some_and(|status| is_loaded(service, status));
+        let is_running = offline.contains(&id.scope)
+            || match (service.stopped, service.start) {
+                (true, _) => !status.is_some_and(ServiceStatus::needs_stop),
+                (false, Start::Manual) => true,
+                (false, Start::Boot | Start::Login) => status.is_some_and(|status| is_loaded(service, status)),
+            };
         let is_enrolled = status.and_then(|status| status.enabled).is_none_or(|enabled| enabled == (service.start != Start::Manual));
         let native = [
             (!is_copied).then_some(Difference::Program),
@@ -106,12 +127,20 @@ impl ServiceManager {
             status.is_some_and(|status| status.needs_reload).then_some(Difference::Loaded),
             held.contains_key(&self.state_path(id, "journal")).then_some(Difference::Interrupted),
         ];
-        let stated = stated.keys().chain(found.keys()).filter(|setting| stated.get(*setting) != found.get(*setting)).cloned();
+        let keys = stated.keys().merge(found.keys()).dedup();
+        let differed = keys.clone().filter(|setting| stated.get(*setting) != found.get(*setting));
+        let settings = keys
+            .filter_map(|setting| match setting {
+                Difference::Setting(name) => Some((name.clone(), [stated.get(setting).cloned(), found.get(setting).cloned()])),
+                _ => None,
+            })
+            .collect();
         Ok(Comparison {
             status: status.cloned(),
             program: digests.get(&program).copied(),
             is_installed: held.contains_key(&self.unit_path(id, service.start)),
-            differences: native.into_iter().flatten().chain(stated).collect(),
+            differences: native.into_iter().flatten().chain(differed.cloned()).collect(),
+            settings,
         })
     }
 
@@ -159,21 +188,23 @@ impl ServiceManager {
             .filter(|(copy, source)| is_superseded || digests.get(*source).is_none_or(|stated| digests.get(copy) != Some(stated)))
             .map(|(copy, source)| (copy, source.clone()));
 
-        let status = services.get(id).filter(|_| stray.is_empty());
+        let status = services.get(id);
         let running = (!offline.contains(&id.scope)).then(|| status.is_some_and(|status| is_loaded(service, status)));
         let differs = |settings| iter::chain(held.keys().copied(), files.keys()).any(|path| is_setting(path) == settings && held.get(path).copied() != files.get(path));
         let modified = upload.is_some() || status.is_some_and(|status| status.needs_reload) || differs(true);
         let adjusted = status.and_then(|status| status.enabled).is_some_and(|enabled| enabled == (*start == Start::Manual)) || differs(false);
+        let stop = service.stopped && status.is_some_and(ServiceStatus::needs_stop);
         let action = match (running, start) {
-            (Some(true), _) if modified => Action::Restart(files),
-            (Some(loaded), Start::Boot | Start::Login) if !loaded || adjusted => Action::Start(files),
+            _ if stop => Action::Install(files),
+            (Some(true), _) if !service.stopped && modified => Action::Restart(files),
+            (Some(loaded), Start::Boot | Start::Login) if !service.stopped && (!loaded || adjusted) => Action::Start(files),
             _ if modified || adjusted => Action::Install(files),
             _ => Action::Unchanged,
         };
         let awaited = readiness
             .as_ref()
             .filter(|readiness| matches!((&action, readiness), (Action::Start(_) | Action::Restart(_), Readiness::Check { runner, .. }) if self.manager == Manager::Launchd || runner.is_empty()));
-        Change { service: id.clone(), action, removed: stray.into_iter().chain(is_superseded.then(|| self.program_directory(id))).collect(), upload, readiness: awaited.cloned().map(Box::new) }
+        Change { service: id.clone(), action, removed: stray.into_iter().chain(is_superseded.then(|| self.program_directory(id))).collect(), upload, readiness: awaited.cloned().map(Box::new), stop }
     }
 
     fn unsupported_settings(&self, prefix: &str, service: &Service, named: &BTreeMap<&str, &ServiceId>, observation: &Observation) -> Vec<ServiceError> {
@@ -234,18 +265,15 @@ impl ServiceManager {
     }
 }
 
-fn settings(path: &Path, entry: &Entry) -> Vec<(Difference, [String; 1])> {
-    let lines = |bytes: &[u8], named: fn(String) -> Difference| {
-        let stated = String::from_utf8_lossy(bytes);
-        stated.lines().filter_map(|line| line.split_once('=')).map(|(name, value)| (named(name.to_owned()), [value.to_owned()])).collect()
-    };
-    match (FileKind::of(path), entry) {
+fn settings(path: &Path, entry: &Entry) -> Result<Vec<(Difference, [String; 1])>, ServiceError> {
+    Ok(match (FileKind::of(path), entry) {
         (_, Entry::Link(target)) => vec![(Difference::Enablement, [target.display().to_string()])],
-        (Some(FileKind::Env), Entry::File(bytes)) => lines(bytes, Difference::Variable),
+        (Some(FileKind::Env), Entry::File(bytes)) => assignments(bytes)?.into_iter().map(|(name, value)| (Difference::Variable(name), [value])).collect(),
         (Some(FileKind::Logs), Entry::File(bytes)) => vec![(Difference::Setting("logs".to_owned()), [String::from_utf8_lossy(bytes).into_owned()])],
         (Some(FileKind::Plist), Entry::File(bytes)) => launchd::decode_settings(bytes),
-        (_, Entry::File(bytes)) => lines(bytes, Difference::Setting),
-    }
+        (_, Entry::File(bytes)) =>
+            String::from_utf8_lossy(bytes).lines().filter_map(|line| line.split_once('=')).map(|(name, value)| (Difference::Setting(name.to_owned()), [value.to_owned()])).collect(),
+    })
 }
 
 fn dependency_ranks(services: &[Service]) -> (BTreeMap<&str, usize>, Option<ServiceError>) {

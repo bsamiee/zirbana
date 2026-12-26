@@ -179,12 +179,14 @@ impl Account {
         let object = json!({"identity": {"id": server, "immutable": ORIGINAL}, "owner": ELSEWHERE});
         let made = Outputs::default().with("object", &object)?.with("scope", &retired.capacity.provider_scope())?;
         let recording = self.checkout.update(|state| {
-            let record = state.records.entry((&retired.machine).into()).or_default();
-            _ = record.intend(Action::Create, Value::Null, Value::Null, None);
+            let address = Address::from(&retired.machine);
+            let record = state.records.entry(address.clone()).or_default();
+            record.intend(&address, Action::Create, Value::Null, Value::Null, None)?;
             record.complete(made);
             state.hosts.insert(retired.machine.name().clone(), format!("host key of {}", retired.machine));
+            Ok::<_, DeploymentError>(())
         });
-        recording.await?;
+        recording.await??;
         Ok(retired)
     }
 

@@ -102,6 +102,8 @@ async fn a_machine_that_ran_runs_and_limas_words_are_told_when_lima_refuses(
 
 #[rstest]
 #[case::started(r#"["Running",7]"#, &["ha.pid", "disk"], r#"{"status":{"running":true}}"#, Some(Status::Running))]
+#[case::degraded(r#"["Running",7]"#, &["ha.pid", "disk"], r#"{"status":{"running":true,"degraded":true}}"#, Some(Status::Degraded))]
+#[case::exiting(r#"["Running",7]"#, &["ha.pid", "disk"], r#"{"status":{"running":true,"exiting":true}}"#, None)]
 #[case::scripts_still_run(r#"["Running",7]"#, &["ha.pid", "disk"], r#"{"status":{"sshLocalPort":22}}"#, None)]
 #[case::agent_boots_without_its_machine(r#"["Broken",7]"#, &["ha.pid", "disk", "listening"], "", None)]
 #[case::agent_has_no_socket_yet(r#"["Broken",7]"#, &["ha.pid", "disk"], "", None)]

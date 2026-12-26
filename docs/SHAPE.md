@@ -1,182 +1,238 @@
 # [SHAPE]
 
-Teams write one definition, `backend.ts` or `backend.py`. It lists the apps with what each one needs, and the environments with the machines and services that supply it.
+Declare a backend once in `backend.ts` or `backend.py`. Each app names the resources it uses. Environments choose where to run them. App code opens connections with its own drivers.
+
+Install the engine and SDK from the same [private release bundle](../README.md#01-start). Builds can share version `0.0.0`, so select one workflow run. The bundle works without a Zirbana checkout or a public package release.
+
+In a project with one HTTP app, `zirbana init --port 8080` discovers its source and writes a definition. Run `zirbana up` from that folder or any folder below it. [Initialization](design/development.md#031-initialization) covers projects with more than one app and adding a deployment machine.
 
 ## [01]-[DEFINITION]
 
-TypeScript exports the backend as default, Python as `project`. Each builder takes the name and required values first. Options follow in one object in TypeScript and by keyword in Python.
+For a backend with an API and an archive worker, start with the [guestbook API](../examples/guestbook/api) and add an `archive` package beside `api`. Both are Node packages with a lockfile and runtime dependencies on `postgres` and `zirbana`. Include the optional [Linux engine package](../sdks/typescript/zirbana/README.md#05-engine) for the worker's target architecture. Keep local tarballs inside the build context.
+
+TypeScript exports the backend as default. Builders take required arguments first, then an options object.
 
 ```ts
-import { app, backend, environment, instance, machine, node, postgres, queue, receive, secret, ssh } from 'zirbana';
+import { app, backend, environment, instance, local, machine, node, postgres, queue, receive, ssh } from 'zirbana';
 
-const orders = queue('orders');
-
-const shop = app('shop', node('./shop'), {
-    resources: { db: postgres({ structure: './sql' }), orders },
-    settings: { currency: 'EUR', paymentKey: secret() },
+const signed = queue('signed', { message: { type: 'string' } });
+const api = app('api', node('./api'), {
+    resources: { db: postgres({ structure: './sql', queries: './queries', extensions: ['pg_trgm'] }), signed },
+    settings: { title: 'Guestbook' },
     processes: { web: { entry: ['node', 'server.ts'], port: 8080 } },
 });
-
-const mail = app('mail', node('./mail'), {
-    resources: { db: postgres(), orders: receive(orders), shop },
+const archive = app('archive', node('./archive'), {
+    resources: { db: postgres({ structure: './sql' }), signed: receive(signed) },
     processes: { worker: { entry: ['node', 'worker.ts'] } },
 });
+const primary = instance('postgres', 'primary', { serves: [api, archive] });
+const web = machine('web', ssh({ host: '203.0.113.7' }));
 
-const host = machine('web', ssh({ host: '203.0.113.7' }));
-const primary = instance('postgres', 'primary', { serves: [shop, mail] });
-
-export default backend('studio', shop, mail, environment('production', host, primary));
+export default backend('book', api, archive, local(primary), environment('production', web, primary));
 ```
+
+In each environment, `primary` runs one PostgreSQL server with separate databases and logins for `api` and `archive`. Each calls its own database `db`. Both refer to one queue, `signed`, stored in the archive database. [Sending and receiving](#031-jobs) adds the worker, its schema and a command to sign the book.
+
+Python can declare the original Node app. Use this `backend.py` in place of `backend.ts` for the [single-app example](../examples/guestbook). Python exports `project` and takes options by keyword.
 
 ```python
 from zirbana import app, backend, environment, machine, node, postgres, ssh
 
-shop = app(
-    "shop",
-    node("./shop"),
-    resources={"db": postgres(structure="./sql")},
+api = app(
+    "api",
+    node("./api"),
+    resources={"db": postgres(structure="./sql", queries="./queries", extensions=["pg_trgm"])},
     processes={"web": {"entry": ["node", "server.ts"], "port": 8080}},
 )
-host = machine("web", ssh(host="203.0.113.7"))
+web = machine("web", ssh(host="203.0.113.7"))
 
-project = backend("studio", shop, environment("production", host))
+project = backend("guestbook", api, environment("production", web))
 ```
-
-Names such as `'shop'` identify what is deployed, whatever the variable or file is called. Changing one declares a new object, unless [`aliases`](design/definition.md) states the former address. The engine reports mistakes together, each with its file and line.
 
 ### [01.1]-[APPS]
 
-Each app is a source with processes, resources and settings. Source paths start at the folder of the definition, `structure` and `queries` at the folder of the app.
+Source paths start at the definition folder. PostgreSQL paths for `structure` and `queries` start at the app folder.
 
-| [INDEX] | [SOURCE]                          | [BUILT_FROM]                                    | [DEFAULT_COMMAND]    |
-| :-----: | :-------------------------------- | :---------------------------------------------- | :------------------- |
-|  [01]   | `node('./shop')`                  | Package folder locked by pnpm, npm, Yarn or Bun | `npm start`          |
-|  [02]   | `python('./shop')`                | Project folder of a uv workspace                | None, state `entry`  |
-|  [03]   | `dotnet('./Shop/Shop.csproj')`    | .NET project file                               | None, state `entry`  |
-|  [04]   | `rust('./shop', { bin: 'web' })`  | Crate folder of a Cargo workspace               | `bin`                |
-|  [05]   | `files('dist', node('./site'))`   | Folder in that project, or in the repository    | File server on 8787  |
-|  [06]   | `image('<name>@sha256:<digest>')` | Existing image                                  | Command of the image |
+| [INDEX] | [SOURCE]                          | [INPUT]                            | [DEFAULT_COMMAND]          |
+| :-----: | :-------------------------------- | :--------------------------------- | :------------------------- |
+|  [01]   | `node('./api')`                   | `npm`, pnpm, Yarn or Bun lockfile  | `npm start`                |
+|  [02]   | `python('./api')`                 | Lockfile or hashed requirements    | Supply `entry`             |
+|  [03]   | `dotnet('./Api/Api.csproj')`      | .NET project file                  | `./Api` with default build |
+|  [04]   | `rust('./api', { bin: 'api' })`   | Crate in a Cargo workspace         | `api` with default build   |
+|  [05]   | `files('dist', node('./site'))`   | Static folder from a build or disk | File server on 8787        |
+|  [06]   | `image('<name>@sha256:<digest>')` | Container image pinned by digest   | Image command              |
+|  [07]   | Dockerfile source                 | Existing Dockerfile and context    | Image command              |
 
-Without `processes`, an app runs one process named `web` with that command and, except for `files`, without a port. Stating `processes` replaces it. The number in `port` reaches the program as `PORT`, and the program must listen on all interfaces of its container.
+Omit `processes` for one `web` process. Declaring processes replaces that default. Use `entry` for a custom command and `port` for a listener. Only `files` has a default port. Bind to `0.0.0.0` on `PORT` inside the container. Without a route, the first replica on each machine publishes on loopback and must release its port before replacement. See [processes](design/processes.md) for readiness, tasks and replicas.
 
-`up` publishes a stated port on `127.0.0.1` of the laptop, so each number can appear once in a backend. A named environment publishes it on `127.0.0.1` of the machine until a [route](design/routes.md) reaches the process. Without a route, a release has to stop the old container before the new one can take the port. [Tasks](design/processes.md) run once per release, or once for a new database.
+Each key in `resources` names a connection. `postgres()`, `cache()`, `kv()`, `stream()`, `bucket()` and `queue()` belong to their app. Give a [bucket](design/object-storage.md) a name to share its objects and login. Give a queue a name to let many apps send and exactly one receive. Reuse the named declaration so every app requests the same options.
 
-`resources` maps keys to requests. The key gives the app its connection, so `db` becomes `getDb()`.
+Settings accept strings, integers, booleans and secret references. For `app:api`, `paymentKey: secret()` reads `ZIRBANA_APP_API__PAYMENT_KEY` and supplies `ZIRBANA_PAYMENT_KEY`. To give an existing client its usual variable, add `env: { DATABASE_URL: connectionField('db', 'poolUrl') }` to the app or process. See [program values](design/definition.md#041-program_values) for imports and selecting another app's connection.
 
-- `postgres()`, `cache()`, `kv()` and `stream()` belong to the app that states them. The same request in another app is another database
-- `bucket('media')` and `queue('orders')` are shared by all apps that state the name, with the same options. Without a name they belong to the app
-- `bucket({ origins: ['https://shop.example.com'] })` answers uploads and reads from pages of that [origin](design/object-storage.md#01-options)
-- Exactly one app states `receive(orders)`. The others send, and [messages](design/jobs-and-streams.md) are stored in the database of the receiver
-- Another app, such as `shop` above, gives its address as `getShop().url`. Both run on one machine, and the plan refuses placement that parts them
-
-`settings` are text, whole numbers or booleans in the definition, or `secret()`. Secrets come from the shell that runs the engine, `ZIRBANA_APP_SHOP__PAYMENT_KEY` in this example. With `hosted: [doppler.project()]`, a named environment reads the same names from [Doppler](design/security.md) and no longer from the shell. `up` and `exec` always read the shell.
-
-`node('./shop', { env: { MODE: 'standard' } })` sets a variable during the build. Its value stands in the image, which all environments share, so state secrets and values that differ between environments as settings.
-
-`node('./shop', { secrets: ['NPM_TOKEN'] })` gives the build a token for a private package registry. The definition holds the name, and the value comes from the same place as that of a `secret()`, under this name. In a pnpm monorepo, `includeWorkspaceRoot: true` installs the tools of the root for the [build](design/builds.md) too.
+On a source, `env` supplies public build inputs and `secrets: ['NPM_TOKEN']` mounts a value from the [application secret source](design/security.md#011-sources). In a pnpm workspace, `includeWorkspaceRoot: true` installs root tools for the [build](design/builds.md).
 
 ### [01.2]-[ENVIRONMENTS]
 
-Environments hold machines, instances, routes, containers, daemons, disks, networks, telemetry, alerts and backups in any order, and one object with options. Each runs all apps unless `apps` lists some.
+Replace the example host with your Linux machine's SSH address. Supply its [login](../README.md#04-deploy) and run `zirbana plan production`. Run `zirbana apply production` to deploy. Use [routes](design/routes.md) to give a listener a hostname.
 
-Each PostgreSQL, cache, key-value and object storage request gets a server of its own, and the plan counts 512 MiB of memory for each PostgreSQL server. `instance('postgres', 'primary', { serves: [shop, mail] })` puts the databases of both apps on one server, where each keeps its own login and data. An instance without `serves` takes every request of its kind that no other instance names. Decide this before the first `apply`, as the engine refuses a definition that moves recorded data to another server.
+Environments run every app by default. Pass `apps` with the declarations to select a subset, including any apps they call and the receivers of their named queues. Pass machines, routes, instances, volumes, containers, daemons, disks, networks, telemetry, alerts and backups in any order.
 
-Plans choose a machine for each process and server from memory, processors, disk, price and private connections.
+Instances without `serves` take the remaining requests of their kind. Each unassigned database, cache, key-value store or bucket gets its own instance. Sharing a server shares its capacity and restarts. Choose before applying, as a plan refuses to move recorded data to another server.
 
-- `place(shop, { on: host, replicas: 2 })` limits the machines and sets the number of copies. `replicas: 'each'` runs one on each machine
-- `override(shop, { settings: { currency: 'USD' } })` changes plain settings in one environment, with a value of the same type
-- `hosted` selects a supplier for a kind of service, for all environments on `backend` or for one
-- `selfHosted: ['redis', 'rustfs']` runs Redis in place of Valkey, and RustFS in place of SeaweedFS
-- `state` on `backend` and `backups(...)` in an environment name a [store](design/definition.md) each
+[Placement](design/machines.md#06-placement) accounts for reachability, available capacity and price. Each self-hosted PostgreSQL instance reserves 512 MiB by default.
+
+- `place(archive, { on: web, replicas: 2 })` runs 2 workers on `web`. `replicas: 'each'` runs one per eligible machine
+- `override(api, { settings: { title: 'Visitor book' } })` changes a plain setting in one environment and keeps its type
+- `hosted` selects a [supplier](design/providers.md) for a service on the backend, an environment or a named instance
+- `selfHosted: ['redis', 'rustfs']` selects Redis for cache and key-value requests and RustFS for buckets. Defaults are Valkey and SeaweedFS
+- Backend `state` holds deployment records. Each environment's `backups(...)` sends data to a separate [store](design/definition.md#05-stores)
 
 ### [01.3]-[LOCAL_DEVELOPMENT]
 
-`up` starts all apps on one computer. It ignores the environments with their machines, hosted services, routes and overrides. Here too each request gets its own server. To share one, or to add containers, daemons or PostgreSQL settings, pass `local(...)` to `backend`.
+`local(...)` configures this checkout's services, volumes, containers, daemons and PostgreSQL settings. Local commands use that configuration independently of `production`.
 
-```ts
-const development = local(instance('postgres', 'development', { serves: [shop, mail] }));
-```
-
-[Development](design/development.md) describes sessions, and what keeps running or keeps its data after one.
+- `zirbana up` starts services, applies schemas and runs all apps. It publishes the example API at `http://127.0.0.1:8080` and follows edits
+- `zirbana exec app:api -- node sign.ts` starts dependencies and runs a host command in `api` with its settings and connections
+- `zirbana apply` keeps services, containers and daemons running beyond a [session](design/development.md). Use `up` for apps and queue relays
 
 ### [01.4]-[REFERENCES]
 
-Pass the value a builder returned wherever another one refers to it. Apps stand for their only process in `route`, `place` and `resources`. When an app has more than one, name it as `shop.processes.web` in TypeScript or `shop.processes["web"]` in Python.
+Pass declarations to `place`, `route`, `instance` and `receive`. For a process, pass its app when it has one process or select `api.processes.web` in TypeScript and `api.processes["web"]` in Python. Another app with `resources: { guestbook: api }` reads `getGuestbook().url` in TypeScript. Placement keeps these apps on one machine.
 
-Rust builds the same [document](../crates/definition/project/README.md) with its library. .NET runs an existing definition through [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/README.md).
+Deployment addresses derive from declaration names and resource keys. Renaming a variable leaves the address alone. Commands take addresses directly, as in `zirbana logs app:api/process:web production`. To keep an object under a new name, list its former address in [`aliases`](design/definition.md#021-aliases).
 
 ## [02]-[UNSUPPORTED_CHOICES]
 
-Definitions accept these choices, and a deployment does not carry them out. `plan` gives the reason. Where the environment is held back, `apply` changes nothing, also when you name single apps. Otherwise it withholds what uses the choice and deploys the rest. Apps that left the definition keep running until nothing is withheld.
+Definition errors stop evaluation before planning. A valid definition can ask for an unsupported operation. The plan names the affected part and reason. An environment refusal also blocks an apply for one app. With a narrower refusal, independent apps can deploy while affected apps keep their previous copies. [Removal](design/releases.md#07-removal) waits for a successful apply of the whole environment.
 
-| [INDEX] | [CHOICE]                                                     | [REASON]                                        | [HELD_BACK]      |
-| :-----: | :----------------------------------------------------------- | :---------------------------------------------- | :--------------- |
-|  [01]   | `identity()`                                                 | No identity provider runs                       | Apps that use it |
-|  [02]   | `route('identity')`                                          | No identity provider answers                    | Nothing          |
-|  [03]   | `existing`, `adopt` of a container                           | Docker cannot hand it over. `up` refuses it too | That container   |
-|  [04]   | `existing`, `adopt` of a daemon                              | Cannot be taken over. `up` refuses it too       | Environment      |
-|  [05]   | `existing`, `adopt` of an instance on a machine              | Runs in a container. Works for a hosted server  | Environment      |
-|  [06]   | `existing` of a Cloudflare tunnel                            | Engine writes its routes. Use `adopt`           | Environment      |
-|  [07]   | `major` of an instance on a machine                          | One version is pinned, 19 for PostgreSQL        | Environment      |
-|  [08]   | `logs` of a daemon                                           | `systemd` has no such limit                     | Environment      |
-|  [09]   | `objectStorage` of AWS and Cloudflare, `digitalocean.spaces` | No bucket is created                            | Apps that use it |
-|  [10]   | Hosted PostgreSQL with `structure`, queue or stream          | Plain databases only                            | Apps that use it |
-|  [11]   | New hosted PostgreSQL server with extensions                 | Its extensions are unknown before the order     | Apps that use it |
-|  [12]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                     | What runs there  |
-|  [13]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                           | That network     |
-|  [14]   | Private route, ingress machine in no `vpc` subnet or mesh    | Nobody could reach it                           | Its app          |
-|  [15]   | Backups of buckets and hosted databases                      | Left out, and the plan lists them               | Nothing          |
+| [INDEX] | [CHOICE]                                              | [REASON]                        | [SCOPE]          |
+| :-----: | :---------------------------------------------------- | :------------------------------ | :--------------- |
+|  [01]   | `identity()`                                          | No identity provider runs       | Apps that use it |
+|  [02]   | `route('identity')`                                   | No identity provider answers    | Route omitted    |
+|  [03]   | `existing` or `adopt` on a container                  | Docker cannot hand it over      | Container        |
+|  [04]   | `existing` or `adopt` on a daemon                     | Unit has no ownership record    | Environment      |
+|  [05]   | `existing` or `adopt` on a self-hosted `instance`     | Engine runs it in a container   | Environment      |
+|  [06]   | `existing` on a Cloudflare tunnel                     | Writing routes requires `adopt` | Environment      |
+|  [07]   | `major` outside the self-hosted image's pinned major  | Catalog pins one major          | Environment      |
+|  [08]   | `logs` limit on a systemd daemon                      | Per-unit limit unsupported      | Environment      |
+|  [09]   | Hosted app buckets on S3, R2 or Spaces                | Engine creates no bucket there  | Apps that use it |
+|  [10]   | Hosted PostgreSQL with `structure`, queues or streams | Plain databases only            | Apps that use it |
+|  [11]   | Extensions on a new hosted PostgreSQL server          | Unknown before the order        | Apps that use it |
+|  [12]   | Cloud machine with no launch, `order` or native ID    | Pricing only                    | Its workloads    |
+|  [13]   | `staticRoute` in a `vpc` without `provider`           | Requires a cloud network        | Network          |
+|  [14]   | Private route with no subnet or mesh at ingress       | Requires a private path         | Its app          |
 
-On a Mac, `up` refuses the daemon settings that [`launchd` lacks](design/processes.md#05-host_supervisors).
+Local runs refuse `existing` or `adopt` on a container or daemon. On macOS, `up` refuses the settings [`launchd` lacks](design/processes.md#05-host_supervisors). [Backup coverage](design/backup-and-movement.md) depends on the resource and supplier.
 
 ## [03]-[APP_ACCESS]
 
-`zirbana generate` writes a file into each app with a reader for each resource and setting. [Definition](design/definition.md#06-app_access) lists the file of each language.
+`zirbana generate` writes [readers](design/definition.md#06-app_access) in each app's language. The API imports `getDb` and passes its Postgres.js client to the function generated from [search.sql](../examples/guestbook/api/queries/search.sql).
 
 ```ts
 import postgres from 'postgres';
 import { getDb, queries } from './zirbana/resources.ts';
 
-const sql = postgres(getDb().poolUrl);
-const messages = await queries.db.search(sql, 'hello');
+await using sql = postgres(getDb().poolUrl);
+const entries = await queries.db.search(sql, 'guestbook');
 ```
+
+For Node and Python, `queries: './queries'` turns each `<name>.sql` into a function. Generation prepares statements as the app login in an isolated Docker database with the declared schema and extensions. Pass a Postgres.js client or transaction and give duplicate result columns distinct aliases. In a Python app with the same `db` request, a Psycopg raw cursor accepts PostgreSQL's `$1`, `$2` parameters.
 
 ```python
 import psycopg
-from shop.app_resources import get_db, queries
+from app_resources import get_db, queries
 
 with psycopg.connect(get_db().pool_url) as db, psycopg.RawCursor(db) as cursor:
-    messages = cursor.execute(*queries.db.search("hello")).fetchall()
+    entries = cursor.execute(*queries.db.search("guestbook")).fetchall()
 ```
 
-Rust reads the database with `resources::DB.read()?` and C# with `Resources.Db.Read()` of the namespace `Zirbana.ShopApp`. Readers fail when their variables are missing. `zirbana exec app:shop -- <command>` starts the services of the app and runs a program with those variables.
+In C# app `api`, import `Zirbana.ApiApp` and pass `Resources.Db.Read().PoolConnectionString` to Npgsql. In Rust, declare `mod resources;` in the binary's root module and use `resources::DB.read()?.pool_url`. Other programs can read `ZIRBANA_DB_POOL_URL` directly. See [Zirbana](../sdks/dotnet/Zirbana/README.md) and [zirbana-resources](../crates/definition/resources/README.md) for shared connection types.
 
-Databases come with a URL for each use. `poolUrl` goes through a transaction pool and suits request handlers and workers. `url` is a direct connection for `LISTEN`, advisory locks and other session state. `readUrl` signs in to the same server with a role that can only read.
+Use `poolUrl` for queries and short transactions. On a hosted server without a pool, this URL points to the server itself. Use `url` for `LISTEN`, advisory locks and other session state. `readUrl` selects a read-only role. See [PostgreSQL](design/postgresql.md) for logins and TLS.
 
-Node and Python apps can keep SQL in files. `queries: './queries'` turns each `<name>.sql` into one typed function with the parameters `$1`, `$2` and so on. Generation needs Docker. It prepares each statement as the app's own login in a temporary database with the app's tables and extensions, and never contacts a deployed one. In Node, pass a Postgres.js client or transaction and give duplicate result columns distinct aliases. In Python, pass the result to a Psycopg raw cursor.
+Start Redis keys and channels with the generated `prefix`. Pass bucket endpoint, credentials, `forcePathStyle` and `requestChecksumCalculation` to your S3 client. For browser access, set exact [origins](design/object-storage.md#01-options) and provide a reachable endpoint through an app process.
 
-- Start each Redis key and channel with the generated `prefix`. The login cannot use any other
-- Pass `forcePathStyle` and `requestChecksumCalculation` of a bucket to the S3 client beside its endpoint and credentials, as suppliers differ
+[Static sites](design/definition.md#061-static_files) serve public settings and fields at `/zirbana.json`. The generated JavaScript and TypeScript readers fetch them with `loadResources()`.
+
+### [03.1]-[JOBS]
+
+Add `api/sign.ts` to write an entry and send a job in one transaction. The original HTTP handler writes entries alone.
+
+```ts
+import postgres from 'postgres';
+import { send } from 'zirbana/jobs';
+import { getDb, getSigned } from './zirbana/resources.ts';
+
+await using sql = postgres(getDb().poolUrl);
+const message = 'Hello from the guestbook';
+await sql.begin(async transaction => {
+    await transaction`INSERT INTO entries (message) VALUES (${message})`;
+    return send(transaction, getSigned(), message);
+});
+```
+
+In `archive/sql/copies.sql`, declare `CREATE TABLE public.copies (job uuid PRIMARY KEY, message text NOT NULL);`. In `archive/worker.ts`, commit the copy with job completion.
+
+```ts
+import postgres from 'postgres';
+import { work } from 'zirbana/jobs';
+import { getDb, getSigned } from './zirbana/resources.ts';
+
+await using sql = postgres(getDb().poolUrl);
+await work(getSigned(), job => job.completeInTransaction(sql.begin, async (transaction: postgres.TransactionSql) => {
+    await transaction`INSERT INTO copies (job, message) VALUES (${job.id}, ${job.payload})`;
+}), { timeout: '30s' });
+```
+
+Run `zirbana up` and, in another terminal, `zirbana exec app:api -- node sign.ts`. The API commits the entry and an outbox record. A relay forwards the job to the archive database. Delivery can repeat. `job.id` stays fixed across attempts.
+
+`message` on a queue or stream gives generated TypeScript, Python and C# readers a payload type. Stored messages can differ from that type. See [jobs and streams](design/jobs-and-streams.md) for retries, workflows and external effects.
 
 ## [04]-[TESTS]
 
-`fixture` gives a test a real PostgreSQL database with the tables, settings and extensions the app declares. The database is deleted when the scope ends. [Development](design/development.md#05-fixtures) says what it holds and what it cannot test.
+Run `zirbana generate` in the checkout. From `api`, lease a fresh PostgreSQL database with the declared schema, extensions and settings. The same generated query works with this connection.
 
 ```ts
+import postgres from 'postgres';
 import { fixture } from 'zirbana/testing';
-import { fixtures } from './zirbana/resources.ts';
+import { fixtures, queries } from './zirbana/resources.ts';
 
 await using db = await fixture(fixtures.db);
+await using sql = postgres(db.poolUrl);
+const entries = await queries.db.search(sql, 'guestbook');
 ```
+
+Closing the scope drops the database and its roles. [Fixtures](design/development.md#05-fixtures) omit rows, seeds, queues and streams. Use `zirbana exec app:api -- <command>` for tests against local services.
+
+In [Python](../sdks/python/zirbana/README.md#03-test), keep the driver connection inside the fixture scope.
 
 ```python
 import psycopg
-from shop.app_resources import fixtures, queries
+from app_resources import fixtures, queries
 from zirbana.testing import fixture
 
 with fixture(fixtures.db) as db, psycopg.connect(db.pool_url) as conn, psycopg.RawCursor(conn) as cursor:
-    messages = cursor.execute(*queries.db.search("hello")).fetchall()
+    entries = cursor.execute(*queries.db.search("guestbook")).fetchall()
 ```
 
-- C# takes the resource itself, as in `await engine.FixtureAsync(Resources.Db)` of [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/README.md)
-- Only PostgreSQL has fixtures. For the other services, run the tests under `zirbana exec app:shop -- <command>`
+C# uses `await engine.FixtureAsync(Resources.Db)` from [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/README.md). Rust leases a database through [zirbana-postgres](../crates/databases/postgres/README.md#05-test_databases).
+
+## [05]-[OPERATIONS]
+
+Operators use the [CLI](../cli/README.md) or [MCP](../crates/infrastructure/mcp/README.md). For example, `zirbana queue status queue:signed production` reads queue and outbox counts. Programs invoke the same engine from `zirbana/engine`, `zirbana.engine` or `Zirbana.Engine`. Rust callers use [zirbana-deployment](../crates/infrastructure/deployment/README.md).
+
+```ts
+import { Engine } from 'zirbana/engine';
+
+const engine = new Engine();
+const plan = await engine.invoke('plan', { environment: 'production' }, { onProgress: console.log });
+console.dir(plan.status === 'completed' ? plan.result.applications : plan.failure);
+```
+
+Operation names determine the input and result types. When `status` is `failed`, read `failure.diagnostics` for messages and source positions, `failure.next` for a suggested call and `failure.partial` for any partial output. For example, `plan` can return the portion of a deployment it could inspect.
+
+For `exec`, `connect` and `logs`, a completed call can report a command failure. Inspect `result.exitCode`, `result.signal` and `result.interruption`. Each captured stream has a `value` with the full text or its `first` and `last` parts and a count of `omittedBytes`. Use `engine.start(args, { stdio: 'inherit' })` for interactive commands and `logs --follow` in a terminal.
+
+`zirbana apply production --detach` returns a receipt while a local worker deploys. `--handoff` leaves work for an enrolled controller with shared state. Follow either receipt with `zirbana run follow <id> production --json`. Use `cursor` as `--after` for another page of events. A completed follow can report a failed release. Read `status.state` for the [run's outcome](design/releases.md#031-results).
+
+`workload run` requests a registered process or manual container. `workload runs` lists those invocations and [scheduled runs](design/processes.md#041-scheduled_and_requested_runs). An enrolled controller advances schedules and collects results in a named environment. Each invocation has its own receipt.

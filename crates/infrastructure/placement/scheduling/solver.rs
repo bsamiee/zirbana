@@ -139,8 +139,14 @@ impl Program {
         let used = hosts.into_iter().map(|(machine, held)| {
             let used = self.whole(0, 1);
             held.iter().for_each(|slot| self.implies(slot.present, [used]));
-            for (limits, resource, room) in model.room(machine) {
-                let needed = held.iter().map(|slot| (slot.count, i128::from(slot.demand.amount(limits, resource)))).collect_vec();
+            for (limits, resource, room, proxy) in model.room(machine) {
+                let shared = held.iter().filter(|slot| proxy && slot.demand.proxy_bytes > 0);
+                let front = shared.clone().next().map(|first| {
+                    let active = self.whole(0, 1);
+                    shared.for_each(|slot| self.implies(slot.present, [active]));
+                    (active, i128::from(first.demand.proxy_bytes))
+                });
+                let needed = held.iter().map(|slot| (slot.count, i128::from(slot.demand.amount(limits, resource)))).chain(front).collect_vec();
                 let opened = (self.peak(&needed) > i128::from(room)).then(|| (used, -i128::from(room)));
                 opened.into_iter().for_each(|opened| self.limit(&needed.iter().copied().chain([opened]).collect_vec(), 0));
             }
@@ -261,8 +267,8 @@ fn expense<'model>(model: &Model<'model>, used: &BTreeMap<&'model Id<{ Kind::Mac
     let is_comparable = incomparable(&prices).is_none();
     let rates = used.iter().filter(|_| is_comparable).filter_map(|(machine, &column)| Some((column, (*prices.get(machine)?)?.per_second)));
     let rates = rates.filter(|(_, rate)| !rate.is_zero()).collect_vec();
-    let lowest = rates.iter().map(|(_, rate)| *rate).min();
-    rates.into_iter().filter_map(|(column, rate)| Some((column, rate.checked_div(lowest?)?.to_f64()?))).collect()
+    let lowest = rates.iter().map(|(_, rate)| *rate).min().and_then(|rate| rate.to_f64());
+    rates.into_iter().map(|(column, rate)| Some((column, rate.to_f64()? / lowest?))).collect::<Option<_>>().unwrap_or_default()
 }
 
 fn bounded(copies: impl TryInto<u32>) -> u32 { copies.try_into().unwrap_or(u32::MAX) }

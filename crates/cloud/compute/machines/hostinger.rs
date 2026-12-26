@@ -318,10 +318,11 @@ impl Account {
         self.server(&machine.identity.id).await?.ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Absent))
     }
 
-    async fn observe(&self, server: VirtualMachine) -> Result<Observation<Machine>, ProviderError> {
+    async fn observe(&self, server: VirtualMachine) -> Result<Observation<Machine>, ProviderError> { Ok(Self::describe(server, self.plans.get_or_try_init(async || plans(&self.client).await).await?)) }
+
+    fn describe(server: VirtualMachine, catalog: &[Plan]) -> Observation<Machine> {
         let (id, power, owner, ready) = (server.id.to_string(), server.power(), server.owner(), server.is_ready());
         let failure = (server.state == "error").then(|| format!("VPS {id} is in state error. Finish its setup or restore it in hPanel"));
-        let catalog = self.plans.get_or_try_init(async || plans(&self.client).await).await?;
         let plan = server.plan.unwrap_or_default();
         let listed = catalog.iter().filter(|listed| [&listed.id, &listed.name].into_iter().any(|text| text.as_deref() == Some(plan.as_str())));
         let size = listed.filter_map(|listed| listed.id.clone()).unique().exactly_one().ok();
@@ -336,7 +337,7 @@ impl Account {
             ..
         };
         let location = Location { region: server.data_center_id.map(|center| center.to_string()), zone: None };
-        Ok(Observation { name: server.hostname, location, failure, ..Observation::new(id.clone(), id, owner, ready, observed) })
+        Observation { name: server.hostname, location, failure, ..Observation::new(id.clone(), id, owner, ready, observed) }
     }
 
     async fn submit(&self, machine: &Observation<Machine>, action: &str) -> Result<Operation, ProviderError> { self.act(machine, action, &json!({}), None).await }
@@ -373,7 +374,11 @@ impl Scope for Account {
             }
             Receipt::Purchase { order, machine, setup } => {
                 let (number, hostname, servers) = (order.id, setup.hostname.as_str(), self.servers().await?);
-                let is_bought = |server: &VirtualMachine| Some(server.id) == machine || order.subscription_id.is_some() && server.subscription_id == order.subscription_id || server.is_named(hostname);
+                let is_bought = |server: &VirtualMachine| match (machine, order.subscription_id.as_ref()) {
+                    (Some(id), _) => server.id == id,
+                    (None, Some(id)) => server.subscription_id.as_ref() == Some(id),
+                    (None, None) => server.is_named(hostname),
+                };
                 let bought = PROVIDER.unique(format_args!("order {number}"), servers.into_iter().filter(is_bought))?;
                 match bought.as_ref().map(|server| (server, server.state.as_str(), server.power())) {
                     None => {
@@ -383,6 +388,10 @@ impl Scope for Account {
                             _ => order.payment(&format!("If its VPS already waits for setup in hPanel, set it up there with the hostname {hostname}")),
                         })
                     }
+                    Some((server, ..))
+                        if server.data_center_id.is_some_and(|id| id != setup.data_center_id)
+                            || server.subscription_id.as_ref().zip(order.subscription_id.as_ref()).is_some_and(|(live, paid)| live != paid) =>
+                        Err(PROVIDER.refuse(server.id, Refusal::Replaced)),
                     Some((server, state, PowerState::Deleting | PowerState::Deleted)) => Ok(Progress::Failed { reason: format!("VPS {} of order {number} is {state}", server.id) }),
                     Some((server, state @ "error", _) | (server, state, PowerState::Suspended)) =>
                         Ok(Progress::Awaiting(format!("VPS {} of order {number} is in state {state}. Finish its setup or restore it in hPanel", server.id))),
@@ -409,7 +418,19 @@ impl Scope for Account {
 
 #[async_trait]
 impl Supplier<Machine> for Account {
-    fn list(&self) -> Discovery<'_, Machine> { stream::once(self.servers()).map_ok(|servers| stream::iter(servers).map(Ok)).try_flatten().and_then(|server| self.observe(server)).boxed() }
+    fn list(&self) -> Discovery<'_, Machine> {
+        let listed = async move {
+            let servers: Vec<Value> = self.client.get(SERVERS, &[]).await?;
+            let catalog = (!servers.is_empty()).then(|| self.plans.get_or_try_init(async || plans(&self.client).await));
+            let (plans, failure) = match OptionFuture::from(catalog).await.transpose() {
+                Ok(plans) => (plans.map_or(&[][..], Vec::as_slice), None),
+                Err(error) => (&[][..], Some(Err(ProviderError::unread("the VPS catalog")(error)))),
+            };
+            let rows = servers.into_iter().map(move |server| PROVIDER.decode(server).map(|server| Self::describe(server, plans)));
+            Ok::<_, ProviderError>(stream::iter(rows.chain(failure)))
+        };
+        stream::once(listed).try_flatten().boxed()
+    }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Machine>>, ProviderError> {
         match lookup {

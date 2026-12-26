@@ -1,12 +1,13 @@
 use core::{fmt, iter, str::FromStr};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
-use petgraph::algo::tarjan_scc;
+use petgraph::algo::kosaraju_scc;
 use petgraph::graphmap::{DiGraphMap, NodeTrait};
 use schemars::{generate::SchemaSettings, transform::RecursiveTransform};
-use serde_json::Value;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::app::App;
@@ -16,14 +17,14 @@ use crate::environment::{Environment, Scope};
 use crate::errors::{InvalidValue, Refusal, Site, Subject, grouped, repeated};
 use crate::reference::{Address, Kind, Origin, ResourceOptions, Segment};
 use crate::schema::{Annotation, builder, omit_null, record};
+use crate::secrets::Sources;
 use crate::{app, environment, hosting, local, telemetry::Telemetry};
 use crate::{hosting::HostedService, local::Local, names::Name, network::Mesh, provider::Store, provider::github::Delivery, quantities::Duration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, derive_more::Display)]
-#[display("{}", Self::VERSION)]
-pub struct Version;
+pub struct Version(Cow<'static, str>);
 
 impl Version {
     pub const VERSION: &'static str = env!("CARGO_PKG_VERSION");
@@ -33,14 +34,35 @@ impl FromStr for Version {
     type Err = InvalidValue;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        (s == Self::VERSION).then_some(Self).ok_or_else(|| InvalidValue::new(format!("`{}`, the schema this engine reads. Install the SDK and the engine of one version", Self::VERSION), s))
+        #[expect(clippy::expect_used, reason = "Cargo supplies a SemVer package version")]
+        static ENGINE: LazyLock<semver::Version> = LazyLock::new(|| Version::VERSION.parse().expect("Cargo package version"));
+        if s == Self::VERSION {
+            return Ok(Self(Cow::Borrowed(Self::VERSION)));
+        }
+        let engine = &*ENGINE;
+        let supports = |sdk: &semver::Version| {
+            let order = sdk.cmp_precedence(engine);
+            order.is_eq() || order.is_lt() && engine.pre.is_empty() && sdk.pre.is_empty() && sdk.major == engine.major && (engine.major != 0 || sdk.minor == engine.minor)
+        };
+        s.parse::<semver::Version>().ok().filter(supports).map(|_| Self(Cow::Owned(s.to_owned()))).ok_or_else(|| {
+            let supported = if engine.pre.is_empty() {
+                let minor = match engine.major {
+                    0 => engine.minor,
+                    _ => 0,
+                };
+                format!("a release from `{}.{minor}.0` through `{engine}`", engine.major)
+            } else {
+                format!("prerelease `{engine}`")
+            };
+            InvalidValue::new(format!("an SDK version this engine reads, {supported}"), s)
+        })
     }
 }
 
 #[record]
 #[schemars(description = "Backend definition containing apps, environments, and defaults shared across deployments.", rename = "Backend", transform = builder(&["backend"]))]
 pub struct Document {
-    #[schemars(description = "Definition schema version emitted by the SDK.", with = "String", transform = Annotation::Version)]
+    #[schemars(description = "Version of the SDK that emitted the definition.", with = "String", transform = Annotation::Version)]
     pub schema: Version,
     #[schemars(description = "Backend name used to identify its deployments and resources.")]
     pub backend: Name,
@@ -48,6 +70,8 @@ pub struct Document {
     pub network: Option<Mesh> = None,
     #[schemars(description = "Existing dedicated store for remote state. A bucket must support conditional object writes and be separate from the backup bucket.")]
     pub state: Option<Store> = None,
+    #[schemars(description = "Default sources for application values, supplier credentials and state credentials. Each unspecified scope uses the process environment.")]
+    pub secrets: Sources = Sources { .. },
     #[schemars(description = "Repository that receives images built from this definition and the source of each, such as `ghcr.io/acme/shop`. An environment can name its own.")]
     pub registry: Option<ImageRepository> = None,
     #[schemars(description = "Registries that need another connection than HTTPS with a publicly trusted certificate, by the host that images name. `apply` sets up the Docker of each \
@@ -71,7 +95,7 @@ pub struct Document {
 
 impl Document {
     #[must_use]
-    pub const fn new(backend: Name) -> Self { Self { schema: Version, backend, .. } }
+    pub const fn new(backend: Name) -> Self { Self { schema: Version(Cow::Borrowed(Version::VERSION)), backend, .. } }
 
     #[must_use]
     pub fn app(&self, name: &Name) -> Option<&App> { self.apps.iter().find(|held| held.id.name() == name) }
@@ -162,67 +186,10 @@ impl<'document> Declaration<'document> {
 
     pub(crate) fn managed(self, origin: &'document Origin, options: &'document ResourceOptions) -> Self { Self { options: Some(options), origin, ..self } }
 
-    #[must_use]
-    pub fn aliases(&self) -> &'document [Address] { self.options.map_or(&[], |options| &options.aliases) }
+    pub(crate) fn aliases(&self) -> &'document [Address] { self.options.map_or(&[], |options| &options.aliases) }
 
     #[must_use]
     pub fn is_protected(&self) -> bool { self.options.is_some_and(|options| options.protect) }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Renames(BTreeMap<Address, Address>);
-
-impl Renames {
-    fn new(declarations: &[Declaration<'_>]) -> Self {
-        let aliases = declarations.iter().flat_map(|declaration| declaration.aliases().iter().map(|former| (former, &declaration.address)));
-        let mut renames = Self::default();
-        for (former, current) in aliases.sorted_by_key(|(former, _)| former.segments().len()) {
-            let former = renames.rewrite_ancestors(former);
-            renames.0.extend((former != *current).then(|| (former, current.clone())));
-        }
-        renames
-    }
-
-    #[must_use]
-    pub const fn is_empty(&self) -> bool { self.0.is_empty() }
-
-    #[must_use]
-    pub fn current(&self, recorded: &Address) -> Address {
-        let relocated = self.rewrite_ancestors(recorded);
-        self.0.get(&relocated).cloned().unwrap_or(relocated)
-    }
-
-    pub fn moves(&self, recorded: &Address) -> impl Iterator<Item = (Address, Address)> {
-        iter::successors(Some(recorded.clone()), Address::parent).filter_map(|part| {
-            let current = self.0.get(&self.rewrite_ancestors(&part))?.clone();
-            Some((part, current))
-        })
-    }
-
-    #[must_use]
-    pub fn rewritten(&self, recorded: Value) -> Value {
-        let rewrite_address = |text: String| {
-            let current = text.parse().ok().and_then(|address: Address| Some(self.current(&address)).filter(|current| *current != address));
-            current.map_or(text, |current| current.to_string())
-        };
-        match recorded {
-            Value::String(text) => Value::String(rewrite_address(text)),
-            Value::Array(items) => items.into_iter().map(|item| self.rewritten(item)).collect(),
-            Value::Object(fields) => fields
-                .into_iter()
-                .map(|(field, value)| {
-                    let rewritten = match field.as_str() {
-                        "aliases" => value,
-                        _ => self.rewritten(value),
-                    };
-                    (rewrite_address(field), rewritten)
-                })
-                .collect(),
-            value => value,
-        }
-    }
-
-    fn rewrite_ancestors(&self, address: &Address) -> Address { address.parent().and_then(|parent| address.moved(&parent, &self.current(&parent))).unwrap_or_else(|| address.clone()) }
 }
 
 #[derive(Debug)]
@@ -251,9 +218,10 @@ pub enum DocumentError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn cycles<T: NodeTrait>(edges: impl IntoIterator<Item = (T, T)>) -> BTreeSet<T> {
+pub(crate) fn cycles<T: NodeTrait>(edges: impl IntoIterator<Item = (T, T)>) -> BTreeMap<T, usize> {
     let graph = DiGraphMap::<T, ()>::from_edges(edges);
-    tarjan_scc(&graph).into_iter().filter(|group| group.len() > 1 || group.iter().any(|&node| graph.contains_edge(node, node))).flatten().collect()
+    let groups = kosaraju_scc(&graph).into_iter().filter(|group| group.len() > 1 || group.iter().any(|&node| graph.contains_edge(node, node)));
+    groups.enumerate().flat_map(|(index, group)| group.into_iter().map(move |node| (node, index))).collect()
 }
 
 fn check_names(declared: &[(Option<&Environment>, Vec<Declaration<'_>>)]) -> Vec<Refusal> {
@@ -290,7 +258,7 @@ fn check_aliases(declarations: &[Declaration<'_>]) -> Vec<Refusal> {
     iter::chain(invalid, refused).collect()
 }
 
-fn invalid_alias(address: &Address, former: &Address) -> Option<String> {
+pub(crate) fn invalid_alias(address: &Address, former: &Address) -> Option<String> {
     let form = |held: &Address| match held.segments() {
         [Segment::App(_), shared @ (Segment::Bucket(_) | Segment::Queue(_))] => vec![Kind::from(shared)],
         segments => segments.iter().map(Kind::from).collect(),
@@ -301,3 +269,7 @@ fn invalid_alias(address: &Address, former: &Address) -> Option<String> {
         kind => (form(former) != form(address)).then(|| format!("`{former}` is no address of the kind {kind}, which is written like `{address}`")),
     }
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use crate::renames::{Rename, Renames};

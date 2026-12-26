@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { inspect } from 'node:util';
 import { Engine } from 'zirbana/engine';
-import { send, signal, subscribe, work, type Outcome, type SubscribeOptions } from 'zirbana/jobs';
+import { CommitUnknownError, send, signal, subscribe, work, type Outcome, type SubscribeOptions } from 'zirbana/jobs';
 import { protocol } from '../../../../sdks/typescript/zirbana/protocol.ts';
 import contract from '../../jobs.json' with { type: 'json' };
 import { asked, delivery, outcomes, queue, replied, runWorker, scriptEngine, SHUTDOWN, workflow, type Exchange } from './exchange.ts';
@@ -75,6 +75,113 @@ await Promise.all(SCENARIOS.map(({ name, reasons = [], effects = [], results = [
     const reported = report.mock.calls.flatMap((call) => call.arguments).filter((part) => Error.isError(part));
     assert.deepEqual({ ...observed, raised: reported, fails: failure instanceof Error }, { reasons, effects, results, raised: observed.raised, fails }, String(failure));
 })));
+
+// --- [TRANSACTIONS]
+
+await Promise.all((['step', 'completion'] as const).map((name) => test(`a lost commit reply recovers the ${name} without repeating app writes`, TIMEOUT, async (context) => {
+    const exchange = contract.transactions[name];
+    const statements: string[] = [];
+    const transaction = {
+        query: (sql: string) => {
+            statements.push(sql);
+            return Promise.resolve({ rows: [{ applied: true }] });
+        },
+    };
+    const begin = async (update: (tx: typeof transaction) => Promise<void>) => {
+        await update(transaction);
+        throw new Error('Lost commit reply');
+    };
+    const reserve = async (tx: typeof transaction) => { await tx.query('UPDATE orders'); };
+    const { failure, answers } = await runWorker(context, exchange, async (job) => {
+        if (name === 'completion') await job.completeInTransaction(begin, reserve);
+        else {
+            const result = await job.stepInTransaction('reserve', begin, async (tx) => {
+                await reserve(tx);
+                return { reserved: 3 };
+            });
+            assert.deepEqual(result, { reserved: 3 });
+        }
+    });
+    assert.ifError(failure);
+    assert.deepEqual(answers.slice(1), exchange.turns.map(({ worker }) => worker).filter((turn) => turn.length > 0));
+    assert.deepEqual(statements.map((sql) => sql.split('(')[0]), ['SELECT jobs.open_operation', 'UPDATE orders', name === 'step' ? 'SELECT jobs.finish_step' : 'SELECT jobs.complete']);
+})));
+
+await test('catching a failed completion transaction leaves the job for retry', TIMEOUT, async (context) => {
+    const exchange = workflow({ engine: [], worker: [null] }, { engine: [replied('recorded', {})], worker: [null] });
+    const { answers } = await runWorker(context, exchange, async (job) => {
+        await job.completeInTransaction((update) => update({ query: () => Promise.resolve({ rows: [] }) }), fail).catch(() => null);
+    });
+    assert.deepEqual(answers.at(-1), [{ complete: { id: 'a', delivery: 'a1', outcome: { retry: { delay: null } } } }]);
+});
+
+await test('a committed transaction settles the job without a second lookup or a later handler verdict', TIMEOUT, async (context) => {
+    const exchange = workflow({ engine: [], worker: [null] }, { engine: [replied('recorded', {})], worker: [null] });
+    const transaction = { query: () => Promise.resolve({ rows: [{ applied: true }] }) };
+    const { failure, answers } = await runWorker(context, exchange, async (job) => {
+        await job.completeInTransaction((write) => write(transaction), () => transaction.query());
+        return 'failed' as const;
+    });
+    assert.ifError(failure);
+    assert.deepEqual(answers.slice(1), [[{ check: { delivery: 'a1', request: 1 } }], [{ complete: { id: 'a', delivery: 'a1', outcome: 'completed' } }]]);
+});
+
+await test('a lost commit and a failed lookup leave the outcome unknown', TIMEOUT, async (context) => {
+    const transaction = { query: () => Promise.resolve({ rows: [{ applied: true }] }) };
+    const update = context.mock.fn(() => Promise.resolve());
+    const commit = new Error('Lost commit reply');
+    const observed: unknown[] = [];
+    const { failure, answers } = await runWorker(context, workflow(
+        { engine: [], worker: [null] },
+        { engine: [replied('recorded', {})], worker: [null] },
+        { engine: [{ refused: { delivery: 'a1', request: 2, reason: 'Unavailable' } }], worker: [null] },
+    ), async (job) => {
+        await job.completeInTransaction(async (write) => {
+            await write(transaction);
+            throw commit;
+        }, update).catch((error: unknown) => observed.push(error));
+    });
+    assert.ifError(failure);
+    const [error] = observed;
+    assert.ok(error instanceof CommitUnknownError && error.cause instanceof AggregateError);
+    assert.deepEqual([error.job, error.delivery, error.cause.errors[0], update.mock.callCount()], ['a', 'a1', commit, 1]);
+    assert.deepEqual(answers.at(-1), [{ complete: { id: 'a', delivery: 'a1', outcome: { retry: { delay: null } } } }]);
+});
+
+// --- [EXTERNAL_EFFECTS]
+
+await test(contract.external.recovered.name, TIMEOUT, async (context) => {
+    const exchange = contract.external.recovered;
+    const seen: unknown[] = [];
+    const { failure, answers } = await runWorker(context, exchange, async (job) => {
+        const payment = await job.stepExternal('charge', (key, receipt) => {
+            seen.push([key, receipt].join(' '));
+            return { result: { amount: 7 }, receipt };
+        }, fail);
+        seen.push(payment);
+    });
+    assert.ifError(failure);
+    assert.deepEqual(answers.slice(1), exchange.turns.map(({ worker }) => worker).filter((turn) => turn.length > 0));
+    assert.deepEqual(seen, [...exchange.effects, ...exchange.results]);
+});
+
+await test('a cancelled lookup cannot start a new charge even if it returns absent', TIMEOUT, async (context) => {
+    const charge = context.mock.fn(() => ({ result: null }));
+    const { failure, answers } = await runWorker(context, workflow(
+        { engine: [], worker: [null] },
+        { engine: [replied('recorded', { effect: { key: 'charge', unknown: true } })], worker: ['shutdown'] },
+        { engine: [{ cancel: { delivery: 'a1', reason: 'lost' } }], worker: [null] },
+    ), async (job, over, { stop }) => {
+        await job.stepExternal('charge', async () => {
+            stop.abort();
+            await once(over, 'abort');
+            return 'absent' as const;
+        }, charge);
+    });
+    assert.ifError(failure);
+    assert.equal(charge.mock.callCount(), 0);
+    assert.deepEqual(answers.at(-1), [{ complete: { id: 'a', delivery: 'a1', outcome: { retry: { delay: null } } } }]);
+});
 
 // --- [SHUTDOWN]
 
@@ -185,10 +292,10 @@ await test('a send and a signal reach every shape of a transaction as one statem
         { query: (...statement: unknown[]) => Promise.resolve({ rows: [{ id: answered(...statement) }] }) },
     ];
     await Promise.all(transactions.map(async (transaction) => {
-        const sent = await send(transaction, { ...queue, role: 'sender' }, { order: 9_007_199_254_740_993n }, { key: 'order', delay: '0s', headers: { tenant: 'acme' } });
+        const sent = await send(transaction, { ...queue, role: 'sender' }, { order: 9_007_199_254_740_993n }, { key: 'order', delay: '0s', headers: { tenant: 'acme' }, keyRetention: '7d' });
         assert.deepEqual([sent, await signal(transaction, queue, 'approved')], [{ id: 'a1' }, 2]);
     }));
-    const [sending, signalling] = [['uploads', '{"order":9007199254740993}', 'order', '0s', '{"tenant":"acme"}'], ['uploads', 'approved', 'null']];
+    const [sending, signalling] = [['uploads', '{"order":9007199254740993}', 'order', '0s', '{"tenant":"acme"}', '7d'], ['uploads', 'approved', 'null']];
     assert.deepEqual(Map.groupBy(statements, ([text]) => text).values().map((given) => given.map(([, parameters]) => parameters)).toArray(), [[sending, sending], [signalling, signalling]]);
 });
 

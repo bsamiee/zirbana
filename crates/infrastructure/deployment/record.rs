@@ -12,13 +12,16 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, TryFromInto, serde_as, skip_serializing_none};
 use uuid::Uuid;
+use zirbana::project::{Rename, Renames};
+use zirbana::quantities::{Cpus, Size};
 use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::values::SettingValue;
 use zirbana::{hosting::ServiceKind, names::Name};
 use zirbana_docker::{Docker, DockerError, Project, projects::Observation};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface};
 use zirbana_placement::services::NativeNames;
-use zirbana_postgres::installation::Installation;
+use zirbana_postgres::installation::{Installation, RoleNames};
 use zirbana_provisioning::execution::Exposed;
 
 use crate::{DeploymentError, RecordError, services::postgres::role_names, state::Claim};
@@ -26,7 +29,7 @@ use crate::{DeploymentError, RecordError, services::postgres::role_names, state:
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_as]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
     #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
@@ -37,11 +40,42 @@ impl Record {
     #[must_use]
     pub const fn is_empty(&self) -> bool { self.instances.is_empty() }
 
+    pub(crate) fn owners(&self) -> impl Iterator<Item = &Address> { self.instances.values().flat_map(Instance::owners) }
+
     pub(crate) fn server(&self, address: &Address) -> Option<(&Name, &Instance)> { self.instances.iter().find(|(name, held)| held.address(name) == *address) }
 
     pub(crate) fn address(&self, name: &Name) -> Address { self.instances.get(name).map_or_else(|| Segment::Instance(name.clone()).into(), |held| held.address(name)) }
 
-    fn durable(&self) -> impl Iterator<Item = (&Name, &Ownership)> { self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref().filter(|held| held.keeps_data())?))) }
+    pub(crate) fn replace_administrators(&mut self, instances: &BTreeSet<&Name>, record: &Self) -> bool {
+        self.instances
+            .iter_mut()
+            .filter(|(name, _)| instances.contains(*name))
+            .filter_map(|(name, configured)| {
+                let held = record.instances.get(name)?;
+                configured.credentials.administrator.clone_from(&held.credentials.administrator);
+                configured.secrets.iter_mut().filter_map(|(field, saved)| Some((saved, held.secrets.get(field)?))).for_each(|(saved, current)| saved.clone_from(current));
+                Some(())
+            })
+            .count()
+            != 0
+    }
+
+    pub(crate) fn occupants(&self, volume: &str) -> impl Iterator<Item = Address> {
+        self.instances.iter().filter(move |(_, held)| held.volume.as_deref() == Some(volume)).flat_map(|(name, held)| core::iter::once(held.address(name)).chain(held.owners().cloned()))
+    }
+
+    pub(crate) fn storage_conflict<P>(&self, volumes: &Volumes, instance: &zirbana_placement::services::Instance<P>) -> Option<String> {
+        let owner = instance.address();
+        let requested = instance.volume.as_ref().and_then(|volume| volumes.of(&volume.into()).next().map(|(_, held)| held.volume.as_str()));
+        let occupied = requested.and_then(|name| self.occupants(name).find(|held| held.kind() == Kind::Instance && *held != owner));
+        let moved = match self.instances.get(instance.name()).and_then(|held| held.volume.as_deref()) {
+            Some(earlier) => Some(earlier) != requested,
+            None => instance.volume.is_some() && volumes.of(&owner).next().is_some(),
+        };
+        occupied.map(|held| format!("the volume holds data for {held}")).or_else(|| moved.then(|| format!("changing the data volume of {owner} requires a volume transfer")))
+    }
+
+    fn durable(&self) -> impl Iterator<Item = (&Name, &Ownership)> { self.instances.iter().filter(|(_, held)| held.keeps_data()).filter_map(|(name, held)| Some((name, held.ownership.as_deref()?))) }
 
     pub(crate) fn home(&self, owner: &Address) -> Option<(&Name, &str)> {
         self.instances.iter().find_map(|(name, held)| Some((name, held.ownership.as_deref()?.shares.iter().find(|(_, share)| *share == owner)?.0.as_str())))
@@ -89,8 +123,10 @@ impl Record {
         let refused = refused.collect::<Vec<_>>();
         let accepted = placed.into_iter().filter(|(instance, _)| refused.iter().all(|(address, _)| *address != instance.address()));
         accepted.for_each(|(instance, engine)| {
-            let held = &mut self.instances.entry(instance.name().clone()).or_default().ownership;
-            let earlier = held.take_if(|held| held.keeps_data());
+            let instance_record = self.instances.entry(instance.name().clone()).or_default();
+            let has_volume = instance_record.volume.is_some();
+            let held = &mut instance_record.ownership;
+            let earlier = held.take_if(|held| has_volume || held.keeps_data());
             let ownership = held.insert(earlier.unwrap_or_else(|| Box::new(Ownership { category: instance.category, engine, declared: instance.declared.clone(), shares: BTreeMap::new() })));
             ownership.shares.retain(|_, owner| !instance.shares.iter().any(|share| share.is_read() && share.owner == *owner));
             ownership.shares.extend(instance.shares.iter().filter(|share| !share.is_read()).map(|share| (share.native_name.clone(), share.owner.clone())));
@@ -100,7 +136,7 @@ impl Record {
 }
 
 #[serde_as]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Ownership {
     pub(crate) category: ServiceKind,
@@ -114,38 +150,71 @@ impl Ownership {
     fn keeps_data(&self) -> bool { interface(self.category).keeps_data }
 }
 
+impl Rename for Ownership {
+    fn renamed(self, renames: &Renames) -> Self { Self { declared: self.declared.renamed(renames), shares: self.shares.renamed(renames), ..self } }
+}
+
+impl Rename for Instance {
+    fn renamed(self, renames: &Renames) -> Self { Self { ownership: self.ownership.renamed(renames), ..self } }
+}
+
 #[serde_as]
 #[skip_serializing_none]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Instance {
     #[serde_as(serialize_as = "MapPreventDuplicates<_, Exposed>", deserialize_as = "MapPreventDuplicates<_, _>")]
+    #[schemars(with = "BTreeMap<String, String>")]
     pub secrets: BTreeMap<Generated, SecretString>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     pub ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     pub shares: BTreeMap<String, ShareCredentials>,
+    #[serde(default, skip_serializing_if = "Credentials::is_empty")]
+    #[schemars(skip)]
+    pub credentials: Credentials,
     pub postgres: Option<Box<Installation>>,
     pub system_identifier: Option<u64>,
     pub ownership: Option<Box<Ownership>>,
+    pub volume: Option<String>,
+    pub memory: Option<Size>,
+    pub cpus: Option<Cpus>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub startup: BTreeMap<String, SettingValue>,
 }
 
 impl Instance {
     pub(crate) fn address(&self, name: &Name) -> Address { self.ownership.as_ref().and_then(|held| held.declared.as_ref()).map_or_else(|| Segment::Instance(name.clone()).into(), Address::from) }
 
-    pub(crate) fn keeps_data(&self) -> bool { self.ownership.as_ref().is_some_and(|held| held.keeps_data()) }
+    pub(crate) fn keeps_data(&self) -> bool { self.volume.is_some() || self.ownership.as_ref().is_some_and(|held| held.keeps_data()) }
 
     pub(crate) fn is_shared(&self) -> bool { self.ownership.as_ref().is_some_and(|held| !held.shares.is_empty()) }
 
+    pub(crate) fn owners(&self) -> impl Iterator<Item = &Address> { self.ownership.iter().flat_map(|held| held.shares.values()) }
+
     pub(crate) fn data(&self, name: &Name) -> BTreeSet<Address> {
-        let shares = self.ownership.iter().flat_map(|held| held.shares.values()).cloned().collect::<BTreeSet<_>>();
+        let shares = self.owners().cloned().collect::<BTreeSet<_>>();
         if shares.is_empty() { BTreeSet::from([self.address(name).child(Segment::Runtime)]) } else { shares }
     }
 
     pub(crate) fn release(&mut self, share: &str) {
         let roles = role_names(share);
         self.ownership.iter_mut().for_each(|held| drop(held.shares.remove(share)));
-        self.shares.retain(|login, _| login != share && roles.iter().all(|role| role != login));
+        let remains = |login: &String| login != share && roles.iter().all(|role| role != login);
+        self.shares.retain(|login, _| remains(login));
+        self.credentials.logins.retain(|login, _| remains(login));
+        self.credentials.overlapping_logins.retain(|login, _| remains(login));
+        self.credentials.overlapping_keys.retain(|login, _| remains(login));
+        self.credentials.generations.retain(|login, _| remains(login));
+    }
+
+    pub(crate) fn database_roles(&self, database: &str) -> RoleNames {
+        let mut roles = role_names(database);
+        let issued = self.credentials.logins.iter().chain(&self.credentials.overlapping_logins);
+        let issued = issued.filter(|(principal, login)| login.object == database && roles.iter().any(|role| role == principal.as_str()));
+        let issued = issued.map(|(_, login)| login.user.clone()).collect::<Vec<_>>();
+        roles.additional.extend(issued);
+        roles
     }
 
     #[must_use]
@@ -157,39 +226,96 @@ impl Instance {
             _ => None,
         }
     }
+
+    #[must_use]
+    pub fn login(&self, share: &str) -> Option<(&str, &SecretString)> {
+        match self.credentials.logins.get(share) {
+            Some(current) => Some((&current.user, &current.password)),
+            None => self.shares.get_key_value(share).and_then(|(name, held)| match held {
+                ShareCredentials::Login { password } => Some((name.as_str(), password)),
+                ShareCredentials::Key { .. } => None,
+            }),
+        }
+    }
 }
 
 #[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Replica {
     pub owner: Address,
+    #[schemars(with = "Option<Id<{ Kind::Machine }>>")]
     #[serde_as(as = "Option<TryFromInto<Id<{ Kind::Machine }>>>")]
     pub machine: Option<Name>,
     pub number: Option<NonZero<usize>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MountPoint {
     pub replica: Replica,
     pub path: String,
 }
 
-impl fmt::Display for MountPoint {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { replica: Replica { owner, machine, number }, path } = self;
-        write!(out, "`{path}` of {owner}")?;
-        number.iter().try_for_each(|number| write!(out, " replica {number}"))?;
-        machine.iter().try_for_each(|machine| write!(out, " on machine:{machine}"))
+impl Rename for Replica {
+    fn renamed(self, renames: &Renames) -> Self {
+        let machine = self.machine.map(|name| renames.name::<{ Kind::Machine }>(name));
+        Self { owner: self.owner.renamed(renames), machine, ..self }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl Replica {
+    pub(crate) fn selected(&self, address: &Address) -> bool {
+        let number = self.number.map(NonZero::get);
+        match (self.owner.kind(), address.segments().strip_prefix(self.owner.segments())) {
+            (Kind::Volume | Kind::Container | Kind::Process, Some([])) => true,
+            (Kind::Process, Some([Segment::Replica(copy)])) => number == Some(copy.get() as usize),
+            (Kind::Process, Some([Segment::Machine(on), Segment::Replica(copy)])) => self.machine.as_ref() == Some(on) && number == Some(copy.get() as usize),
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for Replica {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}", self.owner)?;
+        self.number.iter().try_for_each(|number| write!(out, " replica {number}"))?;
+        self.machine.iter().try_for_each(|machine| write!(out, " on machine:{machine}"))
+    }
+}
+
+impl fmt::Display for MountPoint {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.replica.owner.kind() {
+            Kind::Volume => write!(out, "{}", self.replica),
+            _ => write!(out, "`{}` of {}", self.path, self.replica),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Retained {
     pub volume: String,
+    #[schemars(with = "Option<String>")]
     pub created: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing: Option<Backing> = None,
+}
+
+impl Rename for Retained {
+    fn renamed(self, renames: &Renames) -> Self { Self { backing: self.backing.renamed(renames), ..self } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Backing {
+    pub disk: Id<{ Kind::Disk }>,
+    pub directory: Name,
+}
+
+impl Rename for Backing {
+    fn renamed(self, renames: &Renames) -> Self { Self { disk: self.disk.renamed(renames), ..self } }
 }
 
 impl Retained {
@@ -204,7 +330,8 @@ impl Retained {
 
     pub(crate) fn refusal(&self, point: &MountPoint, standing: Option<&Volume>) -> Option<String> {
         let volume = &self.volume;
-        self.loss(standing).map(|loss| match loss {
+        let lost = self.loss(standing).or_else(|| (point.replica.owner.kind() == Kind::Volume && standing.is_none()).then_some(Loss::Gone));
+        lost.map(|loss| match loss {
             Loss::Gone => format!("retained volume {volume} is missing, which held {point}"),
             Loss::Remade { made: Some(made), expected } => format!("retained volume {volume} was created at {made}, expected {expected}, so it is not the one that held {point}"),
             Loss::Remade { made: None, expected } => format!("retained volume {volume} held {point}, and has no creation timestamp to match {expected}"),
@@ -219,15 +346,27 @@ pub enum Loss {
 }
 
 #[serde_as]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(transparent)]
-pub struct Volumes(#[serde_as(as = "Vec<(_, _)>")] pub BTreeMap<MountPoint, Retained>);
+pub struct Volumes(
+    #[schemars(with = "Vec<(MountPoint, Retained)>")]
+    #[serde_as(as = "Vec<(_, _)>")]
+    pub BTreeMap<MountPoint, Retained>,
+);
 
 impl Volumes {
+    pub(crate) fn renamed(self, renames: &Renames) -> Result<Self, zirbana_state::StateFailure> {
+        crate::state::renames::remap(self.0, |point, held| Ok((MountPoint { replica: point.replica.renamed(renames), ..point }, held.renamed(renames)))).map(Self)
+    }
+
     #[must_use]
     pub const fn is_empty(&self) -> bool { self.0.is_empty() }
 
     pub(crate) fn of<'held>(&'held self, owner: &Address) -> impl Iterator<Item = (&'held MountPoint, &'held Retained)> { self.0.iter().filter(move |(point, _)| point.replica.owner == *owner) }
+
+    pub(crate) fn selected<'held>(&'held self, address: &Address) -> impl Iterator<Item = (&'held MountPoint, &'held Retained)> {
+        self.0.iter().filter(move |(point, _)| point.replica.selected(address))
+    }
 
     pub(crate) fn on<'held>(&'held self, machine: &Name) -> impl Iterator<Item = &'held Address> {
         self.0.keys().map(|point| &point.replica).filter(move |replica| replica.machine.as_ref() == Some(machine)).map(|replica| &replica.owner)
@@ -238,7 +377,7 @@ impl Volumes {
     pub(crate) fn mount(&mut self, project: &Project, replica: &Replica, paths: impl IntoIterator<Item = String>) -> Vec<Mount> {
         let mounted = paths.into_iter().map(|path| {
             let point = MountPoint { replica: replica.clone(), path: path.clone() };
-            let held = self.0.entry(point).or_insert_with(|| Retained { volume: project.container_name(Uuid::new_v4().simple()), created: None });
+            let held = self.0.entry(point).or_insert_with(|| Retained { volume: project.container_name(Uuid::new_v4().simple()), created: None, .. });
             Mount { typ: Some(MountType::VOLUME), source: Some(held.volume.clone()), target: Some(path), ..Mount::default() }
         });
         mounted.collect()
@@ -250,7 +389,7 @@ impl Volumes {
 
     pub(crate) fn stranded<'held>(&'held self, placed: &'held BTreeSet<Replica>, runs: impl Fn(&Replica) -> bool) -> impl Iterator<Item = (&'held Address, String)> {
         let is_empty = |replica: &&Replica| !self.0.keys().any(|point| point.replica == **replica);
-        let running = self.unplaced(placed).filter(move |(point, _)| runs(&point.replica)).unique_by(|(point, _)| &point.replica.owner);
+        let running = self.unplaced(placed).filter(move |(point, held)| held.backing.is_none() && runs(&point.replica)).unique_by(|(point, _)| &point.replica.owner);
         running.filter_map(move |(point, held)| {
             let owner = &point.replica.owner;
             let to = placed.iter().filter(|replica| replica.owner == *owner).find(is_empty)?.machine.as_ref()?;
@@ -262,7 +401,7 @@ impl Volumes {
         let here = self.0.iter().filter(move |(point, _)| point.replica.machine.as_ref() == machine);
         here.filter_map(move |(point, held)| {
             let standing = observed.volumes.iter().find(|standing| standing.name == held.volume);
-            let reason = held.refusal(point, standing).filter(|_| standing.is_some() || observed.volumes_complete)?;
+            let reason = held.refusal(point, standing).filter(|_| held.backing.is_none() && (standing.is_some() || observed.volumes_complete))?;
             Some((&point.replica, reason))
         })
     }
@@ -281,6 +420,12 @@ impl<'record> InstanceRecord<'record> {
 
     pub(crate) fn secret(self, word: Generated) -> Result<&'record SecretString, RecordError> { self.instance.secrets.get(&word).ok_or_else(|| self.missing(word.to_string())) }
 
+    pub(crate) fn administrator(self, bootstrap: &'static str) -> Result<(&'record str, &'record SecretString), RecordError> {
+        Ok((self.instance.credentials.administrator.as_deref().unwrap_or(bootstrap), self.secret(Generated::Password)?))
+    }
+
+    pub(crate) fn login(self, share: &str) -> Result<(&'record str, &'record SecretString), RecordError> { self.instance.login(share).ok_or_else(|| self.missing(format!("login of `{share}`"))) }
+
     pub(crate) fn credential(self, share: &str, word: Generated) -> Result<&'record SecretString, RecordError> {
         self.instance.share_secret(share, word).ok_or_else(|| self.missing(format!("{word} of `{share}`")))
     }
@@ -289,20 +434,104 @@ impl<'record> InstanceRecord<'record> {
 }
 
 #[serde_as]
-#[derive(Debug, Clone, Serialize, Deserialize, strum::EnumDiscriminants)]
+#[derive(Debug, Clone, Serialize, Deserialize, strum::EnumDiscriminants, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 #[strum_discriminants(name(CredentialKind))]
 pub enum ShareCredentials {
     Login {
         #[serde_as(serialize_as = "Exposed")]
+        #[schemars(with = "String")]
         password: SecretString,
     },
     Key {
         #[serde_as(serialize_as = "Exposed")]
+        #[schemars(with = "String")]
         id: SecretString,
         #[serde_as(serialize_as = "Exposed")]
+        #[schemars(with = "String")]
         secret: SecretString,
     },
+}
+
+#[serde_as]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Credentials {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) administrator: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) former_administrator: Option<Authority>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) logins: BTreeMap<String, Login>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) overlapping_logins: BTreeMap<String, Login>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde_as(serialize_as = "BTreeMap<_, Exposed>")]
+    pub(crate) overlapping_keys: BTreeMap<String, SecretString>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) generations: BTreeMap<String, Uuid>,
+}
+
+impl Credentials {
+    pub(super) const fn is_empty(&self) -> bool {
+        self.administrator.is_none()
+            && self.former_administrator.is_none()
+            && self.logins.is_empty()
+            && self.overlapping_logins.is_empty()
+            && self.overlapping_keys.is_empty()
+            && self.generations.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Authority {
+    Login(Login),
+    Bucket(BucketKey),
+}
+
+impl Authority {
+    pub(crate) fn login(&self) -> Option<(&str, &SecretString)> {
+        match self {
+            Self::Login(login) => Some((&login.user, &login.password)),
+            Self::Bucket(_) => None,
+        }
+    }
+}
+
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BucketKey {
+    #[serde_as(serialize_as = "Exposed")]
+    pub(crate) id: SecretString,
+    #[serde_as(serialize_as = "Exposed")]
+    pub(crate) secret: SecretString,
+}
+
+impl BucketKey {
+    pub(crate) fn generate(random: &mut impl CryptoRng) -> Self { Self { id: draw(Generated::AccessKeyId, random), secret: draw(Generated::SecretAccessKey, random) } }
+
+    pub(crate) fn access(&self) -> zirbana_accounts::aws_sdk::AccessKey<'_> {
+        use secrecy::ExposeSecret;
+        zirbana_accounts::aws_sdk::AccessKey { id: self.id.expose_secret(), secret: self.secret.expose_secret(), session_token: None }
+    }
+}
+
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Login {
+    pub(crate) user: String,
+    pub(crate) object: String,
+    #[serde_as(serialize_as = "Exposed")]
+    pub(crate) password: SecretString,
+}
+
+impl Login {
+    pub(crate) fn generate(object: &str) -> Self {
+        Self { user: format!("login_{}", Uuid::new_v4().simple()), object: object.to_owned(), password: draw(Generated::Password, &mut rand::rand_core::UnwrapErr(rand::rngs::SysRng)) }
+    }
 }
 
 #[derive(Debug)]
@@ -361,11 +590,13 @@ pub fn draw_credentials<'asked, R>(mut record: Record, instance: &Name, asked: i
 where R: CryptoRng {
     let shares = &mut record.instances.entry(instance.clone()).or_default().shares;
     for (share, kind) in asked {
-        let mut draw = |secret| draw(secret, &mut random);
         let held = shares.remove(share).filter(|held| CredentialKind::from(held) == kind);
         let credential = held.unwrap_or_else(|| match kind {
-            CredentialKind::Login => ShareCredentials::Login { password: draw(Generated::Password) },
-            CredentialKind::Key => ShareCredentials::Key { id: draw(Generated::AccessKeyId), secret: draw(Generated::SecretAccessKey) },
+            CredentialKind::Login => ShareCredentials::Login { password: draw(Generated::Password, &mut random) },
+            CredentialKind::Key => {
+                let BucketKey { id, secret } = BucketKey::generate(&mut random);
+                ShareCredentials::Key { id, secret }
+            }
         });
         shares.insert(share.to_owned(), credential);
     }

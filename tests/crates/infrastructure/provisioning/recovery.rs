@@ -64,7 +64,7 @@ async fn run(environment: &Environment, servers: &Servers, graph: &Graph<String,
         let previous = step.standing().and_then(|outputs| outputs.values.get("resource")).map(Recorded::deserialize).transpose()?;
         let output = |resource: &Recorded| Outputs::default().with("resource", resource).map_err(TestError::from);
         match (stage, previous) {
-            (Stage::Create, _) => output(&Recorded { identity: step.create(servers, 1).await?.identity, owner: Some(step.request.id), account: None }),
+            (Stage::Create, _) => output(&Recorded { identity: step.create(servers, 1).await?.identity, owner: Some(step.request.id), account: None, scope: None }),
             (Stage::Resize, Some(recorded)) => {
                 for update in [Update::Stop, Update::Resize(2), Update::Start] {
                     step.change(servers, &recorded, update, None).await?;
@@ -189,6 +189,29 @@ async fn cancellation_stops_submissions_and_records_late_replies(#[values(Stage:
         }
     }
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_while_writing_an_order_leaves_only_dispatched_requests_open() -> Result<(), Broken<TestError>> {
+    sweep(Fault::Held, 1, async |line| {
+        let (memory, servers, stop) = (Memory::default(), Servers::new(Replay::Mark), CancellationToken::new());
+        let environment = over(memory.behind(line));
+        let graph = Stage::Create.plan(&over(memory.clone())).await?;
+        let running = run(&environment, &servers, &graph, &stop);
+        tokio::pin!(running);
+        if line.until_killed(&mut running).await.transpose()?.is_none() {
+            stop.cancel();
+            line.release();
+            running.await?;
+        }
+        let state = over(memory).inspect::<String, Record<String>>().await?.state;
+        let live = state.iter().flat_map(|(_, record)| record.live().map(|request| request.id)).collect::<BTreeSet<_>>();
+        let owners = servers.objects().iter().filter_map(Observation::owning_request).collect::<BTreeSet<_>>();
+        assert_eq!(live, owners, "{line}");
+        Ok(())
+    })
+    .await
+    .map(drop)
 }
 
 #[property_test]

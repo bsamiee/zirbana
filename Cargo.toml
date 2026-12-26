@@ -34,7 +34,7 @@ zirbana-docker-tests      = { path = "tests/crates/containers/docker" }
 zirbana-edge              = { path = "crates/networking/edge", version = "=0.0.0" }
 zirbana-faults            = { path = "tests/faults" }
 zirbana-filesystem        = { path = "crates/hosts/filesystem", version = "=0.0.0" }
-zirbana-jobs              = { path = "crates/messaging/jobs", version = "=0.0.0" }
+zirbana-jobs              = { path = "crates/messaging/jobs", version = "=0.0.0", default-features = false }
 zirbana-jobs-tests        = { path = "tests/crates/messaging/jobs" }
 zirbana-leases            = { path = "crates/hosts/leases", version = "=0.0.0" }
 zirbana-lima              = { path = "crates/hosts/lima", version = "=0.0.0" }
@@ -42,7 +42,7 @@ zirbana-machine           = { path = "crates/hosts/machine", version = "=0.0.0" 
 zirbana-managed-databases = { path = "crates/databases/managed-databases", version = "=0.0.0" }
 zirbana-mcp               = { path = "crates/infrastructure/mcp", version = "=0.0.0" }
 zirbana-mesh-networks     = { path = "crates/networking/mesh-networks", version = "=0.0.0" }
-zirbana-monitoring        = { path = "crates/observability/monitoring", version = "=0.0.0" }
+zirbana-monitoring        = { path = "crates/observability/monitoring", version = "=0.0.0", default-features = false }
 zirbana-object-storage    = { path = "crates/storage/object-storage", version = "=0.0.0" }
 zirbana-placement         = { path = "crates/infrastructure/placement", version = "=0.0.0" }
 zirbana-placement-tests   = { path = "tests/crates/infrastructure/placement" }
@@ -105,6 +105,8 @@ aws-types                = { version = "1.8.0", default-features = false }
 
 azure_core     = { version = "1.2.0-beta.2", default-features = false }
 azure_identity = { version = "1.1.0-beta.2", default-features = false, features = ["reqwest_rustls", "tokio"] }
+azure_security_keyvault_secrets = { version = "1.1.0-beta.2", default-features = false }
+azure_storage_blob = { version = "1.2.0-beta.1", default-features = false, features = ["tokio"] }
 
 # --- [COLLECTIONS]
 
@@ -183,7 +185,9 @@ google-cloud-gax            = { version = "1.16.0", default-features = false }
 google-cloud-monitoring-v3  = { version = "1.15.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-oslogin-common = { version = "1.7.0", default-features = false }
 google-cloud-oslogin-v1     = { version = "1.13.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-secretmanager-v1 = { version = "2.1.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-sql-v1         = { version = "2.14.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-storage        = { version = "1.23.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-wkt            = { version = "1.12.0", default-features = false }
 
 # --- [HASHING]
@@ -270,6 +274,7 @@ ciborium            = "0.2.2"
 erased-serde        = { version = "0.4.12", default-features = false, features = ["std"] }
 jsonc-parser        = { version = "0.34.2", default-features = false }
 plist               = { version = "1.11.0", default-features = false, features = ["serde"] }
+quick-xml           = { version = "0.42.0", default-features = false, features = ["serialize", "overlapped-lists"] }
 schemars            = { version = "1.2.3", default-features = false }
 serde               = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
 serde-saphyr        = { version = "3.1.0", default-features = false, features = ["deserialize"] }
@@ -307,6 +312,7 @@ temp-env  = { version = "0.3.6", default-features = false }
 email_address = { version = "0.3.1", default-features = false }
 genco         = { version = "0.20.2", default-features = false, features = ["alloc"] }
 heck          = { version = "0.5.0", default-features = false }
+lettre        = { version = "0.11.26", default-features = false }
 regex         = { version = "1.13.2", default-features = false, features = ["std"] }
 syn           = { version = "3.0.10", default-features = false, features = ["parsing"] }
 

@@ -97,7 +97,7 @@ fn given(encoding: Encoding, index: usize, round: Option<usize>, whole: &RangeIn
 
 // --- [PROGRAMS]
 
-fn built(folder: &Path, target: &Target, apps: &[App], variables: &[Variable<'_>]) -> Result<Command, Failure> {
+fn built(folder: &Path, target: Target, apps: &[App], variables: &[Variable<'_>]) -> Result<Command, Failure> {
     write_apps(folder, target, apps)?;
     let mut program = match target {
         Target::TypeScript | Target::JavaScript => {
@@ -165,7 +165,7 @@ fn spelled(name: &str) -> String { name.replace('_', "").to_lowercase() }
 
 fn row(app: &str, form: &str, name: &str, text: String) -> Row { [app.to_owned(), form.to_owned(), spelled(name), text] }
 
-fn wanted(target: &Target, apps: &[App], held: &[(&Variable<'_>, Given)]) -> BTreeSet<Row> {
+fn wanted(target: Target, apps: &[App], held: &[(&Variable<'_>, Given)]) -> BTreeSet<Row> {
     let has_fixtures = !matches!(target, Target::Rust { .. } | Target::CSharp { library: Library::Embedded });
     let has_secret_type = !matches!(target, Target::TypeScript | Target::JavaScript);
     let requests = apps.iter().filter(|app| has_fixtures && app.id.name().as_ref() == "server").flat_map(|app| app.resources.iter().map(move |(key, request)| (app, key, request)));
@@ -243,10 +243,10 @@ fn an_app_reads_what_the_engine_supplies_names_what_it_does_not_and_prints_no_se
     let apps = app_definitions()?.into_iter().map(|app| App { settings: app.settings.into_iter().filter(|(key, _)| !is_reserved(key)).collect(), ..app }).collect_vec();
     let variables = variables(&apps);
     let folder = TempDir::new()?;
-    let mut program = built(folder.path(), &target, &apps, &variables)?;
+    let mut program = built(folder.path(), target, &apps, &variables)?;
     [None, Some(0), Some(8)].into_iter().try_for_each(|round| {
         let held = variables.iter().enumerate().map(|(index, variable)| (variable, given(variable.encoding, index, round, &whole))).collect_vec();
-        let (read, wanted) = (read(&mut program, &held)?, wanted(&target, &apps, &held));
+        let (read, wanted) = (read(&mut program, &held)?, wanted(target, &apps, &held));
         let differing = [read.difference(&wanted), wanted.difference(&read)].map(|rows| rows.take(8).collect_vec());
         assert_eq!(differing, [Vec::<&Row>::new(), Vec::new()], "rows read and not wanted, then wanted and not read, in round {round:?}");
         Ok(())

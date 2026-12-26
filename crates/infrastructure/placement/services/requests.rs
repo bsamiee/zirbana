@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
-use zirbana::names::{Key, Label};
-use zirbana::reference::{Address, Adoption, Kind, Origin, Segment};
+use zirbana::names::{Key, Label, Name};
+use zirbana::project::Document;
+use zirbana::reference::{Address, Adoption, Id, Kind, Origin, Segment};
+use zirbana::resource::connection::Property;
 use zirbana::resource::queue::{Queue, Receive, Received, Role};
 use zirbana::resource::stream::Stream;
-use zirbana::{app::App, app::process::Trigger, app::source::Source, environment::Override, errors::grouped, hosting::ServiceKind};
+use zirbana::values::ProgramValue;
+use zirbana::{app::App, app::source::Source, environment::Environment, errors::grouped, hosting::ServiceKind};
 use zirbana::{resource::Request, resource::bucket::Bucket, resource::postgres::Postgres};
 
 use super::{BucketPolicy, DeliveryMode, MessageBinding, NativeNames, Share, ShareKind};
@@ -63,23 +66,39 @@ pub(super) struct RequestedShare {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn connection_copies<'run>(runs: impl IntoIterator<Item = (&'run Trigger, usize)>) -> usize {
-    let (continuous, has_task) = runs.into_iter().fold((0, false), |(continuous, has_task), (trigger, copies)| match trigger {
-        Trigger::Continuous => (continuous + copies, has_task),
-        Trigger::Release | Trigger::Seed(_) => (continuous, true),
-    });
-    continuous + usize::from(has_task)
-}
-
 pub(crate) fn owned(app: &App, key: &Key, request: &Request) -> Address {
     request.queue_role().map_or_else(|| request.address(&app.id, key), |_| Address::from(&app.id).child(Segment::Queue(Label::from(key))))
 }
 
-pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, native: &NativeNames, overrides: &'app [Override], weight: impl Fn(&App) -> usize) -> Vec<RequestedShare> {
-    let needs = apps.into_iter().flat_map(|app| {
-        let replicas = if matches!(app.source, Source::Files(_)) { 0 } else { weight(app) };
-        let stated = overrides.iter().find(|row| row.app == app.id);
+pub(super) fn requested(document: &Document, environment: Option<&Environment>, native: &NativeNames, copies: impl Fn(&Name, &Name) -> usize) -> Vec<RequestedShare> {
+    let apps = document.apps.iter().filter(|app| environment.is_none_or(|named| named.runs(&app.id)));
+    let projected = |(app, key, _): (Option<&Id<{ Kind::App }>>, &Key, Property)| {
+        let app = document.app(app?.name())?;
+        let (key, request) = app.resources.get_key_value(key)?;
+        let login = request.queue_role().and_then(|_| app.publishing_database(key)).unwrap_or(key);
+        Some((app.id.name(), login))
+    };
+    let callers = apps.clone().filter(|app| !matches!(app.source, Source::Files(_))).flat_map(|app| {
+        let copies = &copies;
+        app.processes().flat_map(move |(name, process)| {
+            let using = app.environment(Some(process)).flat_map(|(_, value)| value.connections()).filter_map(projected);
+            let own = app.resources.keys().map(move |key| (app.id.name(), key));
+            let serial = process.run.is_task() && !process.run.is_deferred();
+            let count = (serial.then_some(app.id.name()), copies(app.id.name(), name));
+            own.chain(using).unique().map(move |login| (login, [count]))
+        })
+    });
+    let (containers, daemons) = environment.map_or((&document.local.containers, &document.local.daemons), |named| (&named.containers, &named.daemons));
+    let containers = containers.iter().flat_map(|container| container.env.values().flat_map(ProgramValue::connections).filter_map(projected).unique());
+    let daemons = daemons.iter().flat_map(|daemon| daemon.env.values().flat_map(ProgramValue::connections).filter_map(projected).unique());
+    let demand = grouped::<_, _, Vec<_>>(callers.chain(containers.chain(daemons).map(|login| (login, [(None, 1)]))));
+    let needs = apps.flat_map(|app| {
+        let stated = environment.and_then(|named| named.overrides.iter().find(|row| row.app == app.id));
+        let demand = &demand;
         app.resources.iter().map(move |(key, request)| {
+            let clients = demand.get(&(app.id.name(), key)).into_iter().flatten();
+            let tasks = clients.clone().filter_map(|(task, _)| *task).unique().count();
+            let replicas = tasks + clients.filter_map(|(task, count)| task.is_none().then_some(*count)).sum::<usize>();
             let database = app.publishing_database(key).and_then(|database| app.address(database));
             let origin = stated.and_then(|row| row.resources.get(key));
             ResourceRequest { app, request, address: request.address(&app.id, key), owner: owned(app, key, request), database, origin, replicas }

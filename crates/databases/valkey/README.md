@@ -6,9 +6,9 @@
 [dependencies]
 secrecy = "0.10"
 tokio = { version = "1", features = ["fs", "net"] }
-zirbana-docker = "0.0.0"
-zirbana-registry = "0.0.0"
-zirbana-valkey = { version = "0.0.0", features = ["docker"] }
+zirbana-docker = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+zirbana-registry = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+zirbana-valkey = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["docker"] }
 ```
 
 Start a server, give the user `cart` its former and its next password, and copy every key into a file:
@@ -68,7 +68,9 @@ Users reach keys and channels that begin with their name and a colon, such as `c
 
 To change a password, pass the former and the next one, restart the clients, then pass the next one alone. That last call ends every session of the user, so clients have to reconnect.
 
-Administrators sign in as `default`, and their password changes in the same way. Before you drop the former one, converge the container with the next one. Otherwise the former password is valid again after each restart.
+For uninterrupted access, give each replacement its own login. Pass `(login, namespace, passwords)` to `Server::reconcile_users` for both logins with one namespace. After moving clients, pass an empty password slice for the former login. Its sessions end and the replacement keeps access to the same keys.
+
+Administrators start as `default`. Call `Server::issue_administrator`, then connect with `Server::connect_as` under the replacement name. Replace both container files from `administration` in order, first with both logins and then with the replacement alone once clients move. Call `Server::retire_administrator` from the replacement session. Retiring `default` disables it. For a password change under one name, `administration` combines both passwords into one startup entry.
 
 When `ACL SAVE` is among the failures, the changes are lost at the next restart. Call `reconcile` again.
 
@@ -98,7 +100,11 @@ async fn recover(docker: &Docker, namespace: &Namespace, image: &str, captured: 
 ```
 
 - `recover` receives the file while the server answers, then restarts it with the copy in place of its data. Clients reconnect
-- Users and passwords of the server stay. What it held before is in `/data/replaced` until the next `recover`
+- Users and passwords of the server stay. Each recovery keeps former data in `/data/restore-<id>/former`
+- Reuse the same hexadecimal ID for `stage_restore` and `install_restore` on retries. Each call to `recover` starts a new restore
+- `stage_restore` publishes a complete upload once per ID. Repeat it after an interrupted upload
+- After an interruption, `install_restore` finishes the exchange before restarting the server. Repeating it preserves later writes
+- `forget` removes staged and former data for that ID. It refuses removal during an interrupted exchange
 - `rehearse` needs `image` on the Docker host. State the image of the server that wrote the copy
 - New servers take the copy as an `Upload` to `SNAPSHOT` in the `uploads` of their container, which holds it whole in memory
 - Use `Storage::Durable`. A cache never reads the file, and neither does a server that starts with data in its volume

@@ -7,6 +7,7 @@ use rand::distr::{Alphanumeric, SampleString};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
+use serde_json::Deserializer;
 use zirbana_docker::{Docker, DockerError, containers::exec::Limits, containers::helpers::HelperContainer, projects::Namespace};
 use zirbana_terminal::process::{CommandError, CommandOutput};
 
@@ -28,7 +29,7 @@ pub(super) struct Session<'run> {
     pub(super) password: Option<&'run SecretString> = None,
     pub(super) database: &'run str = ADMINISTRATOR,
     pub(super) user: &'run str = ADMINISTRATOR,
-    pub(super) settings: &'run [&'run [(&'run str, &'run str)]] = &[MAINTENANCE_SETTINGS, &[("event_triggers", "off"), ("session_preload_libraries", "")]],
+    pub(super) settings: &'run [&'run [(&'run str, &'run str)]] = &[MAINTENANCE_SETTINGS, &[("event_triggers", "off"), ("session_preload_libraries", ""), ("role", ADMINISTRATOR)]],
     pub(super) limits: Limits = Limits { .. },
 }
 
@@ -50,11 +51,11 @@ impl Session<'_> {
         }
     }
 
-    pub(super) async fn read<T: DeserializeOwned>(self, sql: &[u8]) -> Result<T, PostgresError> { PostgresError::decode("psql", &self.psql(sql, &[]).await?) }
+    pub(super) async fn read<T: DeserializeOwned>(self, sql: &[u8]) -> Result<T, PostgresError> { PostgresError::decode("psql", Deserializer::from_slice(&self.psql(sql, &[]).await?)) }
 
     pub(super) async fn read_lines<T: DeserializeOwned>(self, sql: &[u8]) -> Result<Vec<T>, PostgresError> {
         let printed = self.psql(sql, &[]).await?;
-        printed.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()).map(|line| PostgresError::decode("psql", line)).collect()
+        printed.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()).map(|line| PostgresError::decode("psql", Deserializer::from_slice(line))).collect()
     }
 }
 
@@ -90,7 +91,7 @@ impl TemporaryServer<'_> {
                 } => outcome,
             }
         };
-        with_container(docker, namespace, body, &password, running).await
+        with_container(docker, namespace, body, (ADMINISTRATOR, &password), running).await
     }
 }
 
@@ -103,7 +104,7 @@ impl Server<'_> {
         let container = self.container()?;
         let host = HostConfig { network_mode: Some(format!("container:{}", container.primary_name())), ..HostConfig::default() };
         let body = ContainerCreateBody { image: Some(container.docker.image_of(&container.primary_name()).await?.id.to_string()), host_config: Some(host), ..ContainerCreateBody::default() };
-        with_container(container.docker, &container.project.namespace, body, self.endpoints.password, run).await
+        with_container(container.docker, &container.project.namespace, body, (self.endpoints.administrator, self.endpoints.password), run).await
     }
 }
 
@@ -111,13 +112,13 @@ async fn with_container<T>(
     docker: &Docker,
     namespace: &Namespace,
     body: ContainerCreateBody,
-    password: &SecretString,
+    (user, password): (&str, &SecretString),
     run: impl AsyncFnOnce(Session<'_>) -> Result<T, PostgresError>,
 ) -> Result<T, PostgresError> {
     let host = HostConfig { shm_size: Some(1 << 30), ..body.host_config.unwrap_or_default() };
     let body = ContainerCreateBody { working_dir: Some(WORKING_DIRECTORY.to_owned()), host_config: Some(host), ..body };
     let container = HelperContainer::start(docker, namespace, body, None).await?;
-    let session = Session { docker, container: container.id(), password: Some(password), limits: Limits { within: Duration::MAX, bytes: usize::MAX }, .. };
+    let session = Session { docker, container: container.id(), password: Some(password), user, limits: Limits { within: Duration::MAX, bytes: usize::MAX }, .. };
     let outcome = Box::pin(run(session)).await;
     PostgresError::cleaned(outcome, container.close().await.map_err(PostgresError::from))
 }

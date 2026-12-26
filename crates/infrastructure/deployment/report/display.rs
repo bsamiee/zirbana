@@ -21,6 +21,7 @@ impl fmt::Display for Plan {
             Some(changes) => write!(out, "Changes\n{changes}")?,
             None => writeln!(out, "No change is planned until what follows is settled")?,
         }
+        self.awaiting_restore.iter().try_for_each(|(address, needs)| writeln!(out, "{address} waits for data restoration of {}", needs.iter().format(", ")))?;
         if let Scope::Named { selection, .. } = &self.scope {
             let mut affected = selection.affected().peekable();
             if affected.peek().is_some() {
@@ -29,6 +30,7 @@ impl fmt::Display for Plan {
             }
         }
         self.unsettled(out)?;
+        self.drift.iter().filter(|report| !report.differences.is_empty() || !report.unread.is_empty()).try_for_each(|report| write!(out, "{report}"))?;
         if let Scope::Local { exec, observed, .. } = &self.scope {
             writeln!(out, "Up selects [{}]", self.applications.keys().format(", "))?;
             exec.iter().try_for_each(|(app, instances)| writeln!(out, "Exec {app} starts instances [{}] for loopback access", instances.iter().format(", ")))?;
@@ -44,22 +46,32 @@ impl fmt::Display for Plan {
         writeln!(out, "Desired topology")?;
         self.applications.iter().try_for_each(|(name, app)| write!(out, "app {name} {app}"))?;
         self.instances.iter().try_for_each(|(name, service)| write!(out, "instance {name} {service}"))?;
+        self.volumes.iter().try_for_each(|volume| {
+            write!(out, "{}", volume.id)?;
+            volume.disk.iter().try_for_each(|disk| write!(out, " on {disk}"))?;
+            volume.on.iter().try_for_each(|machine| write!(out, " at {machine}"))?;
+            writeln!(out)
+        })?;
         self.containers.iter().try_for_each(|container| {
-            let Container { id, image, on, port, keep, .. } = &**container;
+            let Container { id, image, on, port, keep, env, memory, cpus, mounts, .. } = &**container;
             write!(out, "{id} from {image}")?;
             on.iter().try_for_each(|on| write!(out, " on {}", on.name()))?;
             port.iter().try_for_each(|port| write!(out, " at port {port}"))?;
-            writeln!(out, " ({keep})")
+            let limits = [("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())), ("cpus", cpus.map(|count| count.to_string()))];
+            writeln!(out, "{} ({keep})", stated(limits))?;
+            mounts.iter().try_for_each(|(path, volume)| writeln!(out, "  mounts {volume} at {path}"))?;
+            env.iter().try_for_each(|(name, source)| writeln!(out, "  environment {name} from {source}"))
         })?;
         self.daemons.iter().try_for_each(|daemon| {
-            let Daemon { id, scope, on, after, limits: Limits { memory, cpus, files }, keep, .. } = &**daemon;
+            let Daemon { id, scope, on, after, limits: Limits { memory, cpus, files }, keep, env, .. } = &**daemon;
             write!(out, "{id} in {scope} scope")?;
             on.iter().try_for_each(|on| write!(out, " on {}", on.name()))?;
             if !after.is_empty() {
                 write!(out, " after {}", after.iter().format(", "))?;
             }
             let limits = [("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())), ("cpus", cpus.map(|count| count.to_string())), ("files", files.map(|count| count.to_string()))];
-            writeln!(out, "{} ({keep})", stated(limits))
+            writeln!(out, "{} ({keep})", stated(limits))?;
+            env.iter().try_for_each(|(name, source)| writeln!(out, "  environment {name} from {source}"))
         })?;
         if let Scope::Named { choices, routes, images, inventory, basis, ingress, private_paths, archiving, .. } = &self.scope {
             choices.iter().try_for_each(|(workload, choice)| write!(out, "{workload} {choice}"))?;
@@ -86,7 +98,7 @@ impl Plan {
         named.into_iter().flat_map(|inventory| &inventory.unscheduled).chain(unread).try_for_each(|error| writeln!(out, "unresolved: {}", Report::new(error)))?;
         self.unconnected().try_for_each(|error| writeln!(out, "unresolved: {}", Report::new(error)))?;
         if self.backup_unavailable() {
-            writeln!(out, "unresolved: scheduled backups need a PostgreSQL database or key-value store on a machine of this environment")?;
+            writeln!(out, "unresolved: scheduled backups need durable data on a machine of this environment")?;
         }
         named.into_iter().flat_map(|inventory| &inventory.missing).try_for_each(|item| writeln!(out, "missing: {item}"))?;
         named.into_iter().flat_map(|inventory| &inventory.notes).try_for_each(|note| writeln!(out, "note: {note}"))
@@ -95,15 +107,16 @@ impl Plan {
 
 impl fmt::Display for Archiving {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { backup, coverage: Coverage { databases, excluded } } = self;
+        let Self { backup, coverage: Coverage { databases, resources, excluded } } = self;
         writeln!(out, "Archive bucket {}", backup.store.name())?;
         match backup.schedule {
-            Some(policy) if !databases.is_empty() =>
-                writeln!(out, "Archive each covered database every {} within {}, and keep the archives of this schedule for {}", policy.every, policy.limit(), policy.keep)?,
-            None if databases.is_empty() => writeln!(out, "No PostgreSQL database or key-value store on a machine to archive")?,
+            Some(policy) if !self.coverage.is_empty() => writeln!(out, "Archive each covered resource every {} within {}, with a retention period of {}", policy.every, policy.limit(), policy.keep)?,
+            None if self.coverage.is_empty() => writeln!(out, "No data on a machine to archive")?,
             Some(_) | None => (),
         }
         databases.iter().try_for_each(|database| writeln!(out, "  Archive {database}"))?;
+        resources.iter().try_for_each(|resource| writeln!(out, "  Archive {resource}"))?;
+        backup.lock.iter().try_for_each(|period| writeln!(out, "  Lock each archive for {period}"))?;
         excluded.iter().try_for_each(|share| writeln!(out, "  Outside archive coverage, {share}"))
     }
 }
@@ -128,7 +141,11 @@ impl fmt::Display for Application {
             writeln!(out, " {} [{}]", need.supplier, need.variables.iter().format(", "))
         })?;
         self.settings.iter().try_for_each(|(variable, source)| writeln!(out, "  setting {variable} from {source}"))?;
-        self.processes.iter().try_for_each(|(name, process)| writeln!(out, "  process {name} {process}"))
+        self.processes.iter().try_for_each(|(name, process)| {
+            writeln!(out, "  process {name} {process}")?;
+            process.run.mounts.iter().try_for_each(|(path, volume)| writeln!(out, "    mounts {volume} at {path}"))?;
+            process.environment.iter().try_for_each(|(variable, source)| writeln!(out, "    environment {variable} from {source}"))
+        })
     }
 }
 
@@ -156,7 +173,7 @@ impl fmt::Display for Process {
 
 impl fmt::Display for Service {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { instance: Instance { category, shares, placed: InstancePlacement { hosting, major }, .. }, bridge, proxy, ready, roles } = self;
+        let Self { instance: Instance { category, shares, placed: InstancePlacement { hosting, major }, memory, cpus, volume, .. }, bridge, proxy, ready, roles } = self;
         write!(out, "({category})")?;
         if let Hosting::Machine { engine, .. } | Hosting::Unserved(engine) = hosting {
             write!(out, " {engine}")?;
@@ -171,6 +188,9 @@ impl fmt::Display for Service {
             write!(out, ", bridge {}", bridge.iter().format_with(", ", |(port, host), line| line(&format_args!("{host}:{port}"))))?;
         }
         proxy.iter().try_for_each(|proxy| write!(out, ", bridge through {proxy}"))?;
+        let limits = [("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())), ("cpus", cpus.map(|count| count.to_string()))];
+        write!(out, "{}", stated(limits))?;
+        volume.iter().try_for_each(|volume| write!(out, ", stores data on {volume}"))?;
         writeln!(out)?;
         ready.iter().try_for_each(|(port, ready)| writeln!(out, "  readiness on {port}: {ready}"))?;
         shares.iter().try_for_each(|share| {

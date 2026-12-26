@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use zirbana::app::App;
 use zirbana::app::process::{Lifecycle, Trigger};
 use zirbana::container::Container;
-use zirbana::daemon::{Daemon, Supervision};
+use zirbana::daemon::{BACKUP, BACKUP_PRUNE, Daemon, Supervision};
 use zirbana::quantities::{self, Size};
 use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana::{environment::Environment, hosting::ServiceKind, names::Name, project::Document};
@@ -61,6 +61,7 @@ pub(crate) struct DesiredChange {
     pub work: Value = Value::Null,
     pub part_of: Option<Address> = None,
     pub needs: BTreeSet<Address> = BTreeSet::new(),
+    pub after: BTreeSet<Address> = BTreeSet::new(),
 }
 
 impl DesiredChange {
@@ -70,7 +71,10 @@ impl DesiredChange {
 
     pub(crate) fn part(address: Address, whole: &Address, work: Value) -> Self { Self { part_of: Some(whole.clone()), ..Self::new(address, DesiredAction::Workload, work) } }
 
-    pub(crate) fn needing(self, needs: impl IntoIterator<Item = Address>) -> Self { Self { needs: needs.into_iter().collect(), ..self } }
+    pub(crate) fn needing(mut self, needs: impl IntoIterator<Item = Address>) -> Self {
+        self.needs.extend(needs);
+        self
+    }
 
     pub(crate) const fn is_leaving(&self) -> bool { matches!(self.intent, DesiredAction::Withdrawn | DesiredAction::Step(Action::Remove)) }
 }
@@ -90,21 +94,25 @@ pub(crate) struct ResourceObservation {
     pub status: ObservedState,
     pub effects: (Interruption, DataEffect),
     pub shown: Value,
+    pub evidence: Vec<crate::drift::Field> = Vec::new(),
 }
 
 impl ResourceObservation {
-    pub(crate) const fn absent(shown: Value) -> Self { Self { status: ObservedState::Absent, effects: (Interruption::None, DataEffect::None), shown } }
+    pub(crate) const fn absent(shown: Value) -> Self { Self { status: ObservedState::Absent, effects: (Interruption::None, DataEffect::None), shown, .. } }
 
-    pub(crate) fn unread(reason: &str) -> Self { Self { status: ObservedState::Unread, effects: (Interruption::Unknown, DataEffect::Unknown), shown: json!({ "unresolved": reason }) } }
+    pub(crate) fn unread(reason: &str) -> Self { Self { status: ObservedState::Unread, effects: (Interruption::Unknown, DataEffect::Unknown), shown: json!({ "unresolved": reason }), .. } }
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Limits {
-    #[serde(alias = "expire", alias = "keep")]
+    #[serde(alias = "expire")]
     retention: Option<quantities::Duration>,
     size: Option<Size>,
     lock: bool,
+    #[serde(skip)]
+    archive_lock: Option<quantities::Duration>,
+    collection: Option<zirbana::telemetry::Collection>,
 }
 
 impl Limits {
@@ -114,13 +122,24 @@ impl Limits {
             [.., Segment::Bucket(_)] => work.get("settings"),
             [.., Segment::Stream(_)] => work.pointer("/streams/0/stored"),
             [.., Segment::Queue(_)] => work.pointer("/delivery/stored").or_else(|| work.pointer("/queues/0/stored")),
+            [Segment::Machine(_), Segment::Daemon(duty)] if duty.as_ref() == BACKUP_PRUNE => {
+                let schedule = zirbana::environment::BackupSchedule::deserialize(work.pointer("/for/schedule")?).ok()?;
+                return Some(Self { retention: Some(schedule.keep), ..Self::default() });
+            }
+            [Segment::Machine(_), Segment::Daemon(duty)] if duty.as_ref() == BACKUP => {
+                let archive_lock = Option::<quantities::Duration>::deserialize(work.pointer("/for/lock")?).ok()?;
+                return Some(Self { archive_lock, ..Self::default() });
+            }
             [Segment::Machine(_), Segment::Daemon(_)] => work.get("for"),
             _ => None,
         };
         Self::deserialize(stated?).ok()
     }
 
-    fn deletes_beyond(&self, held: &Self) -> bool { is_tighter(held.retention, self.retention) || is_tighter(held.size, self.size) || held.lock && !self.lock }
+    fn deletes_beyond(&self, held: &Self) -> bool {
+        let signals = held.collection.as_ref().zip(self.collection.as_ref()).is_some_and(|(held, stated)| stated.retention.deletes_beyond(&held.retention));
+        is_tighter(held.retention, self.retention) || is_tighter(held.size, self.size) || held.lock && !self.lock || self.archive_lock < held.archive_lock || signals
+    }
 }
 
 // --- [RECONCILIATION]
@@ -142,7 +161,8 @@ impl Reconciliation<'_> {
         stated: impl IntoIterator<Item = DesiredChange>,
         order: impl Fn(&DesiredChange, &DesiredChange) -> Option<Order>,
         stays: impl Fn(&Address) -> bool,
-        priced: impl Fn(&Address) -> Option<&'price [Price]>,
+        priced: impl Fn(&Address) -> Option<Vec<&'price [Price]>>,
+        describe: impl Fn(Change<Address, Value>) -> Change<Address, Value>,
     ) -> Result<Graph<Address, Value>, DeploymentError> {
         let stated = stated.into_iter().map(|stated| (stated.address.clone(), stated)).collect::<BTreeMap<_, _>>();
         let is_stated = |above: &Address| stated.keys().any(|address| above.contains(address));
@@ -156,7 +176,8 @@ impl Reconciliation<'_> {
             let others = wanted.values().filter(|on| on.address != of.address && !withholds(&of.address, &on.address));
             let ordered = others.filter_map(|on| {
                 let is_named = of.needs.contains(&on.address) || withholds(&on.address, &of.address);
-                Some((if is_named { Order::Needs } else { order(of, on)? }, on.address.clone()))
+                let relation = is_named.then_some(Order::Needs).or_else(|| order(of, on)).or_else(|| of.after.contains(&on.address).then_some(Order::After));
+                Some((relation?, on.address.clone()))
             });
             ordered.partition_map(|(relation, on)| match relation {
                 Order::Needs => Either::Left(on),
@@ -171,14 +192,7 @@ impl Reconciliation<'_> {
         });
         let decided = decided.collect::<BTreeMap<_, _>>();
         let changes = decided.iter().map(|(address, change)| {
-            let is_taken = |on: &&Address| match (address.kind(), on.kind()) {
-                (Kind::Disk | Kind::Snapshot | Kind::Attachment, _)
-                | (Kind::Machine, Kind::Network | Kind::Subnet)
-                | (Kind::Runtime | Kind::Forwarding | Kind::RouteTable, Kind::Machine)
-                | (Kind::Runtime, Kind::Tunnel)
-                | (Kind::Instance, Kind::Runtime) => decided.get(*on).is_some_and(|made| made.outputs.contains_key(OBJECT)),
-                _ => false,
-            };
+            let is_taken = |on: &&Address| takes_object(address, on) && decided.get(*on).is_some_and(|made| made.outputs.contains_key(OBJECT));
             let inputs = change.dependencies.iter().filter(is_taken).map(object_input).collect();
             let is_reconciled = matches!(wanted.get(*address), Some(DesiredChange { intent: DesiredAction::Workload | DesiredAction::Recorded | DesiredAction::Supplied(_), .. }));
             let change = self.settled(Change { inputs, ..change.clone() }, self.renewal(&decided, address), is_reconciled, stays(address));
@@ -186,8 +200,8 @@ impl Reconciliation<'_> {
             let (interruption, data, cost) = effects(&change, held, (live(address), self.stopping.contains(*address)), priced(address));
             Change { observed: change.observed.filter(|_| change.action.is_change()), interruption, data, cost, ..change }
         });
-        let records = self.state.records.iter().filter(|(address, _)| wanted.contains_key(address) && !matches!(address.segments(), [Segment::Network(_), Segment::Ingress]));
-        Graph::new(changes, records).map_err(|invalid| DeploymentError::Unsupported { target: target.clone(), reason: invalid.to_string() })
+        let records = self.state.records.iter().filter(|(address, _)| !matches!(address.segments(), [Segment::Network(_), Segment::Ingress]));
+        Graph::new(changes.map(describe), records).map_err(|invalid| DeploymentError::Unsupported { target: target.clone(), reason: invalid.to_string() })
     }
 
     fn decided(&self, DesiredChange { address, intent, work, part_of, .. }: &DesiredChange) -> Change<Address, Value> {
@@ -227,7 +241,7 @@ impl Reconciliation<'_> {
         let sent = open.filter(|open| is_recorded && *intent != DesiredAction::Withdrawn && open.receipt.is_some()).map(|open| open.work.clone());
         let planned = change(self.state, address.clone(), action, sent.unwrap_or(work));
         let recorded = is_recorded || !is_step && planned.action != Action::Check;
-        let has_object = !matches!(address.kind(), Kind::Ingress | Kind::RouteTable | Kind::Peering | Kind::Forwarding | Kind::Attachment);
+        let has_object = !matches!(address.kind(), Kind::Ingress | Kind::RouteTable | Kind::Peering | Kind::Forwarding | Kind::Attachment | Kind::Filesystem);
         let is_made = matches!(intent, DesiredAction::Supplied(_)) && planned.action != Action::Remove && has_object;
         Change {
             reason: if open.is_some() && !is_step { Reason::Unfinished } else { reason },
@@ -249,8 +263,8 @@ impl Reconciliation<'_> {
 
     fn settled(&self, change: Change<Address, Value>, by: Option<&Address>, is_reconciled: bool, stays: bool) -> Change<Address, Value> {
         let record = self.state.record(&change.address);
-        let is_made = |request: &Request<Address>| matches!(&request.outcome, Some(Ok(outputs)) if change.outputs.keys().all(|name| outputs.values.contains_key(name)));
-        let stands = record.and_then(|record| record.standing.as_ref()).map(|request| is_made(request) && change.needs() == request.dependencies.iter().collect());
+        let is_made = |request: &Request<Address>| matches!(&request.outcome, Some(Ok(outputs)) if outputs.unusable(&change.outputs).is_none());
+        let stands = record.and_then(|record| record.standing.as_ref()).map(|request| is_made(request) && change.needs().into_iter().eq(&request.dependencies));
         let required = by.filter(|_| !stays).map(|by| Reason::Required(by.to_string()));
         match (change.action, required.or_else(|| (stands == Some(false)).then_some(Reason::Standing))) {
             (Action::Check | Action::Keep, Some(reason)) if is_reconciled => Change { action: Action::Update, reason, recorded: true, basis: record.and_then(Record::basis), ..change },
@@ -306,6 +320,10 @@ impl Protections {
 
 // --- [CHANGES]
 
+pub(crate) fn writes(graph: &Graph<Address, Value>) -> impl Iterator<Item = &Change<Address, Value>> {
+    graph.iter().filter(|change| change.action.is_change() || change.action == Action::Check && (change.recorded || is_released(&change.address)))
+}
+
 pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: Value) -> Change<Address, Value> {
     let record = state.record(&address);
     let open = record.and_then(Record::open);
@@ -346,7 +364,12 @@ pub(crate) fn overlay(left: Value, right: Value) -> Value {
 
 fn is_tighter<Limit: Ord>(held: Option<Limit>, stated: Option<Limit>) -> bool { stated.is_some_and(|stated| held.is_none_or(|held| stated < held)) }
 
-fn effects(change: &Change<Address, Value>, held: Option<&Value>, (live, stops): (Option<&ResourceObservation>, bool), prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
+fn effects(
+    change: &Change<Address, Value>,
+    held: Option<&Value>,
+    (live, stops): (Option<&ResourceObservation>, bool),
+    price: Option<Vec<&[Price]>>,
+) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
     let (address, work) = (&change.address, &change.work);
     let (interrupts, alters) = match address.segments() {
         [Segment::Machine(_)] | [.., Segment::Daemon(_)] | [Segment::App(_) | Segment::Machine(_), Segment::Release] => (Interruption::Service, DataEffect::Retained),
@@ -354,6 +377,7 @@ fn effects(change: &Change<Address, Value>, held: Option<&Value>, (live, stops):
         [Segment::Instance(_), Segment::Runtime] | [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)] => (Interruption::Connections, DataEffect::Retained),
         [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [_, Segment::Ingress, Segment::Release] | [Segment::Address(_), Segment::Attachment] =>
             (Interruption::Connections, DataEffect::None),
+        [Segment::Disk(_), Segment::Attachment, Segment::Release] if work.get("stops_machine").and_then(Value::as_bool) == Some(true) => (Interruption::Service, DataEffect::Retained),
         [.., Segment::Database(_)] if work.pointer("/structure/allow").and_then(Value::as_array).is_some_and(|allowed| !allowed.is_empty()) => (Interruption::Unknown, DataEffect::Unknown),
         [Segment::Machine(_), Segment::Runtime | Segment::Services | Segment::Daemons] | [.., Segment::Database(_)] => (Interruption::Unknown, DataEffect::Retained),
         [.., Segment::Gateway] | [Segment::Disk(_) | Segment::Address(_)] => (Interruption::None, DataEffect::None),
@@ -361,14 +385,15 @@ fn effects(change: &Change<Address, Value>, held: Option<&Value>, (live, stops):
         _ => (Interruption::None, DataEffect::Retained),
     };
     let is_unpriced = matches!(address.kind(), Kind::Gateway | Kind::Disk | Kind::Address | Kind::Snapshot | Kind::Image);
-    let cost = prices.map_or_else(|| (!is_unpriced).then(Vec::new), charges);
+    let cost = price.map_or_else(|| (!is_unpriced).then(Vec::new), |parts| parts.into_iter().map(charge).collect());
     let retained = held.and_then(|held| Limits::of(address, held)).or_else(|| matches!(origin(work), Some(Origin::Adopt(_))).then(Limits::default));
     let is_shortened = Limits::of(address, work).zip(retained).is_some_and(|(stated, earlier)| stated.deletes_beyond(&earlier));
     match (change.action, &change.reason) {
         (Action::Keep | Action::Check | Action::Read, _) => (Interruption::None, DataEffect::None, Some(Vec::new())),
         (_, Reason::Declared(fields)) if fields.iter().eq([PROTECT]) || fields.iter().eq([EDGES]) => (Interruption::None, DataEffect::None, Some(Vec::new())),
         (_, Reason::Declared(fields))
-            if address.kind() == Kind::Process && fields.iter().all(|field| matches!(field.as_str(), "cpus" | "memory") && work.get(field).is_some_and(|limit| !limit.is_null())) =>
+            if matches!(address.kind(), Kind::Process | Kind::Container)
+                && fields.iter().all(|field| field == "keepRunning" || matches!(field.as_str(), "cpus" | "memory") && work.get(field).is_some_and(|limit| !limit.is_null())) =>
             (Interruption::None, DataEffect::None, cost),
         (Action::Adopt, Reason::Adopted(_)) => {
             let (interruption, data) = live.map_or((Interruption::None, DataEffect::Retained), |seen| seen.effects);
@@ -382,21 +407,28 @@ fn effects(change: &Change<Address, Value>, held: Option<&Value>, (live, stops):
     }
 }
 
-fn charges(prices: &[Price]) -> Option<Vec<Charge>> {
+fn charge(prices: &[Price]) -> Option<Charge> {
     let price = prices.iter().filter(|price| price.measure == Measure::Item && price.charge != prices::Charge::Cap).exactly_one().ok()?;
     let per = match (price.period, price.count) {
         (Period::Once, _) => None,
         (period, 1) => Some(period.to_string()),
         (period, count) => Some(format!("{count} {period}s")),
     };
-    Some(vec![Charge { amount: price.amount.normalize(), currency: price.currency.clone(), per }])
+    Some(Charge { amount: price.amount.normalize(), currency: price.currency.clone(), per })
 }
 
 pub(crate) fn operation_timeout(address: &Address) -> Duration {
-    Duration::from_mins(match address.segments() {
+    let parts = match address.segments() {
+        [resource @ .., Segment::Order(_)] => resource,
+        address => address,
+    };
+    Duration::from_mins(match parts {
         [Segment::Network(_), Segment::Ingress, ..] | [.., Segment::RouteTable | Segment::Forwarding | Segment::Tunnel] | [Segment::Address(_)] => 5,
-        [Segment::Machine(_) | Segment::Route(_)] | [Segment::Machine(_) | Segment::Zone(_), .., Segment::Runtime] | [.., Segment::Gateway] => 15,
-        [Segment::Network(_), ..] | [.., Segment::Attachment] | [Segment::Disk(_)] => 10,
+        [Segment::Machine(_) | Segment::Route(_)]
+        | [Segment::Machine(_) | Segment::Zone(_), .., Segment::Runtime]
+        | [.., Segment::Gateway]
+        | [Segment::Disk(_), Segment::Attachment, Segment::Release] => 15,
+        [Segment::Network(_), ..] | [.., Segment::Attachment | Segment::Filesystem] | [Segment::Disk(_)] => 10,
         [Segment::Instance(_)] | [Segment::Instance(_), Segment::Runtime | Segment::Backup] => 45,
         [Segment::Snapshot(_) | Segment::Image(_)] => 60,
         _ => 0,
@@ -409,22 +441,31 @@ pub(crate) fn services<'held, P: 'held, On: Serialize + 'held>(
     on: &Name,
     instances: &[&Instance<P>],
     containers: impl IntoIterator<Item = &'held Container<Lifecycle<NonZero<u16>>, On>>,
+    dependencies: &Dependencies,
     record: &record::Record,
     includes: &impl Fn(&Address) -> bool,
 ) -> Result<Vec<DesiredChange>, DeploymentError> {
     let [runtime, whole] = [Segment::Runtime, Segment::Services].map(|part| machine_address(on, Some(part)));
+    let containers = containers.into_iter().filter(|container| includes(&(&container.id).into())).collect::<Vec<_>>();
+    let mounted = instances.iter().filter(|instance| includes(&instance.address())).filter_map(|instance| instance.volume.as_ref());
+    let mounted = mounted.chain(containers.iter().flat_map(|container| container.mounts.values())).map(Address::from);
+    let services = DesiredChange { after: mounted.collect(), ..DesiredChange::step(whole.clone(), Action::Check).needing([runtime.clone()]) };
     let instances = instances.iter().flat_map(|instance| {
         let (address, part) = (instance.address(), instance.address().child(Segment::Runtime));
         let held = if includes(&address) {
-            DesiredChange::part(part, &whole, json!({ "category": instance.category, "on": machine_address(on, None) }))
+            let work = json!({ "category": instance.category, "on": machine_address(on, None), "cpus": instance.cpus, "memory": instance.memory, "volume": instance.volume });
+            DesiredChange::part(part, &whole, work).needing(instance.volume.as_ref().map(Address::from))
         } else {
             DesiredChange::step(part, Action::Check).needing([runtime.clone()])
         };
         contents(instance, instances, record, includes).into_iter().chain([held])
     });
-    let containers = containers.into_iter().filter(|container| includes(&(&container.id).into()));
-    let containers = containers.map(|container| Ok(DesiredChange::part((&container.id).into(), &whole, resource_settings(container, &EXCLUDED_FIELDS)?)));
-    iter::once(DesiredChange::step(whole.clone(), Action::Check).needing([runtime.clone()])).chain(instances).map(Ok).chain(containers).collect()
+    let containers = containers.into_iter().map(|container| {
+        let address = Address::from(&container.id);
+        let needs = container.mounts.values().map(Address::from).chain(program_inputs(dependencies, &address)).collect();
+        Ok(DesiredChange { needs, ..DesiredChange::part(address, &whole, resource_settings(container, &EXCLUDED_FIELDS)?) })
+    });
+    iter::once(services).chain(instances).map(Ok).chain(containers).collect()
 }
 
 pub(crate) fn contents<P>(instance: &Instance<P>, beside: &[&Instance<P>], record: &record::Record, includes: &impl Fn(&Address) -> bool) -> Vec<DesiredChange> {
@@ -453,10 +494,22 @@ pub(crate) fn contents<P>(instance: &Instance<P>, beside: &[&Instance<P>], recor
 pub(crate) fn daemons<'held, On: Serialize + 'held>(
     on: &Name,
     daemons: impl IntoIterator<Item = &'held Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, On>>,
+    dependencies: &Dependencies,
 ) -> Result<Vec<DesiredChange>, DeploymentError> {
     let whole = machine_address(on, Some(Segment::Daemons));
-    let parts = daemons.into_iter().map(|daemon| Ok(DesiredChange::part((&daemon.id).into(), &whole, resource_settings(daemon, &EXCLUDED_FIELDS)?)));
+    let parts = daemons.into_iter().map(|daemon| {
+        let owner = Address::from(&daemon.id);
+        let needs = program_inputs(dependencies, &owner).collect();
+        Ok(DesiredChange { needs, ..DesiredChange::part(owner, &whole, resource_settings(daemon, &EXCLUDED_FIELDS)?) })
+    });
     iter::once(Ok(DesiredChange::step(whole.clone(), Action::Check))).chain(parts).collect()
+}
+
+fn program_inputs<'held>(dependencies: &'held Dependencies, program: &'held Address) -> impl Iterator<Item = Address> + 'held {
+    dependencies.inputs(program).map(|input| match input.kind() {
+        Kind::Machine => input.child(Segment::Runtime),
+        _ => input.clone(),
+    })
 }
 
 pub(crate) fn apps<'app, On: Serialize>(
@@ -472,13 +525,21 @@ pub(crate) fn apps<'app, On: Serialize>(
         let used = dependencies.links().iter().filter(|link| link.from == owner && (link.relation == Relation::Needs || link.relation == Relation::Uses && link.to.kind() != Kind::Process));
         let called = dependencies.producers(id).into_iter().filter(|called| waves.get(&called.app) < waves.get(id)).map(|called| Address::from(&called));
         let common = used.map(|link| link.to.clone()).chain(called).chain([artifacts.clone()]).collect::<BTreeSet<_>>();
-        let tasks = declared.processes().filter(|(_, process)| process.run.is_task()).map(|(name, _)| owner.child(Segment::Process(name.clone()))).collect::<Vec<_>>();
+        let tasks = declared.processes().filter(|(_, process)| process.run.is_task() && !process.run.is_deferred()).map(|(name, _)| owner.child(Segment::Process(name.clone()))).collect::<Vec<_>>();
         let processes = runs.iter().filter(|run| run.process.app == *id).map(|run| {
             let address = Address::from(&run.process);
-            let needs = common.iter().chain(tasks.iter().take_while(|task| **task != address)).cloned().collect();
-            let work = if matches!(run.trigger, Trigger::Seed(_)) { Value::Null } else { resource_settings(run, &["process"])? };
-            let intent = if run.trigger.is_task() { DesiredAction::Task { is_due: is_due(run) } } else { DesiredAction::Workload };
-            Ok(DesiredChange { needs, ..DesiredChange::new(address, intent, work) })
+            let mounts = run.mounts.values().map(Address::from);
+            let needs = common.iter().chain(tasks.iter().take_while(|task| **task != address)).cloned().chain(mounts).chain(program_inputs(dependencies, &address)).collect();
+            let work = match run.trigger {
+                Trigger::Seed(_) => Value::Null,
+                _ => {
+                    let work = resource_settings(run, &["process", "entry"])?;
+                    let entry = run.command(&declared.source)?.map_or_default(|entry| json!({ "entry": entry }));
+                    overlay(work, entry)
+                }
+            };
+            let intent = if run.trigger.is_task() && !run.trigger.is_deferred() { DesiredAction::Task { is_due: is_due(run) } } else { DesiredAction::Workload };
+            Ok::<_, DeploymentError>(DesiredChange { needs, ..DesiredChange::new(address, intent, work) })
         });
         processes.collect::<Vec<_>>().into_iter().chain([Ok(DesiredChange::new(artifacts, DesiredAction::Workload, Value::Null))])
     });
@@ -488,6 +549,18 @@ pub(crate) fn apps<'app, On: Serialize>(
 // --- [OBJECTS]
 
 pub(crate) fn object_outputs() -> BTreeMap<String, Output> { [(OBJECT.to_owned(), Output::of::<Recorded>())].into() }
+
+pub(crate) fn takes_object(address: &Address, from: &Address) -> bool {
+    matches!(
+        (address.kind(), from.kind(), address.root()),
+        (Kind::Disk | Kind::Snapshot | Kind::Attachment | Kind::Filesystem, _, _)
+            | (Kind::Machine, Kind::Network | Kind::Subnet, _)
+            | (Kind::Runtime | Kind::Forwarding | Kind::RouteTable, Kind::Machine, _)
+            | (Kind::Runtime, Kind::Tunnel, _)
+            | (Kind::Instance, Kind::Runtime, _)
+            | (Kind::Release, Kind::Disk | Kind::Machine, Segment::Disk(_))
+    )
+}
 
 pub(crate) fn object_input(from: &Address) -> (String, Input<Address>) { (from.to_string(), Input::of::<Recorded>(from.clone(), OBJECT)) }
 

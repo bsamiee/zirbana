@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use itertools::{Either, Itertools};
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
-use opentelemetry_proto::tonic::metrics::v1::{DataPointFlags, Metric, NumberDataPoint, Summary, SummaryDataPoint, metric, summary_data_point};
+use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, DataPointFlags, Histogram, HistogramDataPoint, Metric, NumberDataPoint, Summary, SummaryDataPoint, metric, summary_data_point};
 use opentelemetry_proto::{tonic::trace::v1::Span, tonic::trace::v1::span::Event};
 use proptest::arbitrary::any;
 use proptest::collection::{btree_map, vec};
@@ -117,13 +117,45 @@ async fn a_distribution_reads_as_its_population_and_quantiles() -> Result<(), Fa
         let page = store.series(&Query { metric: Some(name.to_owned()), ..everything() }, at(2)).await?;
         Ok::<_, StoreError>(page.records.iter().map(ToString::to_string).collect::<Vec<_>>())
     };
-    let row = |name: &str, value: &str| format!("{name}\n    {} · {value}", at(1));
+    let row = |name: &str, value: &str| format!("{name}\n    {} (age {:#}) · {value}", at(1), SignedDuration::from_secs(1));
     assert_eq!(read("size_sum").await?, [row("size_sum", "21 s")]);
     assert_eq!(read("size").await?, [row("size quantile=0.5", "7 s"), row("size_count", "3"), row("size_sum", "21 s")]);
     Ok(())
 }
 
 // --- [REQUESTS]
+
+#[tokio::test]
+async fn ingress_compares_measured_increases_per_release_and_status_code() -> Result<(), Failure> {
+    let (_folder, store) = temporary_store()?;
+    for (release, ok, failed) in [("before", 6, 2), ("after", 4, 0)] {
+        let point = |second, code, count| HistogramDataPoint {
+            attributes: attributes(&[("code", code), ("method", "GET")]),
+            start_time_unix_nano: SECOND,
+            time_unix_nano: second * SECOND,
+            count,
+            bucket_counts: vec![count, 0],
+            explicit_bounds: vec![1.0],
+            ..HistogramDataPoint::default()
+        };
+        let data_points = vec![point(3, "200", 30 + ok), point(2, "200", 30), point(3, "503", 4 + failed), point(2, "503", 4)];
+        let data = Some(metric::Data::Histogram(Histogram { aggregation_temporality: AggregationTemporality::Cumulative.into(), data_points }));
+        let batch = metrics(&[("http.route", "/cart"), ("server.address", "shop"), ("deployment.id", release)], vec![Metric {
+            name: "route.request.duration".to_owned(),
+            unit: "s".to_owned(),
+            data,
+            ..Metric::default()
+        }]);
+        store.record(&batch, at(4), None, &[]).await?;
+    }
+    let query = Query { since: Some(at(2)), route: Some("shop/cart".to_owned()), deployment: Some("after".to_owned()), baseline: Some("before".to_owned()), ..Query::default() };
+    let page = store.routes(&query, at(4)).await?;
+    let [route] = page.records.as_slice() else { return Err(format!("{page:?}").into()) };
+    assert_eq!(route.latency.map(|held| (held.requests, held.failed)), Some((4, 0)));
+    assert_eq!(route.baseline.map(|held| (held.requests, held.failed)), Some((8, 2)));
+    assert_eq!(route.change.map(|change| change.error_rate), Some(-0.25));
+    Ok(())
+}
 
 #[property_test]
 fn latencies_are_the_percentiles_of_the_requests_last_reported(

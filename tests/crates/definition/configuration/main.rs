@@ -58,7 +58,7 @@ fn run_command(command: &mut Command) -> Result<String, Failure> {
     if output.status.success() { Ok(printed) } else { Err(Failure::Ended { program: command.get_program().into(), status: output.status, printed }) }
 }
 
-const fn extension(target: &Target) -> &'static str {
+const fn extension(target: Target) -> &'static str {
     match target {
         Target::TypeScript => "ts",
         Target::JavaScript => "js",
@@ -68,7 +68,7 @@ const fn extension(target: &Target) -> &'static str {
     }
 }
 
-fn write_apps(folder: &Path, target: &Target, apps: &[App]) -> io::Result<()> {
+fn write_apps(folder: &Path, target: Target, apps: &[App]) -> io::Result<()> {
     apps.iter().try_for_each(|app| fs_err::write(folder.join(app.id.name().to_string()).with_extension(extension(target)), target.render(app)))
 }
 
@@ -143,8 +143,8 @@ guide.resources({}).db.password  # ty: ignore[missing-attribute]
 fn app_code_is_checked_against_the_types_of_what_it_reads(#[case] target: Target, #[case] consumer: &str) -> Result<(), Failure> {
     let project = TempDir::new()?;
     let apps = reading::app_definitions()?.into_iter().filter(|app| ["server", "guide"].contains(&app.id.name().as_ref())).collect::<Vec<_>>();
-    write_apps(project.path(), &target, &apps)?;
-    fs_err::write(project.path().join("consumer").with_extension(extension(&target)), consumer)?;
+    write_apps(project.path(), target, &apps)?;
+    fs_err::write(project.path().join("consumer").with_extension(extension(target)), consumer)?;
     let root = Path::new(ROOT);
     if target == Target::Python {
         return run_command(Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path"]).arg(project.path()).arg(project.path())).map(drop);
@@ -232,8 +232,8 @@ fn a_message_type_reaches_the_code_that_sends_and_the_code_that_receives(#[case]
         }
     }))?;
     let (project, root) = (TempDir::new()?, Path::new(ROOT));
-    write_apps(project.path(), &target, &[orders])?;
-    let program = project.path().join("consumer").with_extension(extension(&target));
+    write_apps(project.path(), target, &[orders])?;
+    let program = project.path().join("consumer").with_extension(extension(target));
     fs_err::write(&program, consumer)?;
     let printed = match target {
         Target::Python => {

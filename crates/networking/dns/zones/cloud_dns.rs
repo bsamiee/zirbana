@@ -76,7 +76,8 @@ impl ZoneProvider for Project {
             let (name, kind) = row.name.as_deref().zip(row.r#type.as_deref()).ok_or_else(|| ProviderError::incomplete(PROVIDER, &zone.observed.domain))?;
             let key = RecordKey::from_provider(&apex, name, kind, PresentationFormat::ZONE)?;
             let value = row.routing_policy.is_none().then(|| RecordSet::from_provider(&key, row.ttl, row.rrdatas.iter().map(|text| PresentationFormat::ZONE.parse(&key, text))));
-            Ok(Record::observe(key, None, value, json!(row.rrdatas)))
+            let native = if row.routing_policy.is_some() { json!(row) } else { json!(row.rrdatas) };
+            Ok(Record::observe(key, None, value, native))
         };
         rows.into_iter().map(observe).collect()
     }

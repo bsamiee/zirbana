@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use zirbana_registry::canonical_digest;
 
-use crate::containers::ports::requested;
+use crate::containers::ports::{PublishedPort, requested};
 use crate::containers::{ContainerSpec, labels};
 use crate::errors::{DockerError, decode};
 use crate::projects::Label;
@@ -50,12 +50,18 @@ impl ContainerSpec {
         let [wanted, current] = [&self.body.host_config, &held.host_config].map(|host| host.as_ref().unwrap_or(&unset));
         let (fixed, update) = limit_changes(wanted, current)?;
         let ports = |host: &HostConfig| requested(Some(host)).collect::<BTreeSet<_>>();
+        let [asked, bound] = [wanted, current].map(ports);
+        let ports_changed = asked.len() != bound.len()
+            || !asked.iter().all(|port| match (self.fixed_ports, port.port) {
+                (true, None) => bound.iter().any(|binding| binding.port.is_some() && *port == PublishedPort { port: None, ..*binding }),
+                _ => bound.contains(port),
+            });
         let changed = self
             .record_changes(held)?
             .into_iter()
             .chain(self.setting_changes(held)?)
             .chain(self.changes_environment(held)?.then(|| "Config.Env".to_owned()))
-            .chain((ports(wanted) != ports(current)).then(|| "HostConfig.PortBindings".to_owned()))
+            .chain(ports_changed.then(|| "HostConfig.PortBindings".to_owned()))
             .chain(fixed);
         let is_dead = held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::DEAD);
         let differences = changed.map(|field| Difference::Field(field.into())).chain(is_dead.then_some(Difference::Dead));
@@ -105,7 +111,7 @@ impl ContainerSpec {
     fn changes_environment(&self, held: &ContainerInspectResponse) -> Result<bool, DockerError> {
         let (stated, live) = (self.body.env.as_deref(), held.config.as_ref().and_then(|config| config.env.as_deref()));
         let is_own = |entry: &str| declares_variable(stated, entry) && !self.provenance.variables.contains_key(variable(entry));
-        let [wanted, current] = [stated, live].map(|entries| entries.into_iter().flatten().filter(|entry| is_own(entry)));
+        let [wanted, current] = [stated, live].map(|entries| entries.into_iter().flatten().filter(|entry| is_own(entry)).sorted_by_key(|entry| variable(entry)));
         let supplied = self.project.namespace.value(labels(held), Label::Inherited);
         let is_supplied = supplied.map(|supplied| fingerprint(&inherited(live, stated)).map(|digest| supplied == digest)).transpose()?;
         Ok(is_supplied == Some(false) || wanted.ne(current))

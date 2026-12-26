@@ -1,3 +1,5 @@
+#![feature(default_field_values)]
+
 use core::{num::NonZero, time::Duration};
 
 use uuid::Uuid;

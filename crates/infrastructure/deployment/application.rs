@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::models::{ContainerSummary, DeviceRequest, Mount};
 use futures::future::join_all;
 use futures::{StreamExt, stream};
-use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::ProcessReference;
+use zirbana::route::Addressed;
 use zirbana_docker::containers::{has_ended, is_completed, names};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::Handover;
@@ -19,6 +19,7 @@ use zirbana_state::records::Revision;
 use self::process::Launch;
 use crate::DeploymentError;
 use crate::ownership::{WorkloadLabel, has_same_owner, labelled};
+use crate::state::Claim;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -39,12 +40,13 @@ pub(crate) struct AppHost<'run> {
     pub document: &'run Document,
     pub environment: Option<&'run Environment>,
     pub bound: NonZero<usize>,
-    pub claim: Uuid,
+    pub claim: &'run Claim,
 }
 
 pub(crate) struct Runtime<'deployment> {
     pub machine: &'deployment Name,
     pub published: Option<NonZero<u16>>,
+    pub routes: &'deployment [&'deployment Addressed],
     pub origin: Option<IpAddr>,
     pub devices: &'deployment BTreeMap<(ProcessReference, NonZero<usize>), DeviceRequest>,
     pub release: Revision,
@@ -74,7 +76,7 @@ impl AppHost<'_> {
 
     pub(crate) async fn withdraw(self, units: &BTreeSet<&str>, is_serving: bool) -> Result<(), DeploymentError> {
         let Self { docker, project, observed, claim, .. } = self;
-        let (listed, claim) = (docker.project_containers(project).await?, claim.to_string());
+        let (listed, claim) = (docker.project_containers(project).await?, claim.id().to_string());
         let is_unit = |held: &&ContainerSummary| names(held).any(|name| units.contains(name));
         let made = listed.iter().filter(is_unit).filter(|held| labelled(held.labels.as_ref(), WorkloadLabel::Claim) == Some(&claim)).map(|held| (held, is_serving));
         let found = observed.listed.iter().filter(is_unit).map(|held| (held, false));

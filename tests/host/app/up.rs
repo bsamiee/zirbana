@@ -1,21 +1,27 @@
 use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::process::Command;
 
+use itertools::Itertools;
 use serde_json::{Value, json};
+use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
 use zirbana_docker::DockerError;
 use zirbana_docker_tests::Object;
 use zirbana_placement::catalog::ServiceEngine;
+use zirbana_postgres::installation::{POOLER_PORT, PORT};
 
 use crate::support::checkout::{Checkout, served};
 use crate::support::endpoint::local_docker;
+use crate::support::services::recorded_port;
 use crate::support::{BUSYBOX, own, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const MIGRATION: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "create table greeting as select 'indigo' as word" && psql "$ZIRBANA_DB_POOL_URL" -Xc "table greeting""#;
+const MIGRATION: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "create table greeting (word text)""#;
+const SEED: &str = r#"psql "$DATABASE_URL" -X --set=ON_ERROR_STOP=1 -c "insert into greeting values ('indigo')""#;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -30,35 +36,51 @@ pub(super) fn site(trial: &Checkout, page: &str) -> Result<Value, Box<dyn Error>
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn up_serves_a_built_app_exec_reuses_its_database_and_an_interrupt_releases_the_session() -> Result<(), Box<dyn Error>> {
+async fn exec_from_an_app_folder_reuses_the_database_of_an_up_at_the_project_root() -> Result<(), Box<dyn Error>> {
     let docker = local_docker().await?;
     let trial = Checkout::new(&docker, "up")?;
     own(&docker, &[Object::Image(&format!("zirbana/{}*/*", trial.backend))])?;
     let notes = json!({
         "id": "app:notes", "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } }, "resources": { "db": { "postgres": {} } },
-        "processes": { "migrate": { "entry": ["sh", "-c", MIGRATION], "run": "release" } }
+        "processes": {
+            "migrate": { "entry": ["sh", "-c", MIGRATION], "run": "release" },
+            "seed": { "entry": ["sh", "-c", SEED], "run": { "seed": "db" }, "env": { "DATABASE_URL": { "connectionField": { "key": "db", "field": "poolUrl" } } } }
+        }
     });
     trial.define(&json!({ "apps": [site(&trial, "served")?, notes] }))?;
-    let held = async || Ok::<_, DockerError>(docker.project_containers(&trial.project).await?.into_iter().filter_map(|held| held.id).collect::<BTreeSet<_>>());
+    let held = async || Ok::<_, DockerError>(docker.project_containers(&trial.project).await?.into_iter().filter_map(|container| container.id).collect::<BTreeSet<_>>());
 
     let up = trial.up().await?;
     let address = up.address;
     let page = async || reqwest::get(format!("http://{address}/")).await?.error_for_status()?.text().await;
     assert_eq!(page().await?, "served", "the built site at {address}");
     let serving = held().await?;
+    let services = trial.state().await?.services;
+    let server = services.instances.values().filter(|node| node.ports.contains_key(&PORT)).exactly_one().map_err(|servers| format!("expected one PostgreSQL server, found {}", servers.count()))?;
 
-    let printed = succeeded(trial.engine(&["exec", "app:notes", "--", "sh", "-c", r#"printf '%s\n' "$ZIRBANA_DB_URL" "$ZIRBANA_DB_POOL_URL""#])?.output().await?)?;
-    let [direct, pooled] = <[&str; 2]>::try_from(printed.lines().collect::<Vec<_>>()).map_err(|lines| format!("two connection URLs wanted, found {lines:?}"))?;
-    for url in [direct, pooled] {
-        let word = sqlx::query_scalar::<_, String>("SELECT word FROM greeting").fetch_one(&mut PgConnection::connect(url).await?).await?;
-        assert_eq!(word, "indigo", "what the release task wrote, read at {url}");
-    }
+    let printed = succeeded(
+        trial.engine(&["exec", "app:notes", "--", "sh", "-c", r#"pwd -P && printf '%s\n' "$ZIRBANA_DB_URL" "$ZIRBANA_DB_POOL_URL""#])?.current_dir(trial.root.path().join("public")).output().await?,
+    )?;
+    let [folder, direct, pooled] = printed.lines().collect_array().ok_or("exec must report its working directory and both database URLs")?;
+    assert_eq!(Path::new(folder), fs_err::canonicalize(trial.root.path())?, "an image runs from the definition's directory");
+    let (direct, pooled) = (direct.parse::<PgConnectOptions>()?, pooled.parse::<PgConnectOptions>()?);
+    assert_eq!([direct.get_port(), pooled.get_port()], [recorded_port(server, PORT)?.get(), recorded_port(server, POOLER_PORT)?.get()], "exec uses both ports opened by up");
+    let mut writer = PgConnection::connect_with(&direct).await?;
+    let mut reader = PgConnection::connect_with(&pooled).await?;
+    let original = sqlx::query_scalar::<_, String>("SELECT word FROM greeting").fetch_all(&mut writer).await?;
+    sqlx::query("INSERT INTO greeting VALUES ('nested')").execute(&mut writer).await?;
+    let shared = sqlx::query_scalar::<_, String>("SELECT word FROM greeting ORDER BY word").fetch_all(&mut reader).await?;
+    assert_eq!(original, ["indigo"], "the seed inserted one row after the release task created the table");
+    assert_eq!(shared, ["indigo", "nested"], "the pool sees the seed and the write through the direct connection");
+    let (closed_writer, closed_reader) = tokio::join!(writer.close(), reader.close());
+    closed_writer.and(closed_reader)?;
     assert_eq!((held().await?, page().await?.as_str()), (serving, "served"), "the session goes on as before `exec`");
 
     up.interrupted().await?;
     let left = docker.observe_project(&trial.project, NonZero::<usize>::MIN).await.map_err(|failures| format!("{failures:?}"))?;
     let networks = left.networks.iter().filter(|network| trial.project.owns(network.labels.as_ref())).count();
     assert_eq!((left.containers.len(), networks, left.volumes.len()), (0, 0, 1), "containers, networks and the database's volume");
+    assert!(left.volumes.iter().all(|volume| trial.project.owns_volume(volume, None)), "the checkout owns the database volume between sessions");
     Ok(())
 }
 

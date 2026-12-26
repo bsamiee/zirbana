@@ -27,7 +27,7 @@ await test('a job carries the trace of its sender to its handler, and a stated h
         context.disable();
         propagation.disable();
     });
-    const transaction = { query: (_text: string, parameters: readonly unknown[]) => Promise.resolve({ rows: [{ id: parameters.at(-1) }] }) };
+    const transaction = { query: (_text: string, parameters: readonly unknown[]) => Promise.resolve({ rows: [{ id: parameters[4] }] }) };
     const sent = (headers?: Readonly<Record<string, string>>) =>
         context.with(ROOT_CONTEXT.setValue(trace, 'order'), () => send(transaction, { ...queue, role: 'sender' }, null, { headers }));
     assert.deepEqual([await sent(), await sent({ traceparent: 'stated' })], [{ id: '{"traceparent":"order"}' }, { id: '{"traceparent":"stated"}' }]);
@@ -54,7 +54,7 @@ await Promise.all([
         registerHooks({ resolve: (specifier, context, next) => (specifier === '@opentelemetry/api' ? ${resolved} : next(specifier, context)) });
         process.on('warning', ({ message }) => { console.log(message); });
         const { send } = await import('zirbana/jobs');
-        const transaction = { query: (_text, parameters) => Promise.resolve({ rows: [{ id: parameters.at(-1) }] }) };
+        const transaction = { query: (_text, parameters) => Promise.resolve({ rows: [{ id: parameters[4] }] }) };
         const sent = await Promise.all([1, 2].map(() => send(transaction, { name: 'mail', role: 'sender' }, null)));
         process.on('exit', () => { console.log(...sent.map(({ id }) => id)); });
     `;

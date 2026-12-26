@@ -1,113 +1,194 @@
 # [SECURITY]
 
-Secrets come from the team, and the engine generates the passwords between an app and its services. Each value ends as plain text in the container that uses it.
+Supply app values, supplier credentials and state access by name. Zirbana reads the selected sources, generates logins for managed resources and records them in deployment state.
 
 ## [01]-[SECRETS]
 
-Declare a secret as an app setting. The definition holds its key and never its value.
-
 ```ts
-import { app, backend, environment, machine, node, secret, ssh } from 'zirbana';
+import { app, backend, environment, environmentSecrets, local, machine, node, sealedFile, secret, ssh } from 'zirbana';
 import { doppler } from 'zirbana/doppler';
 
-const shop = app('shop', node('./shop'), { settings: { stripeKey: secret() } });
+const shop = app('shop', node('./shop'), { settings: { stripeKey: secret('STRIPE_API_KEY') } });
 const web = machine('web', ssh({ host: '203.0.113.7' }));
-const production = environment('production', web, { hosted: [doppler.project()], secretConfig: 'prd' });
+const production = environment('production', web, {
+    secrets: {
+        application: doppler.project('acme', 'prd'),
+        suppliers: sealedFile('ops/suppliers.age', { file: '.config/age/suppliers.txt' }),
+    },
+});
 
-export default backend('acme', shop, production);
+export default backend('acme', shop, local({ secrets: environmentSecrets() }), production);
 ```
 
-`app:shop` reads this secret as `ZIRBANA_STRIPE_KEY`, and the engine takes its value from `ZIRBANA_APP_SHOP__STRIPE_KEY`. SSH keys, supplier tokens and the state key have [variables](../../cli/README.md#02-options) too.
+Shop reads `ZIRBANA_STRIPE_KEY`. The engine reads `STRIPE_API_KEY` from Doppler in production and from its own environment locally. Apps can share a named entry. With `secret()`, the source name becomes `ZIRBANA_APP_SHOP__STRIPE_KEY`. Use [program values](definition.md#041-program_values) in `env` to supply names an app, container or daemon already expects.
 
-Where the engine looks for them depends on the environment:
-- `up` and `exec` read app secrets from the shell, also when an environment uses Doppler
-- Named environments read all of them from the shell as well, unless `doppler.project()` is their secret store
-- With Doppler, the engine reads the project named like the backend and the config in `secretConfig`, by default the environment's name
-- Doppler then has to hold SSH keys and supplier credentials too. The shell and a cloud login of this computer no longer count
-- Credentials of the state store and `ZIRBANA_ROOT_KEY` can stay in the shell. Doppler wins when both have them
+[Builds](builds.md#03-build) read the secret names declared on their source. File apps publish plain settings and public connection fields to browsers and refuse secret settings.
 
-App settings alone take `secret()`. The `env` of a container or daemon is text in the definition, so everyone who reads the repository can read it. Run a program that needs a secret as an app. Apps made with `files` refuse secrets because browsers download their settings. A [build](builds.md#03-build) gets the secrets its source names, and no app setting.
+### [01.1]-[SOURCES]
+
+Backend `secrets` selects a source for each scope. An environment overrides each field independently. `up` and `exec` use `local.secrets` for application values, falling back to the backend's application source. An unspecified source reads the engine process environment.
+
+| [INDEX] | [SCOPE]       | [INPUTS]                                                              |
+| :-----: | :------------ | :-------------------------------------------------------------------- |
+|  [01]   | `application` | Program and build values, OTLP headers and alert receiver credentials |
+|  [02]   | `suppliers`   | SSH keys, cloud and registry logins, archive and deletion credentials |
+|  [03]   | `state`       | State store credentials and `ZIRBANA_ROOT_KEY`                        |
+
+Operations read a selected source as needed and reuse the result for scopes that share it. When an external source omits a name, the engine leaves it missing. Empty and whitespace-only values also count as absent.
+
+| [INDEX] | [SOURCE]               | [LOOKUP]                             | [IDENTITY]                              |
+| :-----: | :--------------------- | :----------------------------------- | :-------------------------------------- |
+|  [01]   | `environmentSecrets()` | Process environment                  | Configured or ambient cloud identity    |
+|  [02]   | `sealedFile`           | Project-relative age file            | Identity variable or home-relative file |
+|  [03]   | `doppler.project`      | Named project and config             | `token` variable or `DOPPLER_TOKEN`     |
+|  [04]   | `aws.secretsManager`   | Secret name or ARN and version stage | Credential prefix or AWS identity       |
+|  [05]   | `google.secretManager` | Secret resource and version          | Credential prefix or Google ADC         |
+|  [06]   | `azure.keyVault`       | Vault URL, secret name and version   | Credential prefix or Azure identity     |
+|  [07]   | `openBao`              | KV v2 mount and entry path           | `token` variable or `BAO_TOKEN`         |
+
+Sealed files and cloud secret payloads hold a JSON object of strings. In the example, `ops/suppliers.age` holds `ZIRBANA_MACHINE_WEB_KEY`. Its age post-quantum identity lives at `.config/age/suppliers.txt` under the engine user's home. A string in place of `{ file: ... }` names a variable holding the identity. Each scope can use a different identity.
+
+AWS defaults to `AWSCURRENT`. Google accepts a full resource name and defaults to `latest`. Azure and OpenBao read the current version by default. OpenBao takes string values directly from its KV v2 entry.
+
+Supply the identities that open these sources to the engine process. To use a cloud account from an external source, include the [supplier credentials](providers.md#01-accounts) in its payload. Ambient cloud credentials apply only to an unprefixed account using the process environment.
+
+### [01.2]-[PRIVATE_INSTALLATION]
+
+Install the engine and SDK from the [private bundle](../../cli/README.md#016-installation). A runner needs network access to the chosen sources, state store and machines. Set `ZIRBANA_ENGINE_ASSETS` to the bundle's engines directory when deploying from macOS or across architectures. The engine transfers the Linux executable over SSH.
+
+Give each [controller](releases.md#041-controllers) its own state identity and source access. Both paths below are absolute paths on the controller. `--credentials` names an existing systemd environment file. The controller restarts when it detects a change to the file's modification time. Sealed sources require `--workspace` with their project-relative files. Identity files still resolve under the service user's home.
+
+```sh
+zirbana controller install production machine:operations \
+    --credentials /etc/shop/controller.env --workspace /srv/shop
+```
+
+Reinstalling keeps the enrollment ID when the installed configuration names the same machine, environment and member, and the state store location and Linux engine asset still match. Otherwise installation creates a new ID. The former controller stops when it sees its enrollment has changed.
+
+Changing the credentials file path or workspace can restart the controller under the same ID. Removing enrollment can leave files on an unreachable machine. Revoke its access separately.
 
 ## [02]-[READERS]
 
-Reports, plans and messages of the engine never print a secret or a generated password. Their values are in these places:
+Programs receive plain environment variables. Plans describe value sources and compare keyed fingerprints of secret inputs. A saved deployment plan includes the fingerprint key until state holds one. The engine seals the file for shared state readers. With local state, it writes plain files in mode `0600`.
 
-| [INDEX] | [PLACE]                      | [CONTENT]                                    | [READER]                                |
-| :-----: | :--------------------------- | :------------------------------------------- | :-------------------------------------- |
-|  [01]   | App container                | Its secrets and service logins, as variables | Code of the app, Docker on that machine |
-|  [02]   | Service container            | Administrator password of that server        | Docker on that machine                  |
-|  [03]   | `/var/lib/zirbana/daemons`   | Units of relay and backup timer, mode `0600` | `root` on that machine                  |
-|  [04]   | Shared state                 | Every generated password, sealed             | Each key named in `state share`         |
-|  [05]   | `~/.zirbana` without a store | Every generated password, plain, mode `0600` | Your user on that computer              |
+| [INDEX] | [PLACE]                        | [CONTENT]                            | [READER]                          |
+| :-----: | :----------------------------- | :----------------------------------- | :-------------------------------- |
+|  [01]   | App and workload containers    | Settings and service logins          | Program and Docker on its machine |
+|  [02]   | Service container              | Server credentials                   | Docker on its machine             |
+|  [03]   | Installed duty settings        | Credentials in mode `0600`           | Host root for system duties       |
+|  [04]   | Shared state                   | Sealed generated credentials         | Readers selected by `state share` |
+|  [05]   | Local state under `~/.zirbana` | Generated credentials in mode `0600` | Engine user                       |
+|  [06]   | Service volume                 | Access file in mode `0600`           | Root and Docker on its machine    |
 
-Docker access to a machine is access to everything on it. When the engine signs in as another user than `root`, it adds that user to the `docker` group. Members can read the variables of each container, and `psql` inside a PostgreSQL container asks them for no password. In the unit of the backup timer are the password of the PostgreSQL administrator and the credentials of the backup store.
+Docker access includes reading container variables and entering service containers. The engine can add the SSH login to the machine's `docker` group when it installs Docker. Daemons receive variables under their service account.
 
-App secrets are not in the state. It holds a keyed digest of them, which shows a change. Saved plans hold the digest and its key, so their reader can test a guess. Long random values withstand that, a short password does not.
+PostgreSQL backup units use server administrator and archive store credentials. Collectors keep the database credentials they need. Collectors exporting directly to an external destination also keep its header values. With [shared collection](observability.md#033-continuous_collection), only the receiver host exports there. Each monitor keeps alert receiver credentials. Anyone with network access to the shared listener can submit signals and read retained telemetry.
 
-- Agents with the tools `exec` or `connect` read every credential those commands print
-- Programs under `exec` inherit your shell, including `DOPPLER_TOKEN` and `ZIRBANA_ROOT_KEY`. The engine removes the `ZIRBANA_APP_` variables alone
-- [Previews](releases.md#061-previews) run the code of a pull request with the secrets of the environment they copy
+`connect` can open a shell or a database session. `exec` inherits the caller's environment, removes scoped app variables, recognized runtime and build secret names, OTLP exporter variables and header inputs, then supplies the app's values. The program can read other inherited credentials. Agents invoking either command can read its output.
 
-Services listen on the loopback address of their machine, and on its private address when an app on another machine uses them. The engine encrypts neither connection, so use an encrypting mesh on a network you share with others. Connections to a [hosted PostgreSQL server](postgresql.md#06-hosted_servers) use TLS, and all suppliers but Azure let the app verify it. It admits the machines of its apps alone, unless `admits` states more. Volumes, buckets and database archives are not encrypted by the engine.
+Preview application values come from the preview policy's source when set, then the template or backend source. Prefix entries with the uppercase underscore form of the preview environment name and `__`. The engine removes the prefix before resolving app and build values for pull request code. [Previews](releases.md#061-previews)
+
+Self-hosted data services listen on loopback and use the private network for cross-machine access. Use an encrypting mesh for private transit when required. [Hosted PostgreSQL](postgresql.md#06-hosted_servers) uses provider-specific TLS modes and admission rules. Encryption at rest for volumes, buckets and archives depends on the storage system.
 
 ## [03]-[STATE_KEYS]
 
-State in the files of one computer is plain. In a [shared store](definition.md#05-stores) it is always sealed, and the engine opens it with `ZIRBANA_ROOT_KEY` alone. Only `state unlock` works without that key. Give each person and each runner a key of their own, and pass the public keys to [`state share`](../../cli/README.md#047-teammate_needs_access).
+Local state files hold plain records. Opening shared state requires credentials to its [store](definition.md#05-stores) and `ZIRBANA_ROOT_KEY` in the state source. The value holds one or more post-quantum age identities. `state unlock` can release a claim with store access alone.
 
-One random data key encrypts the records of an environment, and the public key of each reader encrypts that data key. Whoever can read the store still sees the names of environments, the public keys, and who holds a claim: user ID, host, command and addresses.
+Shared state encrypts each environment's records under a data key. Each listed reader can open that key with their own identity and read generated service credentials and replacement SSH private keys. Store access can reveal environment names, public reader keys and claim metadata, including holder, host, command and addresses.
 
-- `state share` writes the records again under a new data key. Each environment has to be free of other runs
-- When it stops at one environment, those before it have the new readers and the others the old. Run it again
-- New environments take the readers of one beside them
+Give each person and runner a separate identity. `state share readers.txt` replaces the reader list and rewrites each available environment under a new data key. List one public recipient per line, including a key the caller holds. Busy environments can retain their old readers. Repeat for the environments reported as remaining. A new environment inherits readers from one the caller can open, or starts with the caller's readers. [State sharing](../../cli/README.md#047-teammate_needs_access)
 
-Keep the key of a second reader offline. If the last key is lost, nobody can open the state. The apps keep running, but the only copies of the service passwords are the variables of the containers. A new state [starts without them](definition.md#032-lost_state).
+If every identity is lost, running apps keep their values and encrypted state stays unreadable. [Adopting surviving objects](definition.md#032-lost_state) can recover ownership. The engine cannot reconstruct a generated password from an ownership mark.
+
+Service volumes can retain a separate access file with administrator credentials and encryption keys. If the file is missing, recovery looks for the matching project container and volume. For object storage it reads the encryption key from that container and uses its administrator file to recover the SeaweedFS login or issue a new RustFS service account.
 
 ## [04]-[CHANGED_VALUES]
 
-Change a secret in Doppler or the shell, then run `zirbana apply production`. Nothing watches the store, so the old value stays in use until then. The plan shows that the settings of the app differ, without the value. `apply` releases the app again, `release` tasks included.
+Update an app secret at its source and run `zirbana apply production`. Running copies keep their previous value until replaced. The plan reports the setting change and the release uses the new value. Keep both valid through deployment while copies can overlap. A retained container still holds its old value. `rollback` needs current values for every secret the earlier release names.
 
-Keep the former value valid at its supplier until `apply` ends. Old and new containers can serve together during the change, and a failed release returns to the old ones. The containers kept for a rollback also hold the former value, until the next release of the app.
+For SSH, supply `ZIRBANA_MACHINE_WEB_KEY` for `machine:web`. `sshCertificate` pairs that private key with a user certificate. `connection.identity: sshAgent()` uses a key or certificate from the SSH agent. When the agent has more than one identity, select a public key. [Machine access](machines.md#011-ssh) covers host keys and authorities.
 
-`rollback` runs the earlier release with the present values. It needs a value for each secret that release declares, so keep a secret in the store while you could still go back to a release that reads it.
+For a key you manage, authorize the successor before changing the supplier value. Remove the former authorization once the successor can connect. For generated credentials, reconciliation uses the passwords and grants in state. Keep the administrator login available for that work.
 
-Changing `ZIRBANA_MACHINE_WEB_KEY` alone locks the engine out. It writes the public key once, when it creates a server. Add the new public key to the machine, change the variable, then delete the old public key from the machine.
+### [04.1]-[ROTATION]
 
-No command replaces a generated password. The engine draws it once and sets it again when a database or cache holds another, so a change by hand is undone. When the administrator password of a server no longer matches the record, the engine cannot sign in, so leave it alone.
+```sh
+zirbana rotate production app:shop/database:db machine:web
+zirbana rotate production --id <rotation>
+```
 
-After a leak, cut the access to the machine and its private network first, since nothing else reaches the services on it. For a hosted PostgreSQL server, take the range out of `admits`. To get a new password, declare the database, bucket or cache under another key, copy the data, move the app and delete the old one with `destroy --delete`. For the administrator password, move to a new `instance` in the same way.
+Finish any pending release first. Omit addresses to rotate all supported credentials. An app address selects its resources. An instance address includes its managed administrator and resource logins. Consumers of a named bucket move together.
+
+Rotation reports its ID, phase, affected addresses and unsupported operations. Use `--json` for the affected apps and workloads. Supported changes can finish even when another credential requires provider action and the command returns failure.
+
+Rotation holds a [claim on the whole environment](releases.md#04-claims_and_state) and renews it on shared storage. The engine records replacements before issuing them. Until rotation completes, ordinary `apply` refuses to deploy and the controller skips repair. This holds even after an interrupted command releases its claim.
+
+- `issuing` adds replacements alongside the former credentials
+- `moving` activates replacements in state and redeploys affected apps from their running releases
+- `retiring` withdraws the former credentials after the recorded consumers have moved
+
+During `moving`, rotation also updates recorded containers and daemons that reference a credential in `env`.
+
+If a [workload run](processes.md#041-scheduled_and_requested_runs) still uses a former service login, rotation stops in `moving` and names the workload and run ID. Follow its status with `zirbana workload runs <address> production`. Resume rotation once that run finishes.
+
+Failed rotations can leave both credentials valid. Find the rotation ID and phase with `zirbana state inspect production`. Resume with the same selection or the recorded ID. After completion, `--id` retrieves that receipt until another rotation starts.
+
+Published ports or mounted volumes can prevent overlapping app or container releases. The engine refuses a move that requires a service interruption. A retained older copy or a client outside the recorded deployment can still hold an old value and lose access at retirement. Update those consumers separately.
+
+### [04.2]-[SERVICE_CREDENTIALS]
+
+PostgreSQL app logins rotate on self-hosted servers and on managed DigitalOcean, RDS, Cloud SQL and Azure Flexible Server instances. A successor assumes the stable role with its settings and connection limit. Retirement resets or disables the old login and ends its sessions.
+
+For [hosted PostgreSQL](postgresql.md#06-hosted_servers), DigitalOcean supplies the administrator login. RDS supplies one through AWS Secrets Manager when it manages the password. On Cloud SQL and Azure Flexible Server, the engine records its generated administrator password in state. Rotating the instance changes that password in place during retirement and reconnects with the replacement.
+
+[Managed restores](backup-and-movement.md#052-hosted_databases) require an administrator SQL session on the replacement before the engine switches servers. For RDS, the engine records a `ModifyDBInstance` request after restoring the snapshot to enable provider management of the administrator password. If Cloud SQL or Azure rejects the recorded password, the engine asks the provider to set it on the replacement and tries the session again. A failed connection leaves the original server selected.
+
+Self-hosted PostgreSQL, Valkey and Redis support overlapping administrators. PostgreSQL rotation also moves relay logins and updates PgBouncer, collectors and scheduled backups. Valkey and Redis preserve each app's prefix. Active work can delay retirement. A stopped server needs its recorded data volume for an isolated start.
+
+SeaweedFS and RustFS rotate bucket keys and administrator credentials while serving requests. If a running container still takes its administrator login from startup variables, apply the service before rotating.
+
+- SeaweedFS reloads its static administrator file with both keys, then reloads it with only the replacement at retirement
+- RustFS uses root to issue a replacement administrator service account and retire the former one. Rotation leaves the root password in place
+
+RustFS 1.1.0 reads its root password at startup from `/etc/rustfs/root-password`, a private file in mode `0600` generated for each container.
+
+### [04.3]-[SSH_KEYS]
+
+Rotation skips a login shared by another machine name, environment or preview on the same host. It compares the declared hosts and recorded host keys. A matching host with an unknown login user counts as shared. If sharing appears after enrollment, the engine leaves the former key authorized and reports why.
+
+Separate login users can rotate independently. [Machine upkeep](machines.md#031-upkeep) needs exclusive use of the host because updates and reboots can interrupt other workloads.
+
+Rotation enrolls an Ed25519 key on a recorded machine. For a private key or plain agent key in the login user's `authorized_keys` or `authorized_keys2`, it copies the matching entry's options. The engine connects with the successor before activating it in state and removing matching old entries. When the engine holds the former private key, retirement fails if that key can still log in.
+
+On Google Cloud, rotation can also replace a key in instance metadata. It leaves OS Login, inherited project keys and expiring entries to the provider. A key outside the supported authorization sources appears in the report as unsupported.
+
+For a certificate login on the guest, including through an agent, rotation adds a plain key and leaves certificate revocation to the issuer. Existing SSH sessions can continue. The recorded private key takes precedence over supplier and agent credentials while the declared login user and identity remain unchanged.
 
 ## [05]-[SERVICE_LOGINS]
 
-Each app has its own login at each service and reaches its own data alone. For `app:shop` with a database `db`, a key-value store `carts` and a bucket `files`:
+Apps sharing a server can still have separate credentials. For app `shop`, the names below describe the original roles and prefixes. Use the current connection fields after a rotation or rename.
 
-| [INDEX] | [SERVER]          | [LOGIN]         | [RIGHTS]                                                          |
-| :-----: | :---------------- | :-------------- | :---------------------------------------------------------------- |
-|  [01]   | PostgreSQL        | `postgres`      | Everything. Used by the engine, PgBouncer and the backup timer    |
-|  [02]   | PostgreSQL        | `shop_db`, more | [Logins of a database](postgresql.md#02-logins)                   |
-|  [03]   | Valkey or Redis   | `default`       | Everything. Used by the engine                                    |
-|  [04]   | Valkey or Redis   | `shop_carts`    | Data commands on keys and channels that start with `shop_carts:`  |
-|  [05]   | SeaweedFS, RustFS | Generated key   | Everything. Used by the engine                                    |
-|  [06]   | SeaweedFS, RustFS | `shop-files`    | List, read, write and delete in its bucket. No delete with `lock` |
+| [INDEX] | [SERVER]          | [RESOURCE] | [ACCESS]                                                              |
+| :-----: | :---------------- | :--------- | :-------------------------------------------------------------------- |
+|  [01]   | PostgreSQL        | `db`       | Writer role `shop_db`, separate read login and grants per database    |
+|  [02]   | Valkey or Redis   | `carts`    | Data commands on keys and channels with the prefix `shop_carts:`      |
+|  [03]   | SeaweedFS, RustFS | `files`    | List, read, write and delete bucket objects. `lock` excludes deletion |
 
-Apps that send to a queue in the database of another app get a login there that can call `send` and `signal` and reads no table.
+PostgreSQL refuses a managed role name already held by another owner. `zirbana connect` opens a self-hosted database as the app and a PostgreSQL instance as administrator. [PostgreSQL roles](postgresql.md#02-logins)
 
-On its own servers the engine marks each login it makes, and refuses a database when somebody else already took the name of one.
+Direct [queue senders](jobs-and-streams.md) for another app get a login that can call `send`, `send_batch` and `signal` without reading the receiver's tables.
 
-`zirbana connect` signs in as `shop_db`, or as `postgres` with the address of the server. The engine keeps no record of who connected.
+Separate [cache logins](caches-and-key-value.md) share eviction and memory limits on one server. Separate buckets have their own keys. Apps requesting the same [named bucket](object-storage.md) share one key and can change one another's objects within its policy.
 
 ## [06]-[DEPARTURES]
 
-People who leave keep what they copied. Close each way in, and start with the machines:
-1. Delete their public key from each machine. If the team shares one key per machine, replace it as described above
-2. Run `state share` with a list that leaves them out, and revoke their access to the store
-3. Revoke their Doppler access and every supplier token they could read, then replace the app secrets they could read
-4. If they could open the state, they know every generated password. Those stay valid, so keep the machines and networks closed to them
-
-To avoid the shared key, let each person sign in with their own SSH key: state `connection: { identity: sshAgent() }` on the machine. Sessions that are open during the change last until they are closed. A bucket that keeps old versions still holds records under the former data key, and the former readers can open plans that were saved for them.
+Revoke the departing reader's machine, network, store and secret source access. Run `state share` with the remaining readers, then rotate affected service and machine credentials. Replace other app and supplier credentials at their sources and apply the change. Former readers can still open older object versions and saved plans sealed for them.
 
 ## [07]-[NOT_BUILT]
 
-- Offer to replace the generated passwords when `state share` removes a reader. A new data key does not take back what they saw
-- Tie app users to issuer and subject, so that they survive a change of directory. Passkeys are bound to a domain, and their owners enroll again
-- Keep each authorization model while a rollback can reach a release that uses it. The older release checks access against the model it was built for
-- Keep the audit archive after the app is removed
+- Offer credential rotation when removing a state reader because a new data key leaves copied credentials valid
+- Coordinate rotation of provider-managed DigitalOcean and RDS administrator passwords so consumers can reconnect
+- Record who opens shells and database sessions so a team can attribute access after a session ends
+- Bind app users to issuer and subject to preserve identity across directory changes. A change of relying party can require passkey enrollment again
+- Keep compatible authorization models while rollback can restore a release that depends on them
+- Retain the audit archive independently so removing an app preserves its access history

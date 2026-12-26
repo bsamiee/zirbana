@@ -72,8 +72,8 @@ pub struct Configuration {
 impl Configuration {
     #[must_use]
     pub fn template(&self) -> Map<String, Value> {
-        const MEBIBYTE: u64 = 1 << 20;
-        let size = |bytes: NonZero<u64>| Value::String((bytes.get().div_euclid(MEBIBYTE).max(1) * MEBIBYTE).to_string());
+        const MEBIBYTE: u128 = 1 << 20;
+        let size = |bytes: NonZero<u64>| Value::String((u128::from(bytes.get()).div_ceil(MEBIBYTE) * MEBIBYTE).to_string());
         let settings = [
             ("vmType", "vz".into()),
             ("images", json!(self.images)),
@@ -95,7 +95,7 @@ impl Configuration {
             settings.retain(|key, value| (key != "images" || *status == Status::Uninitialized) && template.get(key).unwrap_or(&Value::Null) != value);
             match (status, settings.is_empty()) {
                 (Status::Running, true) => Change::Unchanged,
-                (Status::Running | Status::Outdated, _) => Change::Restart(settings),
+                (Status::Running | Status::Degraded | Status::Outdated, _) => Change::Restart(settings),
                 (Status::Uninitialized | Status::Stopped, true) => Change::Start,
                 (Status::Uninitialized | Status::Stopped, false) => Change::Edit(settings),
             }

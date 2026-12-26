@@ -1,1038 +1,806 @@
 # [ROADMAP]
 
-Nine phases lead from an engine that a person runs from a laptop to the ten companies of the [brief](BRIEF.md). At the end of each phase a team can do something it could not do before.
+- Give the watchdog control of the child at launch so a killed `exec` cannot leave it running before PID registration
+- Preserve the mapping from each named volume to its directory on disk so recovery can reopen it after deployment state is lost
+- Identify which bucket restores lack conditional writes and which metadata changes can evade the store’s ETag comparison
+- Save each scheduled command’s exit status and output on its host before its container can disappear
+- Update heartbeat requirements when the first controller joins or the last one leaves, without another `apply`
+- Record which Slack message part has an unknown outcome after a lost reply and flag the risk of duplication before resending it
+- After a lost GitHub reply, retry the lookup before reposting a comment, deployment or status that may take time to appear
+- Keep package update results after the transient systemd unit disappears so resuming maintenance skips completed commands
 
-| [INDEX] | [PHASE]                                              | [STARTS_AFTER] | [COMPANIES]                                     |
-| :-----: | :--------------------------------------------------- | :------------- | :---------------------------------------------- |
-|  [01]   | [One machine](#01-one_machine)                       |                |                                                 |
-|  [02]   | [Unattended operation](#02-unattended_operation)     | `01`           |                                                 |
-|  [03]   | [Development](#03-development)                       | `01`           |                                                 |
-|  [04]   | [Many machines](#04-many_machines)                   | `02`           | Shop                                            |
-|  [05]   | [Customers and partners](#05-customers_and_partners) | `04`           | Marketplace, mobile backend, developer platform |
-|  [06]   | [Supplier choice](#06-supplier_choice)               | `04`           |                                                 |
-|  [07]   | [Data and compute](#07-data_and_compute)             | `04`           | Analytics, AI product, media pipeline           |
-|  [08]   | [Regions](#08-regions)                               | `05`, `06`     | Tenant SaaS, ledger                             |
-|  [09]   | [Devices](#09-devices)                               | `05`, `07`     | Device fleet                                    |
+These phases cover development, deployment, operation and recovery for the ten workloads in the [brief](BRIEF.md#03-companies). See the [interface](SHAPE.md) for current entry points and the [designs](design/) for their behavior. A definition can express a choice that deployment refuses. A Rust library can perform an operation that no command offers.
 
-Each company stands at the phase that closes its last gap, and phases without one complete no company alone. All ten need phases 1 and 2, as a backend that cannot be recovered or watched serves none of them. Phase 4 precedes customers and data, as sign-in, payments and event stores must survive the same releases and lost machines as the apps. Phase 3 runs beside phase 2, and phases 5, 6 and 7 run beside each other.
+| [INDEX] | [PHASE]                                              | [STARTS_AFTER] | [WORKLOADS_COMPLETED]                                 |
+| :-----: | :--------------------------------------------------- | :------------- | :---------------------------------------------------- |
+|  [01]   | [One machine](#01-one_machine)                       |                |                                                       |
+|  [02]   | [Unattended operation](#02-unattended_operation)     | 01             |                                                       |
+|  [03]   | [Development](#03-development)                       | 01             |                                                       |
+|  [04]   | [Many machines](#04-many_machines)                   | 02             |                                                       |
+|  [05]   | [Customers and partners](#05-customers_and_partners) | 04             | Shop, marketplace, mobile backend, developer platform |
+|  [06]   | [Supplier choice](#06-supplier_choice)               | 04             |                                                       |
+|  [07]   | [Data and compute](#07-data_and_compute)             | 04             | Analytics, AI product, media pipeline                 |
+|  [08]   | [Regions](#08-regions)                               | 05, 06         | Tenant SaaS, ledger                                   |
+|  [09]   | [Devices](#09-devices)                               | 05, 07         | Device fleet                                          |
 
-Entries of a phase proceed in parallel unless one names another under `Needs`. `Within reach` lists library operations that already do a part of the work, and that no definition, command or tool uses for it. They need a caller and no new mechanism, so they can precede the rest of their phase. Paths start at `crates/` unless they name a repository root, and `deployment/` means `infrastructure/deployment/`. Decisions that bind this work stand in the [designs](design/).
+Each workload's entry names the phase that closes its last gap. All ten need phases 01 through 03. Development can proceed beside unattended operation. Phases 05 through 07 can start together, with [media delivery](#077-media_delivery) and [model routing](#076-model_gateway) waiting on specific inputs.
+
+Private installation suffices. Before an order or a data change, the plan must name prerequisites, unsupported operations and effects on data, access, availability and cost. Teams must be able to change suppliers without changing the app's request, resume interrupted work and retire one consumer without disrupting others. Removal retains data until the team selects it for deletion.
+
+Paths start at `crates/` unless they name a repository root. `deployment/` means `infrastructure/deployment/`.
 
 ## [01]-[ONE_MACHINE]
 
-Teams install Zirbana, deploy the app they already have to one machine, and have app and data back after losing that machine.
-
-Shop and developer platform can run their core here (web, worker, database, queue, cache) while somebody watches. Every company is still held back, as nobody learns of a failure without looking for it.
+Teams deploy an existing app to one machine and recover the app and its data after losing that machine.
 
 ### [01.1]-[INSTALLATION]
 
-Every team, delivery runner and agent begins with an engine from a public registry and a first definition.
+[Private bundles](../README.md#01-start) supply the engine and SDKs. Rust apps select libraries at that Git revision. The [engine](design/definition.md#01-evaluation) accepts a range of SDK versions for definitions.
 
-Works: `.github/workflows/release.yml` builds the engine for Linux and Apple silicon with its npm, PyPI and NuGet packages. No version was ever published. Commands refuse a folder without a definition.
+[`init`](design/development.md#031-initialization) discovers runnable projects and writes a definition in the current folder. It can add an SSH host and public HTTP route. Point DNS at that host. Other project commands find the nearest definition in this folder or a parent.
 
-Within reach: fixtures find their project from any folder below it (`source_root` in `deployment/development/fixtures.rs`). Commands look in the current folder alone.
-
-Missing:
-- First version on npm, PyPI, NuGet and GitHub. npm accepts the workflow only for packages that exist, so their owner publishes each once by hand
-- Libraries on crates.io, for which the workflow has no step, each without clients that its user does not call
-- `init`, which finds the apps of a repository by the files that builds read, and writes a definition for this computer and one machine
-- Version range between engine and SDK. They refuse each other unless equal (`Version` in `definition/project/project.rs`)
-- Commands from the folder of an app
-
-Done when a person with an existing Node or Python app, Docker and a server reaches its page at a public name without cloning this repository.
+Done when a developer with Docker and a server can install without a Zirbana checkout, run `up` and `apply production` from an existing Node or Python app's folder and open its public page.
 
 ### [01.2]-[PROGRAM_VALUES]
 
-Teams deploy programs that already read `DATABASE_URL` or `STRIPE_API_KEY`, and images they did not write. Marketplace and shop share one payment key between web and worker.
+Apps, processes, containers and daemons can [set variables](design/definition.md#041-program_values) from text, settings, shared secrets, connection fields, public URLs and machine addresses. A workload that uses a connection waits for its service. Processes can override app values. Local settings can differ from deployed values.
 
-Works: apps read each connection, setting and secret as `ZIRBANA_<KEY>` (`definition/project/names.rs`), directly or through a generated reader. Containers and daemons take plain text in `env`. Processes can get one kind of reference, the internal address of another process on their machine.
-
-Within reach: `infrastructure/provisioning/execution.rs` passes typed outputs between changes and removes secrets from public records. Containers that need a database URL lack a reference that states it.
-
-Missing:
-- Variable names that a program expects, per app and process, filled from a connection field, setting, secret or text
-- Secrets shared by apps, under the name their store uses. Each app needs its own copy
-- Secrets and connection fields in containers and daemons, which start after what they refer to
-- References to a public URL, bucket address or machine address, and text that joins them and stays secret if a part is
-- Plain settings with another value on the developer's computer
-
-Done when an unmodified third-party image runs against a declared database under the variable names of its own documentation, and a plan shows where each value comes from without printing a secret.
+Done when an unmodified image connects to a declared database through `DATABASE_URL` and the plan names each source without printing a secret, even within joined text.
 
 ### [01.3]-[SECRET_SOURCES]
 
-Teams without Doppler export every secret in the shell of each developer and runner.
+App values, supplier logins and state access have independent [sources](design/security.md#011-sources). Choose the environment, a sealed file, Doppler, AWS Secrets Manager, Google Secret Manager, Azure Key Vault or OpenBao. Local and named environments can override backend choices. Developers and runners need access to the sources their commands use.
 
-Works: `secret()` reads the environment of the engine's process, or the Doppler project named after the backend (`accounts::doppler`). Local sessions never ask Doppler. Selecting Doppler turns off the cloud logins of the computer for all but the state store (`deployment/accounts/requirements.rs`).
-
-Within reach: `cloud/accounts` signs in to AWS, Google Cloud and Azure with logins that their secret stores accept. `Readers::seal` and `StateKey::open` in `infrastructure/state` seal a file to named people.
-
-Missing:
-- Sealed file in the repository, for teams that want no further account
-- AWS Secrets Manager, Google Secret Manager, Azure Key Vault and OpenBao beside Doppler, and an existing Doppler project by name
-- Same source for `up`, `exec`, `plan` and `apply`
-- Separate sources for app values, supplier logins and state, each read by the operation that needs it
-
-Done when a second developer runs `up` and a clean runner runs `apply` from the declared source, with no secret in either shell.
+Done when a second developer runs `up` and `exec` and a fresh runner runs `plan` and `apply` without exporting secrets or opening unused sources.
 
 ### [01.4]-[BUILDS]
 
-Media pipeline needs `ffmpeg`, AI product needs native libraries, and companies with internal packages need a token during installation. Each has to build outside Zirbana.
+[Builds](design/builds.md#01-sources) accept pinned base images and Debian packages or an existing Dockerfile. Python accepts uv, pip and Poetry locks. pnpm can include workspace tools. MSBuild can use private feeds during evaluation.
 
-Works: Node with four package managers, Python with uv, .NET, Rust, static files and images by digest (`containers/build/ecosystems`), from the exact working tree and with one digest for equal inputs. `secrets` of a source names the token of a private package registry, which install and build steps read and which stays out of image, definition and provenance.
+Keep mounted secrets out of files and output. Mutable dependencies can change a build even when the [captured inputs](design/builds.md#021-identity) match.
 
-Within reach: `Application.images` replaces the base images and has no field in the definition. `Builder::solve` accepts any Dockerfile.
-
-Missing:
-- System packages, base images and a team's own Dockerfile as a source
-- Python projects locked by pip or Poetry
-- Build secrets while a .NET project is read, for a project SDK from a private feed
-- Workspace packages that the pnpm root alone uses, left out of the sources of an app
-- Faults in the folder of one app that hold back that app alone. They fail the plan of every app that needs a build
-
-Done when an app with a private package, `ffmpeg` and its own Dockerfile deploys, and image, registry and state hold no trace of the token.
+Done when an app with its own Dockerfile, `ffmpeg` and a private package deploys despite an unreadable file in an unrelated app, and no token appears in its image, registry, provenance or state.
 
 ### [01.5]-[STORAGE]
 
-Ledger, analytics and every team with a growing database need data on a disk of stated size. AI product keeps model files beside a process, and media pipeline keeps scratch space.
+Set `boot.size` where the supplier offers a choice. For a new [data disk](design/machines.md#05-disks_and_addresses), set `filesystem` to `ext4` or `xfs` before ordering. `apply` can format the blank disk, enable automount at boot and grow its filesystem.
 
-Works: declared disks are ordered, grown, captured and attached (`deployment/storage.rs`) and stay blank devices. All data lives on the root disk, whose size cannot be stated. Deployed processes keep files only in folders that their image declares as volumes, and the state records which process copy, container or service owns each of these volumes on which machine (`deployment/record.rs`). Each service reserves a fixed amount of memory (`infrastructure/placement/catalog.rs`). Containers have no limit, and placement does not count them.
+Placement keeps processes, containers and self-hosted instances with their [volumes](design/machines.md#051-volumes) and counts their CPU and memory limits. Instances can take startup settings. `destroy --delete` selects retained data by volume, container, process or replica.
 
-Within reach: `BlockDevice::observe` in `hosts/machine/facts/storage.rs` finds an attached disk on its host. `BootDisk` in `cloud/compute` holds size, type and throughput, and orders leave it at its defaults. `containers/docker` mounts volumes and limits memory and processors.
-
-Missing:
-- Declared disks that are formatted, mounted at boot and grown together with their filesystem
-- Declared volumes on a disk, mounted in processes, containers and service instances, with placement that keeps them together
-- Memory, processors, settings and volume per service instance
-- Limits for containers, counted by placement
-- `destroy` that deletes the volumes of a declared container or of an app copy by name, which today only `docker volume rm` on their machine does
-
-Done when PostgreSQL runs on a declared disk, the disk grows without a restart, and a replaced machine opens the same database from it.
+Done when PostgreSQL uses a declared disk, growth leaves the database running and a replacement machine opens the same database from that disk.
 
 ### [01.6]-[LASTING_ROUTES]
 
-Web processes of every company have to answer again after a crash or a reboot without a person.
+[Routes](design/routes.md#04-new_versions) use Docker DNS on the proxy's machine and a fixed port on another machine's private address. The proxy skips unhealthy copies until they recover. A [host service](design/processes.md#021-liveness) probes each route with its hostname and restarts a copy after repeated HTTP timeouts on established connections. A replacement that needs exclusive access to a routed container's volume interrupts service. Set `keepRunning` to refuse that update.
 
-Works: releases start their copies beside the old ones, prove that the proxy reaches them, switch the routes of the app and drain the old copies (`deployment/ingress.rs`, `networking/reverse-proxy`). Routes hold container addresses and ports that Docker assigned. Docker can assign others after a restart, and the next `apply` is the first to write the route again. Processes that hang keep their traffic.
-
-Missing:
-- Backend addresses that hold through a restart of container, Docker or machine
-- Health checks at the proxy that take a copy out of service and let it return, and a restart for a process that hangs
-- Updates of a routed container with a volume, which are refused
-
-Done when a killed process, a restarted Docker and a rebooted machine each serve again without an `apply`, and a hung copy receives no request.
+Done when a killed process, a Docker restart and a host reboot each leave the app serving again without `apply`, and the proxy sends no new traffic to a hung copy once it fails the probe.
 
 ### [01.7]-[RECOVERY]
 
-Archives that nobody can put into service protect no company. Ledger, marketplace and tenant SaaS answer for their data to others.
+[Backup policies](design/backup-and-movement.md#01-coverage) cover self-hosted PostgreSQL, `kv()`, SeaweedFS and RustFS buckets and declared volumes. Plans flag gaps. Separate deletion credentials from archive writers and set a retention lock where the store supports one. Stop writers before capture if more than one store must agree.
 
-Works: timers on the machine archive PostgreSQL and `kv()` without a client, and `backup test` rehearses a restore in an isolated server (`deployment/continuity.rs`). No command returns an archive to service. `backup remove` deletes a chosen one. After a volume is lost, its service starts again only once `destroy --delete` gave its data up.
+When the deployment owns a [lost machine](design/machines.md#071-replacement) and can order it again, `apply --recover-machine` reserves archives for lost data, orders a replacement and remounts surviving disks. Writers wait for their data. A server supplied over SSH needs [manual recovery](design/machines.md#072-manual_recovery).
 
-Within reach: `Server::recover` restores an archive beside the live database, and `Server::switch` exchanges both names in one transaction (`databases/postgres/docker/backup.rs`). `Engine::recover` puts an archive back into a `kv()` server and keeps its former data (`databases/valkey/container.rs`). `Capture::retain_until` in `storage/backup` locks an archive.
+After [state loss](design/machines.md#073-lost_state), keep the Docker mounts and service access files or matching containers so `apply` can recover the directories and logins.
 
-Missing:
-- `backup restore` for databases and `kv()`, which shows what differs and pauses writers and relay for the exchange
-- Former data that a restore keeps until a stated end
-- Restores onto a new machine after the old one is gone
-- Archives of declared volumes and buckets, and a warning for durable data without any
-- Lock on archives, and a credential for deletion that writers do not hold
-- Refusal of an archive older than the receipts of relayed messages, as restoring it can repeat or lose messages
-- Volumes of an environment whose state is lost, opened without the passwords it held. `mark` takes back only the machines and disks under them
+[`backup restore`](design/backup-and-movement.md#05-recovery) shows the selected copies and differences. `--apply` pauses known writers and relays, refuses database copies behind relay receipts or pruned history and keeps former data through `--keep-until` or the scheduled retention period. Stop independent writers separately.
 
-Done when the only machine is deleted at its supplier, and one `apply` and one restore bring back every app with the data of the last archive.
+Done when one `apply` and one restore bring back every app with the data of its last archive after the supplier deletes the only machine.
 
 ## [02]-[UNATTENDED_OPERATION]
 
-Backends run, take each merge into production and call a person when they need one, while every laptop is closed.
-
-Shops with steady traffic and developer platforms with their own key handling can run on one machine. Losing it is still an outage until a person acts, which holds back marketplace, ledger and tenant SaaS.
+Merges reach production, scheduled work runs and a person hears about failures while every laptop is closed. Losing the only machine still interrupts service until [recovery](#017-recovery).
 
 ### [02.1]-[FOLLOWED_OPERATIONS]
 
-People, agents and the controller below need to see what a run does and ask about it later.
+CLI, MCP and the TypeScript, Python and .NET SDKs report [changes](design/releases.md#03-interruption) as they start, wait and finish. Use `--progress json` for CLI events on standard error. SDK calls return [typed results](design/releases.md#031-results) with the cause of a failure and any known source position or next action.
 
-Works: each change records its request and result at its address, and the next `apply` continues after an interruption (`infrastructure/provisioning`, `infrastructure/state`). Through MCP a client can follow each change as it starts and ends, and a failure states its class, its position and the next step.
+Closing an MCP connection requests cancellation of its attached `apply`. Set `detach` to leave a worker on the submitting machine or `handoff` to leave the run with a controller. The CLI flags are `--detach` and `--handoff`. Closing the CLI or a separate follower leaves the worker running.
 
-Within reach: executions emit an `Event` for each change they start, order, complete and withhold, and `deployment/apply.rs` sends them to MCP and to a log that the CLI shows with `-v` alone. `requests::each` lists every request with the schema of its input, and `definition/bindings` generates SDK code from a schema.
+Clients with access to the same state can follow, resume or cancel by run ID. `run follow --after` continues from a recorded position. Read `status.state` for the outcome. A supplier can still complete a request after cancellation. Resuming an `apply` without a saved plan can replace a newer release.
 
-Missing:
-- Each change as it starts, waits and ends, in the CLI and the SDKs
-- Identity of a run, by which another client follows, resumes or cancels it. Closing an MCP connection cancels its `apply`
-- Schemas for answers and failures, and typed calls in TypeScript, Python and .NET in place of an exit status and text
-
-Done when an agent starts an `apply` and loses its connection, and another client names the run, sees what it waits for and receives the typed result.
+Done when an agent detaches an `apply` and loses its connection, and another client names the run, sees what it waits for and receives the typed result.
 
 ### [02.2]-[CONTROLLER]
 
-Renewal, repair, scaling and the end of an interrupted release need something that acts after the client has left.
+Use `controller install` on a declared Linux machine with [shared state](design/releases.md#041-controllers). The systemd service needs its own state key and [source access](#013-secret_sources). The leader takes [handed-off runs](#021-followed_operations) and repairs the last whole release from its recorded definition and source. A standby can claim leadership and continue interrupted work when the leases expire.
 
-Works: machines run the outbox relay, backups and cleanup from an installed engine under systemd (`Duty` in `deployment/worker.rs`, `deployment/machines/bootstrap.rs`). None of them holds a definition, state access or a supplier login. Claims expire and change hands, saved plans run from another computer, and `Document::decode` reads a definition without Node or Python.
+`controller status` shows the leader, last contact and requested and running versions. `controller update` stages the definition and engine for each enrolled architecture. Each controller installs its own update. Reinstall after moving state. Use `controller remove` to withdraw a machine.
 
-Missing:
-- Controller on a machine of the team, with the deployed document, its own state key and the logins its work needs
-- Interrupted releases that it finishes, and repairs of what the last release states
-- Clients that hand their run over and leave
-- Second controller that takes over the claim, and updates that a controller applies to itself
-
-Needs [followed operations](#021-followed_operations) and [secret sources](#013-secret_sources).
-
-Done when a laptop closes during an `apply` and the release completes, and when the controller's machine is stopped and another one continues.
+Done when a team hands off a release, closes the laptop and loses the leader mid-release, and a standby finishes the same run.
 
 ### [02.3]-[DRIFT]
 
-Ledger and tenant SaaS have to show that production is what was reviewed. Every team wants to know who changed the DNS record.
+[`drift`](design/releases.md#011-observation) compares declared, recorded and observed values, including [host upkeep](#0210-host_upkeep). A declaration edit alone does not count as drift. A failed read leaves the observation unknown. [`inventory --undeclared`](design/providers.md#031-inventory) lists objects without a matching declaration in the accounts and locations the environment uses.
 
-Works: `plan` shows databases and daemons field by field, and names a public route whose DNS records have to change. It shows nothing for loaded routes or a container changed in place, and `apply` repairs them without a word. `delivery drift` prints the plan and fails when it finds a difference (`deployment/delivery.rs`).
+With [monitoring](#026-alerts) enabled, the controller reports differences to the environment monitor before repair. GitHub Actions can run `delivery drift` on a schedule.
 
-Within reach: `ZoneClient::plan` in `networking/dns`, `Bucket::changes` in `storage/object-storage`, `Proxy::loaded` in `networking/reverse-proxy` and the container comparison in `containers/docker` each name what differs.
-
-Missing:
-- Differences by field for every kind, with the declared, recorded and observed value
-- Objects in an account that nothing declares
-- Results that a person receives
-
-Done when a DNS record and a container limit are changed by hand, and the next scheduled look reports both with their old and new values.
+Done when someone changes a DNS record and a container limit by hand and the next scheduled report gives a person both the old and new values.
 
 ### [02.4]-[SCHEDULED_COMMANDS]
 
-Ledger reconciles at night, analytics exports, marketplace pays sellers and developer platform closes usage periods.
+Set a [schedule](design/processes.md#041-scheduled_and_requested_runs) for a process or daemon. Choose a cron expression, time zone and time limit. Catch up on all missed times, the latest or none. Allow overlap, queue runs or skip them while busy. The controller runs schedules after a whole-environment release. Locally, `up` runs app schedules and a user service handles daemons.
 
-Works: workers that a team writes run cron schedules with time zones and a rule for missed runs (`messaging/jobs/schedule.rs`). Definitions run a command for a release or a new database, never at a time.
+Set `run: 'manual'` on a process or container to start it with `workload run`. Repeat the same `--id` after a lost reply. `workload runs` lists the last ten requests or due times with their status and any captured output, even after removal.
 
-Within reach: `Timing::Calendar` in `hosts/service-manager/schedule.rs` runs a program by cron pattern and zone under systemd and launchd, ends a run past its limit, catches up after a reboot and reports its next and last run. Daemons cannot state it.
-
-Missing:
-- Schedules for processes and daemons, with a time limit and rules for overlap and missed runs
-- One record per due time with exit status and output, readable after its container is gone
-- Processes and containers that run on request with the same record
-
-Done when an export runs at 02:00 in Vienna with no client, a run missed during a reboot follows it once, and one command lists the last ten runs with their output.
+Done when an export runs at 02:00 in Vienna with every laptop closed, catches up once after a reboot and leaves ten runs and their output readable with one command.
 
 ### [02.5]-[COLLECTION]
 
-Nobody can say what happened last night, as nothing is collected while no client is attached.
+[`collection`](design/observability.md#033-continuous_collection) installs a collector on each machine. Collectors record container output and service journals, scrape Prometheus endpoints and sample hosts, containers, queues, daemons, certificates and hosted PostgreSQL. A series shows the age of each reading. A failed read records its cause.
 
-Works: `observability/telemetry` receives, stores and queries OTLP and keeps a sending queue across restarts. `metrics` takes one sample into a file on the operator's computer. Deployed apps get the variables of a declared collector, with headers whose values are secrets. `telemetry serve --otlp` passes on what it receives. Each copy of an app keeps one log file of 50 MB, and `logs` cannot reach a replaced one.
+Use a shared store, export OTLP with [secret headers](#012-program_values) or use both. Journal positions and pending exports survive restarts. Each signal has age, size and backlog limits. Older batches can expire before export.
 
-Within reach: `ServiceManager::logs` streams the journal of a daemon. `Schema::statistics` in `messaging/jobs` reads depth, age, lag and dead jobs in one query.
+Use `telemetry query batches --shared production --signal logs --deployment ID` for prior logs. `telemetry query routes` with `--shared`, `--deployment` and `--baseline` compares requests, server errors and latency percentiles by host, path and method.
 
-Missing:
-- Collector on each machine for samples, container output, journals and declared Prometheus endpoints, with a queue that survives a restart
-- Store that the whole team reads, with retention per signal by age and size from the definition, or a hosted receiver with its credential
-- Logs that outlive container and release
-- Requests, errors and latency per route, and samples of queues, daemons, certificates and hosted databases
-- Age of each value, and a failed sample as a fact of its own
-
-Needs [program values](#012-program_values) for the credential of a receiver.
-
-Done when a colleague reads the log of a container that earlier releases replaced, and compares the latency of each route before and after that release.
+Done when a colleague reads a replaced container's logs and compares the latency of each route across the release that replaced it.
 
 ### [02.6]-[ALERTS]
 
-Every company needs a call when a route, a backup or a payout fails.
+[Monitoring](design/observability.md#043-continuous_evaluation) uses [collected metrics](#025-collection) and probes public routes from a second machine when available. Defaults cover unreachable routes and PostgreSQL servers, expiring certificates, full disks, restart loops and stuck relays. The controller reports dead jobs, drift and late backups. Set `monitoring.rehearsals` to schedule isolated restores and raise an alert when the last success is too old.
 
-Works: `observability/monitoring` probes HTTP, TCP and TLS, evaluates availability and burn rates, and delivers to a webhook until it is accepted. `alert` in an environment states a limit on a stored metric, and `telemetry alert` judges it for each series. All of it runs once for each `telemetry slo` or `telemetry alert` that a person starts. Failed backups are a line in the journal of their machine.
+Declare objectives, change rules and send alerts by severity to a webhook, Slack, PagerDuty or email. `alert list` shows history and delivery outcomes. Use `alert acknowledge` for one occurrence and `alert silence` for a period.
 
-Within reach: `Proxy::certificates` reads the certificate that each name serves. `RunningRelay::failures` holds what each relay cannot deliver, and nothing reads it.
+Use an outside service to report missed heartbeats. To include monitors on more than one machine, configure a shared store. Run `apply` after enrolling the first controller or removing the last.
 
-Missing:
-- Objectives and receivers in the definition, and evaluation on the team's machines
-- Rules that hold unless changed: unreachable route, late backup, ending certificate, full disk, dead job, stuck relay, process in a restart loop
-- Probes of public routes from another machine
-- PagerDuty, Slack and mail beside the webhook, by severity
-- Silence, acknowledgement, a list of what fires and fired, and a heartbeat to an outside receiver
-- Rehearsed restores on a schedule, with an alert when the last good one is too old
-
-Needs [collection](#025-collection).
-
-Done when a stopped database sends one message that names it and one when it returns, a skipped backup is reported, and the loss of the evaluator is reported from outside.
+Done when stopping a database sends one message that names it and restarting it sends one recovery, a skipped backup reaches the team and an outside service reports loss of evaluation.
 
 ### [02.7]-[QUEUE_OPERATION]
 
-Failed payouts of a marketplace are deleted after seven days by default, without anybody having seen them.
+`queue status` takes a queue or stream address. It reports counts, lag and the work and time left on draining workers. Operators can pause or resume leasing, cancel a job, move a stream group's position, resolve a forwarding conflict or direct started jobs to a worker version.
 
-Works: jobs retry, keep their cause and become dead letters, which go after the retention of their queue. Operators can reach them with SQL alone.
+Find [dead letters](design/jobs-and-streams.md#04-retries_and_dead_letters) with `queue dead --key`. Use the job ID and finish time to replay, discard or release a failure. A receiver accepting its alert also releases it. Retention counts from failure. Cleanup keeps unreleased failures and jobs with pending effects. Reconcile a cancelled job's pending effects with the supplier.
 
-Within reach: `Schema` in `messaging/jobs/postgres` has `statistics`, `dead_letters`, `replay`, `discard_dead`, `cancel`, `pause`, `seek`, `conflicts`, `resolve_conflict` and `route_to_version`. Each needs a request type in `deployment/requests.rs`, which gives it to CLI and MCP at once.
-
-Missing:
-- These operations by the address of a queue or stream
-- What a draining worker waits for and how long it has left
-- Dead letters that stay until their alert was delivered or a person released them
-
-Done when an operator finds a failed payout by its order, reads the cause and replays it with its recorded steps, without SQL.
+Done when an operator finds a failed payout by order key, reads its cause and replays it with the recorded steps, without SQL.
 
 ### [02.8]-[SINGLE_EFFECTS]
 
-Shop, marketplace and ledger may charge a card once, whatever crashes in between.
+Rust, TypeScript, Python and .NET workers can commit app writes with a [step or job completion](design/jobs-and-streams.md#05-workflows) in the same PostgreSQL database. `keyRetention` reserves a queue key after the job ends. A named idempotency key stays the same across attempts of one job. The engine distinguishes repeated step names by their parent and occurrence.
 
-Works: every SDK sends a job inside the app's transaction. Recorded steps are read back by name after a crash, also side by side and inside one another (`messaging/jobs/workflow.rs`). Steps, signals, schedules and streams are the same in TypeScript, Python, .NET and Rust. Keys prevent a second job only while the first one is unfinished.
+External steps (`stepExternal` in TypeScript) record intent before dispatch. After a lost reply the app looks up the step key and any receipt. Only a confirmed absence allows another attempt. The supplier must honor the key or rule out an earlier charge still in progress. A new job gets a new step key, so the app must also track charges by order.
 
-Within reach: `Delivery::complete_in_transaction`, `step_in_transaction` and `idempotency_key` commit app data with a job and name an outside effect alike on every attempt. Rust alone offers them, over SQL that workers of every language may call.
-
-Missing:
-- Those operations in TypeScript, Python and .NET
-- Keys that stay taken for a stated time after their job ended
-- Unknown outcome for a step whose reply was lost, with the supplier's receipt and a lookup before any repeat
-- Records that name the enclosing step, so that an inner step can share its name with a later one
-
-Done when a worker is killed at each point between a charge and its record, and the supplier's test account shows one charge per order.
+Done when a worker can stop at any point between charging and recording the result and the supplier's test account shows one charge per order.
 
 ### [02.9]-[DELIVERY]
 
-All ten companies release from a merge, and reviewers open more than one change at a time.
+[`delivery pipeline`](design/releases.md#06-delivery) prints a GitHub Actions workflow. Pin a [private installation](#011-installation) by repository, run and version. Give jobs access to the bundle, shared state and private dependencies. Jobs can use GitHub identity for suppliers and [secret stores](#013-secret_sources). The checkout includes Git LFS files.
 
-Works: `zirbana delivery` takes a GitHub event, fetches the commit, evaluates the definition and applies the environment (`deployment/delivery.rs`, `infrastructure/code-hosts`). Its generated workflow installs no engine and passes GitHub's token alone, which needs a prepared runner. GitHub learns nothing of the result. While one preview with a public route is open, the next one is refused.
+GitHub shows the plan in the job summary and on the pull request when it identifies one. Set required reviewers on the GitHub environment. Promotion compares the revision and proposed work again before applying. The scheduled job and `delivery report` retry pending GitHub deployment and commit statuses without redeploying. A [rollback](design/releases.md#05-rollback) holds automatic promotion until `release resume`.
 
-Missing:
-- Workflow that installs the pinned engine and signs in to suppliers and secret store with the identity of the run, which `cloud/accounts` accepts
-- Plan as a comment, approval before `apply`, and the outcome as status and deployment of the commit
-- Previews side by side, each with its own host name, ports, secrets and seeded data, and a command that lists and removes them
-- Rollbacks that stand until a person releases them. The next merge applies the head again
-- Apps whose files are in Git LFS
+[Previews](design/releases.md#061-previews) use the production branch's definition and the pull request's app files and schemas. Requests from the same repository can share a proxy on existing machines. Each gets its own hostname, internal ports, app secret names and seeded databases. Use `preview list` and `preview remove` or let delivery retire closed and expired previews.
 
-Needs [installation](#011-installation) and [secret sources](#013-secret_sources).
-
-Done when a new GitHub-hosted runner releases a merge without a stored cloud key, the commit shows the outcome, and pull requests open at the same time each answer at their own address.
+Done when a fresh GitHub-hosted runner releases a merge without a stored cloud key, the commit shows the outcome and simultaneous previews answer at their own addresses.
 
 ### [02.10]-[HOST_UPKEEP]
 
-Machines that run for months need patches, and servers reached over SSH have no firewall in front of them.
+[Machine upkeep](design/machines.md#031-upkeep) installs packages, writes files and sets kernel parameters. The [host firewall](design/networks.md#021-host_firewall) combines the routes, private networks and operator ranges of participating environments. It keeps the applying SSH connection open. Include the controller and jump hosts among the operators for later connections.
 
-Works: the engine installs Docker, a login and its own units (`deployment/apply/hosts.rs`). It never updates or restarts a host. Provider firewalls exist for networks that Zirbana creates.
+Set `maintenance` with a time zone and window. The [controller](#022-controller) or `maintain` starts security and Docker updates on one dedicated machine at a time in that environment. An active command, a shared host or changes to the managed firewall can block an update or reboot. If the window closes during an update, a required reboot waits for the next window. Maintenance restores recorded workloads and [routes](#016-lasting_routes) before advancing.
 
-Within reach: `Machine::ensure_program` installs a package with six package managers, and `sysctl::reconcile` holds kernel settings (`hosts/machine`).
-
-Missing:
-- Security and Docker updates and the reboot they need, in a stated window and one machine at a time
-- Host firewall from the same routes and operators as the provider's, which keeps the session that changes it
-- Packages, files and kernel settings that a team states
-
-Needs the [controller](#022-controller) for the window and [lasting routes](#016-lasting_routes) for the reboot.
-
-Done when a pending kernel update is installed in its window, every app answers again, and a scan from outside finds the declared ports alone.
+Done when a machine installs a pending kernel update in its window, every app answers again and an outside scan finds only the declared ports.
 
 ### [02.11]-[ROTATION]
 
-After a colleague leaves, every company has to replace what that person could read.
+After removing a reader with [`state share`](design/security.md#03-state_keys), use [`rotate`](design/security.md#041-rotation) for a named environment or individual addresses. It records both credentials, issues the replacement, moves consumers and retires the old one. Resume with `--id`. A second PostgreSQL login inherits the same role, including queue and stream access. Key-value logins, bucket keys and machine SSH keys can overlap.
 
-Works: `state share` seals the state to the remaining readers. No login of a database, key-value store or bucket and no SSH key can be replaced, so the former reader keeps them all.
+Exclusive ports and writable volumes can prevent an overlapping release. RustFS rotates its administrator service account and keeps its root password until container replacement. The engine skips shared SSH logins and reports why. Replace provider-managed logins and revoke certificates with their issuers.
 
-Within reach: `Server::reconcile` in `databases/valkey` accepts more than one password per user, and `Grant::former` in `storage/object-storage` keeps the old key beside its successor.
-
-Missing:
-- Records of the current and the former credential, and a `rotate` request that issues, moves consumers, retires and resumes
-- Second PostgreSQL login per app, as a role has one password
-- SSH keys of machines
-
-Done when every credential of an environment is replaced under load and no request fails.
+Done when a team can replace every credential of a running environment, resume after interruption at any step and retire the former access without losing a request.
 
 ## [03]-[DEVELOPMENT]
 
-Developers see a changed line run without a new image, in as many checkouts as the work needs, and test against every service the app uses.
-
-All ten companies work this way every day. This phase completes none of them and shortens every other phase.
+Developers edit a running backend and work in parallel checkouts. Apps use their usual clients against real services in development, tests and deployment.
 
 ### [03.1]-[EDITING]
 
-Works: `up` runs each app against its real services and keeps their data. It follows edits of the source, definition and schema folders, and the old processes serve on when one fails. Each edit still takes a new image, a stopped and started container and, for a changed app, its `release` tasks again (`deployment/development/edits.rs`).
+[`up`](design/development.md#011-edits) follows changes to captured files and schemas. Source edits build an image and can repeat release tasks. A committed schema change can affect an earlier process that still serves after a failed edit.
 
-Within reach: `Docker::upload_archive` in `containers/docker` puts files into a running container. Build recipes already separate dependencies from source (`Steps` in `containers/build/image/dockerfile.rs`).
+- Keep an image of the dependencies. Upload changed files, remove deleted ones and reload, compile or restart as the app declares
+- Rebuild for changes to dependencies or build inputs. Rerun a release task only for changes to its own inputs or an unfinished run
+- Recover missed edits from a fresh capture. Skip superseded builds and finish or recover any committed work before publishing the next revision
+- Report the attempted and serving revisions. Refresh settings from a new shell and let peers reach a process under a host debugger
 
-Missing:
-- Images with the dependencies alone, into which changed files go, and processes that reload or restart
-- New values of settings from the shell in a running session
-- `release` tasks that run when their own input changed
-- One process outside its container under a debugger, reached by the others
-
-Done when an edit in a Node, Python, .NET and Rust app answers without a new image, and a failed build leaves the last good version running.
+Done when an edit in Node, Python, .NET or Rust takes effect without a new image and a failed compile leaves the last ready version serving.
 
 ### [03.2]-[SESSIONS]
 
-Works: `up` prints the addresses once everything runs, and what differs after each edit. Before that, it shows its steps with `-v` alone. It reports no later crash and no logs.
+`up` starts the backend. `exec` starts the service instances one app needs. The telemetry library can receive, store and display OTLP locally.
 
-Within reach: `Dependencies::needed` selects what one app uses, as `exec` does. `Build.observer` reports each build step. `OtlpReceiver`, its store and its viewer in `observability/telemetry` form a local dashboard that `up` never starts. `Client::status` in `hosts/leases` lists every session and its holders.
+- Start selected apps, processes or resources with their dependencies. Report readiness at each address and expose local containers to the browser
+- Keep shared dependencies until the last session leaves. Respect the separate lifetimes of installed services and session containers
+- Bind a local request to an existing endpoint and secret. Identify the account, data owner and authority to reconcile the schema
+- Show build, pull and startup progress, then logs, crashes and restarts. Group traces, logs and exceptions by checkout, session and process
 
-Missing:
-- `up app:shop` with what it depends on
-- Builds, pulls and starts as they happen, then the logs of all apps, crashes and restarts
-- Traces, logs and errors of each app in the dashboard, with checkout, session and process
-- Containers of `local(...)` reachable from the browser, and some that end with the session
-
-Done when a new developer sees at every moment what `up` waits for, and finds the exception of a failed request in the dashboard.
+Done when a developer can see what `up` awaits and follow a failed request to the exception in its local trace.
 
 ### [03.3]-[CHECKOUTS]
 
-Agents and people work on one backend from many checkouts at once.
+[Checkouts](design/development.md#03-checkouts) have separate data and grants. Apps that declare the same port compete for it even across checkouts.
 
-Works: each checkout has its own services, volumes and credentials. Processes publish their declared `port` on the computer, so a second checkout cannot serve beside the first, and apps that state the same port are refused (`infrastructure/placement/resources.rs`).
+- Give each checkout and app a stable local address independent of its listening port
+- Start empty by default. Select schema and seeds or a sanitized copy from a checkout, archive or supplier branch for a new checkout or preview
+- Copy PostgreSQL, key-value and bucket data. Report each cutoff and require coordinated snapshots or a write pause for a common cutoff
+- Issue fresh grants, omit pending external effects and publish only a complete copy. Record its origin and retire it at the selected expiry
 
-Within reach: `Server::dump`, `Server::recover` and `copy_dataset` copy a live database and a `kv()` server.
-
-Missing:
-- Addresses per checkout and app, apart from the port a program listens on
-- Data of one checkout in another
-
-Done when a second checkout of the example serves beside the first in one browser, with a copy of its data.
+Done when the original and copied checkouts serve in one browser, edits in the copy leave the original intact and neither repeats the other's payments.
 
 ### [03.4]-[FIXTURES]
 
-Works: TypeScript, Python and .NET tests get an isolated PostgreSQL database with the declared schema, roles and extensions (`deployment/development/fixtures.rs`). It holds no queue, so a test cannot call `send`. Each test process starts its own server.
+[SDK fixtures](design/development.md#05-fixtures) lease isolated PostgreSQL databases with schema, roles and extensions. Each test process starts its own server. The Rust PostgreSQL library can lease a durable server.
 
-Within reach: the lease protocol decodes every kind of request. `MemoryQueue` in `messaging/jobs` runs a handler without a database, and `Fixture` in `databases/postgres` serves Rust, also with a server that stops, crashes and starts again (`Isolation::Durable`).
+- Lease queues, streams, buckets, caches and durable key-value stores with fresh names and app grants
+- Lease a running app with its dependencies and address
+- Start Docker or the Mac guest on demand. Share compatible servers across processes and reclaim abandoned leases
+- Let Rust lease by generated resource key. Offer durable servers for restart and crash scenarios in TypeScript, Python and .NET
 
-Missing:
-- Buckets, caches, `kv()`, queues and streams with the access of the deployed app
-- Running apps with their dependencies and address
-- One server for all processes of a test run
-- Docker or the Mac guest started on demand, as `up` does it
-- Rust fixtures from the generated resource
-- Servers that keep their data through a stop or a crash, asked for in TypeScript, Python and .NET
-
-Done when the suite of an app with a queue, a bucket and a cache runs in parallel processes against one set of servers and leaves nothing behind.
+Done when parallel processes share servers, see only their own messages, files and keys and leave no leases or data behind.
 
 ### [03.5]-[LANGUAGES]
 
-TypeScript, Python, C# and Rust are the target languages of the brief. No company depends on one of them, so this entry waits for the others.
+TypeScript and Python define a backend. Rust can compile a document directly. [Generated readers](SHAPE.md#03-app_access) also serve JavaScript, C# and Rust. Node and Python get named SQL queries. TypeScript, Python and C# get types for declared messages.
 
-Works: definitions in TypeScript and Python, app readers in five targets, named SQL queries in Node and Python. `message` on a queue or stream states its type as a JSON Schema, and the readers of TypeScript, Python and C# apps give it to `send` and `job.payload` (`definition/configuration/messages.rs`).
+- Evaluate C# and Rust definitions with source positions. Accept a compiled document as command input for automation
+- Give TypeScript and Python shared connection types as in Rust and .NET. Let libraries import them without evaluating a backend or opening a client
+- Generate C# and Rust queries from PostgreSQL descriptions. Preserve array, domain, enum, precision and nullability information for native drivers
+- Report all ambiguous columns and name conflicting row types in one `generate` run
+- Generate importable payload types for all readers, including Rust, JavaScript annotations and browser code
+- Support `$ref` and `additionalProperties`
+- Encode and decode against the declared schema on send and receipt. Expose only public fields to browser code
 
-Within reach: `Project::from_json` compiles a document from any program, and no command accepts one. `statements::describe` in `databases/postgres` returns the types of a query without a language. `zirbana-resources` and the .NET package read a connection in a library that has no definition.
+Done when a C# team defines, deploys and tests a typed queue in C# alone, and a shared library accepts its connection without importing the app.
 
-Missing:
-- Definitions in C# and Rust, and a document as input for programs that create tenants or cells
-- Named queries in Rust and .NET
-- Every query of an app with a repeated column or a clashing row type, named by one run of `generate`
-- Messages checked against their declared type as they are sent and received, beyond what the type checker of an app sees
-- Message schemas with `$ref` and `additionalProperties`, and typed connections for Rust, JavaScript and browser apps
-- Shared connection types for TypeScript and Python libraries
+### [03.6]-[OUTPUTS_AND_REFERENCES]
 
-Done when a C# team declares, deploys and tests a backend with a typed queue without a file in another language.
+[Program values](#012-program_values) combine settings, secrets, addresses and connection fields. Provisioning passes recorded outputs between operations. Rust's `RecordedAddress` names another environment's resource at a revision.
+
+- Derive typed selectors from resource handles, such as a database URL or bucket endpoint. Preserve type and producer through composition
+- Distinguish pending values, explicit nulls, absent fields and failed reads
+- Order work by the value, readiness or lifetime each consumer needs
+- Carry visibility through joins. Allow public values in build arguments and keep private inputs in secret mounts
+- Export selected fields at a reviewed revision. Report cycles of unresolved imports across definitions before changing either side
+- Track consumers at the producer. Keep endpoints and field grants live during interrupted updates and for every release retained for rollback
+
+Done when an app imports a database connection without reading the producer's state and the producer retains that database until the last consumer lets go.
+
+### [03.7]-[PROGRAM_FILES]
+
+Apps can read values from their environment. Static apps receive a public JSON file. Existing programs can require a configuration file or a certificate instead.
+
+- Resolve the same typed expression for environment and file delivery to apps, containers and daemons
+- Declare path, owner, permissions and lifetime. Replace the file atomically, reload or restart its reader and remove it with the last consumer
+- Exclude private contents from build inputs, image layers and public output
+
+Done when a daemon picks up a renewed certificate without a partial read, a new image or a copy left on the host after removal.
 
 ## [04]-[MANY_MACHINES]
 
-Teams release at any hour and lose any one machine, and their customers notice neither.
-
-Shop is complete: it stands a traffic peak, and [single effects](#028-single_effects) and [recovery](#017-recovery) cover its payments and holds. Ledger has its outbox and recovery to a moment, and waits for partner certificates and cells. Marketplace keeps its live sessions through a release and waits for payment events.
+Shop gains capacity for peaks and a recoverable inventory database. Marketplace can drain live sessions during releases. Ledger gains point-in-time recovery. Each still needs the customer or partner operations in [phase 05](#05-customers_and_partners).
 
 ### [04.1]-[PRIVATE_PATHS]
 
-AI product sends work from a web machine to a GPU host at another supplier. Ledger and tenant SaaS may not send customer data unencrypted.
+Apps can reach databases over provider networks, peering or an existing mesh. Process references resolve on one host. The mesh library can issue enrollment keys and remove Tailscale and NetBird peers.
 
-Works: apps reach a database on another machine over a declared network, a peering or a mesh that both machines already joined (`infrastructure/placement/network.rs`). The engine tests each address from the app's own network first. Only a mesh encrypts, and no plan says so. Apps can call a process of another app on the same machine alone.
+- Resolve process endpoints from each caller's placement. Offer client generation from a declared OpenAPI or gRPC description
+- Show each path, its reach and any unencrypted segment in the plan. Issue names and certificates for private routes
+- Enroll machines in a mesh or run WireGuard without an external account. Keep old paths until callers reach the new endpoints, then retire them
 
-Within reach: `Peers::create_enrollment_key` in `networking/mesh-networks` issues a single-use key for Tailscale and NetBird, and `Supplier<Peer>` removes a machine.
-
-Missing:
-- Process references that work across machines
-- Encryption between any machines of an environment: enrollment, removal, and a network that needs no account
-- Names and certificates for private routes, which answer plain HTTP to callers that resolve the name themselves
-- Plans that name each path that carries data unencrypted
-
-Done when a web app at one supplier calls a worker and a database at another, a capture between them shows no plain text, and a removed machine reaches neither.
+Done when an app reaches a worker and database at another supplier over encrypted connections and a removed host reaches neither.
 
 ### [04.2]-[ENTRANCES]
 
-Works: one Traefik on the machine that `ingress` names serves all routes and orders certificates over HTTP (`deployment/ingress`). Its keys are in a volume of that machine, and nobody learns of a failed renewal. Without that machine every route is down, and apps on healthy machines cannot be released. `networking/dns` proves each record at the authoritative servers of five suppliers.
+One Traefik instance serves an environment. An [ingress move](design/routes.md#06-moves_and_removal) can copy ACME state and keep the previous routes through DNS expiry. The DNS library can delegate zones and publish ACME challenges.
 
-Within reach: `ZoneClient::present_challenge` publishes an ACME challenge beside other values. `ZoneProvider::create` and `Zone::delegation` make a zone and name the records its parent needs.
+- Keep routes and certificates ready across entrances. Use the [controller](#022-controller) to observe readiness and renewals
+- Issue certificates through DNS before publishing new names, including wildcards and customer domains
+- When moving a zone, serve both copies through the old delegation's TTL. Keep routes, addresses and renewal rights until cached answers expire
+- Withdraw failed entrances and report DNS convergence and connection loss. Trust client address and scheme only from declared proxies or tunnels
 
-Missing:
-- Same routes on more than one machine, and records that leave a lost one
-- Certificates ordered, renewed and stored by the engine, with wildcards and domains that customers bring
-- Address and scheme of a visitor behind a tunnel or another proxy
-
-Needs the [controller](#022-controller).
-
-Done when the machine of one entrance is switched off and requests continue at the other, and a certificate renews while one entrance is down.
+Done when requests continue at a surviving entrance and a certificate renews while its peer is down.
 
 ### [04.3]-[LOST_MACHINES]
 
-Works: placement solves which machine runs what, spreads copies over zones and refuses with amounts (`infrastructure/placement/scheduling`). Lost SSH machines are emptied by the next `apply` that a person runs. Cloud machines that hang count as available as long as their supplier says they run. Machines have no order among each other, so one `apply` can stop all of them to resize them.
+Placement spreads copies across zones. [`apply --recover-machine`](design/machines.md#07-loss) can replace an owned machine after the supplier confirms its loss. It retains disk records and pins archives for separate restoration.
 
-Missing:
-- Detection by the controller from more than one place, and copies started elsewhere
-- Drain, replacement and resize of one machine after another, with capacity ready first
-- Replacement under the same name, with its disks
-- Volumes of app copies and containers on a declared machine that never answers again, given up by name
-- Returning machines that serve nothing before they match the last release
+- Observe hosts and [routes](#042-entrances) from independent locations with the [controller](#022-controller)
+- Separate loss of contact from confirmed loss
+- Fence former writers before replacement and move eligible work to surviving hosts
+- Reconcile returning hosts to the active release before routing to them
+- Add capacity first, then drain, resize or replace one machine at a time. Keep the logical name and reattach [retained disks](#015-storage)
+- Resume host duties with their monitoring history. Restore volumes or give up an unrecoverable volume by address without discarding the others
 
-Needs the [controller](#022-controller), [storage](#015-storage) and [entrances](#042-entrances).
-
-Done when one machine of an environment loses power at night, every route answers from the others, and in the morning a new machine has taken its place.
+Done when an unattended environment with spare capacity keeps serving after one host loses power and restores its declared capacity without a second writer.
 
 ### [04.4]-[JUDGED_RELEASES]
 
-Shop and developer platform learn from customers that a release is broken. Marketplace cuts live sessions with each one.
+[Releases](design/processes.md#03-handover) switch routes after readiness and drain connections under the stop budget. Rollback can restore prior routes. The telemetry library compares releases.
 
-Works: releases start all copies beside the old ones and switch each app once. Open connections get `keep.stop.within`, then they are cut. After the switch nothing is measured. Deploying one checkout to a second environment reuses the image in a shared `registry`.
+- Release in batches or shift traffic by weight. Account for ports, CPU, memory, GPU, exclusive mounts and database connections during overlap
+- Compare both versions' [errors, latency and restarts](#025-collection) after each batch. Hold on inconclusive data
+- Record the serving revision per host
+- Restore a compatible predecessor automatically on a threshold breach. Stop progression and report committed changes that prevent rollback
+- Give [live connections](#016-lasting_routes) a separate drain budget. Reauthorize on reconnect and resume the same stream generation or report a gap
+- Count open jobs by version. Keep workers and artifacts for suspended jobs until they finish or move to a compatible handler
+- Promote reviewed artifacts by digest with the destination environment's settings, routes and approval
 
-Within reach: `Proxy::restore` returns the earlier routes. `observability/telemetry` compares latency and errors between deployments. `ServerSpec::unserved_copies` in `databases/postgres` counts the copies for which a server has no direct connection, which is the size of a batch. `deployment/apply/releases.rs` starts all copies at once.
-
-Missing:
-- Observation after the switch, in which errors, latency or restarts return the app to its predecessor
-- Batches, for apps that cannot run twice at once because of memory, a GPU, a volume or database connections
-- Time to drain connections apart from the time to stop
-- Release of one environment as the input of another, with that environment's settings, routes and approval
-
-Needs [collection](#025-collection).
-
-Done when a release that fails one request in twenty goes back by itself, and a chat connection opened before it lives for its stated time.
+Done when a batch above its error limit rolls back while an existing WebSocket stays open for its declared drain time.
 
 ### [04.5]-[SCHEMA_UNDER_LOAD]
 
-Marketplace, tenant SaaS, shop and developer platform change tables that never rest.
+Deployment [compares PostgreSQL catalogs](design/postgresql.md#03-declarative_schema), reports trial locks and builds indexes concurrently. A rename appears as a drop and creation. Rollback requires a matching schema digest and a live catalog that matches the fingerprint recorded at apply.
 
-Works: `databases/postgres/schema` compares catalogs, shows each statement with the locks PostgreSQL took in a trial, builds indexes concurrently and validates constraints later. Renames count as a drop and a creation, and approving one loses the data. Approval covers a kind of change for the whole database. Any schema change ends the possibility to roll back.
+- Map old objects to new names and scope approval to each change. Keep both representations usable by active and retained releases
+- Reconcile a PostgreSQL 19+ schema in compatible stages. Include concurrent writes in backfills and resume at committed key ranges
+- Report locks, scans, rewrites and space by object. Bound lock waits, schedule maintenance and use the library's concurrent `REPACK` where eligible
+- Create and retire partitions under declared retention. Finish interrupted detachments and refresh affected materialized views
+- Allow rollback across additions compatible with earlier queries and writes
+- Drop obsolete fields after the last dependent release retires
 
-Within reach: `Server::repack` rewrites a table online, and `vacuum_priorities` lists what needs it. Both are in `databases/postgres/maintenance.rs`.
-
-Missing:
-- Renames that keep the object, and approval for one object at a time
-- Removal that waits until no running or kept release reads the object
-- Backfills in committed ranges that report progress and resume
-- Rollback across additions that the earlier release tolerates
-- Sizes, disk needs and a window for long work
-- Partitions that are made and retired
-
-Done when a column of a large table is renamed and filled under load, no query waits longer than the stated lock time, and both releases work until the old one is gone.
+Done when both releases can use a large table through a column rename and backfill under load within the stated lock budget.
 
 ### [04.6]-[DATABASE_CONTINUITY]
 
-Ledger must return to a moment. Shop and marketplace must take orders while their database machine is gone.
+Self-hosted PostgreSQL has one writer. Readers use the same server. The image includes pgBackRest and the library reports archiver and replication positions.
 
-Works: each instance has one server. `READ_URL` always leads to it, as `reader` is empty wherever an endpoint is built. pgBackRest is in the bundled image, and nothing calls it. Statistics already read archiver, slots and lag.
+- Use pgBackRest to retain physical base backups and contiguous WAL by timeline. Restore a chosen instant into a separate server
+- Sample recoverable intervals and alert when the latest recoverable point falls behind the stated objective
+- Place standbys in separate failure domains and route readers by lag. For a prior write, wait for its replay before opening the read snapshot
+- Bound `WAIT FOR LSN` to a position after commit on the same system and timeline. Read from the primary on timeout or a change of timeline
+- Require synchronous WAL flush outside each failure domain where acknowledged writes must survive
+- Fence the old writer before promoting an eligible standby
+- Show the durable position and uncertainty after asynchronous failover
+- Reconcile independent receipts and former-primary commits when available
 
-Missing:
-- Base copies and continuous WAL, recovery to a chosen time, and the latest recoverable moment as a sampled value
-- Standby on another machine under a stated policy, and readers sent to it by lag
-- Failover that fences the old primary first and names the commits that can be missing
-- Upgrades to the next major version, as the image holds one
-- Servers moved to another machine of the environment
+Needs [storage](#015-storage), the [controller](#022-controller) and [private paths](#041-private_paths). Major upgrades and host or supplier changes use [data moves](#063-moves).
 
-Needs [storage](#015-storage), the [controller](#022-controller) and [private paths](#041-private_paths).
-
-Done when a table dropped at 14:03 is back as of 14:02, and a killed primary is replaced by its standby with a report of what was acknowledged and not copied.
+Done when a team can recover to the minute before a table drop, replace a failed writer and account for acknowledged writes under its replication policy.
 
 ### [04.7]-[QUEUES_ACROSS_MACHINES]
 
-Works: the relay moves committed messages between databases of one machine. It reads its routes from the queues of its source and follows a changed destination without a restart. `OutboxRelay::with_destination` in `messaging/jobs` accepts the login of any PostgreSQL server with TLS, and `Login` in `deployment/worker.rs` gives it a port without a host. A plan that parts a queue from a sender that stays is refused (`Schedule::parted` in `infrastructure/placement`).
+Deployment relays committed messages between databases on one machine. The Rust relay can connect to another PostgreSQL server over TLS.
 
-Missing:
-- Delivery between machines and to a hosted database
-- Queues moved to another database with their receipts, steps, delays and positions
+- Deliver across [private paths](#041-private_paths) and to hosted databases. Track retry state independently per destination
+- Preserve message identity through a lost reply. Keep receiver receipts for the full replay period and report incompatible retention before a move
+- Transfer the backlog, receipts, delays, schedules, workflow steps and reader positions together. Resume against the recorded database identities
 
-Needs [private paths](#041-private_paths).
-
-Done when shop and mail run on separate machines whose connection fails for an hour, and every receipt is sent once afterwards.
+Done when the shop and mail databases reconnect after an hour, every committed order reaches mail and [one send intent](#028-single_effects) survives redelivery.
 
 ### [04.8]-[BUILD_CAPACITY]
 
-Shop releases compete with customers for the same processors.
+Deployment builds on serving machines. The build library takes a BuildKit endpoint and a registry cache. The registry library copies images with attestations.
 
-Works: images are built on the machines that serve the app, without a shared cache (`deployment/application/image.rs`).
+- Choose a local, remote or temporary builder per platform independently of serving capacity. Record allocations and resume cleanup after interruption
+- Share a registry cache by input and platform, independent of builder identity. Bind external contexts to their reviewed digests
+- Configure the local engine for the declared registry, including HTTP registries with a separate token service
+- Copy promoted artifacts across registries
+- Retain captures, manifests, layers and attestations through their last release, rollback or recovery reference
 
-Within reach: `Build.cache` in `containers/build` reads and writes a cache in the registry and lacks nothing but a caller. `Builder::connect` accepts any BuildKit. `Client::copy` in `containers/registry` moves an image with its attestations to another repository.
-
-Missing:
-- Builders apart from the serving machines: another machine, this computer or an address
-- Cache beside the declared `registry`
-- Registries over HTTP whose tokens come from another address, and the Docker of the computer that runs `up` set for a declared one
-- Images kept in the registry while a release needs them, and removed afterwards
-- Copies into the registry of another environment
-
-Done when a clean runner releases during a peak without using a serving machine, and rebuilds only the layers that changed.
+Done when a clean runner releases at peak load without using a serving host and reuses unchanged layers.
 
 ### [04.9]-[SCALING]
 
-Shop has peaks, media pipeline has queues of uploads, and AI product pays for each idle GPU.
+Placement fits a fixed number of copies or one copy per machine.
 
-Works: processes have a fixed number of copies, or one per machine. `Schedule` in `infrastructure/placement` answers how many copies fit where.
+- Set a replica range and a target for [resource use](#025-collection), request rate or queue age. Wake a worker from zero on a durable trigger
+- Give one controller ownership of the desired count. A release changes the revision mix within that count and its temporary capacity allowance
+- Add hosts from a template within quota, count and price limits. Report missing prices and unmet demand
+- Drain [traffic](#042-entrances) and running work before [removing capacity](#043-lost_machines)
 
-Missing:
-- Ranges of copies with a target for processor, requests or age of queued work, from zero for a worker
-- Machines from a template, up to a stated number, quota and price
-- One owner of the number of copies between release and scaling, and removal that drains
+Done when a tenfold peak adds copies and a machine, the extra capacity retires afterwards and the shop stays within its error, latency and cost limits.
 
-Needs [collection](#025-collection), [entrances](#042-entrances) and [lost machines](#043-lost_machines).
+### [04.10]-[CLUSTERS]
 
-Done when ten times the load adds copies and a machine, both go afterwards, no request fails, and the stated price holds.
+Deployment runs Docker workloads on declared Linux machines. Start with a Kubernetes namespace the team manages, then install K3s on its machines.
+
+- Move one image-backed process with its database address intact. Switch [routes](#042-entrances) after readiness and restore the source on failure
+- Adopt only declared objects and fields. Show which guarantees the scheduler can preserve
+- Place release tasks and enforce storage, limits, [private paths](#041-private_paths) and drain policy
+- Keep host daemons on the host supervisor
+- Install, upgrade and [replace members](#043-lost_machines) in order. Maintain control-plane quorum across the declared failure domains
+- Recover K3s from its snapshot and matching token. Restore persistent data separately
+- Keep ingress and registry choices independent of installation
+
+Done when a [release](#044-judged_releases) can move an app into a cluster and back without changing its requests or removing a neighboring workload.
+
+### [04.11]-[SHARED_FILES]
+
+[Volumes](#015-storage) provide mounts on one host. Replicas of a media app can need one shared filesystem for existing file-based tools.
+
+- Plan team-run NFS or a hosted filesystem such as EFS
+- Name mount identity, locality, capacity, permissions and [private paths](#041-private_paths)
+- Publish read-only versions or explicitly share writers on a compatible filesystem. Coordinate snapshots with writers and track retention by version
+- Restore or move a version before switching its readers. Detach each mount independently and keep data while any consumer needs it
+
+Done when workers on different hosts read one dataset revision and replacing either host leaves the other mounted.
 
 ## [05]-[CUSTOMERS_AND_PARTNERS]
 
-Teams let their customers sign in, upload, pay and be notified, and exchange signed events with partners, through their definition.
-
-Marketplace, mobile backend and developer platform are complete. Tenant SaaS is complete in one region.
+Shop can settle payments against inventory holds. Marketplace ties payouts to seller orders. Mobile backend accepts uploads, limits abuse and sends push notifications. Developer platform issues keys, signs events, shares workers and bills by use.
 
 ### [05.1]-[BROWSER_FILES]
 
-Mobile backend and media pipeline take uploads that no app process should carry.
+Apps sharing a named SeaweedFS or RustFS bucket receive the same key. Deployment exposes a service address and can restore current objects. The storage library exposes versioning and an S3 client for signing.
 
-Works: `bucket()` gives each app its own key on SeaweedFS or RustFS (`storage/object-storage`). `public: true` opens a bucket that the internet cannot reach, as routes lead to processes and containers alone. Apps know their bucket by an internal name, which a signed URL would contain.
+- Give a bucket proxy its own key. Publish a stable [URL](#012-program_values) through an [entrance](#042-entrances) with the signed host and path
+- Give each consumer a revocable grant. Sign downloads and multipart uploads by object, operation and expiry. Plan outstanding grants through a move
+- Record upload identity and completed parts so a client can resume. Reclaim abandoned uploads after their deadline
+- Declare version retention and keep an independent copy of each object. Report which versions and holds [recovery](#017-recovery) can restore
 
-Within reach: `BucketSpec.versioned` keeps versions, and no field sets it.
-
-Missing:
-- Routes to buckets, and the public address among the values of the app
-- Signed uploads in parts and signed downloads
-- Second copy of each object on another disk
-
-Needs [program values](#012-program_values) and [entrances](#042-entrances).
-
-Done when a phone uploads a video straight to the bucket, resumes after losing its connection, and the download link ends when stated.
+Done when a phone resumes a direct upload after disconnecting, the download link expires on time and withdrawing one app leaves the others working.
 
 ### [05.2]-[INCOMING_EVENTS]
 
-Marketplace and shop learn from their payment supplier that money moved.
+Apps can enqueue work in their own transaction. The PostgreSQL inbox can distinguish a repeated message from conflicting content.
 
-Works: apps can take a webhook at their own route and `send` a job in their transaction. The inbox in `messaging/jobs/postgres` accepts a message once by its ID and digest. Nothing checks a signature.
+- Verify the supplier's signature over the original bytes at a declared route
+- Record the event by account, mode and supplier ID before acknowledging it
+- Give each subscriber a queue, retry history and position. Deduplicate delivery per subscriber
+- Distinguish distinct events about [one action](#028-single_effects)
+- Replay retained events and backfill missed ones under their original identities. Report gaps beyond supplier retention
+- Use the same receiver locally with replayable test events
 
-Missing:
-- Receiver at a declared route that checks the original bytes against the supplier's signature, stores and answers
-- Delivery to the queue of each subscribed app, once per event
-- Replay of stored events and backfill of missed ones from the supplier
-- Same receiver on a laptop, with events that can be sent again
-
-Needs [single effects](#028-single_effects).
-
-Done when the shop is stopped for an hour during test payments and afterwards handles each event once.
+Done when a shop offline for an hour catches up on payments, applies each transition once and reports conflicting deliveries.
 
 ### [05.3]-[OUTGOING_EVENTS]
 
-Developer platform sells signed webhooks to its customers.
+Alert webhooks use the monitoring library's retry support. Customers need their own subscriptions, signatures and delivery history.
 
-Within reach: `Webhook` in `observability/monitoring` queues, retries, sends an idempotency key and classifies answers. It is unsigned and knows alerts alone.
+- Register endpoints and filters per customer. Restrict delivery to public HTTPS
+- Give each subscription a [retry budget](#027-queue_operation)
+- Sign each attempt with its timestamp in Standard Webhooks format. Keep one event ID across attempts and overlap keys during rotation
+- Let customers inspect, suspend and resume deliveries and replay retained events under the same identity
 
-Missing:
-- Endpoints per customer, with filter, signing keys that overlap, retries and suspension
-- Signatures of the Standard Webhooks format, and one event ID for all attempts
-- Delivery history that a customer can read and replay
-- Refusal of private and internal addresses as targets
-
-Needs [queue operation](#027-queue_operation).
-
-Done when a customer's endpoint returns after a day, handles each event once, and checks it with a published library.
+Done when a customer's endpoint returns after a day, verifies deliveries with a standard library and can recognize repeats by ID.
 
 ### [05.4]-[MESSAGES]
 
-Mobile backend pushes through APNs and FCM. Shop, marketplace and tenant SaaS send mail.
+- Commit send intent with app data and keep one [receipt](#028-single_effects) across attempts. Capture local sends for replay by default
+- Deliver mail through a selected sender. Manage domain records, consume bounces and preserve suppression history through a supplier change
+- Deliver native push through APNs and FCM. Reconcile provider responses and retire expired subscriptions
 
-Works: nothing sends, and nothing captures a message on a laptop.
-
-Within reach: `networking/dns` publishes and proves MX, TXT and CAA records, and a definition can state none.
-
-Missing:
-- Mail through a selected supplier, with its domain records, bounces and suppressed addresses
-- Push through APNs and FCM, with expired subscriptions removed
-- Sending inside the transaction of the app, and one receipt for all attempts
-- Captured messages in a local session, readable and repeatable
-
-Needs [single effects](#028-single_effects).
-
-Done when the same code shows a mail in the local session and delivers it in production, and a bounced address gets no second one.
+Done when the same call captures mail locally and delivers in production, a permanent bounce prevents the next send and expired push tokens retire.
 
 ### [05.5]-[PAYMENTS_AND_METERING]
 
-Marketplace pays sellers, shop retries payments, developer platform bills by use.
+[External job steps](#028-single_effects) can reconcile a supplier operation under a stable key. Payment recovery also needs the order, inventory hold and supplier's record of the transfer.
 
-Works: recorded steps repeat a charge under the same key where the supplier accepts one. Nothing else exists.
+- Commit holds, charge and payout intents with app data
+- Reconcile lost replies and delayed [events](#052-incoming_events) before retrying or releasing stock
+- Keep uncertain charges and payouts pending until the supplier or operator establishes the outcome. Retry notifications independently
+- Preserve order, charge and payout identities through partial refunds, reversals and disputes. Capture local operations or select test accounts
+- Declare products, prices, usage units and aggregation rules. Retain prices in use by existing contracts
+- Record usage by customer, meter, period and event. [Schedule](#024-scheduled_commands) deduplicated submission and reconcile finalized invoices
 
-Missing:
-- Charges whose intent commits with the order and which find the supplier's receipt after a lost reply
-- Payouts under the same rule
-- Usage by customer, meter and period, submitted once and compared with the invoice
-- Products and prices as declared objects, and test accounts for local sessions
-
-Needs [incoming events](#052-incoming_events) and [single effects](#028-single_effects).
-
-Done when a process dies after the supplier accepted a payment, one charge and one payout follow, and a month of recorded use equals its invoice.
+Done when a crash after payment acceptance leaves one charge, one stock deduction and one receipt, a seller receives one payout and a month's use matches its invoice.
 
 ### [05.6]-[IDENTITY]
 
-Tenant SaaS cannot sell without SSO and SCIM. Mobile backend signs in native clients.
+`identity()` generates connection readers. Placement names Zitadel but deployment holds back apps that need it.
 
-Works: `identity()` compiles and generates readers with issuer, audience and client. Then an app that requests it is held back (`deployment/hosted.rs`). Zitadel is pinned as an image and never started.
+- Run Zitadel with its own database, key, [route](#042-entrances), [sender](#054-messages) and [recovery](#017-recovery) for users and grants
+- Offer hosted identity and a local test directory through the same issuer, audience and client [values](#012-program_values)
+- Give each app and environment its own client. Derive web redirects from routes. Support native callbacks, passkeys and machine clients
+- Retain compatible authorization rules while a rollback can reach an earlier release
+- Connect organization directories through SSO and SCIM. Bind issuer and subject to the organization
+- Propagate deactivation to active sessions
 
-Missing:
-- Provider on the team's machines with its own database, key, route and mail sender, whose users are durable data
-- Clients per app and environment, with redirects taken from routes and native callbacks
-- Organizations that connect their own directory, SCIM, passkeys and machine clients
-- Hosted provider behind the same values, and a directory for tests
-
-Needs [program values](#012-program_values), [recovery](#017-recovery) and [messages](#054-messages).
-
-Done when a customer connects its own directory without help, and a person removed there loses access within the stated time.
+Done when a customer connects its own directory and someone removed there loses access within the declared time.
 
 ### [05.7]-[ACCESS_RULES]
 
-Developer platform sells keys with limits, ledger admits partners by certificate, and mobile backend is open to abuse.
+Routes match host and path. Ledger needs partner mTLS. Developer platform needs customer keys and mobile backend needs limits on public requests.
 
-Works: routes match a host and a path prefix. The proxy knows no limit, client certificate or authorization (`Middleware` in `networking/reverse-proxy/traefik/configuration.rs`).
+- Issue, expire and revoke customer keys. Verify them at the entrance and pass the authenticated owner to the app
+- Share counters across [entrances](#042-entrances) by customer, key or address
+- Define outage behavior per route. Apply abuse rules and temporary bans
+- Issue partner certificates from a private authority. Require them on selected routes and report the time revocation takes effect at each entrance
 
-Missing:
-- Budgets per key, customer or address, with a stated answer when the counter is gone
-- Customer keys that are issued, expire and are revoked, and verified before the app with their owner passed on
-- Private authority, client certificates per route, and revocation
-- Rules against known attacks, and bans
-
-Needs [entrances](#042-entrances), as all of them share the counters.
-
-Done when a revoked key is refused at every entrance within the stated time, one customer's burst leaves the others as fast as before, and a partner without a certificate never reaches the app.
+Done when all entrances refuse a revoked key on time, a customer's burst leaves others within their limits and a partner needs a valid certificate to reach the app.
 
 ### [05.8]-[FAIR_WORK]
 
-Developer platform, tenant SaaS, media pipeline and AI product share workers between customers, and one backlog delays all of them.
+PostgreSQL queues lease due jobs. Streams order records by key.
 
-Works: workers lease by due time alone (`messaging/jobs/postgres/schema/jobs.sql`). Streams keep the order of a key. Queues know neither key groups nor priority.
+- Choose eligible customers before applying job priority. Enforce concurrency and rate limits per customer across workers
+- Give batches a result for each job. Keep ordering within a key through retries and preserve the deadline across attempts and worker replacements
 
-Missing:
-- Number at once and rate per customer, while other customers' jobs go on
-- Priority within a queue
-- Batches for handlers that work on many jobs in one call
-
-Done when one customer enqueues a million jobs and the next customer's job starts as soon as on an empty queue.
+Done when a customer behind a million jobs from another customer gets the next available share of the workers.
 
 ### [05.9]-[OPERATOR_ACCESS]
 
-Tenant SaaS and ledger show auditors who could and did act on production.
+State credentials allow changes to an environment. `connect` opens an app database with the app's login. The PostgreSQL library can reconcile additional logins.
 
-Works: whoever holds the state credential and key can read and change everything. Records name no person. `connect` opens a database with the app's own password. Short-lived SSH certificates work through an agent.
+- Give [directory](#056-identity) users and groups view, deploy or administration rights per environment through the [controller](#022-controller)
+- Issue temporary database and shell access. Record actor, start, end and outcome for sessions, releases and secret reads
+- Accept audit events committed with app data. Export both histories under retention locks that survive removal of the app
 
-Within reach: `ServerSpec::logins` in `databases/postgres` creates further logins with chosen rights.
-
-Missing:
-- People and groups from a directory who view, deploy or administer one environment
-- Logins to a database or shell that end by themselves
-- Person in every record, and a log of releases, sessions and secret reads
-- Events of apps in the same log, written in their transaction, and an export under a lock for its retention
-
-Needs the [controller](#022-controller), which stands between people and state, and [identity](#056-identity).
-
-Done when an auditor asks who opened the production database in March and gets names, times and ends of access.
+Done when an auditor can identify who had production database access last month, who used it and when each session ended.
 
 ## [06]-[SUPPLIER_CHOICE]
 
-Teams put each store at the supplier they choose, see what each app costs, and move a store later without losing a write.
-
-Changing suppliers while the app keeps its request is a promise of the brief. No company is completed by it alone. Tenant SaaS and ledger need it before they go to regions, and media pipeline needs the cost of a rendition.
+Teams choose accounts and suppliers independently for each service. They can adopt existing resources, move data within the same app contract and attribute charges to the apps that incur them.
 
 ### [06.1]-[HOSTED_POSTGRES]
 
-Works: `databases/managed-databases` orders, resizes, restores and removes servers at RDS, Cloud SQL, Azure and DigitalOcean. Definitions price and deploy all four, without schema, queues, streams or extensions on a new server (`deployment/hosted.rs`). Each server admits the machines of its apps, and `admits` adds ranges and the computer that applies. RDS admits by the security groups you state.
+Deployment orders [plain PostgreSQL](design/postgresql.md#06-hosted_servers) at RDS, Cloud SQL, Azure and DigitalOcean. It refuses declared schemas, queues and streams, and requested extensions on a new server. The Rust library accepts private networks, disk sizes and standby counts.
 
-Within reach: the same library takes a private network, standby nodes and disk size. No deployment passes any of it.
+- Resolve PostgreSQL 19+ support, credentials, settings and extensions per offer before ordering. Report unavailable or unknown capabilities
+- Compare [schema](design/postgresql.md#08-not_built) in a scratch database on the selected server with its collation, settings and extensions
+- Expose [private paths](#041-private_paths), node and disk choices. Reconcile RDS security groups for consumers and verify Azure server identity
+- Take administrator credentials for `existing` and `adopt` at Cloud SQL and Azure. Accept an endpoint and secret for PostgreSQL the team already runs
+- Provide a pool where the supplier has none. Reconcile grants, queues and streams where the server can honor their contract
+- Show recovery cost, retention and recoverable range before restore. Restore deleted servers from retained supplier copies where available
+- Keep the former server's identity and charges visible after restore. Let `destroy --delete` retire it explicitly
 
-Missing:
-- Pooler where the supplier has none, and a verified connection to Azure
-- Security groups for RDS that admit the machines of its apps
-- Password of the administrator for `existing` and `adopt` at Cloud SQL and Azure
-- Schema, queues and streams on a hosted server. Queues need PostgreSQL 19
-- Comparison of a declared schema in a scratch database on the hosted server, as [decided](design/postgresql.md#08-not_built)
-- Removal of the server that a `backup restore` replaced, with `destroy --delete`. State keeps its ID (`deployment/continuity/restoration.rs`)
-- Price of the new server in the plan of a `backup restore`, and how far back the log of its supplier reaches
-- Restore of a deleted server, from the final backup of Cloud SQL or RDS or within the five days of Azure
-- Databases that the team runs elsewhere, by address and secret
-- One trial of each operation on a real account
-
-Needs [private paths](#041-private_paths).
-
-Done when the same backend deploys at each of the four with one changed line, and a scan from outside finds every server closed.
+Done when the same app runs on each eligible offer in a team's account, only declared clients can connect and a restore preserves app access.
 
 ### [06.2]-[HOSTED_STORES]
 
-Works: `storage/object-storage` creates, marks, changes and removes buckets at S3, R2, Spaces and B2. Definitions accept all but B2 and refuse to deploy.
+S3, R2, Spaces and B2 buckets can be managed through the object storage library. Definitions accept S3, R2 and Spaces. Deployment withholds their consumers. The managed database library can order and restore DigitalOcean Valkey.
 
-Within reach: `databases/managed-databases` orders and restores Valkey at DigitalOcean.
+- Plan, adopt, change and retire hosted buckets by recorded identity. Scope names to each environment and grants to each consumer
+- Plan [bucket locks](design/object-storage.md#03-not_built), expiry and versioning together. Refuse replacement of a locked visible key
+- Offer hosted `cache()` and `kv()`. Isolate requests by server where a supplier cannot restrict keys and channels or separate eviction policies
+- Plan refill load for disposable caches. For durable keys, state which writes survive a crash and which survive host loss
+- Stop the former key-value writer before promotion. Report possible loss from replica progress and restore keys with their original expiration times
 
-Missing:
-- Keys per app that open their own bucket alone, which no supplier module issues
-- Bucket names that differ between environments
-- Buckets as changes with record, plan and removal
-- Hosted `cache()` and `kv()`, with a server per request where a supplier has one login
-
-Done when an app moves its uploads to R2 by one line in one environment, and its key opens no other bucket.
+Done when an app moves uploads to R2 in one environment with access to its bucket alone, and a restored Valkey key expires at its original deadline.
 
 ### [06.3]-[MOVES]
 
-Works: every move of a store is refused, also between servers of one machine.
+Deployment [refuses moves](design/backup-and-movement.md#06-moves) that strand data on another instance, machine or supplier. Library transfers can copy data but leave subsequent writes behind.
 
-Within reach: `copy_dataset`, `Server::recover` and the parallel transfers of `storage/object-storage` copy one state. None follows later writes.
+- Record source and target identities, expected pause and last reversible step. Prepare, copy and follow changes, or pause writes for the full copy
+- Fence writers, compare the final state and switch access. Resume each stage after interruption. Retain the source through the recovery window
+- Use physical copies and WAL for compatible PostgreSQL servers. Plan a major upgrade on a separate copy or follow rows by logical replication
+- For logical replication, transfer schema, roles, large objects and unlogged data separately. Reconcile [queue state](#047-queues_across_machines)
+- After fencing, use PostgreSQL 19's `REFRESH SEQUENCES` where supported. Wait for all sequences and rows to synchronize before allowing writes
+- Preserve absolute key expirations when transferring durable key-value data
+- Coordinate volume snapshots with writers. Fence old bucket keys and signed URLs. Finish or abort multipart uploads
+- Map versions, metadata, delete markers and holds by object. Compare bytes by checksum. Refuse lost history or shorter holds
+- Once the target accepts writes, transfer those writes back before returning to the source
 
-Missing:
-- One order for every store: prepare, copy, follow, stop writers, compare, switch, keep the source
-- PostgreSQL by logical replication, with sequences, large objects and queues
-- `kv()` with expirations, and buckets with versions and metadata
-- Plans with the length of the pause and the last step that can be undone
+Needs [database continuity](#046-database_continuity) for a live PostgreSQL move.
 
-Needs [database continuity](#046-database_continuity) and [queues across machines](#047-queues_across_machines).
-
-Done when a database under load moves to a hosted server and back, writers pause for the stated time, and both sides hold the same rows.
+Done when a database under load moves to a hosted server and back within the planned pauses and both copies agree at each switch.
 
 ### [06.4]-[EXISTING_ACCOUNTS]
 
-Teams that replace Terraform arrive with an account and have to begin with what is there.
+[`inventory`](design/providers.md#031-inventory) lists visible objects, matching declarations and unread scopes. `existing` leaves management with the owner. `adopt` takes it over. Rust callers can implement `Supplier` for other account types.
 
-Works: `existing` and `adopt` take one object by its ID, after a plan that lists what the account holds. With `mark`, `adopt` takes back an object whose environment lost its state. Orders of machines, disks, networks and databases follow the published interfaces of their suppliers, and none was ever sent to a real account.
+- Bind named accounts to supplier identities independently of login sources. Keep object identity through credential rotation and declaration renames
+- Discover objects by account and location before a definition exists. Draft declarations from selected identities, parents and dependencies
+- Name unread or write-only inputs and unsupported fields before adoption. Show any proposed changes alongside retained settings
+- Retain unmanaged fields and neighbors. Give native supplier extensions the same plan, observation, recovery, drift and removal operations
+- Plan targeted AWS capacity reservations and remaining quota for boot disks, addresses, images, disk growth, IOPS and throughput
 
-Within reach: `Supplier::survey` in `cloud/accounts` and `Compute::survey` in `cloud/compute` list everything in an account with its owner, and only a first adoption calls them. `AssumeRole` in `cloud/accounts/aws.rs` reaches a role in another account.
-
-Missing:
-- Command that lists an account and writes declarations for it
-- Accounts by name, each with its kind of login. Another account cannot use the login of the computer
-- Resources that Zirbana has no model for, with plan, drift and removal
-- Orders into a targeted capacity reservation at AWS
-- Quotas that the boot disk and public address of a new machine take
-- Quotas of growing disks, images, IOPS and throughput
-
-Done when an account with ten servers, a network and a zone becomes a definition whose first plan changes nothing.
+Done when importing the machines, network and DNS zone of an existing account yields a plan that leaves them unchanged.
 
 ### [06.5]-[SPEND]
 
-Media pipeline sells renditions and AI product sells answers. Both must know what one costs.
+Plans quote compute, disks and databases and identify unpriced resources. `cost` reads account bills.
 
-Works: plans price machines, disks and databases, and one object without a price makes the total unknown. `cost` reads the bill of whole accounts at AWS, Azure, DigitalOcean and Google Cloud (`cloud/costs`). Neither was ever compared with a real bill.
+- Price addresses, buckets, DNS, disk performance and traffic. Show changes to recurring charges and costs that continue after retirement
+- Assign bill lines to apps, environments and recorded objects. Report shared and unassigned charges separately
+- Forecast spend across changed and unchanged resources. [Alert](#026-alerts) before the budget limit and report missing rates
+- Attribute charges to [usage receipts](#055-payments_and_metering) for a rendition or model response
 
-Missing:
-- Prices of addresses, buckets, IOPS and throughput of disks, zones and traffic, and the difference that a resize or removal makes
-- Charges joined with recorded objects, by app and environment, with the rest named
-- Budget with a forecast and an alert, checked in the plan
-- Cost per unit of use, joined with [metering](#055-payments_and_metering)
+Done when a month's app charges plus the named remainder equal the account bill and a budget alert precedes the limit.
 
-Needs [alerts](#026-alerts) for the budget.
+### [06.6]-[EMBEDDED_SQL]
 
-Done when a month's bill equals the sum of its apps and a named rest, and the alert comes before the limit.
+SQLite runs inside the app. Give an existing SQLite program a [typed file path](#035-languages) on a [volume](#015-storage) in deployment, `exec` and fixtures.
+
+- Place writers on one host with compatible filesystem locking. Give each isolated fixture its own file
+- Capture a consistent database through SQLite's backup API or `VACUUM INTO`. Stop writers before replacing or moving it
+- Restore to a fresh path with the correct ownership, apart from earlier journals and write-ahead logs. Reopen the app against the restored file
+
+Done when a file-backed app can move hosts with its committed data and a fixture can change a copy independently.
+
+### [06.7]-[STATE_AND_ARCHIVES]
+
+Teams create [state and archive stores](design/definition.md#05-stores) before deployment. Shared state requires conditional writes. Selecting an empty store can repeat orders.
+
+`state move` transfers controller, monitoring and workload records, run sources, events and results, then retained releases and the environment record. Runs reopen with current state settings. The saved plan's definition fingerprint excludes the state store and its credential sources.
+
+- Plan creation or adoption of these stores independently of the environment that uses them. Keep their ownership records available during recovery
+- Show location, retention, cost and access changes for each store before moving it. Keep source archives until all referenced content is available
+- Switch writers once all partitions, retained checkouts and [exported revisions](#036-outputs_and_references) are available together
+- Record a single cutover tying both stores to the same environment
+- Require the cutover and matching reviewed inputs and remaining work before resuming a moved run
+
+Done when a [controller](#022-controller) can resume an interrupted change after a store move without ordering a second machine or losing access to a restore point.
 
 ## [07]-[DATA_AND_COMPUTE]
 
-Teams take in events, media and model work beyond what one database and one processor hold.
-
-Analytics is complete with streams and the columnar store. AI product needs search, GPU hosts, sandboxes and the model gateway. Media pipeline needs GPU hosts, media delivery and [spend](#065-spend). [Browser files](#051-browser_files) and [access rules](#057-access_rules) of phase 5 precede media delivery and the model gateway.
+Analytics ingests events and publishes consistent exports. AI product adds vector search, GPU hosts, isolated execution and model routing. Media pipeline connects [uploads](#051-browser_files), GPU workers, signed playback and [cost per rendition](#065-spend).
 
 ### [07.1]-[SHARED_STREAMS]
 
-Analytics ingests, device fleet reports, AI product indexes what changed.
+`stream()` keeps history and group positions in PostgreSQL for its declaring app. A reader behind retention skips the gap and increments a loss count.
 
-Works: `stream()` keeps a history in PostgreSQL with durable positions (`messaging/jobs`). Its declaring app alone can read it. Consumers that fall behind retention continue after the gap, and only a counter knows.
+- Share named streams across apps with separate publish and subscribe grants. Give each reader filters, capacity and a start time or position
+- Restore pending deliveries and acknowledgements with the reader's position. Resume by stream generation, partition and position
+- Report the first missing and first available position to a reader as a typed gap. Offer stop, continue or rebuild. Report unread sources separately
+- Start a table feed from a consistent snapshot and matching WAL position. Follow changes in commit order
+- Advance a feed or acknowledge a remote delivery only after the consumer commits the work or queues it durably. Reuse event identity on retry
+- Bound retained WAL, [observe lag](#025-collection) and rebuild from a new snapshot after slot loss
+- For higher volumes, connect JetStream or Kafka through the [transactional outbox](#047-queues_across_machines)
+- Plan native ordering and replay limits
 
-Missing:
-- Named streams that many apps read, each at its own position, from a time or a record
-- Lost spans reported to their consumer, with a choice to stop
-- Changes of declared tables as a stream, from a consistent copy and then in commit order
-- Log broker behind the same calls for volumes that PostgreSQL does not hold
-
-Needs [collection](#025-collection) to show lag.
-
-Done when a consumer that was stopped past retention names the span it lost, the other readers of its stream miss nothing, and a new index starts from the full content of a table.
+Done when one reader can identify its lost span, others miss nothing and a new index follows committed changes from a complete table snapshot.
 
 ### [07.2]-[COLUMNAR_STORE]
 
-Works: nothing. Nearest is an app from the ClickHouse image, without a login per app, an archive or access from another machine.
+Apps can run a ClickHouse image as a container. Give a declared ClickHouse request a database, native endpoint and login per app.
 
-Missing:
-- ClickHouse as a request, with database and login per app, declared schema, retention and archive
-- Ingestion from a stream that records its position with the rows, so that a repeated batch changes no total
-- Rollups and time series, and exports with a manifest and a cut-off
-- Replicas on further machines, and a hosted choice
+- Reconcile declarative schema, backfills and retention on team-run or hosted ClickHouse. Plan shards independently of replicas
+- Record [source ranges](#071-shared_streams) before ingestion. Confirm durable rows and dependent rollups before acknowledging a range
+- Resolve retries by range and generation. Beyond the deduplication window, replay only after establishing that the original batch is absent
+- Retain [storage](#015-storage) and backup dependencies for each shard. Restore to a known cutoff before resuming input
+- Publish a Parquet export after every file is available. Include schema, source identity, per-shard cutoffs and file checksums in its manifest
 
-Needs [storage](#015-storage) and [shared streams](#071-shared_streams).
-
-Done when ingestion is killed and repeated at any point, and an export and its source agree on every count.
+Done when interrupted ingestion resumes without double counting and a repeatable export matches the source at the recorded cutoffs.
 
 ### [07.3]-[SEARCH_INDEXES]
 
-Works: the bundled PostgreSQL image holds pgvector, VectorChord and BM25 text search (`images/postgres`). Apps fill the indexes themselves.
+PostgreSQL images include pgvector, VectorChord and `pg_textsearch`. Apps maintain their own indexes.
 
-Missing:
-- Indexes declared over tables, filled from their changes with a recorded position
-- Second version built beside the first and exchanged with it
-- Qdrant and Meilisearch with a key per app, for indexes that outgrow PostgreSQL
+- Declare sources, filters, ranking and vector dimensions. Offer Qdrant and Meilisearch with per-app keys for workloads that need their native queries
+- Name incompatible query or ranking changes before switching
+- Build external indexes from a snapshot and follow [changes](#071-shared_streams), including deletes
+- Record position per version. Catch up a replacement to the same source cutoff, confirm the switch and keep the predecessor through rollback
 
-Needs [shared streams](#071-shared_streams).
-
-Done when an index with new dimensions replaces the old one while queries continue, and a deleted row is in neither.
+Done when an index with new dimensions takes over while queries continue and a deleted row appears in neither version.
 
 ### [07.4]-[GPU_HOSTS]
 
-Works: placement counts GPUs, and each copy gets fixed NVIDIA devices (`containers/docker/devices.rs`). Nothing installs driver or toolkit on a new machine, so without them in its image it is bought first and refused afterwards.
+Placement counts GPUs and Docker assigns fixed NVIDIA devices. A GPU request alone installs no drivers.
 
-Within reach: `Machine::ensure_program` in `hosts/machine` installs packages.
+- Resolve card model, memory, partitions and runtime requirements before purchase. Install the driver and toolkit on eligible hosts
+- Stage model files by digest on a [volume](#015-storage) before readiness. Share compatible versions and retain them through replacement and rollback
 
-Missing:
-- Driver, toolkit and device list on a new host, or a refusal before the order
-- Model and memory of a card, and its partitions, as a requirement
-- Model files on a volume, present before the process is ready
-
-Needs [storage](#015-storage) and [private paths](#041-private_paths).
-
-Done when a GPU machine ordered by the plan answers from a declared model without a login to it.
+Done when a newly provisioned host can serve the selected model over a [private path](#041-private_paths) without manual setup.
 
 ### [07.5]-[SANDBOXES]
 
-AI product runs code that its users or models wrote.
+Docker expiry and leases manage trusted workloads. Apps running submitted code need an isolation boundary around each execution.
 
-Works: containers expire and leases have limits (`containers/docker/expiry.rs`, `hosts/leases`). Neither separates hostile code from its host.
+- Give apps the same operations to create, populate, run and dispose of a sandbox on gVisor, Kata or a compatible hosted runtime
+- Limit CPU, memory, disk, time and [network reach](#041-private_paths). Keep peers, host resources and cloud metadata outside the sandbox
+- [Scale](#049-scaling) from prepared images. Scope snapshots to their owners and reclaim expired snapshots and abandoned runs
 
-Missing:
-- Sandboxes that an app creates, writes to, runs in and ends, on gVisor or Kata
-- Limits for memory, processors, time and outbound addresses
-- Snapshots, and prepared sandboxes for a fast start
-- Hosted choice behind the same calls
-
-Needs [private paths](#041-private_paths) and [scaling](#049-scaling).
-
-Done when a hostile program reaches neither another sandbox nor the metadata address of its machine, and ends at its limit.
+Done when submitted code reaches neither another sandbox nor the host metadata endpoint and execution ends at its declared limit.
 
 ### [07.6]-[MODEL_GATEWAY]
 
-Works: nothing. Apps call each supplier with their own key.
+- Give each app one endpoint and [access identity](#057-access_rules) for hosted models and models on the team's [GPU hosts](#074-gpu_hosts)
+- Choose by capability, region and price. Allow fallback only before the first token or external tool effect
+- Reserve a bounded charge per paid attempt, including fallback
+- Reconcile [metered use](#055-payments_and_metering) and keep unresolved charges reserved
 
-Missing:
-- One endpoint for hosted and self-run models, with access per app
-- Choice by price, capability and region, and another model until the first token is out
-- Budgets reserved before the call and settled with the supplier's count
-
-Needs [access rules](#057-access_rules) and [GPU hosts](#074-gpu_hosts).
-
-Done when a supplier fails and answers continue from another, and a customer's budget ends calls at its limit.
+Done when a supplier fails before responding, another completes the request and the customer's budget prevents further charges at its limit.
 
 ### [07.7]-[MEDIA_DELIVERY]
 
-Works: routes can pass through Cloudflare Tunnel with one rule for caching (`networking/edge`).
+Cloudflare Tunnel can cache responses under the app's cache policy.
 
-Missing:
-- Edge in front of bucket routes, with rules by path and purge
-- Signed playback for all segments under a path, checked at the edge
-- Buckets closed to everybody but the edge
+- Serve a private bucket through the edge. Set cache rules and purge by path. Verify playback grants for every segment, including cache hits
+- Publish replayable [events](#071-shared_streams) for completed uploads and deletions. Identify renditions by source version and encoding choices
+- Attribute storage, [GPU work](#074-gpu_hosts) and delivery charges to the rendition. Preserve usage through retries
 
-Needs [browser files](#051-browser_files).
+Done when a viewer can play an authorized film, the edge refuses a cached segment after grant expiry and the team knows what the rendition cost.
 
-Done when a film plays from the edge under a grant that ends as stated, and the same segment without one is refused.
+### [07.8]-[LAKE_TABLES]
+
+DuckDB runs inside an app and can read [portable exports](#072-columnar_store). Use DuckLake when independent clients need to share writable tables and snapshots.
+
+- Bind an embedded DuckDB file to its writer. Coordinate capture with that process and expose immutable copies for independent readers
+- Compose a PostgreSQL catalog and a bucket prefix for DuckLake. Supply native clients with the catalog connection and grants for the data files
+- Retain each snapshot's schema, catalog entries and referenced files together. Coordinate [recovery](#017-recovery) and cleanup across both stores
+
+Done when readers can reopen the same snapshot after new writes and after restoring the catalog and its files on another host.
+
+### [07.9]-[TIME_SERIES]
+
+Use PostgreSQL partitions for readings that belong in app transactions and [ClickHouse](#072-columnar_store) for fleet ingestion and rollups.
+
+- Declare series identity, event time and separate retention for raw readings and rollups. Keep customer readings apart from operational telemetry
+- Route late arrivals to their original windows or apply the declared expiry policy. Count a retried reading once by event identity
+- Restore raw data and rollups at a common cutoff. Resume from the retained input position
+
+Done when a late reading changes the right window once and expiring raw rows preserves the requested rollups.
 
 ## [08]-[REGIONS]
 
-Teams run separate copies of their backend in many regions behind one name, keep each customer's data where they promised, and continue when a region is lost.
-
-Tenant SaaS and ledger are complete.
+Tenant SaaS serves customers behind one name and keeps their data in the chosen jurisdiction. Ledger needs isolated cells, [partner certificates](#057-access_rules), its transactional outbox and a recovery policy for regional loss.
 
 ### [08.1]-[CELLS]
 
-Works: each environment has its own machines, stores and secrets, and restates what it shares with others. Programs can create environments, as a definition is code. Nothing relates one to another.
+Definitions can declare environments with separate stores, queues, settings and release histories. A cell runs an independently recoverable copy of the backend.
 
-Within reach: `RecordedAddress` in `definition/project/reference.rs` names an object of another backend with its environment and revision.
+- Declare a set of cells once, with differences in location, accounts and stores
+- Pin [imported fields](#036-outputs_and_references) for shared services
+- Release the same artifacts cell by cell. Record health and outcome in each cell. Stop progression at a [failed release](#044-judged_releases)
+- Run commands and report on one or more cells. Resume from recorded progress without repeating completed changes
 
-Missing:
-- One declaration for many cells, with what differs
-- Field of a definition that takes such an address, with the output read from the producer's state at that revision
-- Record at the producer of who refers to an object, which keeps the object and its revision until the last reference is gone
-- Releases that proceed cell by cell and stop at the first that fails its judgment
-- Commands and reports over all cells
-
-Needs [judged releases](#044-judged_releases).
-
-Done when a release reaches twenty cells in order, stops at a broken one, and leaves the rest on the earlier version.
+Done when a release stops at a failed cell, later cells keep their previous revision and the team can recover the failed cell independently.
 
 ### [08.2]-[TENANT_ROUTING]
 
-Works: nothing. Routes lead a host name to one environment.
+- Route a shared hostname to the tenant's [cell](#081-cells) by a verified [identity claim](#056-identity) and the app's tenant placement
+- [Move data](#063-moves), files, queued work, receipts, identity links and audit history together. Carry deactivations and withdraw former grants
+- Switch writers and deliveries to one owner before routing new requests. Redirect or refuse requests using stale placement
 
-Missing:
-- One host name whose requests reach the cell of a tenant by a verified claim
-- Tenants moved between cells with their database, files, queue and audit log
-
-Needs [cells](#081-cells), [identity](#056-identity) and [moves](#063-moves).
-
-Done when a tenant moves to another region during work, and its users notice the stated pause alone.
+Done when a tenant moves within the planned pause, in-flight jobs finish under one owner and other tenants stay in place.
 
 ### [08.3]-[RESIDENCY]
 
-Works: `cloud/compute` knows the region of what it orders. Machines reached over SSH cannot state where they stand.
+Compute suppliers report regions. An SSH machine can serve an environment without a declared location.
 
-Missing:
-- Regions that a store, app or tenant may use, for primary, replicas, archives, telemetry and temporary copies
-- Plans that refuse a violation, and a look at what exists that finds one
+- Establish permitted and observed locations per tenant, app and store, including replicas, archives, restores, telemetry and temporary copies
+- Include exports and control state that carry customer data. Refuse placements and transfers with unknown or conflicting locations before any effect
+- Report [residency drift](#023-drift) for active and retained data
 
-Needs [drift](#023-drift).
-
-Done when an archive bucket in another region is refused before anything is created.
+Done when a plan refuses an archive outside the permitted regions before creating resources and identifies the affected tenants.
 
 ### [08.4]-[REGIONAL_LOSS]
 
-Works: nothing. All stores of an environment are where its machines are.
+- Place [standbys](#046-database_continuity) or [store copies](#062-hosted_stores) in an [eligible region](#083-residency)
+- Set recovery time and recovery point objectives for each store. Report the latest achievable recovery point and any shortfall
+- Apply the acknowledgement policy across regions. Fence the former writer before promoting a target and [moving the name](#042-entrances)
+- Record the durable boundary, possible loss and DNS convergence. Reconcile independent receipts and [transfer changes](#063-moves) before returning
 
-Missing:
-- Standbys and copies in a second region, at a stated distance behind
-- One decision that fences the lost region, promotes the other and moves the name
-- Acknowledged entries that are missing, listed and reconciled before the first region returns
-
-Needs [database continuity](#046-database_continuity), [entrances](#042-entrances) and [hosted stores](#062-hosted_stores).
-
-Done when a region is cut off under load, the ledger accepts entries elsewhere, and every entry is accounted for after its return.
+Done when a region fails under load, the surviving ledger resumes within its objectives and every acknowledged entry can be accounted for after recovery.
 
 ## [09]-[DEVICES]
 
-Companies connect devices that others hold in their hands, trust what those devices report, and update them in stages.
-
-Device fleet is complete.
+Device fleet accepts readings through broker restarts, withdraws access from individual devices and updates groups in stages.
 
 ### [09.1]-[DEVICE_MESSAGES]
 
-Works: routes are HTTP alone.
+Routes serve HTTP. Provider firewall libraries can open other ports.
 
-Within reach: `IngressRule` in `networking/virtual-networks` opens any port at four providers, and no field asks for one.
+- Route MQTT over TCP or TLS through an [entrance](#042-entrances) to a declared broker. Bind topic rights to the [device](#092-device_credentials)
+- Return a receipt keyed by device and event after durable [stream acceptance](#071-shared_streams). Keep this distinct from MQTT acknowledgement
+- Retain offline backlog until receipt or declared expiry. Reconnect and retry with the same event identity. Report lost spans
+- Feed [time series](#079-time_series) from the retained stream and expose subscriber lag
 
-Missing:
-- Routes for TCP, TLS and UDP
-- MQTT broker as a service, with topic rights bound to the identity of a device
-- Messages appended to a stream before the device gets its acknowledgement
-
-Needs [entrances](#042-entrances) and [shared streams](#071-shared_streams).
-
-Done when ten thousand simulated devices report through a broker restart, and the stream holds every acknowledged message.
+Done when ten thousand devices reconnect through a broker restart and every reading with a durable receipt appears in the stream.
 
 ### [09.2]-[DEVICE_CREDENTIALS]
 
-Works: nothing. No crate issues a certificate.
+- Enroll each device with a certificate from the team's [authority](#057-access_rules) and let the device renew it
+- End new and active access on revocation. Report unreachable brokers and sessions still open. Replace hardware under the same logical identity
 
-Missing:
-- Certificates for each device from the company's authority, renewed by the device
-- Revocation that ends existing sessions
-- Devices replaced under their old identity
-
-Needs [access rules](#057-access_rules) for the authority.
-
-Done when a stolen device is revoked and its open connection ends within the stated time.
+Done when a stolen device loses its open session within the declared time and the replacement alone can reconnect.
 
 ### [09.3]-[DEVICE_UPDATES]
 
-Within reach: `containers/registry` packs plain files for many platforms under one digest and attaches documents to it.
+Use the registry library to store files for different platforms under one digest and attach artifacts.
 
-Missing:
-- Signed artifacts for a group of devices, delivered in stages
-- Installed, failed and unknown versions, and a stop at a stated share of failures
-- Return to the earlier artifact where the device can
+- Deliver signed firmware to compatible [devices](#092-device_credentials) in stages. Track installed, awaiting reboot, failed and unknown versions
+- Advance on confirmed installation, stop at the failure threshold and restore the previous firmware where the device supports it
 
-Needs [device credentials](#092-device_credentials).
-
-Done when a faulty update stops at its first stage, and the rest of the fleet never sees it.
+Done when a faulty update stops during its first stage and the rest of the fleet stays on the earlier version.
 
 ## [10]-[APART]
 
-No company of the brief needs these capabilities. Each waits for the event that brings it in.
+Extend the scope when a workload needs behavior the preceding phases cannot supply.
 
-| [INDEX] | [CAPABILITY]                                        | [EVENT]                                              |
-| :-----: | :-------------------------------------------------- | :--------------------------------------------------- |
-|  [01]   | Kubernetes, K3s and hosted compute                  | Team that must run in a cluster it does not own      |
-|  [02]   | OVHcloud, Scaleway, Vultr, Linode                   | Team that orders there, as `ssh` runs their servers  |
-|  [03]   | SQS, Pub/Sub, Service Bus, Cloudflare Queues        | Consumer that already reads from one                 |
-|  [04]   | GitLab and Forgejo                                  | Team whose code is there                             |
-|  [05]   | SMS and feature flags                               | Company that names them                              |
-|  [06]   | Signed images, scans and their policy               | Audit that asks for evidence beyond a digest         |
-|  [07]   | Relationship authorization, child workflows         | Rights or runs that an app cannot keep in its tables |
-|  [08]   | Google Cloud Storage and Azure Blob for app buckets | App that needs one, as both serve state and backups  |
-|  [09]   | ElastiCache, Memorystore, Upstash, cluster mode     | Cache larger than one server                         |
-|  [10]   | RFC 2136, zone transfer, DNSSEC                     | Domain that stays on a company's own name servers    |
-|  [11]   | IPv6 in new subnets outside AWS, peering owners     | Network that a team cannot address otherwise         |
-|  [12]   | Provider load balancers, private endpoints, Envoy   | Traffic beyond what entrances take                   |
-|  [13]   | Garage, Neon, Supabase                              | Guarantee that a supported supplier lacks            |
-|  [14]   | Public status page                                  | Customer that asks for one                           |
-
-Clusters are a target in the scope of the brief, and the code has no trace of them.
+- Adopt externally managed clusters or hosted execution when a team must deploy there. Plan its workload, storage and ownership limits
+- Order at OVHcloud, Scaleway, Vultr or Linode when SSH access alone leaves the team provisioning machines by hand
+- Use provider load balancers, private endpoints, fixed egress, UDP or Envoy when declared entrances cannot carry the required traffic
+- Add IPv6 subnet creation beyond AWS and separate peering owners for networks that require them
+- Support RFC 2136, zone transfers and DNSSEC for teams that operate their own authoritative DNS
+- Offer Garage, Neon or Supabase when a team needs a storage, branching or recovery guarantee that existing suppliers lack
+- Give Google Cloud Storage and Azure Blob app grants when a workload needs their native interfaces. Keep the S3 client contract where supported
+- Add sharding or managed caches such as ElastiCache, Memorystore or Upstash for isolation, availability or capacity beyond a single server
+- Adopt MySQL, MariaDB or SQL Server for existing apps that require their SQL dialects, drivers and schema behavior
+- Use PostgreSQL JSONB for transactional documents. Add MongoDB for native BSON, read concerns or change streams
+- Add a partitioned store such as DynamoDB for native conditional writes, transaction boundaries or change feeds
+- Use AGE or PostGIS for compatible graph or spatial queries. Add separate servers for workloads that require another protocol or failure domain
+- Support disconnected writes and synchronization when a mobile app needs a conflict policy beyond a local SQLite file
+- Connect SQS, Pub/Sub, Service Bus or Cloudflare Queues to established consumers with explicit acknowledgement, retention and replay limits
+- Add child workflows when runs need independent lifetimes. Preserve child identity and outcome through parent retries and cancellation
+- Add relationship authorization, feature flags, SMS or a public status page when a customer needs the corresponding service
+- Integrate GitLab or Forgejo for teams that host code there. Attach signatures and scan results when releases need evidence beyond a digest

@@ -18,7 +18,26 @@ export interface Declaration {
 
 export type Undeclared = { readonly [declaration]?: never };
 
-export type Keyed<Table, Row> = { readonly [Key in keyof Table as Extract<Table[Key], Row> extends never ? never : Key]?: Extract<Table[Key], Row> extends { valueOf(): infer Plain } ? Plain : never };
+export type Plain<Value> = Value extends { valueOf(): infer Primitive } ? Primitive : never;
+
+type SettingValue<Value> = Value extends { readonly localSetting: { readonly value: infer Deployed } } ? Deployed : Value;
+
+export type Keyed<Table, Row> = { readonly [Key in keyof Table as Extract<SettingValue<Table[Key]>, Row> extends never ? never : Key]?: Plain<Extract<SettingValue<Table[Key]>, Row>> };
+
+type Interfaces = Readonly<Record<'process' | 'identityPublicClient' | 'identityConfidentialClient', string>>;
+
+export type Fields<Properties extends Interfaces, Resource, Source> =
+    Resource extends { readonly identity: { readonly callback: string } }
+        ? Properties[Source extends { readonly files: unknown } ? 'identityPublicClient' : 'identityConfidentialClient']
+    : Resource extends unknown ? keyof Resource extends keyof Properties ? Properties[keyof Resource] : Properties['process'] : never;
+
+export type Scoped<Value, App, Properties extends Interfaces, Resources, Settings, Source> =
+    | Exclude<Value, { readonly connectionField: unknown } | { readonly appSetting: unknown } | { readonly join: unknown }>
+    | { readonly [declaration]: Declaration; readonly connectionField: { readonly app: App; readonly key: string; readonly field: Properties[keyof Properties] } }
+    | { readonly [declaration]: Declaration; readonly appSetting: { readonly app: App; readonly key: string } }
+    | { readonly connectionField: { [Key in keyof Resources]: { readonly app?: never; readonly key: Key; readonly field: Fields<Properties, Resources[Key], Source> } }[keyof Resources] }
+    | { readonly appSetting: { readonly app?: never; readonly key: keyof Settings } }
+    | { readonly join: { readonly parts: ReadonlyArray<Scoped<Value, App, Properties, Resources, Settings, Source>> } };
 
 type Rows<Row> = Readonly<Record<string, Row>>;
 

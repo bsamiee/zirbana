@@ -23,6 +23,7 @@ pub const RESOURCE_PREFIX: &str = concat!(product!(), ".");
 #[display(rename_all = "lowercase")]
 pub enum Directory {
     Engine,
+    Controllers,
     Daemons,
     Logs,
     Deadlines,
@@ -68,9 +69,6 @@ pub enum Location<'name> {
     Engine { version: &'name str },
     Log { name: &'name str },
     Deadline { id: &'name str },
-    Socket { version: &'name str },
-    SocketLock { version: &'name str },
-    SessionLock { version: &'name str },
     FixtureLock { instance: &'name str },
     Checkout { project: &'name str },
     CheckoutLock { project: &'name str },
@@ -93,7 +91,6 @@ impl EngineHome<'_> {
             (Self::System, Directory::Engine) => Path::new(concat!("/usr/local/sbin/", product!())).join(directory.to_string()),
             _ => data.join(directory.to_string()),
         };
-        let socket = |version, suffix| folder(Directory::Session).join(format!("{version}.{suffix}"));
         match location {
             Location::Data => data,
             Location::MaintenanceLock => data.join("prune.lock"),
@@ -103,9 +100,6 @@ impl EngineHome<'_> {
             Location::Engine { version } => folder(Directory::Engine).join(version).join(product!()),
             Location::Log { name } => folder(Directory::Logs).join(format!("{name}.log")),
             Location::Deadline { id } => folder(Directory::Deadlines).join(id),
-            Location::Socket { version } => socket(version, "sock"),
-            Location::SocketLock { version } => socket(version, "sock.lock"),
-            Location::SessionLock { version } => socket(version, "lock"),
             Location::FixtureLock { instance } => folder(Directory::Fixture).join(format!("{instance}.lock")),
             Location::Checkout { project } => folder(Directory::Checkouts).join(project),
             Location::CheckoutLock { project } => folder(Directory::Checkouts).with_added_extension("locks").join(project),

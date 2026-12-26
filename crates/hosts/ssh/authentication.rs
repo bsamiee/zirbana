@@ -56,10 +56,15 @@ impl Auth {
             };
             match answer {
                 AuthResult::Success => Ok(()),
-                AuthResult::Failure { remaining_methods, partial_success: partial } => Err(match state.failure.get().cloned() {
-                    Some(source) if remaining_methods.is_empty() && source.is_transport_loss() => SshError::Disconnected { host: state.host.to_string(), operation, source },
-                    source => SshError::Login { host: state.host.to_string(), user: user.to_owned(), partial, source },
-                }),
+                AuthResult::Failure { remaining_methods, partial_success: partial } => {
+                    if !partial && remaining_methods.is_empty() {
+                        state.ended.cancelled().await;
+                        if !matches!(state.failure.get().map(Arc::as_ref), Some(SshError::Ssh(source)) if matches!(source.as_ref(), russh::Error::NoAuthMethod)) {
+                            return Err(protocol(russh::Error::Disconnect));
+                        }
+                    }
+                    Err(SshError::Login { host: state.host.to_string(), user: user.to_owned(), partial, source: state.failure.get().cloned() })
+                }
             }
         };
         within(deadline, authentication).await.map_err(|elapsed| protocol(elapsed.into())).flatten()

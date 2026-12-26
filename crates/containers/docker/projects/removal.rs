@@ -12,7 +12,7 @@ use tokio_util::io::StreamReader;
 use validated::Validated;
 use zirbana_registry::sha256;
 
-use crate::containers::{labels, summary_id};
+use crate::containers::{id_of, labels, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, combine_failures};
 use crate::projects::{Label, Namespace, Project, filters, run_bounded};
 use crate::{client::Docker, client::hosts::SYSTEM_SOCKET, containers::exec::Attached, containers::health::NotReady, containers::helpers::IMAGES};
@@ -129,7 +129,7 @@ impl Docker {
     async fn networks(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Network>, DockerError> { Ok(self.api().list_networks(Some(ListNetworksOptions { filters: Some(filters) })).await?) }
 
     pub async fn engines(&self, namespace: &Namespace, home: &str) -> Result<BTreeSet<String>, NEVec<DockerError>> {
-        let held = filters("label", vec![format!("{}={home}", namespace.key(Label::Home)), namespace.key(Label::Engine)]);
+        let held = filters("label", vec![format!("{}={home}", namespace.key(Label::Home)), namespace.key(Label::Engine), namespace.key(Label::Session)]);
         let (containers, networks, volumes) = future::join3(self.containers(held.clone()), self.networks(held.clone()), self.volumes(held)).await;
         let listed = Validated::from(containers).map3(Validated::from(networks), Validated::from(volumes), |containers, networks, volumes| {
             let labels =
@@ -140,7 +140,13 @@ impl Docker {
     }
 
     pub async fn remove_scope(&self, scope: Scope<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
-        self.stop_and_remove(&scope.reaper_name()?).await?;
+        let name = scope.reaper_name()?;
+        if let Some(held) = self.container(&name).await?
+            && scope.labels().all(|(label, value)| scope.namespace.value(labels(&held), label) == Some(value))
+            && scope.namespace.value(labels(&held), Label::Session) == Some(scope.session.unwrap_or(&name))
+        {
+            self.stop_and_remove(id_of(&held)?).await?;
+        }
         let [managed, every] = scope.dependents_first();
         self.remove_containers(managed, bound).await.unwrap_or_else(|failures| {
             tracing::warn!(error = %Report::new(failures.first()), "a dependent container did not end first, so it ends with the others");
@@ -163,13 +169,13 @@ impl Docker {
 
     async fn remove_volumes(&self, filter: HashMap<String, Vec<String>>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
         let listed = self.volumes(filter).await?;
-        run_bounded(listed.iter().map(async |held| unless_used(&held.name, self.remove_volume(&held.name).await)).collect(), bound).await.map(drop)
+        run_bounded(listed.iter().map(async |held| unless_used(&held.name, self.remove_observed_volume(held).await)).collect(), bound).await.map(drop)
     }
 }
 
 fn unless_used(name: &str, removed: Result<(), DockerError>) -> Result<(), DockerError> {
     match removed {
-        Err(used) if matches!(used, DockerError::Conflict(_)) || matches!(used.status(), Some(403 | 409)) => {
+        Err(used) if matches!(used, DockerError::Conflict(_)) || used.status() == Some(409) => {
             tracing::warn!(name, used = %Report::new(used), "a network or volume of an ended scope stays while other containers use it");
             Ok(())
         }
@@ -183,7 +189,7 @@ impl Docker {
     pub async fn remove_owned(&self, project: &Project, id: &str) -> Result<(), DockerError> {
         match self.container(id).await? {
             None => Ok(()),
-            Some(held) if is_durable(project, labels(&held)) => self.stop_and_remove(id).await,
+            Some(held) if is_durable(project, labels(&held)) => self.stop_and_remove(id_of(&held)?).await,
             Some(held) => Err(Conflict { name: id.to_owned(), owner: ConflictOwner::Container(held.id) }.into()),
         }
     }
@@ -191,7 +197,7 @@ impl Docker {
     pub async fn remove_owned_network(&self, project: &Project, id: &str) -> Result<(), DockerError> {
         match self.network(id).await? {
             None => Ok(()),
-            Some(held) if is_durable(project, held.labels.as_ref()) => self.remove_network(held.name.as_deref().unwrap_or(id), id).await,
+            Some(held) if is_durable(project, held.labels.as_ref()) => self.remove_network(held.name.as_deref().unwrap_or(id), held.id.as_deref().ok_or_else(|| DockerError::missing(id))?).await,
             Some(held) => Err(Conflict { name: id.to_owned(), owner: ConflictOwner::Network(held.id) }.into()),
         }
     }
@@ -201,4 +207,4 @@ impl Docker {
     }
 }
 
-fn is_durable(project: &Project, labels: Option<&HashMap<String, String>>) -> bool { project.owns(labels) && project.namespace.value(labels, Label::Session).is_none() }
+fn is_durable(project: &Project, labels: Option<&HashMap<String, String>>) -> bool { project.owner.is_none() && project.matches(labels) }

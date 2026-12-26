@@ -45,7 +45,7 @@ impl From<InvalidValue> for Refusal {
 
 // --- [SITES]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Site {
     pub subject: Subject,
     pub field: Pointer,
@@ -93,7 +93,7 @@ impl fmt::Display for Site {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display)]
 pub enum Subject {
     #[display("the backend")]
     Backend,
@@ -111,7 +111,7 @@ where Address: From<T>
 
 // --- [POINTERS]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Pointer(pub Vec<Segment>);
 
@@ -134,7 +134,7 @@ impl fmt::Display for Pointer {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Segment {
     Index(usize),

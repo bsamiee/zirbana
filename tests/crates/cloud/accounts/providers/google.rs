@@ -153,6 +153,15 @@ fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Res
             objects.insert(format!("v1/{copy}"), json!({ "name": copy, "instance": name, "databaseVersion": at(&removed, "/databaseVersion"), "state": "SUCCESSFUL" }));
             Ok(Value::Null)
         }
+        ("DELETE", ["compute", "v1", .., "instances", _]) => {
+            let removed = objects.remove(place).ok_or(StatusCode::NOT_FOUND)?;
+            let deleted = array(&removed, "/disks").iter().filter(|disk| disk["autoDelete"] == true).filter_map(|disk| disk["source"].as_str());
+            deleted.for_each(|source| {
+                let disk = source.split_once("/compute/v1/").map_or(source, |(_, relative)| relative);
+                drop(objects.remove(&format!("compute/v1/{disk}")));
+            });
+            Ok(Value::Null)
+        }
         ("DELETE", _) => objects.remove(place).map(|_| Value::Null).ok_or(StatusCode::NOT_FOUND),
         _ => Err(StatusCode::NOT_FOUND),
     }
@@ -176,7 +185,7 @@ fn resource(objects: &Objects, place: &str) -> Option<Value> {
     let users = objects.resources.iter().filter(|(path, instance)| text(held, "/ipVersion") == "IPV6" && path.contains("/instances/") && holds(instance));
     let links = json!({
         "selfLink": format!("https://www.googleapis.com/{place}"),
-        "users": users.map(|(path, _)| format!("https://www.googleapis.com/{path}")).collect_vec(),
+        "users": held.get("users").cloned().unwrap_or_else(|| json!(users.map(|(path, _)| format!("https://www.googleapis.com/{path}")).collect_vec())),
         "peerings": peerings.collect_vec()
     });
     Some(merged(merged(held.clone(), &scope), &links))

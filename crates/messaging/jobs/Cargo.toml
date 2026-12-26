@@ -15,34 +15,50 @@ doctest = false
 bench = false
 
 [features]
-bindings = ["postgres", "dep:schemars", "tokio/io-util"]
-postgres = ["dep:backon", "dep:jiff-sqlx", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-postgres", "dep:zirbana-postgres"]
+default = ["runtime"]
+bindings = ["postgres", "schema", "tokio/io-util"]
+postgres = ["runtime", "dep:backon", "dep:jiff-sqlx", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-postgres", "dep:zirbana-postgres"]
 resources = ["postgres", "dep:zirbana-resources"]
+runtime = [
+    "dep:futures",
+    "dep:md-5",
+    "dep:opentelemetry",
+    "dep:serde_json",
+    "dep:serde_path_to_error",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:tracing",
+    "dep:tracing-opentelemetry",
+    "dep:uuid",
+    "schemars?/raw_value",
+    "schemars?/uuid1",
+]
+schema = ["dep:schemars"]
 time-zones = ["jiff/tzdb-bundle-always"]
 
 [dependencies]
 backon = { workspace = true, optional = true }
 croner.workspace = true
 derive_more = { workspace = true, features = ["display", "from", "from_str"] }
-futures = { workspace = true, features = ["std"] }
+futures = { workspace = true, features = ["std"], optional = true }
 jiff = { workspace = true, features = ["serde", "std", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 jiff-sqlx = { workspace = true, optional = true }
-md-5.workspace = true
-opentelemetry = { workspace = true, features = ["trace"] }
-schemars = { workspace = true, optional = true, features = ["derive", "raw_value", "std", "uuid1"] }
+md-5 = { workspace = true, optional = true }
+opentelemetry = { workspace = true, features = ["trace"], optional = true }
+schemars = { workspace = true, optional = true, features = ["derive", "std"] }
 serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
-serde_path_to_error.workspace = true
+serde_json = { workspace = true, features = ["raw_value"], optional = true }
+serde_path_to_error = { workspace = true, optional = true }
 serde_with.workspace = true
 sqlx = { workspace = true, features = ["derive", "postgres"], optional = true }
 sqlx-core = { workspace = true, optional = true, features = ["_tls-rustls-aws-lc-rs"] }
 sqlx-postgres = { workspace = true, optional = true, features = ["json", "uuid"] }
 thiserror.workspace = true
-tokio-util = { workspace = true, features = ["rt"] }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-tracing.workspace = true
-tracing-opentelemetry.workspace = true
-uuid = { workspace = true, features = ["serde", "std", "v7"] }
+tokio-util = { workspace = true, features = ["rt"], optional = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"], optional = true }
+tracing = { workspace = true, optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }
+uuid = { workspace = true, features = ["serde", "std", "v5", "v7"], optional = true }
 zirbana-postgres = { workspace = true, features = ["client"], optional = true }
 zirbana-resources = { workspace = true, optional = true }
 

@@ -26,6 +26,18 @@ pub(crate) enum CliError {
 
 impl CliError {
     pub(crate) fn during(operation: &'static str) -> impl Fn(io::Error) -> Self + Copy { move |source| DeploymentError::from(source).during(operation).into() }
+
+    pub(crate) fn class(&self) -> Option<FailureClass> {
+        match self {
+            Self::MissingHome | Self::Log(_) => None,
+            Self::Transport(TransportError::Serve(source)) if source.is_panic() => Some(FailureClass::Defect),
+            Self::Transport(_) => Some(FailureClass::Unavailable),
+            Self::Worker(ServeError::Connection { source }) => Some(source.into()),
+            Self::Worker(ServeError::Protocol { .. }) => Some(FailureClass::Refused),
+            Self::Worker(ServeError::Worker(failure)) => Some(failure.into()),
+            Self::Deployment(error) => Some(error.class()),
+        }
+    }
 }
 
 impl From<TerminalError> for CliError {
@@ -45,16 +57,7 @@ impl Error for CommandFailure {
 
 impl program::Failure for CommandFailure {
     fn exit_code(&self) -> ExitCode {
-        let class = match self.error.as_ref() {
-            CliError::MissingHome | CliError::Log(_) => None,
-            CliError::Transport(TransportError::Serve(source)) if source.is_panic() => Some(FailureClass::Defect),
-            CliError::Transport(_) => Some(FailureClass::Unavailable),
-            CliError::Worker(ServeError::Connection { source }) => Some(source.into()),
-            CliError::Worker(ServeError::Protocol { .. }) => Some(FailureClass::Refused),
-            CliError::Worker(ServeError::Worker(failure)) => Some(failure.into()),
-            CliError::Deployment(error) => Some(error.class()),
-        };
-        match class {
+        match self.error.class() {
             None => ExitCode::Usage,
             Some(FailureClass::Refused) => ExitCode::DataErr,
             Some(FailureClass::Unavailable) => ExitCode::Unavailable,

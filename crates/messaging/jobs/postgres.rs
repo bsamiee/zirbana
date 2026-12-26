@@ -20,6 +20,7 @@ use crate::{errors::JobsError, job::InitialPosition};
 mod administration;
 mod queue;
 mod relay;
+pub mod restoration;
 pub mod schema;
 mod transactions;
 
@@ -170,7 +171,7 @@ where JobsError: From<E> {
 }
 
 async fn retry_transient<T, Asked: Future<Output = Result<T, JobsError>>>(asking: impl FnMut() -> Asked) -> Result<T, JobsError> {
-    asking.retry(ConstantBuilder::new().without_max_times()).when(JobsError::is_transient).await
+    Box::pin(with_request_timeout(asking.retry(ConstantBuilder::new().without_max_times()).when(JobsError::is_transient))).await
 }
 
 async fn with_request_timeout<T, E: From<sqlx::Error>>(request: impl Future<Output = Result<T, E>>) -> Result<T, JobsError>
@@ -211,5 +212,5 @@ async fn receive_notification(listener: &mut PgListener) -> Result<PgNotificatio
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::administration::{ConflictResolution, ConflictingMessage, GroupStatistics, OutboxStatistics, QueueStatistics, Statistics};
+pub use self::administration::{ConflictResolution, ConflictingMessage, DeadLetterEvent, DrainingWorker, GroupStatistics, OutboxStatistics, QueueStatistics, Statistics, StreamStatistics};
 pub use self::relay::{OutboxRelay, RunningRelay};

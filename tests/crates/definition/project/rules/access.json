@@ -14,7 +14,8 @@
                 { "id": "machine:ops", "existing": "3", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": { "refused": 443 } } },
                 { "id": "machine:inner", "existing": "4", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 80, "private": true } },
                 { "id": "machine:other", "existing": "5", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 443 } },
-                { "id": "machine:open", "existing": "6", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } } }
+                { "id": "machine:open", "existing": "6", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } } },
+                { "id": "machine:policy", "capacity": { "ssh": { "host": "policy.internal" } }, "upkeep": { "firewall": true } }
             ],
             "networks": [
                 {
@@ -40,7 +41,13 @@
                     }
                 },
                 { "id": "network:adopted", "adopt": "1", "provider": { "digitalocean.vpc": { "region": "sfo3" } }, "blocks": ["10.50.0.0/16"], "operators": { "refused": ["192.0.2.0/24"] } },
-                { "id": "network:local", "blocks": ["10.60.0.0/16"], "operators": { "refused": ["192.0.2.0/24"] } }
+                { "id": "network:local", "blocks": ["10.60.0.0/16"], "operators": { "refused": ["192.0.2.0/24"] } },
+                {
+                    "id": "network:policy",
+                    "blocks": ["10.80.0.0/16"],
+                    "operators": ["192.0.2.0/24"],
+                    "subnets": [{ "cidr": "10.80.0.0/24", "machines": ["machine:policy"] }]
+                }
             ]
         },
         {

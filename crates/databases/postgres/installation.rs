@@ -41,6 +41,9 @@ impl RoleNames {
 
     #[must_use]
     pub fn runtime(&self) -> [&str; 2] { [&self.writer, &self.reader] }
+
+    #[must_use]
+    pub fn database_owner(&self, declared_schema: bool) -> &str { if declared_schema { &self.owner } else { &self.writer } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -80,6 +83,7 @@ impl Requirement {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Installation {
     spatial: bool,

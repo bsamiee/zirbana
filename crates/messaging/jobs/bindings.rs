@@ -9,7 +9,7 @@ use futures::stream::{self, FuturesUnordered, StreamExt};
 use md5::{Digest, Md5};
 use schemars::schema_for;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::value::RawValue;
+use serde_json::value::{RawValue, to_raw_value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::{sync::mpsc, time};
 use tokio_util::sync::CancellationToken;
@@ -19,7 +19,7 @@ use crate::errors::{ErrorCode, JobsError};
 use crate::job::{Cancellation, CancellationReason, Completion, InitialPosition, Outcome};
 use crate::postgres::Postgres;
 use crate::worker::{Worker, WorkerConfig, WorkerEvent};
-use crate::workflow::{Answer, Ask, Call, Delivery};
+use crate::workflow::{Answer, Ask, Call, Delivery, OpenEffect, Settlement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -67,6 +67,8 @@ impl Source {
 pub enum Request {
     Complete(Completion),
     Ask(Ask),
+    Check { delivery: Uuid, request: u32, within: Option<u32> },
+    Completed { delivery: Uuid, request: u32 },
     Failed { delivery: Uuid, request: u32, reason: Option<String> },
     Shutdown,
 }
@@ -89,6 +91,10 @@ pub enum Response {
         request: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<Box<RawValue>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        step: Option<Uuid>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        effect: Option<OpenEffect>,
     },
     Refused {
         delivery: Uuid,
@@ -191,7 +197,13 @@ async fn route_requests(
                 stop.cancel();
                 continue;
             }
-            Ok(request @ (Request::Complete(Completion { delivery, .. }) | Request::Ask(Ask { delivery, .. }) | Request::Failed { delivery, .. })) => (delivery, Ok(request)),
+            Ok(
+                request @ (Request::Complete(Completion { delivery, .. })
+                | Request::Ask(Ask { delivery, .. })
+                | Request::Check { delivery, .. }
+                | Request::Completed { delivery, .. }
+                | Request::Failed { delivery, .. }),
+            ) => (delivery, Ok(request)),
             Err(malformed) => match decode::<BTreeMap<String, DeliveryId>>(&line).ok().and_then(|stated| stated.into_values().next()) {
                 Some(DeliveryId { delivery }) => (delivery, Err(malformed)),
                 None => return Err(malformed.into()),
@@ -234,26 +246,39 @@ async fn handle_delivery(
     };
     let answering = async {
         let told = |call| delivery.worker.call((lease.id, lease.delivery), call);
+        let ask = |request, call| {
+            let answer = match call {
+                Some(command) => told(command).left_future(),
+                None => async {
+                    let postgres = delivery.worker.postgres.as_ref().ok_or(JobsError::UnsupportedOperation { operation: "read a transaction outcome" })?;
+                    let completed = postgres.has_completed(&lease).await?;
+                    Ok(Answer::Recorded(to_raw_value(&completed).map_err(JobsError::from)?))
+                }
+                .right_future(),
+            };
+            answer.map(move |result| (request, result))
+        };
         let mut asked = FuturesUnordered::new();
+        let recorded = |request, result, step, effect| respond(Response::Recorded { delivery: lease.delivery, request, result, step, effect });
         loop {
             tokio::select! {
                 biased;
                 Some((request, answer)) = asked.next() => match answer {
-                    Ok(Answer::Recorded(result)) => respond(Response::Recorded { delivery: lease.delivery, request, result: Some(result) }),
-                    Ok(Answer::Unrecorded(_)) => respond(Response::Recorded { delivery: lease.delivery, request, result: None }),
+                    Ok(Answer::Recorded(result)) => recorded(request, Some(result), None, None),
+                    Ok(Answer::Opened { step, effect }) => recorded(request, None, Some(step), effect),
+                    Ok(Answer::Ready) => recorded(request, None, None, None),
                     Ok(Answer::Settled) => {
                         cancel(CancellationReason::Suspended);
-                        delivery.released.store(true, Ordering::Relaxed);
+                        *delivery.settlement.lock() = Settlement::Suspended;
                         break Outcome::Completed;
                     }
                     Err(failure) if JobsError::code(&failure) == Some(ErrorCode::LeaseExpired) => {}
                     Err(failure) => respond(Response::Refused { delivery: lease.delivery, request, reason: Report::new(failure).to_string() }),
                 },
                 line = requests.recv() => match line {
-                    Some(Ok(Request::Ask(ask))) => {
-                        let request = ask.request;
-                        asked.push(told(Call::Ask(ask, None)).map(move |answer| (request, answer)));
-                    }
+                    Some(Ok(Request::Ask(step))) => asked.push(ask(step.request, Some(Call::Ask(step, None)))),
+                    Some(Ok(Request::Check { request, within, .. })) => asked.push(ask(request, Some(Call::Check { within }))),
+                    Some(Ok(Request::Completed { request, .. })) => asked.push(ask(request, None)),
                     Some(Ok(Request::Failed { request, reason, .. })) => drop(told(Call::Fail { request, reason })),
                     Some(Ok(Request::Complete(Completion { outcome, .. }))) => break outcome,
                     Some(Err(malformed)) => {

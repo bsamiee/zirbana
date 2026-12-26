@@ -123,6 +123,7 @@ fn a_tested_backup_names_each_object_that_came_back_different() {
     let recovery = Recovery {
         database: Database { instance: literal!(Name, "main"), name: "shop_db".to_owned() },
         archive: None,
+        version: None,
         machine: None,
         rehearsal: Rehearsal::Postgres {
             source: Snapshot { database: "shop_db".to_owned(), captured: CREATED, system: 7, image: "postgres".to_owned(), settings: BTreeMap::new() },
@@ -305,6 +306,6 @@ fn an_unread_state_says_whether_a_credential_or_time_helps(#[case] source: Box<d
 #[case::none_before_it_was_made(None, None, None)]
 #[case::one_seen_for_the_first_time(None, Some(volume(Some(CREATED))), None)]
 fn a_volume_is_the_recorded_one_by_its_creation(#[case] created: Option<Timestamp>, #[case] found: Option<Volume>, #[case] want: Option<Loss>) {
-    let kept = Retained { volume: "studio.postgres".to_owned(), created };
+    let kept = Retained { volume: "studio.postgres".to_owned(), created, backing: None };
     assert_eq!(kept.loss(found.as_ref()), want, "recorded {created:?}, found {found:?}");
 }

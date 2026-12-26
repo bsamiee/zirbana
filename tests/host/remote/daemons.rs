@@ -36,7 +36,7 @@ fn listed(text: &str, change: &str) -> Option<String> {
 
 #[tokio::test]
 async fn a_review_and_a_status_read_the_units_of_a_host_by_the_names_an_apply_gives_them() -> Result<(), Box<dyn Error>> {
-    let ((container, client), folder, checkout) = (Container::start().await?, home()?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
+    let ((container, client), folder, checkout) = (Container::start().await?, home()?, TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?);
     let Auth::Key(login) = &container.options.auth else { return Err("the container takes a key".into()) };
     let (backend, environment) = (Name::try_new(unique("daemons"))?, Name::try_new("production")?);
     let daemon = |name: &str, seconds: &str| json!({ "id": format!("daemon:{name}"), "command": ["sleep", seconds], "scope": "system" });

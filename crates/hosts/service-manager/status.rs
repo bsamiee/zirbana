@@ -3,8 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use futures::future::{OptionFuture, join_all};
-use itertools::Itertools;
+use futures::future::OptionFuture;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde::Serialize;
@@ -17,10 +16,11 @@ use zirbana_terminal::process::ExitStatus;
 use crate::errors::ServiceError;
 use crate::manager::ServiceManager;
 use crate::service::{FileKind, Service, ServiceId};
-use crate::supervision::Scope;
+use crate::supervision::{Field, Manager, Scope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProcessState {
@@ -33,6 +33,7 @@ pub enum ProcessState {
     Ended(ExitStatus),
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, strum::EnumString)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
@@ -48,20 +49,29 @@ pub enum ActiveState {
     Other,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ServiceStatus {
     pub process: ProcessState,
     pub active: Option<ActiveState>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub since: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    pub exited_at: Option<Timestamp>,
     pub enabled: Option<bool>,
     pub restarts: Option<u32>,
     pub finished: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
     pub needs_reload: bool,
     pub masked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub next: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub last: Option<Timestamp>,
     pub fragment: Option<PathBuf>,
     pub drop_ins: Vec<PathBuf>,
@@ -70,6 +80,8 @@ pub struct ServiceStatus {
 impl ServiceStatus {
     #[must_use]
     pub fn is_active(&self) -> bool { self.active.map_or(self.process != ProcessState::NotLoaded, |state| matches!(state, ActiveState::Active | ActiveState::Activating | ActiveState::Reloading)) }
+
+    pub(crate) fn needs_stop(&self) -> bool { self.is_active() || matches!(self.process, ProcessState::Running { .. }) }
 }
 
 #[derive(Debug, Default)]
@@ -85,21 +97,29 @@ pub struct Observation {
 
 impl ServiceManager {
     pub async fn status(&self, scope: Scope, name: &str) -> Result<Option<ServiceStatus>, ServiceError> {
-        OptionFuture::from(self.connect(scope, Privilege::User).await?.as_deref().map(|supervisor| supervisor.status(name))).await.transpose()
+        OptionFuture::from(self.connect(scope, Privilege::User, None).await?.as_deref().map(|supervisor| supervisor.status(name))).await.transpose()
+    }
+
+    pub async fn statuses(&self, scope: Scope, prefix: &str, names: BTreeSet<String>, login: Option<&str>) -> Result<Option<BTreeMap<String, ServiceStatus>>, ServiceError> {
+        let login = login.filter(|_| scope == Scope::User);
+        login.filter(|_| self.manager == Manager::Launchd).map_or(Ok(()), |login| Err(self.unsupported(prefix, Field::User, login.to_owned())))?;
+        let privilege = login.map_or(Privilege::User, |_| Privilege::Root);
+        let supervisor = self.connect(scope, privilege, login).await?;
+        OptionFuture::from(supervisor.as_deref().map(|supervisor| supervisor.services(prefix, names))).await.transpose()
     }
 
     pub async fn observe(&self, prefix: &str, services: &[Service]) -> Result<Observation, NEVec<ServiceError>> {
         let observing = async |scope: Scope| {
             let wanted = || services.iter().filter(|service| service.id.scope == scope);
-            let programs = wanted().filter_map(|service| Some(PathBuf::from(self.execution(service).ok()?.0))).filter(|program| program.is_absolute()).collect();
+            let programs = wanted().filter_map(|service| self.program_path(service).ok()).map(PathBuf::from).filter(|program| program.is_absolute()).collect();
             let sources = wanted().filter_map(|service| service.upload.clone()).collect();
             let digested = async |machine: &Machine, privilege: Privilege, files: BTreeSet<PathBuf>| {
-                let digesting = files.iter().map(|file| machine.digests([file.as_path()], false, privilege));
-                join_all(digesting).await.into_iter().flatten_ok().collect::<Result<Vec<_>, _>>()
+                let reading = (!files.is_empty()).then(|| machine.digests(files.iter().map(PathBuf::as_path), false, privilege));
+                OptionFuture::from(reading).await.transpose().map(Option::unwrap_or_default)
             };
             let (files, supervisor, held, stated) = tokio::join!(
                 self.read_units(scope, prefix),
-                self.connect(scope, Privilege::User),
+                self.connect(scope, Privilege::User, None),
                 digested(&self.machine, scope.into(), programs),
                 digested(&Machine::Local, Privilege::User, sources),
             );

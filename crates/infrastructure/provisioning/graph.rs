@@ -1,4 +1,3 @@
-use core::any::type_name;
 use core::fmt::{self, Debug, Display};
 use core::iter::once;
 use std::borrow::Cow;
@@ -6,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
 use jiff::SignedDuration;
-use petgraph::{algo::tarjan_scc, stable_graph::StableDiGraph};
+use petgraph::{algo::kosaraju_scc, graph::DiGraph};
 use rust_decimal::Decimal;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -18,7 +18,7 @@ use crate::record::Record;
 
 // --- [ACTIONS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum Action {
@@ -38,7 +38,7 @@ impl Action {
     pub const fn is_change(self) -> bool { !matches!(self, Self::Keep | Self::Check) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Reason {
     #[display("it does not exist")]
@@ -67,7 +67,7 @@ pub enum Reason {
 
 // --- [IMPACTS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum Interruption {
@@ -78,7 +78,7 @@ pub enum Interruption {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum DataEffect {
@@ -90,9 +90,10 @@ pub enum DataEffect {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Charge {
+    #[schemars(with = "String")]
     pub amount: Decimal,
     pub currency: String,
     pub per: Option<String>,
@@ -107,39 +108,39 @@ impl Display for Charge {
 
 // --- [INPUTS_AND_OUTPUTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[display("`{name}` of {producer}")]
 pub struct Input<Address> {
     pub producer: Address,
     pub name: String,
-    pub r#type: Cow<'static, str>,
+    pub output: Output,
 }
 
 impl<Address> Input<Address> {
     #[must_use]
-    pub fn of<T>(producer: Address, name: impl Into<String>) -> Self { Self { producer, name: name.into(), r#type: type_name::<T>().into() } }
+    pub fn of<T: JsonSchema>(producer: Address, name: impl Into<String>) -> Self { Self { producer, name: name.into(), output: Output::of::<T>() } }
+
+    #[must_use]
+    pub fn secret(producer: Address, name: impl Into<String>) -> Self { Self { producer, name: name.into(), output: Output::Secret } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Output {
-    pub r#type: Cow<'static, str>,
-    pub secret: bool,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "visibility", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Output {
+    Public { schema: Cow<'static, str> },
+    Secret,
 }
 
 impl Output {
     #[must_use]
-    pub fn of<T>() -> Self { Self { r#type: type_name::<T>().into(), secret: false } }
-
-    #[must_use]
-    pub fn secret() -> Self { Self { secret: true, ..Self::of::<secrecy::SecretString>() } }
+    pub fn of<T: JsonSchema>() -> Self { Self::Public { schema: T::schema_id() } }
 }
 
 // --- [CHANGES]
 
 #[expect(unevaluated_default_field_value, reason = "the defaults are the same for every address")]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, bound(deserialize = "Address: Ord + Deserialize<'de>, Work: Deserialize<'de>"))]
 pub struct Change<Address, Work = ()> {
     pub address: Address,
@@ -156,6 +157,7 @@ pub struct Change<Address, Work = ()> {
     pub scope: Option<String> = None,
     pub protected: bool = false,
     pub recorded: bool = true,
+    #[schemars(with = "Option<String>")]
     pub within: Option<SignedDuration> = None,
     pub interruption: Interruption = Interruption::Unknown,
     pub data: DataEffect = DataEffect::Unknown,
@@ -163,8 +165,12 @@ pub struct Change<Address, Work = ()> {
 }
 
 impl<Address: Ord, Work> Change<Address, Work> {
+    pub(crate) fn required(&self) -> impl Iterator<Item = &Address> { self.dependencies.iter().chain(self.inputs.values().map(|input| &input.producer)) }
+
+    fn prerequisites(&self) -> impl Iterator<Item = &Address> { self.required().chain(&self.part_of) }
+
     #[must_use]
-    pub fn needs(&self) -> BTreeSet<&Address> { self.dependencies.iter().chain(&self.part_of).chain(self.inputs.values().map(|input| &input.producer)).collect() }
+    pub fn needs(&self) -> BTreeSet<&Address> { self.prerequisites().collect() }
 }
 
 impl<Address: Display, Work: Serialize> Display for Change<Address, Work> {
@@ -188,7 +194,7 @@ impl<Address: Display, Work: Serialize> Display for Change<Address, Work> {
 
 // --- [GRAPHS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Deref, derive_more::IntoIterator)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Deref, derive_more::IntoIterator, schemars::JsonSchema)]
 #[serde(
     try_from = "Vec<Change<Address, Work>>",
     bound(serialize = "Address: Serialize, Work: Serialize", deserialize = "Address: Clone + Debug + Display + Ord + Deserialize<'de>, Work: Deserialize<'de>")
@@ -224,72 +230,86 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
         disposed.map_or(Ok(()), |change| Err(Invalid::Protected(change.address.clone())))?;
         let consumers = records.into_iter().flat_map(|(consumer, record)| record.live().flat_map(|request| &request.dependencies).map(move |needed| (needed, consumer)));
         let released = consumers.filter(|&(needed, _)| by_address.get(needed).is_some_and(|change| change.action == Action::Remove)).map(|(removed, consumer)| match by_address.get(consumer) {
-            Some(change) if change.action == Action::Remove || change.action != Action::Keep && !change.needs().contains(removed) => Ok((removed, consumer)),
+            Some(change) if change.action == Action::Remove || change.recorded && change.action.is_change() && !change.prerequisites().any(|needed| needed == removed) => Ok((removed, consumer)),
             _ => Err(Invalid::Stranded { removed: removed.clone(), consumer: consumer.clone() }),
         });
         let released = released.collect::<Result<Vec<_>, _>>()?;
         released.into_iter().for_each(|(removed, consumer)| by_address.get_mut(removed).into_iter().for_each(|change| _ = change.dependencies.insert(consumer.clone())));
 
-        let missing = by_address.iter().find_map(|(address, change)| Some((address, change.needs().into_iter().find(|needed| !by_address.contains_key(*needed))?)));
+        let missing = by_address.iter().find_map(|(address, change)| Some((address, change.prerequisites().filter(|needed| !by_address.contains_key(*needed)).min()?)));
         missing.map_or(Ok(()), |(address, needs)| Err(Invalid::Missing { change: address.clone(), needs: needs.clone() }))?;
-        let is_undeclared =
-            |(_, Input { producer, name, r#type }): &(&String, &Input<Address>)| by_address.get(producer).and_then(|made| made.outputs.get(name)).is_none_or(|output| output.r#type != *r#type);
+        let is_undeclared = |(_, Input { producer, name, output }): &(&String, &Input<Address>)| by_address.get(producer).and_then(|made| made.outputs.get(name)) != Some(output);
         let undeclared = by_address.iter().find_map(|(address, change)| Some((address, change.inputs.iter().find(is_undeclared)?.0)));
         undeclared.map_or(Ok(()), |(address, input)| Err(Invalid::Undeclared { change: address.clone(), input: input.clone() }))?;
 
-        let mut graph = StableDiGraph::<_, ()>::with_capacity(by_address.len(), 0);
-        let nodes = by_address.into_iter().map(|(address, change)| (address, graph.add_node(change))).collect::<BTreeMap<_, _>>();
-        let edges = nodes.values().flat_map(|&node| graph[node].needs().into_iter().chain(&graph[node].after).filter_map(|earlier| nodes.get(earlier)).map(move |&earlier| (node, earlier)));
-        edges.collect::<Vec<_>>().into_iter().for_each(|(node, earlier)| _ = graph.add_edge(node, earlier, ()));
-        let components = tarjan_scc(&graph);
+        let mut graph = DiGraph::<_, ()>::with_capacity(by_address.len(), 0);
+        let nodes = by_address.keys().map(|address| (address, graph.add_node(address))).collect::<BTreeMap<_, _>>();
+        let edges = by_address
+            .values()
+            .zip(nodes.values())
+            .flat_map(|(change, &node)| change.needs().into_iter().chain(&change.after).rev().filter_map(|earlier| nodes.get(earlier)).map(move |&earlier| (earlier, node)));
+        edges.for_each(|(earlier, node)| _ = graph.add_edge(earlier, node, ()));
+        let components = kosaraju_scc(&graph);
         let cycles = components
             .iter()
+            .rev()
             .filter(|members| members.len() > 1 || members.first().is_some_and(|&node| graph.contains_edge(node, node)))
-            .map(|members| members.iter().map(|&node| graph[node].address.clone()).collect())
+            .map(|members| members.iter().map(|&node| graph[node].clone()).collect())
             .collect::<Vec<_>>();
         cycles.is_empty().ok_or(Invalid::Cycles(cycles))?;
-        Ok(Self(components.into_iter().flatten().filter_map(|node| graph.remove_node(node)).collect()))
+        let mut ordered = by_address.into_values().map(Some).collect_vec();
+        Ok(Self(components.into_iter().rev().flatten().filter_map(|node| ordered.get_mut(node.index())?.take()).collect()))
     }
 
     #[must_use]
-    pub fn select(self, chosen: impl Fn(&Change<Address, Work>) -> bool) -> (Self, BTreeSet<Address>) {
-        let included = self.iter().rev().fold(BTreeSet::new(), |mut included, change| {
-            let is_selected = chosen(change) || included.contains(&change.address);
-            included.extend(is_selected.then(|| change.needs().into_iter().chain([&change.address]).cloned()).into_iter().flatten());
-            included
+    pub fn select(mut self, chosen: impl Fn(&Change<Address, Work>) -> bool) -> (Self, BTreeSet<Address>) {
+        let mut included = BTreeSet::new();
+        self.iter().rev().for_each(|change| {
+            let selected = chosen(change) || included.contains(&change.address);
+            included.extend(selected.then(|| change.prerequisites().chain([&change.address]).cloned()).into_iter().flatten());
         });
-        let affected = self.iter().filter(|change| !included.contains(&change.address)).fold(BTreeSet::new(), |mut affected, change| {
-            let is_affected = change.needs().into_iter().any(|needed| included.contains(needed) || affected.contains(needed));
-            affected.extend(is_affected.then(|| change.address.clone()));
-            affected
+        let mut affected = BTreeSet::new();
+        self.0.retain(|change| {
+            let selected = included.contains(&change.address);
+            let reached = !selected && change.prerequisites().any(|needed| included.contains(needed) || affected.contains(needed));
+            affected.extend(reached.then(|| change.address.clone()));
+            selected
         });
-        (Self(self.0.into_iter().filter(|change| included.contains(&change.address)).collect()), affected)
+        (self, affected)
     }
 }
 
 impl<Address: Ord, Work> Graph<Address, Work> {
     #[must_use]
     pub fn waits(&self) -> BTreeMap<&Address, BTreeSet<&Address>> {
-        let by_address = self.iter().map(|change| (&change.address, change)).collect::<BTreeMap<_, _>>();
-        self.iter().fold(BTreeMap::new(), |mut waits, change| {
-            let earlier = change.needs().into_iter().chain(&change.after).filter_map(|earlier| by_address.get(earlier));
-            let nearest =
-                earlier.flat_map(
-                    |dependency| {
-                        if dependency.action.is_change() { Either::Left(once(&dependency.address)) } else { Either::Right(waits.get(&dependency.address).into_iter().flatten().copied()) }
-                    },
-                );
-            let nearest = nearest.collect::<BTreeSet<_>>();
+        let changing = self.changes().map(|change| &change.address).collect::<BTreeSet<_>>();
+        let mut waits = BTreeMap::<&Address, BTreeSet<&Address>>::new();
+        self.iter().for_each(|change| {
+            let nearest = change
+                .prerequisites()
+                .chain(&change.after)
+                .flat_map(|earlier| match changing.get(earlier) {
+                    Some(&address) => Either::Left(once(address)),
+                    None => Either::Right(waits.get(earlier).into_iter().flatten().copied()),
+                })
+                .collect();
             waits.insert(&change.address, nearest);
-            waits
-        })
+        });
+        waits
     }
 }
 
-impl<Address: Clone + PartialEq, Work: Serialize> Graph<Address, Work> {
+impl<Address: Ord, Work: Serialize> Graph<Address, Work> {
     #[must_use]
-    pub fn carries(&self, address: &Address, record: &Record<Address>) -> bool {
-        self.iter().find(|change| change.address == *address).is_some_and(|change| serde_json::to_value(&change.work).is_ok_and(|work| record.matching_request(change, &work, None).is_ok()))
+    pub fn carries(&self, release: Uuid, address: &Address, record: &Record<Address>) -> bool {
+        self.iter().find(|change| change.recorded && &change.address == address).is_some_and(|change| {
+            record.current().is_some_and(|request| {
+                request.release == Some(release)
+                    && request.protected == change.protected
+                    && request.dependencies.iter().eq(change.needs())
+                    && serde_json::to_value(&change.work).is_ok_and(|work| request.matches(change, &work))
+            })
+        })
     }
 }
 
@@ -298,9 +318,12 @@ impl<Address, Work> Graph<Address, Work> {
 
     #[must_use]
     pub fn cost(&self) -> Option<Vec<Charge>> {
-        let totals = self.changes().try_fold(BTreeMap::<_, Decimal>::new(), |mut totals, change| {
-            change.cost.as_ref()?.iter().for_each(|Charge { amount, currency, per }| *totals.entry((currency, per)).or_default() += amount);
-            Some(totals)
+        let mut totals = BTreeMap::<_, Decimal>::new();
+        self.changes().try_for_each(|change| {
+            change.cost.as_ref()?.iter().try_for_each(|Charge { amount, currency, per }| {
+                let total = totals.entry((currency, per)).or_default();
+                total.checked_add(*amount).map(|sum| *total = sum)
+            })
         })?;
         Some(totals.into_iter().map(|((currency, per), amount)| Charge { amount, currency: currency.clone(), per: per.clone() }).collect())
     }

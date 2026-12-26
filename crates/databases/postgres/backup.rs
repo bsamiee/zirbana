@@ -12,8 +12,10 @@ use crate::errors::PostgresError;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Snapshot {
     pub database: String,
+    #[cfg_attr(feature = "schema", schemars(with = "String", extend("format" = "date-time")))]
     pub captured: Timestamp,
     pub system: u64,
     pub image: String,
@@ -28,6 +30,8 @@ pub struct Inventory {
     #[serde(default)]
     pub relations: BTreeMap<String, u64>,
     #[serde(default)]
+    pub contents: BTreeMap<String, String>,
+    #[serde(default)]
     pub supplied: BTreeSet<String>,
     pub extensions: BTreeMap<String, BTreeMap<String, Option<String>>>,
     pub views: BTreeMap<String, BTreeMap<String, bool>>,
@@ -35,16 +39,32 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    pub fn changes<'inventory>(&'inventory self, restored: &'inventory Self) -> impl Iterator<Item = InventoryDifference> + 'inventory {
+        chain!(
+            differences("large object", &self.large_objects.entries(), &restored.large_objects.entries()).collect::<Vec<_>>().into_iter(),
+            differences("database setting", &self.locale, &restored.locale),
+            differences("position of sequence", &self.sequences, &restored.sequences),
+            differences("rows of", &self.relations, &restored.relations),
+            differences("contents of", &self.contents, &restored.contents),
+            differences("extension", &self.extensions, &restored.extensions),
+            differences("materialized view", &self.views, &restored.views),
+            differences("subscription", &self.subscriptions, &restored.subscriptions),
+        )
+    }
+
     pub fn verify(&self, restored: &Self) -> Result<VerifiedRestore, PostgresError> {
         let sequences = restored.sequences.iter().map(|(name, &position)| (name.clone(), self.sequences.get(name).map_or(position, |&expected| expected.min(position)))).collect();
-        let [expected_objects, objects] = [self, restored].map(|inventory| BTreeMap::from([("bytes", inventory.large_objects.bytes), ("count", inventory.large_objects.count)]));
-        let is_supplied = |&(name, _): &(&String, &u64)| restored.supplied.contains(name);
-        let [(expected_supplied, expected), (supplied, rows)] = [self, restored].map(|inventory| inventory.relations.iter().partition::<BTreeMap<_, _>, _>(is_supplied));
+        let [expected_objects, objects] = [self, restored].map(|inventory| inventory.large_objects.entries());
+        let [(expected_supplied, expected), (supplied, rows)] =
+            [self, restored].map(|inventory| inventory.relations.iter().partition::<BTreeMap<_, _>, _>(|(name, _)| inventory.supplied.contains(*name)));
+        let [(expected_extension_contents, expected_contents), (extension_contents, contents)] =
+            [self, restored].map(|inventory| inventory.contents.iter().partition::<BTreeMap<_, _>, _>(|(name, _)| inventory.supplied.contains(*name)));
         let lost = chain!(
             differences("large object", &expected_objects, &objects),
             differences("database setting", &self.locale, &restored.locale),
             differences("position of sequence", &self.sequences, &sequences),
             differences("rows of", &expected, &rows),
+            differences("contents of", &expected_contents, &contents),
         );
         NEVec::try_from_vec(lost.collect()).map_or(Ok(()), |differences| Err(PostgresError::Restore(differences)))?;
         Ok(VerifiedRestore {
@@ -54,6 +74,7 @@ impl Inventory {
             changed: chain!(
                 differences("extension", &self.extensions, &restored.extensions),
                 differences("extension rows of", &expected_supplied, &supplied),
+                differences("extension contents of", &expected_extension_contents, &extension_contents),
                 differences("materialized view", &self.views, &restored.views),
                 differences("subscription", &self.subscriptions, &restored.subscriptions),
             )
@@ -68,7 +89,12 @@ pub struct LargeObjects {
     pub bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+impl LargeObjects {
+    fn entries(self) -> BTreeMap<&'static str, u64> { BTreeMap::from([("bytes", self.bytes), ("count", self.count)]) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InventoryDifference {
     pub object: String,
     pub expected: Value,
@@ -88,7 +114,8 @@ impl fmt::Display for InventoryDifference {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VerifiedRestore {
     pub relations: usize,
     pub rows: u128,

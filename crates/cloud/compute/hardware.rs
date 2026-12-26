@@ -7,7 +7,7 @@ use serde::Serialize;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -17,6 +17,7 @@ pub struct Hardware {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpus: Option<u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<String>")]
     pub architectures: Vec<Arch>,
     #[serde(rename = "hardwareWarning", skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,

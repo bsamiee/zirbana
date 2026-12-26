@@ -67,20 +67,21 @@ impl Kind<Team> for Disk {
     }
 
     async fn recover(team: &Team, _: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        let named = team.client.rows(["volumes"], [("name", Owner::name("volume", owner).as_str())]).and_then(|native| Self::observe(team, native));
+        let named = team.client.rows(["volumes"], [("name", Owner::name("volume", owner).as_str()), ("region", team.region()?)]).and_then(|native| Self::observe(team, native));
         Lookup::Owner(owner).select(PROVIDER, named.boxed()).await
     }
 
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         (!request.kind.is_some_and(DiskKind::has_rates)).ok_or_else(|| PROVIDER.refuse("the volume", Refusal::Unsupported("its performance class fixes its IOPS and throughput")))?;
         let size = PROVIDER.gibibytes::<u64>(request.bytes)?;
+        let snapshot = request.source(team).await?;
         let body = json!({
             "name": Owner::name("volume", owner),
             "region": team.region()?,
             "tags": [owner_tag(owner)],
             "size_gigabytes": size,
             "performance_class": request.kind.map(|kind| &kind.name),
-            "snapshot_id": request.snapshot.map(|snapshot| &snapshot.id),
+            "snapshot_id": snapshot.map(|snapshot| snapshot.id),
         });
         let made = team.client.write::<Answer<Volume>>(Method::POST, ["volumes"], &stated(body)).await?.item;
         let grown = OptionFuture::from((made.size_gigabytes < size).then(|| team.act::<Self>(&made.id, json!({ "type": "resize", "size_gigabytes": size }))));

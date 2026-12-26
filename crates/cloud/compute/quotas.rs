@@ -44,7 +44,7 @@ pub enum Order<'input> {
     Address(AddressFamily<'input>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[display("{name} ({scope}) {used}/{limit} in use{}, {required} required", observed.map_or_default(|at| format!(" at {at}")))]
 pub struct Quota {
@@ -54,12 +54,13 @@ pub struct Quota {
     pub limit: u64,
     pub required: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
     pub observed: Option<Timestamp>,
     #[serde(default)]
     pub counts_reservations: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[display("{provider} {account}{}", region.as_ref().map_or_default(|region| format!("/{region}")))]
 pub struct QuotaScope {
     pub provider: Provider,
@@ -77,13 +78,14 @@ impl QuotaScope {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[display("reservation {id} ({account}) has {available} available in {zone} at {observed}")]
 pub struct Reservation {
     pub id: String,
     pub account: String,
     pub zone: String,
     pub available: u32,
+    #[schemars(with = "String")]
     pub observed: Timestamp,
 }
 

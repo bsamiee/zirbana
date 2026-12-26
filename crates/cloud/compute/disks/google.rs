@@ -3,11 +3,11 @@ use core::num::NonZero;
 use async_trait::async_trait;
 use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, RegionDisksResizeRequest, disk, disks, image, instances, region_disks, snapshot};
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{self, Native, Path, last, marks, resource_path, zone_of};
+use zirbana_accounts::compute_engine::{self, Native, Path, current, last, marks, resource_path, zone_of};
 use zirbana_accounts::google::{Mutation, Project};
 use zirbana_accounts::{Discovery, Kind, Location, Lookup, Observation, Operation, ProviderError, Refusal, Submission};
 
-use super::{Change, Disk, DiskKind, Image, Request, Snapshot, bytes, require_ready_snapshot, require_stopped_machine};
+use super::{Change, Disk, DiskKind, Image, Request, Snapshot, bytes, require_stopped_machine};
 use crate::machines::google::{InstanceLookup, PROVIDER};
 use crate::{hardware::architecture, machines::Machine};
 
@@ -28,11 +28,11 @@ impl Kind<Project> for Disk {
     async fn observe(project: &Project, native: model::Disk) -> Result<Observation<Self>, ProviderError> { observed(project, native, InstanceLookup::direct()).await }
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        require_ready_snapshot(project, request.snapshot).await?;
+        let snapshot = request.source(project).await?;
         let (kind, iops, throughput) = performance(zone_of(project, &project.location)?, request.kind);
         let disk = model::Disk::new()
             .set_size_gb(PROVIDER.gibibytes::<i64>(request.bytes)?)
-            .set_or_clear_source_snapshot(request.snapshot.map(|source| format!("projects/{}/global/snapshots/{}", project.id, source.id)))
+            .set_or_clear_source_snapshot(snapshot.map(|source| format!("projects/{}/global/snapshots/{}", project.id, source.id)))
             .set_or_clear_type(kind)
             .set_or_clear_provisioned_iops(iops)
             .set_or_clear_provisioned_throughput(throughput)
@@ -54,25 +54,28 @@ impl Kind<Project> for Disk {
                 }
             }
             Change::Attach(holder) => {
+                let (instance, _) = current::<model::Instance, _>(project, holder.machine).await?;
                 let body = AttachedDisk::new().set_device_name(holder.interface.unwrap_or(name)).set_source(source(project, &found.location, &found.identity.id)?).set_auto_delete(false);
-                let zone = zone_of(project, &holder.machine.location)?;
-                instances::AttachDiskRequest::new().set_zone(zone).set_instance(&holder.machine.identity.id).set_body(body).submit(project).await
+                instances::AttachDiskRequest::new().set_zone(instance.place.name()).set_instance(instance.name).set_body(body).submit(project).await
             }
             Change::Detach(holder) => {
-                let held = found.observed.attached.iter().find(|held| held.machine == holder.machine.identity.id);
-                let device = held.and_then(|held| held.interface.as_deref()).ok_or_else(|| ProviderError::incomplete(PROVIDER, name))?;
-                let zone = zone_of(project, &holder.machine.location)?;
-                instances::DetachDiskRequest::new().set_zone(zone).set_instance(&holder.machine.identity.id).set_device_name(device).submit(project).await
+                let (instance, machine) = current::<model::Instance, _>(project, holder.machine).await?;
+                let link = source(project, &found.location, &found.identity.id)?;
+                let device = device(&machine, &link).filter(|device| holder.interface.is_none_or(|slot| slot == *device)).ok_or_else(|| PROVIDER.refuse(name, Refusal::Replaced))?;
+                instances::DetachDiskRequest::new().set_zone(instance.place.name()).set_instance(instance.name).set_device_name(device).submit(project).await
             }
         }
         .map(Some)
     }
 }
 
+fn device<'machine>(instance: &'machine model::Instance, link: &str) -> Option<&'machine str> {
+    instance.disks.iter().find(|held| held.source.as_deref().map(resource_path) == Some(link))?.device_name.as_deref()
+}
+
 async fn observed(project: &Project, native: model::Disk, instances: InstanceLookup) -> Result<Observation<Disk>, ProviderError> {
     let link = native.self_link.as_deref().map(resource_path);
-    let device = |instance: &model::Instance| instance.disks.iter().find(|held| held.source.as_deref().map(resource_path) == link)?.device_name.clone();
-    let attached = instances.attachments(project, &native.users, device).await?;
+    let attached = instances.attachments(project, &native.users, |instance| device(instance, link?).map(str::to_owned)).await?;
     let count = |value: Option<i64>| value?.try_into().ok().and_then(NonZero::new);
     let kind = last(native.r#type.as_deref()).map(|kind| DiskKind { name: kind, iops: count(native.provisioned_iops), throughput: count(native.provisioned_throughput) });
     let found = native.observation(native.status == Some(disk::Status::Ready), Disk { bytes: bytes(native.size_gb), kind, attached })?;

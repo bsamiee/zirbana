@@ -21,11 +21,14 @@ use zirbana_accounts::{Discovery, Kind, Natives, Observation, Operation, Owner, 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request};
 use crate::disks::google::{id_from_link, performance};
 use crate::disks::{Attachment, Disk, check_exclusive, owned_disks};
+use crate::inventory::{KeyAuthority, LoginKey};
 use crate::{hardware::Hardware, offers};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const OS_LOGIN: &str = "enable-oslogin";
+const SSH_KEYS: &str = "ssh-keys";
+const BLOCK_PROJECT_KEYS: &str = "block-project-ssh-keys";
 
 pub(crate) const PROVIDER: Provider = Provider::Google;
 
@@ -56,14 +59,14 @@ impl InstanceLookup {
         let keyed = |instance: model::Instance| Some((resource_path(instance.self_link.as_deref()?).to_owned(), instance));
         let listed = || model::Instance::list(project, None).filter_map(move |found| ready(found.ok().and_then(keyed))).collect();
         let held = users.iter().map(async |user| match model::Instance::path(project, &project.location, user) {
-            Ok(path) => {
+            Ok(path) if project.location.zone.as_deref() == Some(path.place.name()) => {
                 let interface = match self.0.get_or_init(listed).await.get(resource_path(user)) {
                     Some(instance) => interface_of(instance),
                     None => model::Instance::read(project, path).await?.as_ref().and_then(&interface_of),
                 };
                 Ok(Attachment { machine: path.name.to_owned(), interface })
             }
-            Err(_) => Ok(Attachment { machine: resource_path(user).to_owned(), .. }),
+            Ok(_) | Err(_) => Ok(Attachment { machine: resource_path(user).to_owned(), .. }),
         });
         join_all(held).await.into_iter().collect()
     }
@@ -102,7 +105,7 @@ impl Kind<Project> for Machine {
             register(project, request.public_key).await?;
             vec![(OS_LOGIN, "TRUE".to_owned())]
         } else {
-            vec![("ssh-keys", format!("{}:{}", launch.user, request.public_key)), ("block-project-ssh-keys", "TRUE".to_owned())]
+            vec![(SSH_KEYS, format!("{}:{}", launch.user, request.public_key)), (BLOCK_PROJECT_KEYS, "TRUE".to_owned())]
         };
         let instance = model::Instance::new()
             .set_description(request.name)
@@ -194,6 +197,7 @@ impl Kind<Project> for Machine {
             size,
             hardware: Hardware { vcpus, ..hardware },
             disks: disks.collect(),
+            ephemeral_data: native.disks.iter().any(|disk| disk.r#type == Some(attached_disk::Type::Scratch)),
             interfaces: interfaces.iter().filter_map(|held| Some(NetworkInterface { id: held.name.clone()?, primary: held.name.as_deref() == Some("nic0") })).collect(),
             public: addresses(public)?,
             private: addresses(private)?,
@@ -217,6 +221,57 @@ pub(crate) async fn user(project: &Project, machine: &Observation<Machine>, publ
     Ok(logins.max_by_key(|login| login.primary).map(|login| login.username))
 }
 
+pub(crate) async fn key_authority(project: &Project, machine: &Observation<Machine>, key: LoginKey<'_>) -> Result<KeyAuthority, ProviderError> {
+    let (_, instance) = current::<model::Instance, _>(project, machine).await?;
+    authority(project, instance.metadata.as_ref(), key).await
+}
+
+pub(crate) async fn place_key(project: &Project, machine: &Observation<Machine>, key: LoginKey<'_>, present: bool) -> Result<(), ProviderError> {
+    let (path, instance) = current::<model::Instance, _>(project, machine).await?;
+    let mut held = instance.metadata.unwrap_or_default();
+    let keys = metadata_value(Some(&held), SSH_KEYS).unwrap_or_default();
+    match (authority(project, Some(&held), key).await?, present) {
+        (KeyAuthority::Shared, _) => Err(PROVIDER.refuse(path.name, "the VM uses OS Login, a project key or an expiring SSH key")),
+        (KeyAuthority::Machine, true) | (KeyAuthority::Guest, false) => Ok(()),
+        (KeyAuthority::Guest, true) | (KeyAuthority::Machine, false) => {
+            let placed = present.then(|| format!("{}:{}", key.user, key.public));
+            let retained = keys.lines().filter(|line| !same_key(line, key)).chain(placed.as_deref()).join("\n");
+            held.items.retain(|item| item.key.as_deref() != Some(SSH_KEYS));
+            held.items.push(metadata::Items::new().set_key(SSH_KEYS).set_value(retained));
+            let operation = instances::SetMetadataRequest::new().set_zone(path.place.name()).set_instance(path.name).set_body(held).submit(project).await?;
+            project.finish(&operation, "update the VM SSH keys").await
+        }
+    }
+}
+
+fn metadata_value<'held>(metadata: Option<&'held Metadata>, key: &str) -> Option<&'held str> { metadata?.items.iter().find(|item| item.key.as_deref() == Some(key))?.value.as_deref() }
+
+async fn authority(project: &Project, local: Option<&Metadata>, key: LoginKey<'_>) -> Result<KeyAuthority, ProviderError> {
+    let inherits = !metadata_value(local, BLOCK_PROJECT_KEYS).is_some_and(enabled);
+    let login = metadata_value(local, OS_LOGIN);
+    let shared = OptionFuture::from((inherits || login.is_none()).then(|| shared_metadata(project))).await.transpose()?.flatten();
+    let governed = login.or_else(|| metadata_value(shared.as_ref(), OS_LOGIN)).is_some_and(enabled);
+    let inherited = inherits && metadata_value(shared.as_ref(), SSH_KEYS).is_some_and(|keys| keys.lines().any(|line| same_key(line, key)));
+    let mut matching = metadata_value(local, SSH_KEYS).unwrap_or_default().lines().filter(|line| same_key(line, key));
+    Ok(match matching.next() {
+        _ if governed || inherited => KeyAuthority::Shared,
+        Some(first) if first.contains("google-ssh") || matching.any(|line| line.contains("google-ssh")) => KeyAuthority::Shared,
+        Some(_) => KeyAuthority::Machine,
+        None => KeyAuthority::Guest,
+    })
+}
+
+fn enabled(value: &str) -> bool { value.eq_ignore_ascii_case("true") || value == "1" }
+
+fn same_key(line: &str, key: LoginKey<'_>) -> bool {
+    line.split_once(':').is_some_and(|(user, public)| user == key.user && public.split_whitespace().take(2).eq(key.public.split_whitespace().take(2)))
+}
+
+async fn shared_metadata(project: &Project) -> Result<Option<Metadata>, ProviderError> {
+    let found = project.client.open(Projects::builder()).await?.get().set_project(&project.id).send().await;
+    Ok(optional(found, "read the metadata of the project")?.and_then(|found| found.common_instance_metadata))
+}
+
 async fn register(project: &Project, public_key: &str) -> Result<(), ProviderError> {
     let unnamed = || PROVIDER.refuse(&project.id, Refusal::Unsupported("the project uses OS Login, which takes the SSH key of a Google or service account alone"));
     let account = project.client.account().await?.ok_or_else(unnamed)?;
@@ -225,18 +280,9 @@ async fn register(project: &Project, public_key: &str) -> Result<(), ProviderErr
 }
 
 async fn uses_os_login(project: &Project, instance: Option<&Metadata>) -> Result<bool, ProviderError> {
-    let stated = |metadata: Option<&Metadata>| {
-        let item = metadata?.items.iter().find(|item| item.key.as_deref() == Some(OS_LOGIN))?;
-        Some(item.value.as_deref().is_some_and(|value| value.eq_ignore_ascii_case("true")))
-    };
-    let everywhere = async || {
-        let found = project.client.open(Projects::builder()).await?.get().set_project(&project.id).send().await;
-        let found = optional(found, "read the metadata of the project")?;
-        Ok(stated(found.as_ref().and_then(|found| found.common_instance_metadata.as_ref())) == Some(true))
-    };
-    match stated(instance) {
-        Some(is_on) => Ok(is_on),
-        None => project.client.cache.get(&format!("{}/{OS_LOGIN}", project.id), everywhere).await,
+    match metadata_value(instance, OS_LOGIN) {
+        Some(value) => Ok(enabled(value)),
+        None => Ok(metadata_value(shared_metadata(project).await?.as_ref(), OS_LOGIN).is_some_and(enabled)),
     }
 }
 

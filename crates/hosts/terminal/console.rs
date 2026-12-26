@@ -5,7 +5,7 @@ use rustix::termios::Winsize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::process::is_closed;
-use crate::raw_mode::{RawGuard, Terminal, TerminalError, during, log_restore_failure};
+use crate::raw_mode::{RawGuard, Terminal, TerminalError, during};
 use crate::standard_streams::{Reader, Writer};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -58,7 +58,7 @@ impl<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> C
             result = sending => result,
             result = resizing => result,
         };
-        ended.inspect(|_| raw.map_or(Ok(()), RawGuard::restore).unwrap_or_else(log_restore_failure))
+        ended.and_then(|value| raw.map_or(Ok(()), RawGuard::restore).map(|()| value).map_err(failed))
     }
 }
 

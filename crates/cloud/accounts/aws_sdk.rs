@@ -92,7 +92,7 @@ pub fn status(code: &str) -> Option<StatusCode> {
         "MethodNotAllowed" => Some(StatusCode::METHOD_NOT_ALLOWED),
         "NotImplemented" => Some(StatusCode::NOT_IMPLEMENTED),
         "PreconditionFailed" => Some(StatusCode::PRECONDITION_FAILED),
-        "DependencyViolation" => Some(StatusCode::CONFLICT),
+        "ConditionalRequestConflict" | "DependencyViolation" => Some(StatusCode::CONFLICT),
         code if code.starts_with("Incorrect") || code.ends_with("InUse") => Some(StatusCode::CONFLICT),
         code if code.contains("NotFound") || code.starts_with("NoSuch") => Some(StatusCode::NOT_FOUND),
         code => THROTTLING_ERRORS.contains(&code).then_some(StatusCode::TOO_MANY_REQUESTS),

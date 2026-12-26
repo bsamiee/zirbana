@@ -48,7 +48,7 @@ pub trait ZoneProvider: Supplier<Zone> {
 
 // --- [ZONES]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum Visibility {
@@ -56,7 +56,7 @@ pub enum Visibility {
     Private,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Zone {
     pub domain: String,
@@ -70,6 +70,8 @@ pub struct Zone {
 impl Resource for Zone {
     type Change<'input> = Fixed;
     type Request<'input> = &'input str;
+
+    fn native_account(&self) -> Option<&str> { self.account.as_deref() }
 
     fn compare(_: &Observation<Self>, _: &Fixed, _: Provider) -> Standing { Standing::Settled }
 }
@@ -182,7 +184,10 @@ impl ZoneClient {
     pub async fn records(&self, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let shares_name = |key: &RecordKey, wanted: &RecordKey| key.name == wanted.name && (key == wanted || [key.kind, wanted.kind].contains(&RecordType::CNAME));
         let is_relevant = |row: &Observation<Record>| keys.is_none_or(|keys| keys.iter().any(|wanted| shares_name(&row.observed.key, wanted)));
-        Ok(self.managed()?.records(&self.zone, keys).await?.into_iter().filter(is_relevant).collect())
+        match keys {
+            Some(keys) if keys.is_empty() => Ok(Vec::new()),
+            _ => Ok(self.managed()?.records(&self.zone, keys).await?.into_iter().filter(is_relevant).collect()),
+        }
     }
 
     pub async fn other_records(&self, known: &BTreeSet<RecordKey>) -> Result<BTreeSet<RecordKey>, DnsError> { Ok(&contents(self.managed()?, &self.zone).await? - known) }

@@ -41,7 +41,7 @@
             { "id": "instance:cloud", "service": "postgres", "hosted": { "refused": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } } }
         ],
         "containers": [
-            { "id": "container:told", "image": "busybox:1.37.0", "keep": { "ready": { "refused": "notify" } } },
+            { "id": "container:told", "image": "busybox:1.37.0", "run": "manual", "keep": { "ready": { "refused": { "exec": ["true"] } } } },
             { "id": "container:silent", "image": "busybox:1.37.0", "keep": { "ready": { "refused": { "http": "/health" } } } },
             { "id": "container:apart", "image": "busybox:1.37.0", "keep": { "ready": { "http": ":9100/health" } } },
             { "id": "container:probed", "image": "busybox:1.37.0", "port": 7700, "keep": { "ready": { "http": "/health" } } }

@@ -26,7 +26,7 @@ fn evaluating(docker: &Docker, platform: &Platform) -> io::Result<impl AsyncFn(E
     own(docker, &[Object::Labelled(&namespace.key(Label::Project), &Project::helper(namespace.clone()).to_string())])?;
     let readings = Cache::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join("readings"), env!("CARGO_MANIFEST_DIR").into());
     let evaluator = Evaluator { cache: readings, namespace, .. };
-    Ok(async move |evaluation: Evaluation<'_>| evaluator.run(docker, platform, evaluation).await)
+    Ok(async move |evaluation: Evaluation<'_>| evaluator.run(docker, platform, evaluation, &BTreeMap::default()).await)
 }
 
 async fn working(case: &str) -> Result<WorkingTree, Box<dyn Error>> {

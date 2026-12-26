@@ -5,7 +5,9 @@ use std::io;
 use std::process::Output;
 use std::sync::Arc;
 
+use hyper::Method;
 use rstest::rstest;
+use rustix::process::Signal;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -17,8 +19,8 @@ use zirbana_deployment::state::DeploymentIdentity;
 use zirbana_faults::{Fault, Line};
 use zirbana_state::Holder;
 
-use crate::support::BUSYBOX;
 use crate::support::machine::{Machine, WITHIN, answering, app, with};
+use crate::support::{BUSYBOX, interrupt_worker};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -56,7 +58,7 @@ impl Ending {
 
     async fn leaves_open(self, machine: &Machine, line: &Line) -> Result<bool, Box<dyn Error>> {
         match self {
-            Self::Killed => Ok(line.until_killed(machine.engine(&["apply", "production"]).output()).await.is_none()),
+            Self::Killed => Ok(interrupt_worker(line, &mut machine.engine(&["apply", "production"]), Signal::KILL).await?),
             Self::WithoutDocker => {
                 let mut applying = pin!(machine.apply());
                 match line.until_killed(&mut applying).await {
@@ -99,16 +101,17 @@ async fn a_release_left_open_is_named_by_a_repair_that_creates_nothing_and_finis
     machine.converge().await?;
 
     release(&machine, "next")?;
-    machine.through(&line, |_, uri| uri.path().ends_with("/archive"))?;
+    machine.through(&line, |method, uri| *method == Method::PUT && uri.path().ends_with("/archive"))?;
     assert!(ending.leaves_open(&machine, &line).await?, "the run ends before it switches the route");
     let during = machine.served("example.org").await?;
     machine.reconnect()?;
 
-    let (_, Unlocked { removed }) = answered(machine.engine(&["state", "unlock", "--json", "production"])).await?;
-    assert_eq!(removed.iter().map(|holder| holder.command.as_str()).collect::<Vec<_>>(), ending.claims(), "the claims that were left");
+    let pending = machine.state().await?.pending().cloned().ok_or("the interrupted release has no pending revision")?;
+    let (unlocked, Unlocked { removed }) = answered(machine.engine(&["state", "unlock", "--json", "production"])).await?;
+    assert_eq!((unlocked, removed.iter().map(|holder| holder.command.as_str()).collect::<Vec<_>>().as_slice()), (true, ending.claims()), "the claims that were left");
     let ((is_settled, repaired), changed) = machine.changes(answered::<Repaired>(machine.engine(&["state", "repair", "--json", "production"]))).await?;
     let unsettled = repaired.resources.iter().filter(|(address, outcome)| outcome.is_err() && *address != "app:web/release").collect::<Vec<_>>();
-    assert_eq!((is_settled, repaired.pending.is_some(), unsettled), (false, true, Vec::new()), "the release alone is left to the next apply: {repaired:?}");
+    assert_eq!((is_settled, repaired.pending.as_ref(), unsettled), (false, Some(&pending), Vec::new()), "the release alone is left to the next apply: {repaired:?}");
     assert!(!changed.iter().any(|event| event.starts_with("create ")), "a repair creates no container: {changed:?}");
     let served = [during, machine.served("example.org").await?];
     assert!(served.iter().all(|word| ["former", "next"].contains(&word.as_str())), "the route answers {served:?} before and after the repair");

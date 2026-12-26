@@ -25,7 +25,7 @@ pub(crate) struct Images {
     engines: BTreeMap<ServiceEngine, ImageDigest>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display, strum::IntoStaticStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display, strum::IntoStaticStr, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -47,6 +47,68 @@ impl ServiceEngine {
 
     #[must_use]
     pub const fn is_runnable(self) -> bool { self.offering().requirements.is_some() }
+
+    pub(crate) fn accepts(self, name: &str, value: &zirbana::values::SettingValue) -> bool {
+        use zirbana::values::SettingValue::{Boolean, Integer, Text};
+
+        let flag = |separators: &[char]| name.split(separators).all(|word| !word.is_empty() && word.bytes().all(|letter| letter.is_ascii_alphanumeric() || letter == b'_'));
+        let natural = matches!(value, Integer(0..));
+        match self {
+            Self::Postgres => true,
+            Self::Valkey | Self::Redis => match name {
+                "io-threads" => matches!(value, Integer(1..=128)) || self == Self::Valkey && matches!(value, Integer(129..=256)),
+                "timeout" | "tcp-keepalive" => matches!(value, Integer(seconds @ 0..) if i32::try_from(*seconds).is_ok()),
+                "maxclients" => matches!(value, Integer(count @ 1..) if u32::try_from(*count).is_ok()),
+                "aclfile"
+                | "user"
+                | "requirepass"
+                | "port"
+                | "bind"
+                | "dir"
+                | "databases"
+                | "save"
+                | "dbfilename"
+                | "appendonly"
+                | "appendfilename"
+                | "appenddirname"
+                | "maxmemory"
+                | "maxmemory-policy"
+                | "shutdown-timeout"
+                | "repl-diskless-sync-delay"
+                | "daemonize"
+                | "include" => false,
+                _ => flag(&['-']) && !name.bytes().any(|letter| letter.is_ascii_uppercase()) && !matches!(value, Text(text) if text.starts_with("--")),
+            },
+            Self::Seaweedfs => match name {
+                "idleTimeout" | "master.volumeSizeLimitMB" => matches!(value, Integer(1..)),
+                "volume.max" | "volume.compactionMBps" | "volume.concurrentUploadLimitMB" | "volume.concurrentDownloadLimitMB" => natural,
+                "volume.index" => matches!(value, Text(mode) if matches!(mode.as_str(), "memory" | "leveldb" | "leveldbMedium" | "leveldbLarge")),
+                "dir" | "ip" | "ip.bind" | "s3" | "s3.config" | "master.telemetry" | "webdav" | "admin.ui" | "admin.port.legacy" | "s3.autoCreateBucket" | "s3.allowedOrigins" | "s3.iam.readOnly" =>
+                    false,
+                _ => flag(&['.', '-']) && !name.starts_with("s3.port"),
+            },
+            Self::Rustfs => match name {
+                "RUSTFS_API_RATE_LIMIT_ENABLE" => matches!(value, Boolean(_)),
+                "RUSTFS_API_RATE_LIMIT_RPM" | "RUSTFS_API_RATE_LIMIT_BURST" | "RUSTFS_API_RATE_LIMIT_BUCKET_RPM" | "RUSTFS_API_RATE_LIMIT_BUCKET_BURST" =>
+                    matches!(value, Integer(count) if u32::try_from(*count).is_ok()),
+                "RUSTFS_API_MAX_CONNECTIONS" => natural,
+                "RUSTFS_API_OBJECT_MAX_VERSIONS" => matches!(value, Integer(1..)),
+                "RUSTFS_VOLUMES"
+                | "RUSTFS_ADDRESS"
+                | "RUSTFS_ACCESS_KEY"
+                | "RUSTFS_ACCESS_KEY_FILE"
+                | "RUSTFS_SECRET_KEY"
+                | "RUSTFS_SECRET_KEY_FILE"
+                | "RUSTFS_SSE_S3_MASTER_KEY"
+                | "RUSTFS_CONSOLE_ENABLE"
+                | "RUSTFS_CHECK_UPDATE"
+                | "RUSTFS_OBS_LOG_DIRECTORY"
+                | "RUSTFS_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT" => false,
+                _ => name.starts_with("RUSTFS_") && flag(&['_']) && !name.bytes().any(|letter| letter.is_ascii_lowercase()),
+            },
+            Self::Traefik | Self::Zitadel | Self::Cloudflared => false,
+        }
+    }
 
     const fn offering(self) -> Offering {
         match self {
@@ -132,7 +194,7 @@ pub fn interface(category: ServiceKind) -> Interface {
         ServiceKind::Resource(ResourceKind::Kv) => Interface { engine: Some(ServiceEngine::Valkey), .. },
         ServiceKind::Resource(ResourceKind::Identity) => Interface { engine: Some(ServiceEngine::Zitadel), .. },
         ServiceKind::ReverseProxy => Interface { engine: Some(ServiceEngine::Traefik), keeps_data: false, .. },
-        ServiceKind::Process | ServiceKind::SecretStore => Interface { keeps_data: false, .. },
+        ServiceKind::Process => Interface { keeps_data: false, .. },
     }
 }
 

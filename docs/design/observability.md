@@ -1,18 +1,6 @@
 # [OBSERVABILITY]
 
-Zirbana samples machines, containers and databases, probes addresses and sends alerts when you run a command for it. Nothing runs unattended: a deployment installs no collector, no schedule and no alert receiver. To watch an environment around the clock, schedule these commands on a computer outside the machines they watch. Apps send their own metrics, logs and traces to the collector you declare, without a Zirbana process in between.
-
-| [INDEX] | [COMMAND]             | [EFFECT]                                                                   |
-| :-----: | :-------------------- | :------------------------------------------------------------------------- |
-|  [01]   | `metrics`             | Samples an environment once, and keeps or sends the sample when asked      |
-|  [02]   | `telemetry query`     | Reads the history on this computer                                         |
-|  [03]   | `telemetry serve`     | Receives OTLP into that history and shows it on a page, until interrupted  |
-|  [04]   | `telemetry releases`  | Copies the release operations the state still holds into the history       |
-|  [05]   | `telemetry probe`     | Checks one address, once or at an interval                                 |
-|  [06]   | `telemetry slo`       | Judges stored checks and sends alerts to a webhook                         |
-|  [07]   | `telemetry alert`     | Judges the declared limits on stored metrics and sends alerts to a webhook |
-|  [08]   | `telemetry retention` | Shows or changes how long the history keeps each signal                    |
-|  [09]   | `cost`                | Reads prices, and account charges for the dates you give                   |
+`metrics` samples a system once. `telemetry` receives and queries metrics, logs and traces, and runs probes and evaluations on demand. For continuous operation, declare collection and monitoring in an environment, then apply it. Use the telemetry dashboard to investigate signals and `alert list` to read incidents.
 
 ## [01]-[SAMPLES]
 
@@ -20,111 +8,151 @@ Zirbana samples machines, containers and databases, probes addresses and sends a
 zirbana metrics production --retain
 ```
 
-`metrics` connects to each declared machine over SSH, reads all sources at the same time and installs nothing. Without an environment, it samples this computer.
+`metrics production` samples machines in parallel over SSH and reaches hosted PostgreSQL through a machine in the environment. Each sampling step gets up to 60 seconds. The computer running the command contacts declared `scrape` endpoints directly. Omit the environment to sample only this computer.
 
-| [INDEX] | [SOURCE]                    | [MEASURED]                                                                                 |
-| :-----: | :-------------------------- | :----------------------------------------------------------------------------------------- |
-|  [01]   | Machine                     | CPU, load, memory, swap, disks, filesystems, network and uptime, on Linux also pressure    |
-|  [02]   | Containers of the project   | CPU, memory, network, disk, limits, restarts and health. State alone for stopped ones      |
-|  [03]   | PostgreSQL in a container   | Connections, oldest transaction and lock wait, WAL, archiving, replication, database sizes |
-|  [04]   | PgBouncer                   | Used and idle connections, waiting clients and their longest wait                          |
-|  [05]   | Valkey, Redis in containers | Clients, memory, commands, hits, evictions, replication and persistence                    |
-|  [06]   | Declared `scrape` endpoint  | Everything it publishes for Prometheus or OpenMetrics                                      |
+| [INDEX] | [SOURCE]                   | [MEASUREMENTS]                                                                           |
+| :-----: | :------------------------- | :--------------------------------------------------------------------------------------- |
+|  [01]   | Machine                    | CPU, memory, swap, load, disks, filesystems, network, uptime and Linux pressure          |
+|  [02]   | Project container          | CPU, memory, network, disk, limits, restarts and health. Stopped containers report state |
+|  [03]   | PostgreSQL container       | Connections, oldest transaction and lock wait, WAL, replication, archives and sizes      |
+|  [04]   | PgBouncer                  | Used and idle connections, waiting clients and longest wait                              |
+|  [05]   | Valkey or Redis container  | Clients, memory, commands, hits, evictions, replication and persistence                  |
+|  [06]   | Queues and streams         | Queue state, consumer lag and outbox backlog from PostgreSQL                             |
+|  [07]   | Hosted PostgreSQL          | Database statistics over the recorded connection                                         |
+|  [08]   | Daemons                    | Supervisor activity and restart count when available                                     |
+|  [09]   | Ingress                    | Loaded routes, requests, server errors, latency histograms and certificate expiry        |
+|  [10]   | Declared `scrape` endpoint | Prometheus or OpenMetrics series                                                         |
 
-Managed databases, buckets, queues, streams, routes and daemons are not measured. A proxy or an object store in a container counts as a container alone. When such a service publishes Prometheus metrics, declare its endpoint with `scrape`. The computer that runs `metrics` calls the endpoint directly and not over SSH, so it must reach the address. Samples of this computer leave declared endpoints out.
+Use `scrape` for other services that publish metrics. Endpoints can share a service name when each has a distinct `instance`. It defaults to the host, port and path. An explicit name keeps the series identifiable when the URL changes. The response limit `maximum` defaults to 16 MiB. Each scrape uses its own `timeout`, then the backend's, then one minute.
 
-Each step gets 60 seconds, so one slow machine does not hold up the others. Answers of an endpoint over 16 MiB are refused unless its `scrape` allows more with `maximum`.
+`route.up` reports whether the ingress proxy loaded the route. Use a probe to measure reachability. The proxy counts requests in `route.requests`, HTTP 5xx responses in `route.errors` and request times in seconds in the `route.request.duration` histogram.
 
 ### [01.1]-[ABSENT_SAMPLES]
 
-Failed readings never become a zero. When a machine, container, server or endpoint cannot be read, `metrics` prints the cause, keeps everything it could read and exits with status 69.
+`metrics` reports failed reads and rejected metric families, keeps successful readings and exits with status 69 for a partial sample. The retained `collection.success` series records 1 for success and 0 for a failed or partial attempt. `collection.source` names the source. Failure logs use `collection.failed`.
 
-Only successful readings enter the history. A gap in a series therefore does not tell whether the machine was down, the reading failed or nobody ran the command. Only the output of the run tells them apart, so let your schedule keep it.
+Failed reads leave the last successful value at its original timestamp. Compare its age with the latest attempt. A gap in both can mean the collector itself stopped.
 
 ## [02]-[HISTORY]
 
-`--retain` stores a sample in `~/.zirbana/store/observations.sqlite3`. Without it, or `--otlp`, `metrics` prints the sample and stores nothing. This file serves all projects of one user on one computer. Teammates and runners each have a history of their own. Name another file with `--history` or `ZIRBANA_OBSERVATIONS`.
+`metrics` prints the sample. Add `--retain` or `--otlp` to save it in `~/.zirbana/store/observations.sqlite3`, shared by one user's projects on this computer. Choose another file with `--history` or `ZIRBANA_OBSERVATIONS`. The flag takes precedence.
 
 ```sh
 zirbana telemetry query series --environment production --metric system.filesystem.usage --step 5m
-zirbana telemetry query errors --namespace shop --since 2026-12-01T00:00:00Z
-zirbana telemetry query services --deployment <release> --baseline <earlier-release>
+zirbana telemetry query series --shared production --service storefront --instance east
+zirbana telemetry query routes --shared production --route / --deployment <release> --baseline <earlier-release>
+zirbana telemetry query errors --shared production --since 2026-12-01T00:00:00Z
+zirbana telemetry query services --shared production --deployment <release> --baseline <earlier-release>
 ```
 
-Queries cover the last hour and return at most 100 records, unless `--since` and `--limit` say otherwise. The last example compares request times and error rates of both releases, from spans that apps sent to `telemetry serve`. `zirbana state history production` lists release IDs.
+`--environment` filters records in the selected history. `--shared production` queries the [shared receiver](#033-continuous_collection) directly at its declared URL. For historical queries, the backend and environment become the default filters. History defaults to the last hour and 100 records. Set `--since`, `--until` and `--limit` to change the range. Use `--before` with a batch sequence to read earlier batches.
 
-Metrics, logs and traces stay for 7 days after their receipt, and probe checks for 90 days. `telemetry retention logs --age 30d` and `telemetry retention --checks 180d` change that. Later writes delete what is older, except a batch that a collector is still owed. The file shrinks with what it holds, and no option bounds it in bytes.
+Use `zirbana state history production` for release IDs. Compare `--deployment` with `--baseline` over a range covering both releases. The dashboard and CLI compare request counts, p50, p95, p99 and error rates by source.
 
-`telemetry serve` accepts OTLP over HTTP and gRPC on `127.0.0.1:4318` and shows the history as a page there. With `--otlp <destination>` it also sends each batch on to the collector that the `OTEL_EXPORTER_OTLP_*` variables of its shell name, every five seconds while it runs. It refuses its own address as collector, which is what `OTEL_EXPORTER_OTLP_ENDPOINT` stands for when it is unset. It asks for no login: with `--bind` on another address, everybody who reaches it can read the history and write to it.
+- `routes` groups ingress histograms by host, path and method
+- `services` uses retained application spans. Sampling by the app can make these counts smaller than the proxy's
 
-Container output is not in the history. [`logs`](../../cli/README.md) reads it from Docker, which keeps 50 MB for each app container and starts over when that file is full. Send logs to a collector to keep them longer.
+For ingress histograms, the proxy service name identifies the release when it includes a revision. Set `--route` to select the exact path. Percentiles are estimates from the buckets. A cumulative series already running at the start needs at least 2 samples in the range to measure growth. Use `batches --metric route.request.duration --json` for the buckets.
+
+Metrics, logs and traces default to seven days from receipt. Probe results default to 90 days from their start. Change the limits in the selected file with `telemetry retention logs --age 30d` or `telemetry retention --checks 180d`. Expiry removes batches even when export is pending.
+
+`zirbana telemetry serve` opens a receiver at `127.0.0.1:4318` by default. It accepts OTLP over HTTP and gRPC, serves the dashboard at `/`, exposes receiver metrics at `/metrics` and answers `/query/{kind}`. Keep the listener private when changing `--bind`. Anyone who can reach it can submit and read signals.
+
+Receiver acknowledgments follow a batch's SQLite commit. The receiver allows eight concurrent writes and eight queries, a ten-second deadline and 64 MiB per request before and after decompression. Set `--in-flight`, `--request-timeout` and `--request-bytes` on `telemetry serve` to change those limits.
+
+[`logs`](../../cli/README.md#013-running_system) reads current container output from Docker. For a replaced container, use `telemetry query batches --shared production --signal logs --service shop --deployment <release>` when the journal collector or the application sent those logs.
 
 ### [02.1]-[RELEASES]
 
-`telemetry releases production` writes each release as a trace, with a log record when a change began or ended and a span for each finished one. Trace ID and `deployment.id` are the release ID, which joins them to the signals of the apps. Each change belongs to the release that made it, also after another release took its place or `apply` forgot it, and such a release has no span of its own. Changes outside a release, as by `destroy`, `state repair` or a backup, are not written. `apply` does not write them.
+`telemetry releases production` imports release operations from deployment state. The release ID becomes the trace ID and `deployment.id`. A request contributes a log and, once finished, a span under the release that made it. The import skips requests outside releases.
 
-For most addresses, state holds the last request alone. Run the command after each deployment, as a release it has not seen shows only the changes that no later one replaced. Later runs add to a release and take nothing away.
+Most addresses retain only their latest request in deployment state. Import after each deployment to preserve request history before later changes replace it. Later imports add newly observed records. Use the release ID for telemetry queries. To [follow or resume an interrupted deployment](releases.md#03-interruption), keep the run ID from the progress events.
 
 ## [03]-[COLLECTOR]
 
-Declare one collector for all environments on `backend`, or another one on an `environment`, which replaces the first as a whole. `metrics`, `logs` and `traces` can each go elsewhere with `otlp`.
+Declare an external `telemetry` destination on `backend` or replace it for one environment. OTLP defaults to HTTP with binary protobuf. The exporter appends each signal path to the base URL. An `otlp` override takes the complete URL for one signal.
 
 ```ts
 import { environment, machine, otlp, scrape, ssh, telemetry } from 'zirbana';
 
 const host = machine('web', ssh({ host: '203.0.113.7' }));
-
 export const production = environment(
     'production',
     host,
-    telemetry('https://otlp.example.com', { headers: { 'x-api-key': 'OTLP_API_KEY' }, logs: otlp('https://logs.example.com/v1/logs') }),
-    scrape('https://shop.example.com/metrics', 'storefront'),
+    telemetry('https://otlp.example.com', {
+        headers: { 'x-api-key': 'OTLP_API_KEY' },
+        logs: otlp('https://logs.example.com/v1/logs'),
+    }),
+    scrape('https://east.example.com/metrics', 'storefront', { instance: 'east' }),
+    scrape('https://west.example.com/metrics', 'storefront', { instance: 'west' }),
 );
 ```
 
-App containers use this address, and so does the computer where you run a command with `--otlp`. Both must reach it. Changing it replaces the containers of every app except `files` with the next `apply`, and runs no task again.
-
-`headers` names, for each request header the collector asks for, the secret that holds its value. `apply` reads the secret from the secret store of the environment and fails before any change when it is missing. Apps receive the headers in `OTEL_EXPORTER_OTLP_HEADERS`. The value is in no plan, state or log, and a changed value replaces the containers as a changed address does. `zirbana up`, `exec` and commands with `--otlp` read the secret from the variable of that name in their shell.
+Each header names an [application secret](security.md#011-sources). Apps that export directly receive the values in `OTEL_EXPORTER_OTLP_HEADERS`. Changing app exporter settings or those values replaces affected containers on `apply`. With a shared receiver, apps send to its URL and only that receiver needs the external headers. The engine's `request` and `response` limits default to 64 MiB and 4 MiB.
 
 ### [03.1]-[APP_SIGNALS]
 
-Processes and tasks receive endpoint and protocol in the standard `OTEL_EXPORTER_OTLP_*` variables, the app name in `OTEL_SERVICE_NAME` and these attributes in `OTEL_RESOURCE_ATTRIBUTES`. An OpenTelemetry SDK in the app has to read them, since Zirbana adds none. The file server of `files` sends no signals and gets none of these variables.
+Processes and tasks receive `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`. A declared collector adds `OTEL_EXPORTER_OTLP_*` variables. Applications need an OpenTelemetry SDK or exporter to send signals. File servers created with `files` receive neither the variables nor an exporter.
 
-| [INDEX] | [ATTRIBUTE]                   | [VALUE]                                          |
-| :-----: | :---------------------------- | :----------------------------------------------- |
-|  [01]   | `service.namespace`           | Backend                                          |
-|  [02]   | `deployment.environment.name` | Environment                                      |
-|  [03]   | `service.name`                | App                                              |
-|  [04]   | `service.instance.id`         | Container name, the same from release to release |
-|  [05]   | `host.name`                   | Machine as declared                              |
-|  [06]   | `zirbana.application`         | App and process, such as `shop.web`              |
-|  [07]   | `service.version`             | Release that created the container               |
-|  [08]   | `deployment.id`               | Same release                                     |
+| [INDEX] | [ATTRIBUTE]                   | [VALUE]                             |
+| :-----: | :---------------------------- | :---------------------------------- |
+|  [01]   | `service.namespace`           | Backend                             |
+|  [02]   | `deployment.environment.name` | Environment                         |
+|  [03]   | `service.name`                | App                                 |
+|  [04]   | `service.instance.id`         | Container name                      |
+|  [05]   | `host.name`                   | Declared machine                    |
+|  [06]   | `zirbana.application`         | App and process, such as `shop.web` |
+|  [07]   | `service.version`             | Release that created the container  |
+|  [08]   | `deployment.id`               | Release that created the container  |
 
-`metrics` gives the samples of an app container the first six and adds `container.id`, so both join in your collector. Releases that leave a container unchanged also leave its `service.version`.
-
-- `zirbana up` states `local` as environment, and neither machine nor release. Tasks state no machine and no release anywhere
-- Without a declared collector, processes receive no `OTEL_EXPORTER_OTLP_*` variable
-- Start the exporter of an SDK only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set
-- App settings arrive as `ZIRBANA_<KEY>`, so they cannot replace an `OTEL_*` variable or add one
-
-While the collector is away, only the SDK holds the signals of an app, in memory and for as long as it retries. What it drops, or holds when its process ends, is lost.
+Local processes use `local` for environment. Tasks and local processes omit machine and release. Container metrics carry the workload identity and `container.id`. An unchanged container keeps its original version. Until the receiver accepts app signals, buffering and retries depend on the app's exporter.
 
 ### [03.2]-[EXPORT]
 
-`metrics --otlp` and `telemetry releases --otlp` store their records in the history and then send them. Compression, certificates and time limit come from the `OTEL_EXPORTER_OTLP_*` variables of your shell, and so do headers that the definition does not state. A declared endpoint wins over the variable.
+`metrics --otlp` and `telemetry releases --otlp` retain records before sending them. They use `collection.store` when present, then `telemetry`, then the exporter environment. Declared headers use the application secret source. Exporter settings such as timeout, compression and certificates come from `OTEL_EXPORTER_OTLP_*` in the command environment.
 
-When the collector is unreachable or refuses your credentials, the command fails and its records wait. The next command with `--otlp` for this environment and the same history file sends them, oldest first.
+`telemetry serve --otlp shop/production` forwards incoming batches to the collector in its own `OTEL_EXPORTER_OTLP_*` settings. Choose a collector outside this listener. Every five seconds it retries pending work in the same file for that destination name, including exports from commands. Changing the URL under the same name sends outstanding batches to the new URL.
 
-- Waiting records stay in the history until their collector accepts or refuses them, whatever their age
-- Records the collector refuses for good are reported once and never sent again
-- `telemetry retention --abandon shop/production` gives up what waits for a collector that is gone, and frees it once its age allows
-- Samples stored with `--retain` alone, and what `telemetry serve` received without `--otlp`, are never sent
-- `telemetry serve --otlp shop/production` also sends what `metrics --otlp` left waiting for that environment
+Temporary failures leave batches for the next export to that name, oldest first per signal. A permanent refusal ends retries. A lost response can repeat a batch. The shared receiver recognizes a repeated batch while it retains the same identity and payload. Use `telemetry retention --abandon shop/production` to stop retrying a removed destination in this file.
+
+```sh
+zirbana telemetry query exports --shared production --signal logs
+```
+
+`exports` shows current outbound queues in one store. With `--shared`, it reads the receiver's queues. Each sending machine keeps its own queues. The report gives pending batches and bytes, drops, refusals, the oldest pending receipt, last attempt, next availability and failure. Only `--signal` and `--limit` filter the report.
+
+### [03.3]-[CONTINUOUS_COLLECTION]
+
+Declare `collection`, `monitoring`, a metric `alert` or an `alertReceiver` and apply the environment to install collectors and monitors under systemd. An `objective` alone installs monitors. Declaring only `telemetry` or `scrape` leaves sampling to the caller.
+
+```ts
+export const production = environment(
+    'production',
+    host,
+    collection(observationStore(host, '10.20.0.4:4318', 'http://10.20.0.4:4318'), {
+        every: '1m',
+        retention: { logs: { age: '30d', size: '2 GiB', backlog: '512 MiB' } },
+    }),
+);
+```
+
+Each collector samples its machine and workloads every minute by default and writes to the project's `observations.sqlite3` on that machine. The host named by `collection.store.on` scrapes the declared Prometheus endpoints. Without a store, the first machine in declaration order scrapes them.
+
+`observationStore` names a host, its listen address and a private URL reachable by app containers, collecting machines and operators. The receiver combines local and incoming records for the dashboard and query API. It forwards to `telemetry` when configured. Without a shared store, each collector exports directly to `telemetry` or keeps only its own history.
+
+Collectors read project container output and supervised service logs from the system journal. They start at the log retention horizon, commit the cursor with the records and resume after it on restart. Entries lost from the journal before collection leave gaps.
+
+Set `collection.retention` per signal on each machine, including the shared receiver. `size` limits compressed payload bytes, including pending batches. SQLite indexes and other overhead take additional space. A single batch larger than the limit is refused. The oldest batches expire first when the total exceeds it.
+
+`backlog` caps compressed bytes awaiting export for each signal and destination at 256 MiB by default. When full, the queue drops its oldest deliveries. Their batches remain queryable until history limits remove them. An outage can therefore leave gaps downstream.
+
+When you add a shared receiver or change `collection.store.on`, the other collectors queue their retained history for that host. This includes the former receiver if it still runs as a collector. Historical copies keep their original receipt time and skip onward export. The backlog limit still applies. Changing only the URL on the same host leaves completed deliveries alone.
+
+Restarting a collector without a destination abandons outstanding deliveries. To stop all collection and monitoring, remove the declarations that enable them and apply the whole environment. The SQLite files remain on each machine.
 
 ## [04]-[PROBES_AND_ALERTS]
 
-Definitions hold limits on metrics and no objectives. For an objective you need a probe that keeps running and an evaluation that you schedule, both with the same history file, identity and `--every`.
+Run a probe where it can reach the endpoint. Evaluate its history in another terminal with the same cadence, namespace, environment, name and location.
 
 ```sh
 zirbana telemetry probe https://shop.example.com --watch \
@@ -133,67 +161,139 @@ zirbana telemetry slo pages --namespace shop --environment production --name sto
     --target 0.999 --window 30d --alert page=0.02:5m:1h --webhook https://alerts.example.com/zirbana
 ```
 
-Probes check from the computer they run on, so a private route needs one inside its network. They take `http://`, `https://`, `tcp://` and `tls://` addresses and check each minute by default. HTTP answers from 200 to 226 pass and redirects fail, unless `--expect-from` and `--expect-to` name other statuses.
+`telemetry probe` runs once. With `--watch` it repeats at `--every`, one minute by default. The timeout defaults to that interval. HTTP and HTTPS issue a GET without following redirects and expect 200 through 226. Use `--expect-from` and `--expect-to` to change that range. `tcp://` opens a connection to a specified port. `tls://` also verifies the handshake and records certificate expiry when available.
 
-`slo` counts the intervals of its window, 7 days by default. An interval failed when any check in it failed, and is unobserved without a check. The objective is met or missed once the unobserved intervals can no longer change the result, and undetermined until then. When a probe stops, no alert starts or ends, and the objective turns undetermined.
-
-`page=0.02:5m:1h` names a rule `page`. It fires when the failures of the last hour spent more than 2% of the error budget of the whole window, and the last 5 minutes failed at that rate too. At 99.9% over 30 days with a check each minute, one failed check is enough. The rule clears once the last 5 minutes are free of failures.
-
-Webhooks receive a JSON `POST` when an alert starts to fire and when it ends, with `delivery`, `alert`, `firing`, `since`, `through` and `evidence`. Chat and paging services expect a body of their own and need a receiver in between.
-
-- Alerts start and end only while `slo` runs. If you stop its schedule during an incident, the receiver never learns of the end
-- State all rules of an objective in one `slo` command, as each run ends the alerts of rules it does not state
-- Give each receiver of a probe an objective of its own, such as `pages` and `tickets`. Their alerts stay apart
-- Before you rename or drop an objective, run its `slo` once with `--webhook` and without `--alert`, as its alerts otherwise never end
-- Without `--webhook`, `slo` prints the state of each rule and records nothing
-- Receivers that were away get their notifications from the next `slo`. Answers 400, 413 and 422 refuse a notification for good
-- `slo` exits with status 0 for a missed objective and a firing alert, and fails when it cannot deliver a notification
+`telemetry slo` uses seven days unless `--window` sets another duration. Any failure in an interval counts once against availability. An interval without a probe is unobserved. The result stays undetermined while those intervals could change it. Here `page` fires when one hour spends more than 2% of the 30-day error budget and the last five minutes exceed the equivalent rate. A single failed minute in the last five meets both conditions.
 
 ### [04.1]-[LIMITS_ON_METRICS]
 
 ```ts
-export const production = environment('production', host, alert('disk=above:0.9:10m:3m', 'system.filesystem.utilization'), alert('sampled=absent:15m', 'system.uptime'));
+export const production = environment(
+    'production',
+    host,
+    alert('load=above:4:10m:3m', 'system.cpu.load_average.1m'),
+    alert('sampled=absent:15m', 'system.uptime'),
+);
 ```
 
 ```sh
 zirbana telemetry alert production --webhook https://alerts.example.com/zirbana
 ```
 
-`alert` states a rule and the metric it judges. `above` and `below` fire for a series whose samples stayed past the limit for the second duration, while its last sample is younger than the third. `absent` fires for a series that had samples and has had none for its duration. `service` narrows a rule to one service, and `rate` judges the growth of a counter per second.
+Consecutive readings above four must span ten minutes for the first rule, with the latest at most 3 minutes old. `below` reverses the comparison. A stale value leaves the result undetermined. The second rule fires after 15 minutes without a reading from a previously observed series. `service` filters series and `rate` compares a counter's change per second.
 
-`telemetry alert` reads the samples of the environment from the history, judges every series of each metric apart and prints one line for each. It evaluates nothing by itself: schedule it after `metrics --retain`, with the same history file. With `--webhook` it records each alert and sends its start and end as `slo` does, and ends the alerts of a rule that the definition no longer states.
+`telemetry alert` judges the environment's declared rules against the caller's history. Run it after `metrics --retain`. Series labels identify alerts across releases, excluding container ID, deployment ID and service version. Use `--end host.name=web-2` to end alerts for a removed machine. Readings still in the window can recreate them.
 
-- Metric, resource and point attributes tell series apart, without container and release IDs. New releases continue the series of the old one
-- `--end host.name=web-2` ends the alerts of every series with that attribute. Without it, `absent` fires for good once a machine is gone
-- Ended series return when a run still finds samples of them within the durations of a rule. End them once these have passed
-- Rules whose metric has no series print nothing, so look for each rule once after you declare it
-- Rules for backups, certificates and replication need metrics that `metrics` does not sample. Set them in your own collector
+### [04.2]-[DELIVERY]
+
+Live `telemetry alert` evaluations record observed series and alert occurrences in the selected history even without a receiver. This lets an `absent` rule recognize a series that stops reporting. The command uses declared receivers unless `--webhook` overrides them.
+
+`telemetry slo` records alert transitions and sends notifications only with `--webhook`. Without it, the command only reports results. On either command, `--until` reads historical data without changing alert state, ending subjects or sending pending notifications.
+
+Manual webhook delivery sends a JSON `POST` with `delivery`, `occurrence`, `severity`, `alert`, `firing`, `since`, `through` and `evidence`. HTTP 2xx accepts a notification. Temporary failures leave work for the next live evaluation. Retries keep the same `Idempotency-Key`.
+
+Firing alerts can accompany a successful command. A delivery error can produce a failing exit status. Use a distinct objective name per webhook and supply the full rule set on each live evaluation. Removing a rule closes its firing alerts. Retire an objective by evaluating once with its webhook and no rules.
+
+### [04.3]-[CONTINUOUS_EVALUATION]
+
+```ts
+export const production = environment(
+    'production',
+    host,
+    monitoring({ on: host, heartbeat: { endpoint: 'https://uptime.example.com/shop', every: '5m' } }),
+    objective('storefront', 'https://shop.example.com', 0.999, '30d', '1m', {
+        alerts: [{ name: 'page', budget: 0.02, short: '5m', long: '1h' }],
+    }),
+    alertReceiver('ops', alertSlack('SLACK_URL')),
+);
+```
+
+`monitoring.on` selects the monitor for environment-wide evidence. It defaults to the shared receiver host, then the first reachable machine in name order. Public route probes use `monitoring.probeFrom` when it differs from ingress, then the first reachable machine by name outside ingress. With no other machine they run on the environment monitor. They accept HTTP 200 through 451, so a 404 can show reachability.
+
+`objective` uses the stricter probe defaults above. It probes and evaluates its burn-rate rules at its own interval on `objective.on` or the public probe machine.
+
+With a shared receiver, only the monitor on `collection.store.on` evaluates metrics, using the combined history. Otherwise each machine evaluates its local collection. The default metric rules accept samples up to 3 collection periods old. Disable a default with `monitoring.disabled` or replace it with an `alert` of the same name.
+
+| [INDEX] | [RULE]                 | [CONDITION]                                                 |
+| :-----: | :--------------------- | :---------------------------------------------------------- |
+|  [01]   | `disk-full`            | Writable filesystem above 90% for one period                |
+|  [02]   | `restart-loop`         | More than 2 container or daemon restarts in five periods    |
+|  [03]   | `database-unreachable` | `postgres.up` reports a failed connection or stopped server |
+|  [04]   | `relay-stuck`          | Oldest pending outbox message older than five periods       |
+|  [05]   | `certificate-expiring` | Route certificate has less than 14 days left                |
+|  [06]   | `route-unreachable`    | Public route probe fails                                    |
+
+Incomplete collection can open a metric alert but leaves recovery undetermined. The evaluator needs a successful latest `collection.success` for every expected machine and scrape target within 3 collection periods.
+
+`monitoring.heartbeat.every` sets the interval between POST requests to the external service. The environment monitor sends only while all required workers report fresh successes in `monitoring.success`. A heartbeat across machines requires a private `collection.store`.
+
+- Environment monitors, metric evaluators and public route probe machines must report within 2 collection periods
+- Each objective must report within twice its interval plus its timeout
+- Controller leaders must report within the lease period if a controller was enrolled at the current state store at apply time
+
+Apply again after enrolling the first controller or removing the last.
+
+Controller leaders report health every ten seconds by default and combine the latest results of the queue, backup and drift reviews. A failed review can stop the heartbeat. A review that detects a problem can succeed, so the heartbeat can continue while an alert fires or delivery is pending. Have the external service report missed pings.
+
+Elected [controllers](releases.md#041-controllers) review queues, backups and drift once per leadership lease, one minute by default. Drift review runs before repair and can wait behind deployment or [machine upkeep](machines.md#031-upkeep). The controller sends `drift`, `backup-late`, `rehearsal-late` and `dead-job` observations to the environment monitor over SSH.
+
+Controllers judge backup age from the last scheduled archive and allow the time limit after one schedule interval. An incomplete archive listing can leave lateness undetermined.
+
+Set `monitoring.rehearsals` to restore the newest available archive into a disposable instance on the environment monitor or `rehearsals.on`. The attempt interval `every` also sets the default time limit `within`. Deployment state records the archive, attempt and last successful restore separately. `freshFor` measures age since the last success or, before the first success, since enrollment. A failed attempt leaves that timestamp intact.
+
+Controllers track each [dead letter](jobs-and-streams.md#04-retries_and_dead_letters) by database, queue, job and finish time. Once a receiver accepts its firing notification, the controller releases that occurrence for ordinary expiry. An operator can use `queue release` explicitly. Acknowledging or silencing an alert leaves an undelivered job retained.
+
+### [04.4]-[RECEIVERS]
+
+Declare an `alertReceiver` with a stable name and transport. Its `minimum` defaults to `info`, followed by `warning`, `error` and `critical`. Metric and burn-rate rules default to `warning`. Set `timeout` to limit each delivery attempt. Webhook headers, the Slack URL, PagerDuty routing key and SMTP relay URL come from named application secrets. The last declaration for a name wins.
+
+| [INDEX] | [RECEIVER]       | [ACCEPTANCE]                           |
+| :-----: | :--------------- | :------------------------------------- |
+|  [01]   | `alertWebhook`   | HTTP 2xx                               |
+|  [02]   | `alertSlack`     | HTTP 200 with `ok`                     |
+|  [03]   | `alertPagerDuty` | HTTP 202 with success and matching key |
+|  [04]   | `alertMail`      | SMTP relay acceptance                  |
+
+Occurrences span one firing interval for a rule and subject. A newly eligible receiver can receive the firing notification on the next live evaluation if the alert still fires. Recovery follows the original receiver and endpoint. Removing a receiver or changing its endpoint can leave deliveries pending for the original destination.
+
+PagerDuty uses the occurrence ID as its deduplication key for trigger and resolve events. When a trigger exceeds 512,000 bytes, the sender omits `custom_details` before sending it. The monitor retains the evidence.
+
+Temporary failures retry with the same delivery ID after a delay. A lost response can cause duplicates. HTTP 4xx responses other than 408, 409, 425 and 429, and permanent SMTP failures, end retries.
+
+### [04.5]-[INCIDENTS]
+
+```sh
+zirbana alert list production --active
+zirbana alert acknowledge production <occurrence> --machine web
+zirbana alert silence production --for 30m --rule restart-loop --subject host.name=web
+```
+
+These commands reach deployed monitors over SSH. Each machine keeps its own `monitoring.sqlite3` with probe results, occurrences, silences and deliveries. They survive restart and stay on that machine when a monitor moves. Manual evaluations use the caller's history.
+
+`alert list` shows active silences, up to 100 occurrences per machine by default and each receiver's delivery status. Use `--since` and `--limit` to narrow the list. Use `--machine` to read one host, including a former monitor still in the environment. Add `--json` for the evidence, attempt counts and provider receipts. A partial response names unread machines.
+
+Acknowledgement suppresses further firing notifications for that occurrence. A silence delays matching notifications while evaluation continues. If the alert recovers during the silence, receivers that saw or may have seen the firing still get recovery. Set `monitoring.retain` to change the default 90 days of recovered occurrences. Pending deliveries can keep them longer.
 
 ## [05]-[COST]
 
-`zirbana cost production` lists catalog prices of the machines, disks and hosted databases that the environment declares or still runs, with the quota and reservations of their accounts. Identical machines share a line, which states the price of one. What has no known price is named, such as addresses and gateways. Traffic, buckets and backups are left out without a word. There is no total, and amounts keep the currency of the provider.
+`zirbana cost production` lists catalog quotes for machines, disks and hosted PostgreSQL instances, available quotas and reservations, and resources without quotes. A line groups identical machines at the price of one. The report keeps provider currencies and gives no environment total.
 
 ```sh
 zirbana cost production --billed-from 2026-11-01 --billed-until 2026-12-01
 ```
 
-With dates, `cost` also reads the charges of the provider accounts behind these machines and those under `retireMachines`. The end date is excluded. Charges cover the whole account with all its environments and projects, and nothing divides them. Accounts that hold only a managed database or a bucket are not read.
+Dates request billing from provider accounts with declared machines or entries in `retireMachines`. The end date is excluded. The statement covers the whole account, subscription or project. Accounts used only by databases or buckets fall outside the billing read. Errors or incomplete quotes print the available results with status 69.
 
-- AWS states usage by resource for the last 14 days alone, and by region before that
-- DigitalOcean marks its charges as estimated
-- Google Cloud returns charges from the billing export to BigQuery that the environment names for the project. BigQuery bills each scan
-- Hostinger returns subscriptions with their price and next charge, and no charges of the period
-
-Name the exports by project ID. Projects of one billing account share a table, and the credential of the machines reads it.
+Set `billingExports` by Google Cloud project ID to read charges from BigQuery. BigQuery bills by scan and AWS Cost Explorer by page. DigitalOcean returns estimates. Hostinger returns subscription prices and renewal dates with a warning that period charges are unavailable. [Charges and credentials by provider](../../crates/cloud/costs/README.md#02-charges)
 
 ```ts
-const production = environment('production', web, { billingExports: { shop: 'finance.billing.gcp_billing_export_v1_0A1B2C_3D4E5F_6A7B8C' } });
+const production = environment('production', host, {
+    billingExports: { shop: 'finance.billing.gcp_billing_export_v1_0A1B2C_3D4E5F_6A7B8C' },
+});
 ```
-
-When a price or catalog cannot be read or a statement is incomplete, the command prints the rest and exits with status 69. With dates, that is always the case for Hostinger, and for a Google Cloud project without an export. AWS [bills each page](../../crates/cloud/costs/README.md#02-charges) it returns.
 
 ## [06]-[NOT_BUILT]
 
-- Unattended evaluation runs outside the machines it watches and reports its own silence, since silence otherwise looks like health
-- Changes of collector send to both until the retention of the old one ends. History stays where it was recorded
-- Public status pages show neither internal names nor causes of failure
+- Forward to both destinations during a collector change so the new one can build history before the old one retires
+- Provide durable history across monitor relocation so readers can follow occurrences after a host is lost
+- Publish a public status view that exposes route availability with no internal evidence

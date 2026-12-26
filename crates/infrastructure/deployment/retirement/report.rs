@@ -8,15 +8,16 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use zirbana::machine::StorageDisposition;
 use zirbana::reference::{Address, Id, Kind};
-use zirbana_accounts::Provider;
+use zirbana_accounts::{Provider, Recorded};
 use zirbana_compute::machines::{DiskRetention, MachineDisk, PowerState, Removal};
 use zirbana_dns::records::RecordSet;
 
 use crate::machines::removal::Emptying;
+use crate::record::{MountPoint, Retained};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, derive_more::From)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, derive_more::From, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Target {
     #[display("{_0}")]
@@ -30,7 +31,7 @@ pub enum Target {
     Volume { machine: Id<{ Kind::Machine }>, name: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stage {
     Workload,
@@ -38,7 +39,7 @@ pub enum Stage {
     Service,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProviderImpact {
     pub provider: Provider,
     pub id: String,
@@ -48,7 +49,7 @@ pub struct ProviderImpact {
     pub allocation: Option<Allocation>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Allocation {
     pub power: PowerState,
     pub removal: Removal,
@@ -59,16 +60,43 @@ impl Allocation {
     fn disks_to(&self, retention: DiskRetention) -> impl Iterator<Item = &MachineDisk> { self.disks.iter().filter(move |disk| disk.retention == retention) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl ProviderImpact {
+    fn confirms(&self, found: &Self) -> bool {
+        let is_named = |held: &Allocation| self.allocation.as_ref().is_some_and(|named| held.disks_to(DiskRetention::Delete).all(|disk| named.disks.contains(disk)));
+        (self.provider, &self.id, &self.immutable_id, self.storage) == (found.provider, &found.id, &found.immutable_id, found.storage)
+            && found.allocation.as_ref().is_none_or(is_named)
+            && found.volumes.is_subset(&self.volumes)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Effect {
-    Container { owner: Option<Address>, stage: Stage, status: Option<ContainerStateStatusEnum>, before: BTreeSet<String>, volumes: BTreeSet<String> },
-    Network { before: BTreeSet<String> },
+    Container {
+        owner: Option<Address>,
+        stage: Stage,
+        #[schemars(with = "Option<String>")]
+        status: Option<ContainerStateStatusEnum>,
+        before: BTreeSet<String>,
+        volumes: BTreeSet<String>,
+    },
+    Network {
+        before: BTreeSet<String>,
+    },
     Units,
     Machine(ProviderImpact),
     Host(Emptying),
     Records(BTreeSet<RecordSet>),
     Object(Option<String>),
+    Order {
+        object: Recorded,
+        found: Option<String>,
+        machine: Option<ProviderImpact>,
+    },
+    Storage {
+        volumes: Vec<(MountPoint, Retained)>,
+        data: BTreeSet<Address>,
+    },
     Abandoned(Address),
 }
 
@@ -80,12 +108,17 @@ impl Effect {
     pub(super) fn is_confirmed(&self, found: &Self) -> bool {
         match (self, found) {
             (Self::Records(reviewed), Self::Records(found)) => found.is_subset(reviewed),
-            (Self::Machine(reviewed), Self::Machine(found)) => {
-                let is_named = |held: &Allocation| reviewed.allocation.as_ref().is_some_and(|named| held.disks_to(DiskRetention::Delete).all(|disk| named.disks.contains(disk)));
-                found.allocation.as_ref().is_none_or(is_named) && *found == ProviderImpact { allocation: found.allocation.clone(), ..reviewed.clone() }
-            }
+            (Self::Machine(reviewed), Self::Machine(found)) => reviewed.confirms(found),
             (Self::Host(reviewed), Self::Host(found)) => reviewed.is_confirmed(found),
             (Self::Object(_), Self::Object(None)) => true,
+            (Self::Order { object: reviewed, found: expected, machine: planned }, Self::Order { object, found, machine }) =>
+                reviewed == object
+                    && (found.is_none() || found == expected)
+                    && match (planned, machine) {
+                        (Some(planned), Some(machine)) => planned.confirms(machine),
+                        (None, None) => true,
+                        _ => false,
+                    },
             (Self::Network { before }, Self::Network { before: left }) => left.is_subset(before),
             (Self::Container { owner, stage, status, before, volumes }, Self::Container { owner: held, stage: level, status: now, before: left, volumes: stored }) =>
                 owner == held && stage == level && (status == now || *now != Some(ContainerStateStatusEnum::RUNNING)) && left.is_subset(before) && stored.is_subset(volumes),
@@ -94,14 +127,14 @@ impl Effect {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Reason {
     #[display("currently declared")]
     Declared,
     #[display("it holds the data of {}, which stays until `destroy --delete` names it", _0.iter().format(", "))]
     Data(BTreeSet<Address>),
-    #[display("{}, so `docker volume rm` alone deletes it", _0.as_ref().map_or_else(|| "no record names an owner of its data".to_owned(), |owner| format!("it holds what {owner} stored")))]
+    #[display("{}", _0.as_ref().map_or_else(|| "no record names an owner of its data".to_owned(), |owner| format!("it holds what {owner} stored. Name {owner} with `--delete`")))]
     Stored(Option<String>),
     #[display("owned by a development session")]
     Session,
@@ -139,7 +172,7 @@ pub enum Reason {
     Stated(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Settlement {
     Removed,
@@ -150,7 +183,7 @@ pub enum Settlement {
     Unavailable(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Outcome {
     pub target: Target,
     pub settlement: Settlement,
@@ -236,6 +269,23 @@ impl fmt::Display for Effect {
             Self::Records(records) if records.is_empty() => out.write_str("forget it, as its zone holds no record of it"),
             Self::Records(records) => write!(out, "withdraw {}", records.iter().map(RecordSet::key).format(", ")),
             Self::Object(Some(object)) => write!(out, "delete {object}"),
+            Self::Order { object, found, machine } => {
+                match (machine, found) {
+                    (Some(machine), _) => write!(out, "{}", Self::Machine(machine.clone()))?,
+                    (None, Some(found)) => write!(out, "delete {found} of the failed order")?,
+                    (None, None) => write!(out, "forget {}, which its provider no longer holds", object.identity.id)?,
+                }
+                object.scope.iter().try_for_each(|scope| write!(out, " at {}", scope.provider))?;
+                object.account.iter().try_for_each(|account| write!(out, " in account {account}"))
+            }
+            Self::Storage { volumes, data } => {
+                let actions = volumes.iter().map(|(point, held)| match &point.replica.machine {
+                    Some(_) => format!("delete volume {} holding {point}", held.volume),
+                    None => format!("forget volume {} holding {point} and leave its files on the machine", held.volume),
+                });
+                write!(out, "{}", actions.format(", "))?;
+                data.iter().try_for_each(|owner| write!(out, ", including {owner}"))
+            }
             Self::Abandoned(machine) => write!(out, "forget it, as {machine} left the definition. What is on that server stays there"),
             Self::Object(None) => out.write_str("forget it, as its provider holds none"),
         }

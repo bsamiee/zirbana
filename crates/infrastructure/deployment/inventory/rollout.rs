@@ -5,7 +5,7 @@ use futures::future::OptionFuture;
 use itertools::Itertools;
 use serde::Serialize;
 use serde_with::skip_serializing_none;
-use zirbana::{names::Name, quantities::Size, reference::Address, resource::postgres::Setting};
+use zirbana::{names::Name, quantities::Size, reference::Address, values::SettingValue};
 use zirbana_docker::containers::{is_running, name_of};
 use zirbana_docker::{Docker, Project, projects::Observation};
 use zirbana_placement::catalog::{ServiceEngine, requirements};
@@ -27,13 +27,14 @@ use crate::state::Snapshot;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[skip_serializing_none]
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Service {
     pub(crate) image: String,
     pull: Option<bool>,
     running_image: Option<String>,
     pub(crate) volume: Option<String>,
+    #[schemars(with = "Option<String>")]
     pub(crate) created: Option<jiff::Timestamp>,
     parameters: Option<SettingChanges>,
     extensions: Option<BTreeMap<String, Vec<ExtensionChange>>>,
@@ -76,7 +77,7 @@ impl fmt::Display for Service {
 struct Machine<'host> {
     project: &'host Project,
     state: &'host Snapshot,
-    settings: &'host BTreeMap<String, Setting>,
+    settings: &'host BTreeMap<String, SettingValue>,
     docker: &'host Docker,
     observed: &'host Observation,
     memory: Option<Size>,
@@ -92,7 +93,9 @@ impl Machine<'_> {
         let target = instance.name();
         let unit = self.project.container_name(target);
         let stored = self.state.services.stored(target).ok();
-        let volume = self.observed.volumes.iter().find(|volume| volume.name == unit);
+        let named = instance.volume.as_ref().map(|volume| stored.and_then(|old| old.instance.volume.clone()).unwrap_or_else(|| crate::volumes::name(self.project, &self.state.volumes, volume)));
+        let volume_name = named.as_deref().unwrap_or(&unit);
+        let volume = self.observed.volumes.iter().find(|volume| volume.name == volume_name);
         let created = volume.and_then(crate::record::created);
         let volume = volume.map(|held| held.name.clone());
         let running = self.running(&unit);
@@ -100,11 +103,11 @@ impl Machine<'_> {
         let unsupported = invalid(target);
         let (image, desired) = match instance.postgres_installation().map_err(&unsupported)? {
             Some(requested) => {
-                let installed = match &volume {
-                    Some(_) => requested.preserving(stored.and_then(|record| record.instance.postgres.as_deref())).map_err(&unsupported)?,
-                    None => requested,
+                let installed = match (volume.as_ref(), stored.and_then(|record| record.instance.postgres.as_deref())) {
+                    (Some(_), held) | (None, held @ Some(_)) => requested.preserving(held).map_err(&unsupported)?,
+                    (None, None) => requested,
                 };
-                let installed = postgres::configuration(&installed, self.settings, self.memory).map_err(&unsupported)?;
+                let installed = postgres::configuration(&installed, &instance.startup(self.settings), self.memory).map_err(&unsupported)?;
                 (installed.image.clone(), Some(installed))
             }
             None => (pinned(engine.image()), None),

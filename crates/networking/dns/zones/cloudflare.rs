@@ -137,7 +137,11 @@ impl ZoneProvider for Account {
             let key = RecordKey::from_provider(&apex, &format!("{}.", row.name), &row.kind, PresentationFormat::ZONE)?;
             let value = row.decode(&key);
             let owner = row.comment.as_deref().and_then(Owner::inscribed);
-            Ok(Observation { owner, revision: row.modified_on, ..Record::observe(key, Some(row.id), Some(value), json!(row.comment)) })
+            let native = match &value {
+                Ok(_) => json!(row.comment),
+                Err(_) => json!({ "comment": row.comment, "type": row.kind, "ttl": row.ttl, "proxied": row.proxied, "fields": row.fields }),
+            };
+            Ok(Observation { owner, revision: row.modified_on, ..Record::observe(key, Some(row.id), Some(value), native) })
         };
         self.client.list(request).await?.into_iter().map(observe).collect()
     }

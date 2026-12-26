@@ -5,8 +5,11 @@ use std::{io, os::unix::net::UnixListener};
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
+use uuid::Uuid;
+use zirbana::decoding::read;
 use zirbana::reference::LOCAL;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
+use zirbana_deployment::runs::{RunReport, RunState};
 use zirbana_filesystem::locks::{Access, Lock};
 
 use super::{CommandOutput, ProcessFifo, Project, parse_json, wait_for_eof};
@@ -21,6 +24,14 @@ const HOLDING: &str = r#"apps: [
 const MACHINE: &str = r#"environments: [{ id: "environment:production", machines: [{ id: "machine:web", capacity: { ssh: { host: "127.0.0.1", port: 1 } } }] }]"#;
 
 fn send(engine: &Child, signal: Signal) -> io::Result<()> { Ok(kill_process(Pid::from_child(engine), signal)?) }
+
+fn receipt(text: &str, environment: &str) -> io::Result<Uuid> {
+    text.strip_prefix("run ")
+        .and_then(|receipt| receipt.strip_suffix(&format!(" in {environment}\n")))
+        .ok_or_else(|| io::Error::other(format!("expected a run receipt for {environment}, got {text:?}")))?
+        .parse()
+        .map_err(io::Error::other)
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -41,10 +52,29 @@ fn a_command_waiting_on_docker_ends_as_a_temporary_failure_and_hangs_up(
     let project = Project::declaring(HOLDING)?;
     let docker = UnixListener::bind(project.docker())?;
     let engine = project.engine(command).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let (_asking, _) = docker.accept()?;
+    let (asking, _) = docker.accept()?;
     send(&engine, signal)?;
     let answer = CommandOutput::from(engine.wait_with_output()?);
-    assert_eq!((answer.status, answer.stdout.as_str()), (Some(75), ""), "{command:?} at {signal:?}: {}", answer.stderr);
+    assert_eq!(answer.status, Some(75), "{command:?} at {signal:?}: {}", answer.stderr);
+    match command {
+        ["apply"] => {
+            let run = receipt(&answer.stdout, LOCAL)?;
+            assert!(answer.stderr.starts_with(&format!("error: run {run}: `apply` received the signal")), "{}", answer.stderr);
+            let report = |action| {
+                let output = CommandOutput::capture(&mut project.engine(&["--timeout", "10s", "run", action, &run.to_string(), "--json"]))?;
+                assert_eq!(output.status, Some(0), "{output:?}");
+                read::<RunReport>(output.stdout.as_bytes()).map_err(io::Error::other)
+            };
+            let cancelled = report("cancel")?;
+            assert_eq!((cancelled.run.id, cancelled.run.environment.as_ref()), (run, LOCAL));
+            assert!(matches!(cancelled.status, RunState::Cancelling | RunState::Cancelled { .. }), "{cancelled:?}");
+            let ended = report("follow")?;
+            assert_eq!((ended.run.id, ended.end), (run, Some(ended.cursor)));
+            assert!(matches!(&ended.status, RunState::Cancelled { failure: Some(failure) } if failure.cancelled), "{ended:?}");
+        }
+        _ => assert!(answer.stdout.is_empty(), "{command:?} at {signal:?}: {answer:?}"),
+    }
+    drop(asking);
     Ok(())
 }
 
@@ -92,14 +122,19 @@ fn a_definition_ends_with_the_command_that_evaluates_it(#[values(Signal::INT, Si
 }
 
 #[rstest]
-#[case::environment(MACHINE, &["state", "adopt", "production", "machine:web"], "error: machine:web in `production` is claimed")]
-#[case::whole_environment(r#"environments: [{ id: "environment:production" }]"#, &["apply", "production"], "error: `production` is claimed")]
+#[case::environment(MACHINE, &["state", "adopt", "production", "machine:web"], "machine:web in `production` is claimed")]
+#[case::whole_environment(r#"environments: [{ id: "environment:production" }]"#, &["apply", "production"], "`production` is claimed")]
 fn the_command_a_refused_claim_advises_names_its_holder_and_ends_nothing(#[case] definition: &str, #[case] claiming: &[&str], #[case] told: &str) -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(definition)?;
     let _claim = project.claim("production")?;
     let refused = CommandOutput::capture(&mut project.engine(claiming))?;
     let next = refused.stderr.lines().find_map(|line| line.strip_prefix("next: zirbana ")).unwrap_or_default().split_whitespace().collect::<Vec<_>>();
-    assert_eq!((refused.status, next.is_empty(), refused.stderr.starts_with(told)), (Some(75), false, true), "{}", refused.stderr);
+    let prefix = match claiming {
+        ["apply", environment] => format!("error: run {}: ", receipt(&refused.stdout, environment)?),
+        _ => "error: ".to_owned(),
+    };
+    let message = refused.stderr.strip_prefix(&prefix).unwrap_or_default();
+    assert_eq!((refused.status, next.is_empty(), message.starts_with(told), message.contains("by 1000 on laptop")), (Some(75), false, true, true), "{}", refused.stderr);
     let advised = CommandOutput::capture(&mut project.engine(&next))?;
     let again = CommandOutput::capture(&mut project.engine(claiming))?;
     assert_eq!((advised.status, advised.stdout.contains("Claimed since"), again.status), (Some(0), true, Some(75)), "`{}` answered {advised:?}, and then: {}", next.join(" "), again.stderr);

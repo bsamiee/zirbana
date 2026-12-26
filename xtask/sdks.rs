@@ -6,10 +6,22 @@ use cargo_metadata::MetadataCommand;
 use itertools::Itertools;
 use zirbana::project::{Document, Version};
 use zirbana::{app::App, decoding::read};
+use zirbana_bindings::operations::{Operations, ResultParameter, Sources};
 use zirbana_bindings::{Bindings, Language};
 use zirbana_configuration::{Target, csharp, rust};
+use zirbana_deployment::requests::{Command, Failure, OperationResult, PROGRESS_PREFIX, Progress, Request, Visitor, each};
 use zirbana_filesystem::existing;
 use zirbana_jobs::bindings::protocol;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+struct Contracts(Operations<'static>);
+
+impl Visitor for Contracts {
+    fn request<R: Request>(&mut self) { self.0.register::<R, R::Output>(R::NAME); }
+
+    fn command<C: Command>(&mut self) { self.0.register::<C, C::Output>(C::NAME); }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -29,10 +41,16 @@ pub(super) fn generate() -> Result<(), Box<dyn Error>> {
         remove_obsolete(language.header, &writes.collect::<io::Result<_>>()?)
     })?;
     let protocol_id = protocol();
+    let mut contracts = Contracts(Operations::new::<OperationResult<ResultParameter>, Failure<ResultParameter>, Progress>(PROGRESS_PREFIX));
+    each(&mut contracts);
+    let Sources { typescript, python, dotnet } = contracts.0.render();
     let header = "Worker protocol of this package, written by `cargo xtask generate` from `crates/messaging/jobs/bindings.rs`.";
     let files = [
         ("crates/definition/resources/connections.rs", rust::library()),
         ("sdks/dotnet/Zirbana/Connections.g.cs", csharp::library()),
+        ("sdks/typescript/zirbana/operations.ts", typescript),
+        ("sdks/python/zirbana/python/zirbana/operations.py", python),
+        ("sdks/dotnet/Zirbana.Engine/Operations.g.cs", dotnet),
         ("sdks/typescript/zirbana/protocol.ts", format!("// {header}\nexport const protocol = '{protocol_id}';\n")),
         ("sdks/python/zirbana/python/zirbana/_protocol.py", format!("\"\"\"{header}\"\"\"\n\nPROTOCOL = \"{protocol_id}\"\n")),
         (

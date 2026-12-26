@@ -11,7 +11,6 @@ use russh::keys::{PublicKey, PublicKeyOrCertificate};
 use russh::{Channel, Disconnect, Preferred};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, Semaphore};
-use tokio::task::JoinHandle;
 use tokio::time::{Instant, Timeout, timeout};
 use tokio_io_timeout::TimeoutStream;
 use tokio_util::either::Either;
@@ -64,6 +63,11 @@ impl Client {
     }
 
     pub async fn reconnect(&self) -> Result<Self, SshError> { Self::establish(self.0.options.clone(), self.replacement()?.clone(), None).await }
+
+    pub async fn authenticate(&self, auth: Auth) -> Result<Self, SshError> {
+        self.replacement()?;
+        Self::open(ClientConfig { auth, ..self.0.options.clone() }).await
+    }
 
     async fn reconnect_jump(&self, deadline: Option<Instant>) -> Result<Self, SshError> {
         let replacement = self.replacement()?;
@@ -127,7 +131,7 @@ impl Client {
         }
         let session_slots = Arc::new(Semaphore::new(options.max_sessions.get().min(Semaphore::MAX_PERMITS)));
         drop(initializing.disarm());
-        let opened = Arc::new(Connection { options, key, handle, state, session_slots, prefetched_session: Mutex::default(), session_cleanup: TaskTracker::new(), replacement });
+        let opened = Arc::new(Connection { options, key, handle, state, session_slots, session_cleanup: TaskTracker::new(), replacement });
         if let Some(ConnectionGroup(group)) = &opened.options.group {
             let mut members = group.lock();
             members.retain(|earlier| earlier.strong_count() > 0);
@@ -159,14 +163,19 @@ impl Client {
     }
 
     pub async fn disconnect(&self) {
+        let ending = self.0.state.ended.clone().drop_guard();
+        let deadline = self.0.options.deadline();
         let leaving = async {
+            self.0.session_slots.close();
             self.0.session_cleanup.close();
             self.0.session_cleanup.wait().await;
             drop(self.0.handle.disconnect(Disconnect::ByApplication, "", "").await);
             self.0.state.ended.cancelled().await;
         };
-        _ = within(self.0.options.deadline(), leaving).await;
-        self.0.state.ended.cancel();
+        _ = within(deadline, leaving).await;
+        drop(ending);
+        self.0.state.forwards.close();
+        _ = within(deadline, self.0.state.forwards.wait()).await;
     }
 
     pub(crate) fn failure(&self, operation: &'static str, source: russh::Error) -> SshError { self.0.state.context(operation, source) }
@@ -180,8 +189,8 @@ impl ConnectionGroup {
         let mut open = self
             .0
             .lock()
-            .drain(..)
-            .filter_map(|member| member.upgrade())
+            .iter()
+            .filter_map(Weak::upgrade)
             .map(|connection| {
                 let jump_count = iter::successors(connection.options.jump.as_ref(), |jump| jump.0.options.jump.as_ref()).count();
                 (Reverse(jump_count), Client(connection))
@@ -202,7 +211,6 @@ pub(crate) struct Connection {
     pub(crate) handle: Handle<Handler>,
     pub(crate) state: Arc<ConnectionState>,
     pub(crate) session_slots: Arc<Semaphore>,
-    pub(crate) prefetched_session: Mutex<Option<JoinHandle<Result<Channel<Msg>, russh::Error>>>>,
     pub(crate) session_cleanup: TaskTracker,
     replacement: Option<Arc<Mutex<Weak<Self>>>>,
 }
@@ -210,6 +218,7 @@ pub(crate) struct Connection {
 #[derive(Default)]
 pub(crate) struct ConnectionState {
     pub(crate) host: Arc<str>,
+    pub(crate) forwards: TaskTracker,
     pub(crate) remote_forwards: Mutex<Vec<RemoteForward>>,
     pub(crate) ended: CancellationToken,
     pub(crate) failure: OnceLock<Arc<SshError>>,
@@ -259,7 +268,7 @@ impl client::Handler for Handler {
         _session: &mut Session,
     ) -> impl Future<Output = Result<(), SshError>> + Send {
         let connected = Target::Tcp { host: connected_address.into(), port: u16::try_from(connected_port).unwrap_or_default() };
-        tokio::spawn(forward_incoming(self.state.clone(), connected, channel, reply));
+        self.state.forwards.spawn(forward_incoming(self.state.clone(), connected, channel, reply));
         ready(Ok(()))
     }
 
@@ -270,7 +279,7 @@ impl client::Handler for Handler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> impl Future<Output = Result<(), SshError>> + Send {
-        tokio::spawn(forward_incoming(self.state.clone(), Target::Unix(socket_path.into()), channel, reply));
+        self.state.forwards.spawn(forward_incoming(self.state.clone(), Target::Unix(socket_path.into()), channel, reply));
         ready(Ok(()))
     }
 }
@@ -303,7 +312,7 @@ impl<S: AsyncWrite> AsyncWrite for CancellableStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.active(cx)?.poll_flush(cx) }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.active(cx).map_or(Poll::Ready(()), |stream| stream.poll_shutdown(cx).map(drop)).map(Ok) }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.active(cx)?.poll_shutdown(cx) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

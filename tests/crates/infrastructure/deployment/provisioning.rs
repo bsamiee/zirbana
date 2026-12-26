@@ -139,11 +139,11 @@ impl Studio {
         let home = TempDir::new_in("/tmp")?;
         let host = Host {
             root: home.path().to_owned(),
+            secret_root: None,
+            sql: None,
             home: home.path().to_owned(),
             path: env::var_os("PATH").unwrap_or_default(),
             engine: Engine::read(env::current_exe()?)?,
-            auth_config: None,
-            doppler_token: None,
             started: Timestamp::now(),
         };
         let incus = Arc::new(Mutex::new(Incus { volume: Err(StatusCode::NOT_FOUND), sought: BTreeSet::new(), writes: Vec::new() }));
@@ -175,10 +175,10 @@ impl Studio {
     async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store().read(&self.environment).await?) }
 
     async fn attached(&self, disk: &str, machine: &str) -> Result<(), Box<dyn Error>> {
-        let mut record = Record::default();
-        _ = record.intend(Action::Update, json!(machine), Value::Null, None);
-        record.complete(Outputs::default().with("attachment", &json!({"machine": machine, "object": {"identity": {"id": "studio", "immutable": "studio"}}, "interface": null}))?);
         let address = format!("{disk}/attachment").parse::<Address>()?;
+        let mut record = Record::default();
+        record.intend(&address, Action::Update, json!(machine), Value::Null, None)?;
+        record.complete(Outputs::default().with("attachment", &json!({"machine": machine, "object": {"identity": {"id": "studio", "immutable": "studio"}}, "interface": null}))?);
         let claim = self.store().open(&self.environment, Scope::everything(), &holder()).await?;
         let recorded = claim.update(|state| Ok::<_, StateFailure>(state.records.insert(address, record))).await;
         Ok(claim.release().await.and(recorded.map(drop))?)
@@ -402,7 +402,7 @@ async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed(#[
         ("disk:audit/attachment", "disk:data/attachment"),
         ("disk:data/attachment", ""),
         ("disk:logs/attachment", "disk:data/attachment"),
-        ("machine:web", "disk:data, disk:data/attachment"),
+        ("machine:web", "disk:data"),
         ("machine:worker", "disk:logs"),
     ],
 )]
@@ -425,6 +425,14 @@ async fn one_change_at_a_time_acts_on_a_machine(#[case] disks: &[(&str, Option<&
     let waits = acting.map(|change| (change.address.to_string(), change.after.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))).collect::<BTreeMap<_, _>>();
     let want = want.iter().map(|(change, earlier)| ((*change).to_owned(), (*earlier).to_owned())).collect::<BTreeMap<_, _>>();
     assert_eq!(waits, want, "each change and what it waits for");
+    for (disk, from) in disks.iter().filter_map(|(disk, source, destination)| Some((disk, source.filter(|source| source != destination)?))) {
+        let source = from.parse::<Address>()?;
+        let attachment = format!("{disk}/attachment").parse::<Address>()?;
+        let release = attachment.child(Segment::Release);
+        assert!(changes.iter().any(|change| change.address == release && change.action.is_change()), "{attachment} needs a physical detach");
+        assert!(changes.iter().any(|change| change.address == source && change.dependencies.contains(&release)), "{source} starts after {release}");
+        assert!(changes.iter().any(|change| change.address == attachment && change.dependencies.contains(&release)), "{attachment} moves after {release}");
+    }
     Ok(())
 }
 
@@ -437,6 +445,10 @@ async fn a_disk_stated_as_detached_leaves_its_machine_before_that_machine_starts
     let attachment = "disk:data/attachment".parse::<Address>()?;
     let left = changes.iter().filter(|change| change.address == attachment).map(|change| change.action).collect::<Vec<_>>();
     assert_eq!(left, [Action::Remove]);
-    assert!(changes.iter().any(|change| change.address.kind() == Kind::Machine && change.after.contains(&attachment)));
+    let release = attachment.child(Segment::Release);
+    let machine = "machine:web".parse::<Address>()?;
+    assert!(changes.iter().any(|change| change.address == release && change.action.is_change()));
+    assert!(changes.iter().any(|change| change.address == attachment && change.dependencies.contains(&release)));
+    assert!(changes.iter().any(|change| change.address == machine && change.dependencies.contains(&release)));
     Ok(())
 }

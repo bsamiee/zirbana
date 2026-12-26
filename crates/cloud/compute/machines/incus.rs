@@ -208,6 +208,7 @@ impl Kind<Project> for Machine {
                 ..Hardware::default()
             },
             disks: disks.collect(),
+            ephemeral_data: instance.settings.ephemeral,
             interfaces: of_kind("nic").map(|(label, _)| NetworkInterface { id: label.clone(), primary: false }).collect(),
             public,
             private,
@@ -254,6 +255,8 @@ impl Kind<Project> for Machine {
     async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         match change {
+            Change::Power(Power::Off | Power::Cut) if found.observed.ephemeral_data =>
+                Err(PROVIDER.refuse(id, Refusal::Unsupported("stopping an ephemeral instance deletes it. Make the instance persistent first"))),
             Change::Power(power) => {
                 let (action, force) = match (power, found.observed.power) {
                     (Power::Cut, _) => Ok(("stop", true)),
@@ -286,7 +289,7 @@ impl Kind<Project> for Machine {
 }
 
 async fn order<T: Kind<Project, Native = Row>>(project: &Project, id: String, body: impl Future<Output = Result<Value, ProviderError>>) -> Result<Submission, ProviderError> {
-    let (running, body) = join(underway(project, &id), body).await;
+    let (running, body) = join(underway::<T>(project, &id), body).await;
     match running? {
         Some(operation) => Ok(Submission::new(id, operation)),
         None => project.post::<T>(id, body?).await,
@@ -295,14 +298,19 @@ async fn order<T: Kind<Project, Native = Row>>(project: &Project, id: String, bo
 
 async fn finished<T: Kind<Project, Native = Row>>(project: &Project, id: &str) -> Result<Option<Observation<T>>, ProviderError> {
     let found = Supplier::<T>::find(project, Lookup::Id(id)).await?;
-    let running = OptionFuture::from(found.is_some().then(|| underway(project, id))).await.transpose()?.flatten();
+    let running = OptionFuture::from(found.is_some().then(|| underway::<T>(project, id))).await.transpose()?.flatten();
     Ok(found.map(|found| Observation { ready: found.ready && running.is_none(), ..found }))
 }
 
-async fn underway(project: &Project, id: &str) -> Result<Option<Operation>, ProviderError> {
-    let name = id.rsplit('/').next().unwrap_or_default();
-    let mut concerning = tasks(project).await?.filter(|task| task.resources.iter().flat_map(BTreeMap::values).flatten().any(|address| address.contains(name)));
-    Ok(concerning.next().map(|task| Operation::new(PROVIDER, task.id.into())))
+async fn underway<T: Kind<Project, Native = Row>>(project: &Project, id: &str) -> Result<Option<Operation>, ProviderError> {
+    let path = format!("/1.0/{}", T::ENDPOINT.at(id)?.join("/"));
+    let concerning = tasks(project).await?.filter(|task| {
+        task.resources.iter().flat_map(BTreeMap::values).flatten().any(|address| match address.split_once('?') {
+            None => address == &path,
+            Some((resource, query)) => resource == path && query.split('&').filter_map(|pair| pair.strip_prefix("project=")).all(|name| name == project.client.project()),
+        })
+    });
+    Ok(PROVIDER.unique(id, concerning)?.map(|task| Operation::new(PROVIDER, task.id.into())))
 }
 
 pub(crate) async fn tasks(project: &Project) -> Result<impl Iterator<Item = Task> + use<>, ProviderError> {

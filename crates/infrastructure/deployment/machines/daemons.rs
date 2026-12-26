@@ -6,21 +6,27 @@ use std::path::{Path, PathBuf};
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
+use secrecy::SecretString;
 use validated::Validated;
 use zirbana::app::process::Ready;
 use zirbana::daemon::{Binary, CommandLine, Daemon, Program, Supervision};
 use zirbana::errors::{Refusal, Site, grouped};
-use zirbana::names::Name;
-use zirbana::reference::{Id, Kind, Segment};
+use zirbana::names::{Name, VariableName};
+use zirbana::quantities::Duration;
+use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::schedule::Schedule;
+use zirbana::values::ProgramValue;
 use zirbana_docker::Project;
 use zirbana_machine::Machine;
-use zirbana_service_manager::plan::Plan;
+use zirbana_provisioning::execution::Outputs;
+use zirbana_service_manager::plan::{Difference, Plan};
 use zirbana_service_manager::supervision::{Limits, Logs, Restart, Scope, Start, Stop};
 use zirbana_service_manager::{Field, Folders, Observation, Readiness, Service, ServiceError, ServiceId, ServiceManager, readiness};
 
 use super::bootstrap::engine_path;
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
+use crate::values::{Values, daemon_deferred, environment};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -44,12 +50,12 @@ pub fn manager(machine: Machine, home: &Path) -> ServiceManager {
 
 #[must_use]
 pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>, home: &Path, root: &Path) -> Service {
-    let Daemon { id, command: CommandLine { program, arguments }, binary, scope, env, cwd, user, limits, after, logs, keep, on: (), origin: _, options: _ } = daemon;
+    let Daemon { id, command: CommandLine { program, arguments }, binary, scope, env, cwd, user, limits, after, logs, keep, schedule, .. } = daemon;
     let Supervision { start, restart, attempts, ready, stop } = keep;
     let name = format!("{prefix}{}", id.name());
     let readiness = ready.as_ref().map(|ready| match ready {
-        Ready::Notify => Readiness::Notify { within: Ready::within().into() },
-        Ready::Probe { probe, within } => {
+        zirbana::daemon::Readiness::Notify => Readiness::Notify { within: Ready::within().into() },
+        zirbana::daemon::Readiness::Probe(ready @ Ready { probe, within }) => {
             let engine = engine_path(EngineHome::new(*scope, home));
             let runner = [engine.display().to_string(), "internal".to_owned(), "ready".to_owned(), name.clone(), serde_json::to_string(ready).unwrap_or_default()];
             Readiness::Check { check: probe.into(), within: (*within).into(), runner: runner.into() }
@@ -63,7 +69,13 @@ pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero
             Binary::File(source) => Some(root.join(source)),
             Binary::Present => None,
         },
-        environment: env.iter().map(|(key, value)| (key.to_string(), value.clone())).collect(),
+        environment: env
+            .iter()
+            .filter_map(|(key, value)| match value {
+                ProgramValue::Text(value) => Some((key.to_string(), value.clone())),
+                _ => None,
+            })
+            .collect(),
         working_directory: cwd.as_ref().map(|folder| PathBuf::from(AsRef::<str>::as_ref(folder))),
         user: user.as_ref().map(ToString::to_string),
         limits: Limits { memory: limits.memory.map(|size| size.0), ..*limits },
@@ -71,6 +83,7 @@ pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero
         after: after.iter().map(|before| format!("{prefix}{}", before.name())).collect(),
         start: *start,
         restart: *restart,
+        stopped: schedule.is_some(),
         attempts: *attempts,
         readiness,
         stop: Stop { within: stop.within.into(), ..*stop },
@@ -78,14 +91,30 @@ pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero
     }
 }
 
-pub async fn wait_ready(name: &str, ready: &Ready<NonZero<u16>>) -> Result<(), DeploymentError> {
-    match ready {
-        Ready::Notify => Ok(()),
-        Ready::Probe { probe, within } => {
-            let expected = Readiness::Check { check: probe.into(), within: (*within).into(), runner: Vec::new() };
-            Ok(readiness::wait(&Machine::Local, Scope::User, name, &expected).await?)
+pub(crate) fn configured(
+    prefix: &str,
+    daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>],
+    home: &Path,
+    root: &Path,
+    values: Values<'_>,
+    includes: impl Fn(&Address) -> bool,
+) -> (Vec<Service>, Vec<(Address, DeploymentError)>) {
+    let declared = daemons.iter().map(|daemon| {
+        let address = Address::from(&daemon.id);
+        let service = service(prefix, daemon, home, root);
+        match (includes(&address) && !daemon_deferred(daemon)).then(|| values.fixed(&address, &daemon.env)) {
+            Some(Ok(values)) => (Service { environment: environment(values), ..service }, None),
+            Some(Err(error)) => (service, Some((address, error))),
+            None => (service, None),
         }
-    }
+    });
+    let (wanted, failures): (Vec<_>, Vec<_>) = declared.unzip();
+    (wanted, failures.into_iter().flatten().collect())
+}
+
+pub async fn wait_ready(name: &str, Ready { probe, within }: &Ready<NonZero<u16>>) -> Result<(), DeploymentError> {
+    let expected = Readiness::Check { check: probe.into(), within: (*within).into(), runner: Vec::new() };
+    Ok(readiness::wait(&Machine::Local, Scope::User, name, &expected).await?)
 }
 
 pub(crate) fn refused(failures: NEVec<ServiceError>, prefix: &str, environment: Option<&Name>) -> DeploymentError {
@@ -165,4 +194,43 @@ pub(crate) async fn supervise(
         manager.apply(&planned(manager, prefix, services).await?.1.of(concerns), bound).await
     };
     reconciled.await.map_err(|failures| refused(failures, prefix, environment))
+}
+
+pub(crate) const UNIT: &str = "unit";
+
+pub(crate) fn outputs(
+    manager: &ServiceManager,
+    service: &Service,
+    machine: Option<&Name>,
+    schedule: Option<(Schedule, Option<Duration>)>,
+    previous: Option<&Outputs>,
+) -> Result<Outputs, DeploymentError> {
+    let scheduled = schedule.map(|(schedule, timeout)| crate::workloads::Registration::daemon(manager, machine.cloned(), schedule, timeout, service).and_then(|held| held.outputs(previous)));
+    let process = if service.stopped { "stopped" } else { "running" };
+    let status = [
+        (Difference::Process.to_string(), serde_json::json!(process)),
+        (Difference::Enablement.to_string(), serde_json::json!(service.start != Start::Manual)),
+        (Difference::Loaded.to_string(), serde_json::json!(true)),
+        (Difference::Interrupted.to_string(), serde_json::json!(false)),
+    ];
+    let settings = manager.settings(service)?.into_iter().map(|(field, entries)| (field, serde_json::json!(entries)));
+    Ok(scheduled.transpose()?.unwrap_or_default().with(UNIT, &settings.chain(status).collect::<BTreeMap<_, _>>())?)
+}
+
+pub(crate) async fn supervise_bound(
+    manager: &ServiceManager,
+    prefix: &str,
+    environment: Option<&Name>,
+    mut services: Vec<Service>,
+    (name, schedule, previous, machine): (&Name, Option<(Schedule, Option<Duration>)>, Option<&Outputs>, Option<&Name>),
+    values: BTreeMap<VariableName, SecretString>,
+    bound: NonZero<usize>,
+) -> Result<Outputs, DeploymentError> {
+    let name = format!("{prefix}{name}");
+    let current = services.iter_mut().find(|service| service.id.name == name).ok_or_else(|| DeploymentError::Destination { name: name.clone(), reason: "is no longer declared".to_owned() })?;
+    current.environment = crate::values::environment(values);
+    let registered = outputs(manager, current, machine, schedule, previous)?;
+    let plan = planned(manager, prefix, &services).await.map_err(|failure| refused(failure, prefix, environment))?.1;
+    manager.apply(&plan.of(|service| service.name == name), bound).await.map_err(|failure| refused(failure, prefix, environment))?;
+    Ok(registered)
 }

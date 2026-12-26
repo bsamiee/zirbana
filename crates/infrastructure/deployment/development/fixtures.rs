@@ -1,4 +1,3 @@
-use core::future::ready;
 use core::num::NonZero;
 use core::pin::pin;
 use std::collections::BTreeMap;
@@ -34,7 +33,7 @@ use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 use crate::ownership::NAMESPACE;
 use crate::services::postgres::schemas::CapturedSchema;
 use crate::services::postgres::{self, RESERVED_SCHEMAS, requested_extensions, written};
-use crate::{DeploymentError, Exchange};
+use crate::{DeploymentError, Exchange, Language};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -42,10 +41,11 @@ const DATABASE: &str = "fixture";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &Owner, asked: LeaseRequest<Request>) -> Result<(Fixture, BTreeMap<String, String>), DeploymentError> {
+pub(crate) async fn lease(docker: &Docker, host: &Host, owner: &Owner, asked: LeaseRequest<Request>) -> Result<(Fixture, BTreeMap<String, String>), DeploymentError> {
     match &asked.request {
         Request::Postgres(postgres) => {
-            let schema = schema(source_root(home), postgres).await?;
+            let home = EngineHome::User(&host.home);
+            let schema = schema(postgres, async |folder| Ok(Arc::new(read(&source_root(&host.root, home).await?.join(folder)).await?))).await?;
             let fixture = database(docker, home, owner, postgres, schema.as_ref(), asked.instance).await?;
             let values = values(&fixture)?;
             Ok((fixture, values))
@@ -54,13 +54,10 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &Owner, 
     }
 }
 
-pub(crate) fn lock(home: EngineHome<'_>, engine: &str, session: &str) -> PathBuf { home.path(Location::FixtureLock { instance: &format!("{session}.{engine}") }) }
+pub(super) fn lock(home: EngineHome<'_>, engine: &str, session: &str) -> PathBuf { home.path(Location::FixtureLock { instance: &format!("{engine}.{}", path_digest(Path::new(session))) }) }
 
-async fn schema(root: impl Future<Output = Result<PathBuf, DeploymentError>>, postgres: &Postgres) -> Result<Option<CapturedSchema>, DeploymentError> {
-    let reading = postgres.structure.as_ref().map(async |structure| {
-        let files = read(&root.await?.join(&*structure.folder)).await?;
-        Ok::<_, DeploymentError>(CapturedSchema { files: Arc::new(files), source: structure.clone() })
-    });
+async fn schema(postgres: &Postgres, files: impl AsyncFnOnce(&Path) -> Result<Arc<BTreeMap<PathBuf, Vec<u8>>>, DeploymentError>) -> Result<Option<CapturedSchema>, DeploymentError> {
+    let reading = postgres.structure.as_ref().map(async |structure| Ok::<_, DeploymentError>(CapturedSchema { files: files(&structure.folder).await?, source: structure.clone(), reviewed: None }));
     OptionFuture::from(reading).await.transpose()
 }
 
@@ -98,8 +95,11 @@ fn values(fixture: &Fixture) -> Result<BTreeMap<String, String>, DeploymentError
     Ok(supplied.into_iter().map(|(property, value)| (property.to_string(), value.expose_secret().to_owned())).collect())
 }
 
-async fn source_root(home: EngineHome<'_>) -> Result<PathBuf, DeploymentError> {
-    let working = fs_err::tokio::canonicalize(".").await?;
+async fn source_root(directory: &Path, home: EngineHome<'_>) -> Result<PathBuf, DeploymentError> {
+    let (working, definition) = Language::project_at(directory).await?;
+    if definition.is_some() {
+        return Ok(working);
+    }
     let listed = records(home).await?;
     let projects = listed.iter().filter_map(|records| records.file_name()?.to_str());
     let candidates = working.ancestors().flat_map(|ancestor| {
@@ -115,7 +115,6 @@ async fn source_root(home: EngineHome<'_>) -> Result<PathBuf, DeploymentError> {
 }
 
 pub(crate) async fn describe(
-    root: &Path,
     host: &Host,
     bound: NonZero<usize>,
     requests: Vec<(Address, Postgres, BTreeMap<String, String>)>,
@@ -124,10 +123,10 @@ pub(crate) async fn describe(
     let (readings, session) = (Cache::new(home.path(Location::Directory(Directory::Readings)), host.root.clone()), OnceCell::new());
     let open = async || {
         let key = LeaseKey::of_this_process().map_err(|source| DeploymentError::Session { exchange: Exchange::Hold, source })?;
-        sessions::opened(&host.home, &host.engine, &key).await
+        sessions::opened(host, &key).await
     };
     let described = stream::iter(requests).map(async |(subject, postgres, statements)| {
-        let schema = schema(ready(Ok(root.to_owned())), &postgres).await?;
+        let schema = schema(&postgres, async |folder| Ok(host.read_sql(folder).await?)).await?;
         let declared = schema.as_ref().map(CapturedSchema::declared);
         let stated = Fingerprint::of(&(&host.engine.version, &postgres, declared.map(Declaration::digest), &statements))?;
         let produce = async || {

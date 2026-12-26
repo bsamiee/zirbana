@@ -2,7 +2,8 @@ use std::io::{self, ErrorKind};
 
 use bollard::errors::Error;
 use http::StatusCode;
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use zirbana::reference::Address;
 use zirbana_accounts::{ProviderError, Refusal, object_store};
 use zirbana_backup::RepositoryError;
@@ -44,7 +45,7 @@ use crate::retirement::RemovalError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum FailureClass {
     Unavailable,
@@ -100,6 +101,7 @@ macro_rules! classified {
 
 classified! {
     AccountError {
+        AccountError::Source(error) => error.as_ref().into(),
         AccountError::MissingCredential { .. } | AccountError::Unissued { .. } => Self::Forbidden,
         AccountError::Provider(source) => source.into(),
         AccountError::Unavailable { .. } | AccountError::Unusable { .. } => Self::Refused,
@@ -237,7 +239,8 @@ classified! {
         },
     }
     ReconcileError {
-        ReconcileError::RevisionAdvanced | ReconcileError::Expired(_) | ReconcileError::Changed(_) | ReconcileError::GitHub(GitHubError::Limited { .. }) => Self::Retry,
+        ReconcileError::RevisionAdvanced | ReconcileError::PlanAdvanced | ReconcileError::Expired(_) | ReconcileError::Changed(_)
+        | ReconcileError::Removing(_) | ReconcileError::GitHub(GitHubError::Limited { .. }) => Self::Retry,
         ReconcileError::GitHub(GitHubError::GitHub(source)) => source.into(),
         ReconcileError::GitHub(GitHubError::Io(source)) => source.into(),
         ReconcileError::GitHub(GitHubError::Origin | GitHubError::WrongOrigin { .. }) => Self::Refused,
@@ -258,13 +261,13 @@ classified! {
     RepositoryError {
         RepositoryError::Source(source) => source.into(),
         RepositoryError::Storage(source) => source.into(),
-        RepositoryError::Unremoved { left, .. } => left.iter().map(|(_, _, source)| Self::from(source)).max().unwrap_or(Self::Unavailable),
+        RepositoryError::Unremoved { left, unsettled, .. } => left.iter().chain(unsettled).map(|(_, _, source)| Self::from(source)).max().unwrap_or(Self::Unavailable),
         _ => Self::Refused,
     }
     RouteError {
-        RouteError::Path { .. } | RouteError::Duplicate { .. } | RouteError::Upstream(_) => Self::Refused,
+        RouteError::Path { .. } | RouteError::Duplicate { .. } | RouteError::Upstream(_) | RouteError::MissingHealth(_) => Self::Refused,
         RouteError::Encode(_) => Self::Defect,
-        RouteError::Unanswered { .. } => Self::Retry,
+        RouteError::Unanswered { .. } | RouteError::Resolve { .. } => Self::Retry,
         RouteError::Decode(_) | RouteError::Unloaded { .. } | RouteError::Uncertified { .. } => Self::Unavailable,
     }
     ServiceError {
@@ -286,7 +289,7 @@ classified! {
         _ => Self::Refused,
     }
     StoreError {
-        StoreError::Query(_) => Self::Refused,
+        StoreError::Query(_) | StoreError::Oversized { .. } => Self::Refused,
         _ => Self::Unavailable,
     }
     TerminalError { TerminalError { source, .. } => source.into() }

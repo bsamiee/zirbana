@@ -3,8 +3,8 @@ use std::{collections::HashMap, fs::File, path::Path};
 
 use async_trait::async_trait;
 use jiff::Timestamp;
-use serde::Serialize;
-use zirbana_accounts::ProviderError;
+use serde::{Deserialize, Serialize};
+use zirbana_accounts::{Provider, ProviderError};
 use zirbana_object_storage::transfers::Uploaded;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -16,15 +16,23 @@ mod s3;
 
 #[async_trait]
 pub trait Store: Debug + Send + Sync {
+    fn provider(&self) -> Provider;
+
+    async fn has_object_lock(&self) -> Result<bool, ProviderError> { Ok(false) }
+
+    fn can_discard_unfinished(&self) -> bool { false }
+
     async fn list(&self, prefix: &str) -> Result<Vec<(String, Timestamp)>, ProviderError>;
 
-    async fn find(&self, key: &str) -> Result<Option<ObjectMetadata>, ProviderError>;
+    async fn versions(&self, prefix: &str) -> Result<Vec<(String, Option<String>)>, ProviderError>;
+
+    async fn find(&self, key: &str, version: Option<&str>) -> Result<Option<ObjectMetadata>, ProviderError>;
 
     async fn create(&self, key: &str, archive: ArchiveUpload<'_>) -> Result<Uploaded, ProviderError>;
 
     async fn retain_until(&self, key: &str, version: Option<&str>, until: Timestamp) -> Result<(), ProviderError>;
 
-    async fn download(&self, key: &str, bytes: u64, file: File) -> Result<bool, ProviderError>;
+    async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError>;
 
     async fn discard_unfinished(
         &self,
@@ -36,10 +44,10 @@ pub trait Store: Debug + Send + Sync {
     async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Hold {
-    Until(Timestamp),
+    Until(#[schemars(with = "String")] Timestamp),
     Indefinite,
 }
 

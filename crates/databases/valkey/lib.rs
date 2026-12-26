@@ -30,6 +30,6 @@ pub fn key_prefix(user: &str) -> String {
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 #[cfg(feature = "client")]
-pub use server::{Server, ValkeyError, copy_dataset};
+pub use server::{ADMINISTRATOR, Server, ValkeyError, copy_dataset, copy_dataset_as};
 #[cfg(feature = "client")]
 pub use statistics::ServerSample;

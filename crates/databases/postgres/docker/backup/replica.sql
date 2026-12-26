@@ -16,7 +16,7 @@ with recursive target as (
                 else format('ALTER %s SET %I TO %L', o.subject, o.name, o.value) end
     from pg_db_role_setting s cross join unnest(s.setconfig) entry cross join lateral (values (split_part(entry, '=', 1), substr(entry, strpos(entry, '=') + 1),
         concat_ws(' IN ', 'ROLE ' || quote_ident(pg_get_userbyid(nullif(s.setrole, 0))), case when s.setdatabase <> 0 then 'DATABASE :"DBNAME"' end))) o(name, value, subject)
-    where s.setdatabase in (0, (select oid from target))
+    where s.setdatabase = 0 or not $1 and s.setdatabase = (select oid from target)
 ), schemas as (
     select oid, nspname, nspowner from pg_namespace n where oid in (select extnamespace from pg_extension) and nspname <> 'public' and not starts_with(nspname, 'pg_')
         and not exists (select from pg_depend where classid = 'pg_namespace'::regclass and objid = n.oid and deptype = 'e')
@@ -43,10 +43,10 @@ select jsonb_build_object(
             union all select statement from configured where role = r.oid and not is_local order by 1
         ))), '{}') from roles r),
     'create', (select concat('CREATE DATABASE %I TEMPLATE template0', replace(concat(format(' OWNER %I ENCODING %L LOCALE_PROVIDER %s LC_COLLATE %L LC_CTYPE %L CONNECTION LIMIT %s', pg_get_userbyid(datdba), pg_encoding_to_char(encoding),
-                          case datlocprovider when 'b' then 'builtin' when 'i' then 'icu' else 'libc' end, datcollate, datctype, datconnlimit),
+                          case datlocprovider when 'b' then 'builtin' when 'i' then 'icu' else 'libc' end, datcollate, datctype, case when $1 then -1 else datconnlimit end),
                           case datlocprovider when 'b' then ' BUILTIN_LOCALE ' when 'i' then ' ICU_LOCALE ' end || quote_literal(datlocale), ' ICU_RULES ' || quote_literal(daticurules)), '%', '%%')) from target),
     'comment', (select shobj_description(oid, 'pg_database') from target),
     'schemas', array(select oid::bigint from schemas),
     'prepare', array(select statement from prepared where step > 2 order by step, statement),
-    'access', array(select statement from prepared where step < 3 order by step, statement)
+    'access', array(select statement from prepared where step < 3 and not $1 order by step, statement)
 )

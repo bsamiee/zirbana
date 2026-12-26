@@ -51,8 +51,16 @@ pub enum JobsError {
     LeaseLost { id: Uuid, delivery: Uuid },
     #[error("job {id} completed before it read all of its recorded operations")]
     UnreadSteps { id: Uuid },
+    #[error("job {id} cannot replay step `{name}` with this workflow")]
+    ChangedStep { id: Uuid, name: String },
+    #[error("request {request} does not match an open workflow step")]
+    InvalidStep { request: u32 },
     #[error("step `{step}` did not finish{}", reason.as_ref().map_or_default(|reason| format!(": {reason}")))]
     UnfinishedStep { step: String, reason: Option<String> },
+    #[error("the supplier outcome for effect {key} is unknown{}", receipt.as_ref().map_or_default(|receipt| format!(" (receipt {receipt})")))]
+    ExternalUnknown { key: Uuid, receipt: Option<String>, source: Option<Arc<Self>> },
+    #[error("the supplier did not apply effect {key}")]
+    ExternalAbsent { key: Uuid },
     #[error("the effect of step `{step}` asks for a {kind}. Ask for it after the step")]
     PauseInStep { step: String, kind: OperationKind },
     #[error("the worker task ended before answering")]
@@ -81,9 +89,9 @@ impl JobsError {
     #[must_use]
     pub fn code(&self) -> Option<ErrorCode> {
         match self {
-            Self::UnreadSteps { .. } => Some(ErrorCode::NonDeterministic),
+            Self::UnreadSteps { .. } | Self::ChangedStep { .. } => Some(ErrorCode::NonDeterministic),
             Self::LeaseLost { .. } => Some(ErrorCode::LeaseExpired),
-            Self::UnfinishedStep { .. } | Self::PauseInStep { .. } | Self::UnsupportedOperation { .. } | Self::Payload { .. } => Some(ErrorCode::InvalidArgument),
+            Self::InvalidStep { .. } | Self::UnfinishedStep { .. } | Self::PauseInStep { .. } | Self::UnsupportedOperation { .. } | Self::Payload { .. } => Some(ErrorCode::InvalidArgument),
             #[cfg(feature = "postgres")]
             Self::UnknownDestination { .. } => Some(ErrorCode::Refused),
             #[cfg(feature = "postgres")]
@@ -92,7 +100,7 @@ impl JobsError {
             Self::Schema { source, .. } => Some(source.query().map_or(ErrorCode::Refused, ErrorCode::from)),
             #[cfg(feature = "postgres")]
             Self::CommitUnknown { .. } => None,
-            Self::WorkerStopped { .. } | Self::IncompleteShutdown { .. } => None,
+            Self::WorkerStopped { .. } | Self::IncompleteShutdown { .. } | Self::ExternalUnknown { .. } | Self::ExternalAbsent { .. } => None,
         }
     }
 
@@ -118,14 +126,17 @@ impl From<serde_path_to_error::Error<serde_json::Error>> for JobsError {
 pub enum StepError<E> {
     #[error(transparent)]
     Worker(#[from] JobsError),
-    #[error(transparent)]
-    Handler(E),
+    #[error("the step callback failed")]
+    Handler(#[source] E),
+    #[error("the supplier outcome for effect {key} is unknown{}", receipt.as_ref().map_or_default(|receipt| format!(" (receipt {receipt})")))]
+    Supplier { key: Uuid, receipt: Option<String>, source: E },
 }
 
 impl From<StepError<Self>> for JobsError {
     fn from(error: StepError<Self>) -> Self {
         match error {
             StepError::Worker(error) | StepError::Handler(error) => error,
+            StepError::Supplier { key, receipt, source } => Self::ExternalUnknown { key, receipt, source: Some(Arc::new(source)) },
         }
     }
 }

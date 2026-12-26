@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use aws_sdk_iam::types::StatusType;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use futures::future::join3;
+use serde_json::json;
 use url::form_urlencoded::Serializer;
 use zirbana_accounts::aws_sdk::{AccessKey, SafeMutationRetries};
 use zirbana_accounts::{ProviderError, http::parse, present};
@@ -18,6 +19,23 @@ pub(super) struct Seaweedfs {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn administrators<'key>(user: &str, keys: impl IntoIterator<Item = AccessKey<'key>>) -> Vec<u8> {
+    let credentials = keys.into_iter().map(|key| json!({ "accessKey": key.id, "secretKey": key.secret })).collect::<Vec<_>>();
+    json!({ "identities": [{ "name": user, "actions": ["Admin"], "credentials": credentials }] }).to_string().into_bytes()
+}
+
+#[must_use]
+pub fn administrator<'config>(config: &'config serde_json::Value, user: &str) -> Option<AccessKey<'config>> {
+    let identity = config.get("identities")?.as_array()?.iter().find(|identity| {
+        identity.get("name").and_then(serde_json::Value::as_str) == Some(user)
+            && identity.get("actions").and_then(serde_json::Value::as_array).is_some_and(|actions| actions.iter().any(|action| action == "Admin"))
+    })?;
+    let key = identity.get("credentials")?.as_array()?.first()?;
+    let read = |field: &str| key.get(field)?.as_str().filter(|value| !value.is_empty());
+    Some(AccessKey { id: read("accessKey")?, secret: read("secretKey")?, session_token: None })
+}
 
 #[async_trait]
 impl Users for Seaweedfs {

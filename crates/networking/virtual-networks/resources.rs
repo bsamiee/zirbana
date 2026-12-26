@@ -18,7 +18,7 @@ pub(crate) const INTERNET: [IpNet; 2] = [IpNet::new_assert(IpAddr::V4(Ipv4Addr::
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::From, derive_more::TryInto, strum::EnumTryAs)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::From, derive_more::TryInto, strum::EnumTryAs, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Resource {
     Network(Network),
@@ -30,7 +30,7 @@ pub enum Resource {
     RouteTable(RouteTable),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum State {
     Pending,
@@ -41,7 +41,7 @@ pub enum State {
 
 // --- [NETWORKS]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Network {
     pub prefixes: BTreeSet<IpNet>,
     pub account: Option<String>,
@@ -69,7 +69,7 @@ impl From<&NetworkSpec> for &'static str {
     fn from(_: &NetworkSpec) -> Self { "prefixes" }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Subnet {
     pub network: String,
     pub prefixes: BTreeSet<IpNet>,
@@ -105,7 +105,7 @@ impl zirbana_accounts::Resource for Subnet {
     fn removal(found: &Observation<Self>) -> Standing { standing(None, true, found.observed.default) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Peering {
     pub network: String,
     pub remote: String,
@@ -145,7 +145,7 @@ pub enum Occupant {
 
 // --- [NAT_GATEWAYS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NatGateway {
     pub state: State,
@@ -183,7 +183,7 @@ impl zirbana_accounts::Resource for NatGateway {
     fn removal(found: &Observation<Self>) -> Standing { ending(found.observed.state, found.failure.as_ref()) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Placement {
     #[serde(alias = "vpc_uuid")]
@@ -194,7 +194,7 @@ pub struct Placement {
     pub default_gateway: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct TimeoutSeconds {
     #[serde(alias = "tcp_timeout_seconds")]
@@ -212,7 +212,7 @@ impl TimeoutSeconds {
 
 // --- [ROUTES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RouteTable {
     pub network: String,
     pub subnets: BTreeSet<String>,
@@ -228,7 +228,7 @@ pub struct RouteTableRequest<'input> {
     pub members: Vec<&'input Machine>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Machine {
     pub identity: Identity,
     pub zone: Option<String>,
@@ -254,7 +254,7 @@ impl RouteTable {
     pub fn at(&self, destination: IpNet) -> Option<&Route> { self.routes.iter().find(|route| route.destination == destination) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Route {
     pub destination: IpNet,
@@ -264,7 +264,7 @@ pub struct Route {
     pub ready: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::EnumTryAs)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::EnumTryAs, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum NextHop {
     Address(IpAddr),
@@ -275,7 +275,7 @@ pub enum NextHop {
     Peering(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct IpForwarding {
     pub network: String,

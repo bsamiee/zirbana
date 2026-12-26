@@ -22,7 +22,25 @@ use crate::ecosystems::{Application, VariableName};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
     Application(Application),
+    Dockerfile(Dockerfile),
     Files { folder: PathBuf, from: Option<Application> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dockerfile {
+    pub path: PathBuf,
+    pub context: Option<PathBuf> = None,
+    pub target: Option<String> = None,
+    pub arguments: BTreeMap<VariableName, String> = BTreeMap::new(),
+    pub secrets: BTreeSet<VariableName> = BTreeSet::new(),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DockerfileFrontend {
+    pub filename: String,
+    pub context: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +57,8 @@ pub struct ImageDefinition {
     #[serde_as(as = "DisplayFromStr")]
     pub tree: ObjectId,
     pub dockerfile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontend: Option<DockerfileFrontend> = None,
     pub arguments: BTreeMap<VariableName, String>,
     pub secrets: BTreeSet<VariableName>,
     pub labels: BTreeMap<String, String>,

@@ -8,7 +8,7 @@ use sqlx::postgres::PgDatabaseError;
 #[cfg(feature = "docker")]
 use zirbana_docker::DockerError;
 
-use crate::{backup::InventoryDifference, databases::DatabaseRefusal, hazards::Hazard, statements::DescribeError};
+use crate::{backup::InventoryDifference, databases::DatabaseRefusal, hazards::Hazard, schema::changes::Changes, statements::DescribeError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,8 +31,13 @@ pub enum PostgresError {
     SchemaChanged { schema: String },
     #[error("database `{database}` requires approval of {}", hazards.iter().format(", "))]
     Hazards { database: String, hazards: NEVec<Hazard> },
-    #[error("could not change the schema of database {database} with `{statement}`")]
-    SchemaApply { database: String, statement: String, source: Box<Self> },
+    #[error("could not change the schema of database {database} with `{statement}`{}", match remaining.as_deref() {
+        None => String::new(),
+        Some(Ok(changes)) if changes.is_empty() => ". The catalog now matches the declaration".to_owned(),
+        Some(Ok(changes)) => format!(". Remaining changes: {changes}"),
+        Some(Err(failure)) => format!(". Remaining changes unknown: {}", Report::new(failure)),
+    })]
+    SchemaApply { database: String, statement: String, source: Box<Self>, remaining: Option<Box<Result<Changes, Self>>> },
     #[error("PostgreSQL's session of `{role}` on database `{database}` failed: {}", format_query_error(error))]
     Session { role: String, database: String, error: Box<sqlx::Error> },
     #[error("{}", format_query_error(_0))]
@@ -46,7 +51,6 @@ pub enum PostgresError {
     #[cfg(feature = "docker")]
     #[error(transparent)]
     Docker(Box<DockerError>),
-    #[cfg(feature = "docker")]
     #[error("{}\ncleanup also failed: {}", Report::new(failure.as_ref()), Report::new(cleanup.as_ref()))]
     Cleanup { failure: Box<Self>, cleanup: Box<Self> },
 }
@@ -98,7 +102,6 @@ impl PostgresError {
         match self {
             Self::Independent(failures) => Self::Independent(failures.into_nonempty_iter().map(|failure| failure.with_session_context(role, database)).collect()),
             Self::Query(error) => Self::Session { role: role.to_owned(), database: database.to_owned(), error },
-            #[cfg(feature = "docker")]
             Self::Cleanup { failure, cleanup } => Self::Cleanup { failure: Box::new(failure.with_session_context(role, database)), cleanup },
             _ => self,
         }
@@ -110,14 +113,12 @@ impl PostgresError {
             Self::Independent(failures) => failures.first().query(),
             Self::Session { error, .. } | Self::Query(error) | Self::Statement(DescribeError::Unavailable { error, .. } | DescribeError::Catalog { error }) => Some(error),
             Self::SchemaApply { source, .. } => source.query(),
-            #[cfg(feature = "docker")]
             Self::Cleanup { failure, .. } => failure.query(),
             _ => None,
         }
     }
 
-    pub(crate) fn decode<'output, T: Deserialize<'output>>(tool: &'static str, output: &'output [u8]) -> Result<T, Self> {
-        let mut json = serde_json::Deserializer::from_slice(output);
+    pub(crate) fn decode<'output, T: Deserialize<'output>>(tool: &'static str, mut json: serde_json::Deserializer<impl serde_json::de::Read<'output>>) -> Result<T, Self> {
         let value = serde_path_to_error::deserialize(&mut json)
             .and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)));
         value.map_err(|source| Self::Decode { tool, source })
@@ -128,7 +129,6 @@ impl PostgresError {
     #[must_use]
     pub fn code(&self) -> Option<&str> { self.database_error().map(PgDatabaseError::code) }
 
-    #[cfg(feature = "docker")]
     pub(crate) fn cleaned<T>(outcome: Result<T, Self>, cleanup: Result<(), Self>) -> Result<T, Self> {
         match (outcome, cleanup) {
             (outcome, Ok(())) => outcome,

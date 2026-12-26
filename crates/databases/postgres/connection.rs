@@ -50,6 +50,8 @@ pub struct Endpoints<'record> {
     pub administrator: &'record str = ADMINISTRATOR,
     pub superuser: bool = true,
     pub password: &'record SecretString,
+    #[cfg(feature = "docker")]
+    pub former_administrator: Option<(&'record str, &'record SecretString)> = None,
     pub database: &'record str = ADMINISTRATOR,
     #[cfg(feature = "docker")]
     pub container: Option<Container<'record>> = None,
@@ -68,7 +70,10 @@ pub struct Server<'server> {
 impl Endpoints<'_> {
     pub fn options(self, database: &str) -> Result<PgConnectOptions, PostgresError> {
         let preloaded = self.superuser.then_some(("session_preload_libraries", ""));
-        self.maintaining(self.administrator, self.password, (database, LOCK_TIMEOUT)).map(|options| options.options(preloaded))
+        let options = self.maintaining(self.administrator, self.password, (database, LOCK_TIMEOUT))?.options(preloaded);
+        #[cfg(feature = "docker")]
+        let options = options.options((self.superuser && self.container.is_some() && self.administrator != ADMINISTRATOR).then_some(("role", ADMINISTRATOR)));
+        Ok(options)
     }
 
     pub async fn with_session<T>(self, database: &str, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {

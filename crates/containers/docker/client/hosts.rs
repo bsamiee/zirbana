@@ -26,6 +26,15 @@ impl Host {
     pub fn socket(path: &Path) -> Self { Self::Socket(path.into()) }
 
     #[must_use]
+    pub fn local_socket(&self) -> Option<&Path> {
+        match self {
+            Self::Socket(path) | Self::VirtualMachine(path) => Some(path),
+            #[cfg(feature = "ssh")]
+            Self::Ssh(_) => None,
+        }
+    }
+
+    #[must_use]
     pub fn engine_socket(&self) -> &Path {
         match self {
             Self::Socket(path) if cfg!(target_os = "linux") => path,

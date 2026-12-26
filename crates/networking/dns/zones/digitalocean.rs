@@ -42,7 +42,7 @@ struct NativeRecord {
 }
 
 impl NativeRecord {
-    fn decode(mut self, domain: &str, key: &RecordKey) -> Result<RecordSet, DnsError> {
+    fn decode(&mut self, domain: &str, key: &RecordKey) -> Result<RecordSet, DnsError> {
         if key.kind != RecordType::TXT
             && let Some(data) = self.fields.get_mut("data")
             && *data == "@"
@@ -63,10 +63,10 @@ impl Kind<Team> for Zone {
     const REPLAY: Replay = Replay::Never;
     const MARKS: bool = false;
 
-    async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
+    async fn observe(team: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let Domain { name } = PROVIDER.decode(native)?;
         let zone = Self::new(&name, Some(PROVIDER), ["ns1.digitalocean.com", "ns2.digitalocean.com", "ns3.digitalocean.com"]);
-        Ok(Observation::new(&name, &name, None, true, zone))
+        Ok(Observation::new(&name, &name, None, true, Self { account: team.client.team().await?, ..zone }))
     }
 
     async fn recover(_: &Team, _: &&str, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { Ok(None) }
@@ -88,10 +88,11 @@ impl ZoneProvider for Team {
         let (domain, apex) = (&zone.observed.domain, zone.observed.apex()?);
         let name = keys.map(record_names).and_then(|names| names.into_iter().exactly_one().ok()).map(bare_name);
         let filter = name.as_deref().map(|name| ("name", name));
-        let observe = |row: NativeRecord| {
+        let observe = |mut row: NativeRecord| {
             let (id, key) = (row.id.to_string(), RecordKey::from_provider(&apex, &row.name, &row.kind, PresentationFormat::ZONE)?);
             let value = row.decode(domain, &key);
-            Ok(Record::observe(key, Some(id), Some(value), Value::Null))
+            let native = value.as_ref().err().map_or(Value::Null, |_| json!({ "type": row.kind, "ttl": row.ttl, "fields": row.fields }));
+            Ok(Record::observe(key, Some(id), Some(value), native))
         };
         self.client.list(["domains", &zone.identity.id, "records"], filter).await?.into_iter().map(observe).collect()
     }

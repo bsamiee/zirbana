@@ -60,9 +60,10 @@ impl FirewallRule {
     fn admitted(&self) -> Option<BTreeSet<IngressRule>> { self.traffic().filter(|_| !self.denies()) }
 
     fn traffic(&self) -> Option<BTreeSet<IngressRule>> {
-        let is_ranged = self.sources.iter().all(|(kind, named)| kind == "addresses" || named.as_array().is_none_or(Vec::is_empty));
-        let sources = self.sources.get("addresses").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-        IngressRule::read(&self.protocol, self.ports.as_deref(), sources).filter(|_| is_ranged)
+        self.sources.iter().all(|(kind, named)| kind == "addresses" || named.is_null() || named.as_array().is_some_and(Vec::is_empty)).then_some(())?;
+        let sources = self.sources.get("addresses")?.as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+        let ports = self.ports.as_deref().map(str::trim).filter(|ports| !matches!(*ports, "0" | ""));
+        IngressRule::read(&self.protocol, ports, sources).filter(|rules| !rules.is_empty())
     }
 }
 

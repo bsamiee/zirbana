@@ -8,12 +8,14 @@ use serde_json::Value;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
 use zirbana::environment::{Backups, Environment};
+use zirbana::machine::upkeep::{HostFile, Upkeep};
 use zirbana::machine::{Capacity, Machine, Retirement};
 use zirbana::names::{Endpoint, HttpsEndpoint};
 use zirbana::provider::{CompatibleBucket, DatabaseUrl, Store, incus};
 use zirbana::reference::Address;
 use zirbana::route::{Acme, Ingress};
 use zirbana::telemetry::{Exporter, Scrape, Telemetry};
+use zirbana::values::ProgramValue;
 use zirbana_accounts::ProviderError;
 use zirbana_docker::DockerError;
 use zirbana_machine::MachineError;
@@ -56,7 +58,7 @@ pub trait Disclose {
     fn disclosed(self) -> Self;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Deref, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Deref, derive_more::Display, schemars::JsonSchema)]
 #[serde(from = "T", bound(deserialize = "T: Disclose + Deserialize<'de>"))]
 pub struct Withheld<T>(T);
 
@@ -99,6 +101,18 @@ impl Disclose for String {
     fn disclosed(self) -> Self { "<withheld>".to_owned() }
 }
 
+impl Disclose for ProgramValue {
+    fn disclosed(self) -> Self {
+        match self {
+            Self::Text(text) => Self::Text(text.disclosed()),
+            Self::PublicUrl { domain, local } => Self::PublicUrl { domain, local: local.disclosed() },
+            Self::MachineAddress { machine, .. } => Self::MachineAddress { machine, local: None },
+            Self::Join { parts } => Self::Join { parts: parts.disclosed() },
+            held => held,
+        }
+    }
+}
+
 impl Disclose for Endpoint {
     fn disclosed(self) -> Self { Self::disclosed(&self) }
 }
@@ -112,7 +126,24 @@ impl Disclose for Value {
         match self {
             Self::String(text) => Self::String(text.parse::<Endpoint>().map_or(text, |stated| stated.to_string())),
             Self::Array(items) => Self::Array(items.disclosed()),
-            Self::Object(fields) => fields.into_iter().map(|(name, held)| (name, held.disclosed())).collect(),
+            Self::Object(fields) => fields
+                .into_iter()
+                .map(|(name, held)| {
+                    let held = match (name.as_str(), held) {
+                        ("env", Self::Object(variables)) => Self::Object(
+                            variables
+                                .into_iter()
+                                .map(|(variable, expression)| {
+                                    let value = serde_path_to_error::deserialize::<_, ProgramValue>(expression).ok().and_then(|value| serde_json::to_value(value.disclosed()).ok()).unwrap_or_default();
+                                    (variable, value)
+                                })
+                                .collect(),
+                        ),
+                        (_, held) => held.disclosed(),
+                    };
+                    (name, held)
+                })
+                .collect(),
             plain => plain,
         }
     }
@@ -137,12 +168,14 @@ disclosing! {
     Daemon<Keep, Scope, On> where Keep, Scope, On => env;
     Environment => machines, retire_machines, backup, ingress, telemetry, prometheus, containers, daemons;
     Exporter => endpoint;
+    HostFile => content;
     Ingress => certificates;
-    Machine => capacity;
+    Machine => capacity, upkeep;
     Request<Address> => work, receipt;
     Retirement => capacity;
     Scrape => endpoint;
     Telemetry => endpoint, metrics, logs, traces;
+    Upkeep => files;
     incus::Launch => remote;
     incus::Machine => endpoint, launch;
 }

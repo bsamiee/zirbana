@@ -106,6 +106,34 @@ function vpc(...stated: unknown[]): unknown {
     return build({"arguments":["region"],"builder":"aws.vpc","kind":"NetworkProvider","tag":"aws.vpc"}, stated);
 }
 
+/**
+ * An AWS Secrets Manager secret holding a JSON object of string values.
+ *
+ * @param secret Secret name or ARN.
+ */
+function secretsManager(secret: string, options?: {
+    /** Credential variable prefix. Omit to allow the machine's AWS identity. */
+    readonly credential?: string;
+    /** AWS region. Omit to use the region of the active AWS configuration. */
+    readonly region?: string;
+    /** Version stage. Omit to read AWSCURRENT. */
+    readonly stage?: string;
+}): {
+    readonly "aws.secretsManager": {
+        /** Credential variable prefix. Omit to allow the machine's AWS identity. */
+        readonly credential?: string;
+        /** AWS region. Omit to use the region of the active AWS configuration. */
+        readonly region?: string;
+        /** Secret name or ARN. */
+        readonly secret: string;
+        /** Version stage. Omit to read AWSCURRENT. */
+        readonly stage?: string;
+    };
+};
+function secretsManager(...stated: unknown[]): unknown {
+    return build({"arguments":["secret"],"builder":"aws.secretsManager","kind":"SecretSource","tag":"aws.secretsManager"}, stated);
+}
+
 /** An existing Amazon S3 bucket. */
 function s3(bucket: string, options?: Pick<S3, "credential" | "region">): {
     readonly "aws.s3": S3;
@@ -134,4 +162,4 @@ function route53(...stated: unknown[]): unknown {
     return build({"arguments":["id"],"builder":"aws.route53","identity":["id","zone"],"kind":"Zone","tag":"aws.route53"}, stated);
 }
 
-export const aws = { ec2, rds, objectStorage, vpc, s3, route53 };
+export const aws = { ec2, rds, objectStorage, vpc, secretsManager, s3, route53 };

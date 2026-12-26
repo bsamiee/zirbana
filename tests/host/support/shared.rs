@@ -1,28 +1,30 @@
 use core::error::Error;
 use core::num::NonZero;
+use core::time::Duration;
 use std::io;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::nonpoison::Mutex;
 
 use bollard::models::{ContainerCreateBody, EndpointSettings, ExecConfig, HostConfig, NetworkingConfig, PortBinding};
 use nonempty_collections::NonEmptyArrayExt;
 use secrecy::SecretString;
+use serde_json::json;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::net::UnixStream;
-use zirbana::app::process::Ready;
+use zirbana_accounts::aws_sdk::AccessKey;
+use zirbana_deployment::development::sessions::Broker;
 use zirbana_deployment::host::Engine;
-use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_deployment::ownership::{NAMESPACE, session};
+use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::{ContainerSpec, Docker, Project};
-use zirbana_leases::endpoint::Endpoint;
 use zirbana_leases::{Client, LeaseKey};
-use zirbana_placement::catalog::ServiceEngine;
+use zirbana_object_storage::ObjectStorage;
+use zirbana_object_storage::tenants::{self, Tenancy, TenantChange, UserChange};
+use zirbana_placement::catalog::{REGION, ServiceEngine};
 use zirbana_postgres::docker::Container;
 use zirbana_postgres::installation::PORT;
 use zirbana_postgres::{Endpoints, Server};
@@ -30,7 +32,7 @@ use zirbana_registry::PinnedImage;
 use zirbana_valkey::container::{self, ServerConfig, Storage};
 
 use super::endpoint::local_docker;
-use super::{ENGINE, leases, unique};
+use super::{ENGINE, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -49,19 +51,18 @@ impl Shared {
         static HELD: Mutex<Vec<Client<UnixStream>>> = Mutex::new(Vec::new());
         let (docker, engine, key) = (local_docker().await?, Engine::read(ENGINE.into())?, LeaseKey::try_new(name)?);
         let folder = PathBuf::from(format!("/tmp/zirbana-host-{}", rustix::process::getuid().as_raw()));
-        let (home, version) = (EngineHome::User(&folder), engine.version.as_str());
-        let endpoint =
-            Endpoint { socket: home.path(Location::Socket { version }), socket_lock: home.path(Location::SocketLock { version }), session_lock: home.path(Location::SessionLock { version }) };
-        let held = endpoint.hold_or_start(&key, Ready::within().into(), async |report| leases(&folder)?.stdout(report).stderr(Stdio::null()).spawn()).await?;
+        let broker = Broker::connect(&folder, &engine, &docker).await?;
+        let held = broker.hold(&key).await?;
         HELD.lock().push(held);
 
-        let project = Project::new(NAMESPACE, format!("host-{name}-{}", version.replace('+', "-"))).owned_by(session(home, version, name)?);
+        let owner = broker.owner(name)?;
+        let starting = fs_err::File::create(folder.join(format!("{name}.{}.lock", owner.engine)))?;
+        let project = Project::new(NAMESPACE, format!("host-{name}-{}", owner.engine)).owned_by(owner);
         let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) };
         let host_config = Some(HostConfig { port_bindings: Some([(format!("{port}/tcp"), Some(vec![binding]))].into()), ..HostConfig::default() });
         let networking_config = Some(NetworkingConfig { endpoints_config: Some([(project.network().name, EndpointSettings::default())].into()) });
         let body = ContainerCreateBody { host_config, networking_config, ..body };
         let spec = ContainerSpec { identity: name.to_owned(), name: project.container_name(name), project: project.clone(), image, body, probe: Probe { check: Some(check), .. }, uploads, .. };
-        let starting = fs_err::File::create(folder.join(format!("{name}.lock")))?;
         starting.lock()?;
         let id = Box::pin(docker.converge(&spec)).await.map_err(|failures| format!("{failures:?}"))?;
         drop(starting);
@@ -132,6 +133,29 @@ pub(crate) async fn postgres() -> Result<Shared, Box<dyn Error>> {
     Shared::start("postgres", PinnedImage::new(&image.reference, image.digest.clone(), None), PORT, body, Check::Command(ready), Vec::new()).await
 }
 
+pub(crate) async fn archive_store(bucket: &str, lock: bool) -> Result<(ObjectStorage, String, [[(&'static str, &'static str); 2]; 2]), Box<dyn Error>> {
+    let [administrator, writer, deletion] = [("admin", "admin-trial"), ("writer", "write-trial"), ("deletion", "remove-trial")].map(|(id, secret)| AccessKey { id, secret, session_token: None });
+    let endpoint = zirbana_docker_tests::store(zirbana_docker_tests::Store::Seaweedfs, administrator.id, administrator.secret)?;
+    let server = tenants::Server::connect(tenants::Engine::Seaweedfs, &endpoint, REGION, administrator, Duration::from_secs(30));
+    server.storage().s3().create_bucket().bucket(bucket).object_lock_enabled_for_bucket(lock).send().await?;
+    let resource = format!("arn:aws:s3:::{bucket}");
+    let shared = ["s3:ListBucket", "s3:ListBucketVersions", "s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectRetention", "s3:GetObjectLegalHold"];
+    let prune = ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:ListBucketMultipartUploads", "s3:ListMultipartUploadParts", "s3:AbortMultipartUpload"];
+    let changes = [(writer, &["s3:PutObject"][..]), (deletion, prune.as_slice())]
+        .into_iter()
+        .map(|(key, access)| {
+            let policy = json!({ "Version": "2012-10-17", "Statement": [{
+            "Effect": "Allow", "Action": shared.iter().chain(access).collect::<Vec<_>>(), "Resource": [resource, format!("{resource}/*")]
+        }] });
+            (Tenancy { user: key.id, bucket }, [UserChange::Create, UserChange::PutPolicy(policy), UserChange::CreateKey(key)].map(TenantChange::ChangeUser).into())
+        })
+        .collect();
+    server.apply(&changes, NonZero::<usize>::MIN).await.into_values().try_for_each(|(_, error)| Err(error))?;
+    let writing = [("S3_ACCESS_KEY_ID", writer.id), ("S3_SECRET_ACCESS_KEY", writer.secret)];
+    let removing = [("ARCHIVE_DELETE_S3_ACCESS_KEY_ID", deletion.id), ("ARCHIVE_DELETE_S3_SECRET_ACCESS_KEY", deletion.secret)];
+    Ok((server.storage().clone(), endpoint, [writing, removing]))
+}
+
 pub(crate) fn cache_image(engine: container::Engine) -> PinnedImage {
     let image = match engine {
         container::Engine::Valkey => ServiceEngine::Valkey,
@@ -144,6 +168,6 @@ pub(crate) fn cache_image(engine: container::Engine) -> PinnedImage {
 pub(crate) async fn cache(engine: container::Engine) -> Result<Shared, Box<dyn Error>> {
     let config = ServerConfig { engine, storage: Storage::Cache, max_memory: None, administrator: &SecretString::from(PASSWORD) };
     let environment = vec![format!("{}={PASSWORD}", container::Engine::PASSWORD_VARIABLE)];
-    let body = ContainerCreateBody { cmd: Some(config.command().into()), env: Some(environment), ..ContainerCreateBody::default() };
+    let body = ContainerCreateBody { cmd: Some(config.command([]).into()), env: Some(environment), ..ContainerCreateBody::default() };
     Shared::start(&engine.to_string(), cache_image(engine), zirbana_valkey::PORT, body, Check::Command(engine.ready()), vec![config.users()]).await
 }

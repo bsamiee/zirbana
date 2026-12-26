@@ -54,7 +54,7 @@ pub struct Outcome<C> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn report_ready(mut output: impl Write, started: Result<(), &dyn Error>) -> Result<(), LeaseError> {
-    let answer = started.map(|()| "listening").map_err(|error| protocol::internal(Report::new(error)));
+    let answer = started.map_err(|error| protocol::internal(Report::new(error))).and_then(|()| protocol::success(&Id::Null, &"listening", protocol::DEFAULT_FRAME_LIMIT));
     writeln!(output, "{}", protocol::response(&Id::Null, answer, protocol::DEFAULT_FRAME_LIMIT)?)?;
     Ok(output.flush()?)
 }

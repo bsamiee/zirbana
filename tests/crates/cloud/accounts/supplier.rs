@@ -68,8 +68,8 @@ where
         let (supplier, request, owner) = (self.supplier, Uuid::new_v4(), Uuid::new_v4());
         let ((held, before), case) = (self.prepare().await?, format!("{} remove, {line} {loss}", type_name::<T>()));
         let found = bought(supplier, (self.request)(&held), owner).await?;
-        let recorded = Recorded { identity: found.identity.clone(), owner: Some(owner), account: None };
-        let replaced = Recorded { identity: Identity { immutable: "earlier".to_owned(), ..found.identity }, owner: Some(owner), account: None };
+        let recorded = Recorded { identity: found.identity.clone(), owner: Some(owner), account: None, scope: None };
+        let replaced = Recorded { identity: Identity { immutable: "earlier".to_owned(), ..found.identity }, owner: Some(owner), account: None, scope: None };
         let foreign = found.owner.map(|_| (Refusal::Foreign, Recorded { owner: Some(Uuid::new_v4()), ..recorded.clone() }));
         self.internet.written();
         for (refusal, other) in foreign.into_iter().chain([(Refusal::Replaced, replaced)]) {
@@ -96,7 +96,7 @@ where
     async fn adopt(&self, line: &Arc<Line>, loss: Loss) -> Outcome {
         let (supplier, owner, case) = (self.supplier, Uuid::new_v4(), format!("{} adopt, {line} {loss}", type_name::<T>()));
         let unmarked = self.prepare().await?.1.into_iter().find(|found| found.owner.is_none()).ok_or("unmarked resource is missing")?;
-        let held = Recorded { identity: unmarked.identity, owner: Some(owner), account: None };
+        let held = Recorded { identity: unmarked.identity, owner: Some(owner), account: None, scope: None };
         let refused = supplier.remove(&held, owner).await.err().and_then(|error| error.refusal());
         assert_eq!((refused, self.internet.written()), (Some(Refusal::Foreign), 0), "{case} before its owner is recorded");
         let answer = self.internet.losing(line, loss, supplier.adopt(&held, None)).await;
@@ -118,7 +118,7 @@ where
         let (supplier, owner, case) = (self.supplier, Uuid::new_v4(), format!("{} release, {line} {loss}", type_name::<T>()));
         let (held, _) = self.prepare().await?;
         let found = bought(supplier, (self.request)(&held), owner).await?;
-        let recorded = supplier.record(found.identity, Some(owner)).await?;
+        let recorded = supplier.record(&found, Some(owner)).await?;
         self.internet.written();
         let answer = self.internet.losing(line, loss, supplier.release(&recorded)).await;
         let has_written = self.internet.written() > 0;

@@ -23,6 +23,7 @@ impl Scope {
     pub const ALL: [Self; 2] = [Self::User, Self::System];
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
@@ -131,11 +132,12 @@ pub enum Restart {
     Always,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Maximum start attempts. Accepts a positive count or `unlimited`."))]
 #[serde(rename_all = "lowercase", expecting = "expected `unlimited`, or a count above zero")]
 pub enum Attempts {
     #[cfg_attr(feature = "schema", schemars(description = "Retry without an attempt limit."))]
+    #[default]
     Unlimited,
     #[serde(untagged)]
     Count(NonZero<u32>),

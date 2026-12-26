@@ -17,6 +17,7 @@ pub(crate) const PATHS: [&str; 2] = ["extension_control_path", "dynamic_library_
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, FromRow)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ExtensionChange {
     pub name: String,
     pub installed: Option<String>,
@@ -48,7 +49,11 @@ impl Server<'_> {
         if wanted.is_empty() {
             return Ok(Default::default());
         }
-        let resolving = self.endpoints.with_session(self.endpoints.database, async |connection| {
+        let template = cfg_select! {
+            feature = "docker" => (self.endpoints.container.is_some() && wanted.values().flatten().any(|database| !held.contains_key(database.name))).then_some("template1"),
+            _ => None,
+        };
+        let resolving = self.endpoints.with_session(template.unwrap_or(self.endpoints.database), async |connection| {
             let mut outcomes = Vec::with_capacity(databases.len());
             for (paths, sharing) in wanted.into_iter().sorted_by(|(left, _), (right, _)| left.cmp(right)) {
                 select_paths(connection, &paths).await?;

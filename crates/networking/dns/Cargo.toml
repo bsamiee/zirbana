@@ -55,6 +55,7 @@ hickory-resolver = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde"] }
 reqwest = { workspace = true, features = ["json", "query"] }
+schemars = { workspace = true, features = ["derive", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_with.workspace = true

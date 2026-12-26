@@ -10,11 +10,11 @@ Create, find, adopt, change and remove are operations of [`zirbana-accounts`](..
 [dependencies]
 aws-types = "1"
 uuid = { version = "1", features = ["v4"] }
-zirbana-accounts = "0.0.0"
-zirbana-object-storage = { version = "0.0.0", features = ["transfers"] }
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+zirbana-object-storage = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["transfers"] }
 ```
 
-Feature `transfers` adds uploads and downloads, and `tenants` adds users of a SeaweedFS or RustFS server. Neither is on by default. The package needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
+Feature `transfers` adds uploads, downloads and bucket archives. Feature `tenants` adds users of a SeaweedFS or RustFS server. Both are optional. Use the nightly Rust in [`rust-toolchain.toml`](../../../rust-toolchain.toml).
 
 This function creates a public bucket on Amazon S3 that deletes its objects after 30 days, and stores a file in it.
 
@@ -37,7 +37,7 @@ async fn publish(config: &SdkConfig, owner: Uuid, report: &Path) -> Result<(), B
 
     buckets.create(("acme-reports", &spec), owner).await?;
     let made = buckets.made(&("acme-reports", &spec), owner).await?.ok_or("the bucket is gone")?;
-    let held = Recorded { identity: made.identity, owner: Some(owner), account: None };
+    let held = Recorded { identity: made.identity, owner: Some(owner), account: None, scope: None };
     buckets.change(&held, &spec, Uuid::new_v4()).await?;
 
     let upload = Upload { content_type: "application/pdf", metadata: &[], create_only: true, lock: None };
@@ -81,7 +81,7 @@ Expiry covers objects that already exist. If you add or shorten it, the older on
 
 Policy statement `PublicRead`, lifecycle rule `expiration`, cross-origin rule `browser-access` and R2 lock rule `retention` belong to this package, which replaces them. All others stay. If programs change one bucket at the same moment, a rule can be lost although each reports success. Do not delete the tags `owning-request` and `object-lock-*`, by which the package knows its bucket and its lock.
 
-`remove` and `delete_bucket` refuse a bucket that holds objects or versions. `delete_bucket` does not ask who made the bucket. `empty` deletes everything in a bucket before that, also what a hold in governance mode protects, which needs `s3:BypassGovernanceRetention` on S3. Holds in compliance mode refuse it.
+`remove` and `delete_bucket` refuse a bucket that holds objects or versions. `delete_bucket` ignores ownership. `empty` reads the full version inventory before cancelling unfinished uploads and deleting listed versions and markers. It requires a version ID for each entry and a matching ETag for each unversioned object. It bypasses governance holds with `s3:BypassGovernanceRetention` on S3. Compliance and legal holds can block deletion. Pause writers and retry `empty` after a partial deletion.
 
 ### [03.1]-[LOCK]
 
@@ -104,17 +104,32 @@ No later change ends the holds of Object Lock early:
 
 ## [04]-[TRANSFERS]
 
-With `create_only`, `upload` never replaces an object. `Uploaded::Held` says that the key is taken, which can be your own object after a lost reply. To recognize it, put a digest into `metadata` and read it with `head_object`. Do not change the file until `upload` returns.
+`ObjectStorage::supports(Capability::Versions)` reports whether the adapter can request an object version inventory. A compatible server can still refuse an operation. Use `has_object_lock` to read the setting of an individual bucket. R2 uses bucket rules and has no S3 version inventory or per-version holds. Spaces supports versions without per-version holds.
+
+With `create_only`, `upload` requests an absent key on stores with conditional writes. `Uploaded::Held` means the key is taken. After a lost reply, identify your object by storing a digest in `metadata` and reading it with `head_object`. Keep the file unchanged until `upload` returns.
 
 - On B2, programs that upload one key at the same moment all succeed, and the last object hides the others
-- After an error, the object can exist unless `rejected()` is true
+- After an error, the object can exist unless `is_rejected()` is true
 - Killed uploads leave parts that cost money. `abort_uploads` deletes them. Select old ones, as a younger upload can still be running
 - `select` is asked with the time an upload began, then with the time its last part arrived. Both answers have to select it
 - Parts are listed only for an upload that its key and beginning select
-- `download` compares a checksum on Amazon S3 alone. Elsewhere, compare a digest of your own. After an error, do not use the file
-- `delete_object` without a version only hides the object in a bucket with versions. Its content stays and costs money
+- `download` compares checksums on Amazon S3 only. Compare a digest of your own on other stores
+- Discard incomplete downloads after an error or interruption
+- `list_object_versions` returns versions and delete markers. Select a version by ID in `head_object`, `download` or `delete_object`
+- Reads require the returned ID to match the requested one. S3 may omit the ID for an unversioned object selected by `null`
+- Deleting without an ID in a versioned bucket hides the object and leaves its storage charges
 
 Presigned URLs and everything else come from the SDK client `ObjectStorage::s3`.
+
+### [04.1]-[BUCKET_ARCHIVES]
+
+`archive_bucket` writes the visible objects to a tar file. Each entry records the source version when available, the bytes and their SHA-256 digest, content headers, user metadata and supported tags. Earlier versions, delete markers and holds stay in the source bucket.
+
+Print the `BucketRestore` from `plan_bucket_restore` to review each addition, replacement and removal. Call `changes()` for counts. Pass the saved plan and the same file to `restore_bucket`. It writes missing and changed objects before deleting reviewed keys absent from the archive. In versioned buckets a deletion creates a marker. The result reports the total objects and bytes in the archive.
+
+After an interruption, retry the same plan to skip completed changes. `plan.covers(&remaining)` returns an error if the remaining work targets a different archive or bucket, adds an operation or changes a reviewed revision. Review a fresh plan after a conflict.
+
+Keep the archive file stable during restore. Pause other writers during capture and restore, including multipart uploads and tag updates. S3 conditional writes and deletes can compare ETags or require an absent key. A concurrent update to tags or metadata can keep the same ETag. Backblaze B2 lacks the conditional requests for restore. R2 plans refuse object tags, website redirects and removals. The adapter cannot require a matching ETag on deletion there.
 
 ## [05]-[TENANTS]
 
@@ -125,6 +140,8 @@ Presigned URLs and everything else come from the SDK client `ObjectStorage::s3`.
 - Without a grant, the user and its keys are deleted. The bucket keeps its objects and holds, and loses public access, expiry and origins
 - Create a key before anybody uses it, and stop its programs before you delete it. RustFS remembers an unknown key for up to a minute
 - Start SeaweedFS with `-s3.allowedOrigins=`. By default, it answers pages of every origin at a bucket without `origins`
+
+Call `Server::rotate` with a new key and no retirement to add a bucket login. Call it again with the former ID after clients switch. Use `tenants::seaweedfs::administrators` to write a static administrator configuration and send `SIGHUP` to reload it. On RustFS, use `tenants::rustfs::rotate_service_account` with the root user to issue and retire root service accounts. RustFS reads its own root password at startup.
 
 ## [06]-[PERMISSIONS]
 

@@ -8,11 +8,11 @@ on:
     workflow_dispatch:
         inputs:
             dry-run:
-                description: Build release artifacts without publishing
+                description: Build downloadable installation artifacts
                 type: boolean
                 default: true
 
-run-name: ${{ format('Release {0}{1}', github.ref_name, case(github.ref_type != 'tag' || inputs.dry-run, ' (dry run)', '')) }}
+run-name: ${{ format('Release {0}{1}', github.ref_name, case(github.ref_type != 'tag' || inputs.dry-run, ' (artifacts)', '')) }}
 
 concurrency:
     group: ${{ github.workflow }}
@@ -88,6 +88,7 @@ jobs:
                   CARGO_RESOLVER_FEATURE_UNIFICATION: selected
                   CARGO_UNSTABLE_BUILD_STD: std,panic_abort
                   CARGO_UNSTABLE_BUILD_STD_FEATURES: optimize_for_size
+                  ENGINE_BUILD_REVISION: ${{ github.sha }}
                   MATURIN_PEP517_ARGS: --target ${{ matrix.target }} ${{ matrix.wheel }}
               run: |-
                   ! type -P dev-setup >/dev/null || dev-setup
@@ -96,7 +97,7 @@ jobs:
               uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
               with:
-                  name: ${{ matrix.platform }}
+                  name: ${{ matrix.artifact }}
                   path: wheels
                   compression-level: 0
                   if-no-files-found: error
@@ -133,14 +134,15 @@ jobs:
                     timeout-minutes: *net
                     with:
                         path: wheels
+                        pattern: engine-*
                         run-id: ${{ needs.plan.outputs.built || github.run_id }}
                         github-token: ${{ github.token }}
             - name: Stage engines from their wheels
               run: |-
                   mkdir engines
                   for package in sdks/typescript/cli-*; do
-                    platform="${package#*/cli-}" native="$RUNNER_TEMP/runtimes/${platform/darwin/osx}/native"
-                    unzip -jq "wheels/$platform"/*.whl '*.data/scripts/zirbana' -d "$package"
+                    platform="${package#*/cli-}" native="$PWD/runtimes/${platform/darwin/osx}/native"
+                    unzip -jq "wheels/engine-$platform"/*.whl '*.data/scripts/zirbana' -d "$package"
                     mkdir -p "$native"
                     ln "$package/zirbana" "$native"
                     ln "$package/zirbana" "engines/zirbana-$platform"
@@ -150,16 +152,30 @@ jobs:
                   - name: Pack npm packages
                     run: |-
                         pnpm install
-                        pnpm --recursive publish --new-version "$VERSION" --dry-run
+                        pnpm --recursive --filter './sdks/typescript/**' pkg set "version=$VERSION"
+                        mkdir npm typescript
+                        pnpm --recursive --filter './sdks/typescript/**' pack --pack-destination "$PWD/npm"
+                        tar -xzf "npm/zirbana-$VERSION.tgz" --strip-components=1 -C typescript
                   - name: Pack NuGet packages
                     run: |-
                         export SOURCE_DATE_EPOCH="$(git show -s --format=%ct)"
                         for project in sdks/dotnet/*/; do
-                          dotnet pack "$project" "-p:Version=$VERSION" "-p:EngineRuntimes=$RUNNER_TEMP/runtimes" --output nuget
+                          dotnet pack "$project" "-p:Version=$VERSION" "-p:EngineRuntimes=$PWD/runtimes" --output nuget
                         done
-                  - name: Compare wheels with PyPI
-                    timeout-minutes: *net
-                    run: uv publish --dry-run 'wheels/*/*.whl'
+            - name: Upload installation artifacts
+              uses: actions/upload-artifact@v7.0.2
+              timeout-minutes: *net
+              with:
+                  name: install-${{ needs.plan.outputs.version }}
+                  path: |
+                      engines
+                      npm
+                      nuget
+                      typescript
+                      wheels
+                  compression-level: 0
+                  if-no-files-found: error
+                  overwrite: true
             - id: login
               name: Exchange OIDC token for NuGet API key
               if: &publish ${{ needs.plan.outputs.publish == 'true' }}
@@ -171,7 +187,7 @@ jobs:
                   - name: Publish npm packages
                     if: *publish
                     timeout-minutes: *net
-                    run: pnpm --recursive publish --new-version "$VERSION"
+                    run: pnpm --recursive --filter './sdks/typescript/**' publish
                   - name: Push NuGet packages
                     if: *publish
                     timeout-minutes: *net
@@ -187,4 +203,4 @@ jobs:
               timeout-minutes: *net
               env:
                   GH_TOKEN: ${{ github.token }}
-              run: gh release create "$GITHUB_REF_NAME" engines/* --verify-tag --generate-notes --prerelease="${{ needs.plan.outputs.tag == 'next' }}"
+              run: gh release create "$GITHUB_REF_NAME" engines/* npm/*.tgz nuget/*.nupkg wheels/*/*.whl --verify-tag --generate-notes --prerelease="${{ needs.plan.outputs.tag == 'next' }}"

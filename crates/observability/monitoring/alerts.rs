@@ -4,18 +4,32 @@ use std::collections::BTreeMap;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::probes::InvalidSetting;
+use crate::InvalidSetting;
 use crate::timing::{format_duration, parse_duration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AlertIdentity {
     pub definition: String,
     pub rule: String,
     pub subject: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum Severity {
+    Info,
+    #[default]
+    Warning,
+    Error,
+    Critical,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Alert<Evidence> {
     pub rule: String,
@@ -24,6 +38,16 @@ pub struct Alert<Evidence> {
     pub evidence: Evidence,
 }
 
+#[cfg(feature = "storage")]
+impl Alert<ThresholdState> {
+    #[must_use]
+    pub fn matches_metric(&self, metric: &str, service: Option<&str>) -> bool {
+        self.subject.get("metric").is_some_and(|name| zirbana_telemetry::metrics::families(name).any(|family| family == metric))
+            && service.is_none_or(|service| self.subject.get(opentelemetry_semantic_conventions::attribute::SERVICE_NAME).is_some_and(|name| name == service))
+    }
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ThresholdRule {
     pub name: String,
@@ -31,6 +55,7 @@ pub struct ThresholdRule {
     pub held: Duration,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Bound {
@@ -39,10 +64,13 @@ pub enum Bound {
     Absent,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ThresholdState {
     pub rule: ThresholdRule,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub since: Option<Timestamp>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<(String, f64)>"))]
     pub latest: Option<(Timestamp, f64)>,
 }
 
@@ -90,11 +118,12 @@ impl ThresholdRule {
         let latest = samples.last().copied();
         let age = |at: Timestamp| through.duration_since(at).unsigned_abs();
         let breached = |side: Ordering, limit: f64, fresh_for: Duration| {
-            let run = samples.rsplit(|(_, value)| value.partial_cmp(&limit) != Some(side)).next().unwrap_or_default();
+            let contiguous = samples.chunk_by(|(before, _), (after, _)| after.duration_since(*before).unsigned_abs() <= fresh_for).next_back().unwrap_or_default();
+            let run = contiguous.rsplit(|(_, value)| value.partial_cmp(&limit) != Some(side)).next().unwrap_or_default();
             let firing = match run {
                 [] => Some(false),
                 [(began, _), ..] if latest.is_some_and(|(last, _)| last.duration_since(*began).unsigned_abs() >= self.held) => Some(true),
-                _ => (run.len() < samples.len()).then_some(false),
+                _ => (run.len() < contiguous.len()).then_some(false),
             };
             (run.first().copied(), latest.filter(|(at, _)| age(*at) <= fresh_for).and(firing))
         };

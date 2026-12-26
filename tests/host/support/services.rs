@@ -48,7 +48,7 @@ impl LocalServices {
         let project = checkout(&backend, &root);
         own_project(&docker, &project.to_string())?;
         let engine = Engine::read(env!("CARGO_BIN_EXE_zirbana").into())?;
-        let host = Host { root, home, path: std::env::var_os("PATH").unwrap_or_default(), engine, auth_config: None, doppler_token: None, started: Timestamp::now() };
+        let host = Host { root, secret_root: None, sql: None, home, path: std::env::var_os("PATH").unwrap_or_default(), engine, started: Timestamp::now() };
         Ok(Self { docker, backend, project, host, _folder: folder })
     }
 

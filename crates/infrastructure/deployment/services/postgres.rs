@@ -9,7 +9,8 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use strum::VariantArray;
 use zirbana::reference::{Address, Origin, Segment};
-use zirbana::resource::postgres::{Extension, Limits, Percent, Setting};
+use zirbana::resource::postgres::{Extension, Limits, Percent};
+use zirbana::values::SettingValue;
 use zirbana::{errors::Site, names::Name, quantities::Size};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role, image};
@@ -17,10 +18,14 @@ use zirbana_placement::services::{self, Share, ShareKind};
 use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, DeclaredSchema, Effect, LiveState, Refusal, SchemaState, ServerPlan, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::hazards::HazardKind;
-use zirbana_postgres::installation::{Installation, InvalidSettings, POOLER_PORT, PORT, RoleNames};
+use zirbana_postgres::installation::{ADMINISTRATOR, Installation, InvalidSettings, POOLER_PORT, PORT, RoleNames};
 use zirbana_postgres::schema::changes::{Lock, Work};
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server};
-use zirbana_postgres::{roles::RoleChange, roles::connection_limits::ConnectionLimits, schema::Comparison};
+use zirbana_postgres::{
+    roles::{RoleChange, RoleState, connection_limits::ConnectionLimits},
+    schema::Comparison,
+    schema::Reviewed,
+};
 use zirbana_provisioning::graph::{DataEffect, Interruption};
 
 use self::indexes::OutdatedIndexes;
@@ -29,7 +34,8 @@ use self::schemas::{SchemaInput, SchemaInputs};
 use super::ServiceTarget;
 use crate::changes::{ObservedState, ResourceObservation};
 use crate::containers::pinned;
-use crate::record::{Instance, InstanceRecord};
+use crate::drift::{Field, Reading};
+use crate::record::{Authority, Instance, InstanceRecord};
 use crate::{DeploymentError, RecordError, state::Snapshot, worker::Transfers};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -100,7 +106,9 @@ impl<'target> ServiceTarget<'target> {
     pub(crate) fn postgres(self) -> Result<Server<'target>, RecordError> {
         let Self { docker, project, stored, bound } = self;
         let container = Some(Container { docker, project, name: stored.name.as_ref() });
-        let endpoints = Endpoints { container, server: stored.port(PORT)?, pooler: Some(stored.port(POOLER_PORT)?), password: stored.secret(Generated::Password)?, .. };
+        let (administrator, password) = stored.administrator(ADMINISTRATOR)?;
+        let former_administrator = stored.instance.credentials.former_administrator.as_ref().and_then(Authority::login);
+        let endpoints = Endpoints { container, server: stored.port(PORT)?, pooler: stored.instance.ports.get(&POOLER_PORT).copied(), administrator, password, former_administrator, .. };
         Ok(Server { system: stored.instance.system_identifier, ..server(endpoints, bound) })
     }
 }
@@ -115,9 +123,9 @@ pub(crate) fn requested_extensions(declared: &BTreeSet<Extension>) -> BTreeMap<S
     declared.iter().map(|extension| (extension.name().to_owned(), extension.version().map(str::to_owned))).collect()
 }
 
-pub(crate) fn written(settings: &BTreeMap<String, Setting>) -> BTreeMap<String, String> { settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.to_string())).collect() }
+pub(crate) fn written(settings: &BTreeMap<String, SettingValue>) -> BTreeMap<String, String> { settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.to_string())).collect() }
 
-pub(crate) fn configuration(installation: &Installation, settings: &BTreeMap<String, Setting>, memory: Option<Size>) -> Result<Configuration, InvalidSettings> {
+pub(crate) fn configuration(installation: &Installation, settings: &BTreeMap<String, SettingValue>, memory: Option<Size>) -> Result<Configuration, InvalidSettings> {
     Ok(Configuration { image: pinned(&image(installation)), settings: installation.parameters(settings)?, memory: memory.map(|Size(bytes)| bytes) })
 }
 
@@ -144,7 +152,8 @@ fn refused(failure: PostgresError, instance: &Name, owner: Option<&Address>) -> 
         PostgresError::Independent(failures) => failures.into_nonempty_iter().map(|cause| refused(cause, instance, owner)).collect::<NEVec<_>>().into(),
         PostgresError::Database(DatabaseRefusal { reason: Refusal::Connections { available }, .. }) =>
             at("limits").refuse(format!("`{instance}` leaves {available} connections to every replica of it")).into(),
-        PostgresError::Database(refusal @ DatabaseRefusal { reason: Refusal::SchemaManagement | Refusal::SchemaChanged { .. }, .. }) => at("structure").refuse(refusal.to_string()).into(),
+        PostgresError::Database(refusal @ DatabaseRefusal { reason: Refusal::SchemaManagement | Refusal::SchemaChanged { .. } | Refusal::CatalogChanged { .. }, .. }) =>
+            at("structure").refuse(refusal.to_string()).into(),
         PostgresError::Database(DatabaseRefusal { reason: Refusal::SchemaFile { path }, .. }) =>
             at("structure").refuse(format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())).into(),
         PostgresError::Database(DatabaseRefusal { reason: Refusal::SchemaStatement { path, statement, effect }, .. }) => {
@@ -193,7 +202,7 @@ impl Review {
         });
         let requests = requests.collect::<Vec<_>>();
         let silent = match reached {
-            Reached::Serving(target) => return Box::pin(review(target, &requests)).await,
+            Reached::Serving(target) => return Box::pin(review(target, &requests, state, is_compatible)).await,
             Reached::Silent(reason) => Some(reason),
             Reached::New => None,
         };
@@ -202,19 +211,32 @@ impl Review {
     }
 }
 
-async fn review(target: ServiceTarget<'_>, requests: &[DatabaseRequest<'_>]) -> Result<Review, DeploymentError> {
+async fn review(target: ServiceTarget<'_>, requests: &[DatabaseRequest<'_>], state: &Snapshot, is_compatible: bool) -> Result<Review, DeploymentError> {
     let ServiceTarget { stored, .. } = target;
     let server = target.postgres()?;
     let server = Server { endpoints: Endpoints { pooler: None, ..server.endpoints }, ..server };
-    let databases = requests.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
+    let mut databases = requests.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
     let recorded = recorded_roles(requests, stored.instance);
+    let observation = ServerSpec { databases: &databases, logins: &[], recorded: &recorded };
+    let (observed, unread) = server.observe(&observation, &passwords(stored.instance)).await?;
+    let deferred = |request: &DatabaseRequest<'_>| !is_compatible && matches!(request.schema, Some(SchemaInput::Captured(_))) && !observed.databases.contains_key(request.share.object());
+    databases.iter_mut().zip(requests).filter(|(_, request)| deferred(request)).for_each(|(database, _)| database.schema = None);
     let spec = ServerSpec { databases: &databases, logins: &[], recorded: &recorded };
-    let (observed, unread) = server.observe(&spec, &passwords(stored.instance)).await?;
     let (plan, failed) = server.plan(&spec, &observed, unread).await;
     let read = requests.iter().filter(|request| !failed.contains_key(request.share.object()));
     let unserved = ConnectionLimits::divide(&spec, &observed, server.concurrency).unserved;
     let enough = (!unserved.is_empty()).then(|| spec.connections_for_release(&observed, server.concurrency)).flatten();
-    let live = read.map(|request| (request.share.owner.clone(), request.live(&plan, &observed, (&unserved, enough)))).collect();
+    let live = read
+        .map(|request| {
+            let mut live = if deferred(request) {
+                ResourceObservation::absent(json!({ "schema": { "first": request.schema.and_then(SchemaInput::files), "unresolved": "the selected PostgreSQL image is not running" } }))
+            } else {
+                request.live(&plan, &observed, (&unserved, enough), state)
+            };
+            live.evidence.extend(request.logins(&observed, stored.instance));
+            (request.share.owner.clone(), live)
+        })
+        .collect();
     let owned = requests.iter().filter(|request| !request.share.is_read()).map(|request| request.share.object()).unique();
     let extended = owned.filter(|database| observed.databases.get(*database).is_some_and(|held| !held.extensions.is_empty()));
     let inspected = stream::iter(extended).map(async |database| {
@@ -233,19 +255,18 @@ async fn review(target: ServiceTarget<'_>, requests: &[DatabaseRequest<'_>]) -> 
 impl DatabaseRequest<'_> {
     fn absent(&self) -> ResourceObservation { ResourceObservation::absent(self.schema.map_or(Value::Null, SchemaInput::first)) }
 
-    fn live(&self, plan: &ServerPlan, observed: &LiveState, (unserved, enough): (&BTreeMap<&str, u64>, Option<u32>)) -> ResourceObservation {
+    fn live(&self, plan: &ServerPlan, observed: &LiveState, (unserved, enough): (&BTreeMap<&str, u64>, Option<u32>), state: &Snapshot) -> ResourceObservation {
         let name = self.share.object();
         let concerns = |change: &DatabaseChange| match change {
             DatabaseChange::GrantAccess { roles } => *roles == self.roles,
             _ => !self.share.is_read(),
         };
         let changes = plan.databases.get(name).into_iter().flatten().filter(|change| concerns(change));
-        if changes.clone().any(|change| matches!(change, DatabaseChange::Create { .. })) {
-            return self.absent();
-        }
+        let creating = changes.clone().any(|change| matches!(change, DatabaseChange::Create { .. }));
         let compared = changes.clone().find_map(|change| if let DatabaseChange::ApplySchema(DeclaredSchema { compared: Some(compared), .. }) = change { Some(compared.as_deref()) } else { None });
-        let compared = compared.filter(|compared| !compared.is_ok_and(|compared| compared.changes.is_empty()));
-        let differs = changes.filter_map(|change| match change {
+        let settled = !creating && compared.is_some_and(|compared| compared.is_ok_and(|compared| compared.changes.is_empty()));
+        let compared = compared.filter(|_| !settled);
+        let differs = changes.clone().filter_map(|change| match change {
             DatabaseChange::AlterOwner { .. } => Some("owner"),
             DatabaseChange::Configure { .. } => Some("settings"),
             DatabaseChange::GrantAccess { .. } | DatabaseChange::GrantPrivileges { .. } => Some("privileges"),
@@ -256,8 +277,18 @@ impl DatabaseRequest<'_> {
         });
         let is_upgraded = observed.extension_changes.get(name).into_iter().flatten().any(|change| change.installed.is_some());
         let waiting = |lock: &Lock| if lock.reads && lock.work != Work::Definition { Interruption::Service } else { Interruption::Queries };
-        let (interruption, data, stated) = match compared {
-            None => (Interruption::None, DataEffect::Retained, Value::Null),
+        let held = observed.databases.get(name);
+        let is_initial = self.share.origin == Origin::Create && held.is_some_and(|held| matches!(held.schema, SchemaState::Empty | SchemaState::Pending));
+        let completed = || {
+            let SchemaInput::Captured(input) = self.schema? else { return None };
+            let pending = match input.reviewed.as_ref()? {
+                Reviewed::Initial | Reviewed::Changes { creating: true, .. } => true,
+                Reviewed::Changes { changes: reviewed, .. } => !reviewed.is_empty(),
+            };
+            (pending && (settled || held?.schema.digest()? == input.declared().digest())).then(|| json!({ "schema": { "settled": true } }))
+        };
+        let (interruption, data, schema) = match compared {
+            None => (Interruption::None, DataEffect::Retained, completed().unwrap_or(Value::Null)),
             Some(Err(reason)) => {
                 let may_lose = self.schema.is_some_and(SchemaInput::may_lose);
                 (Interruption::Unknown, if may_lose { DataEffect::Unknown } else { DataEffect::Retained }, json!({ "schema": { "unresolved": reason } }))
@@ -271,27 +302,101 @@ impl DatabaseRequest<'_> {
                     None if !is_rewritten => DataEffect::Retained,
                     Some(false) | None => DataEffect::Rewritten,
                 };
-                let locks = locks.as_ref().map_or_else(|reason| json!({ "unresolved": reason }), |locks| locks.iter().map(ToString::to_string).collect());
-                let hazards = planned.hazards.iter().map(ToString::to_string).collect::<Vec<_>>();
-                (interruption, data, json!({ "schema": { "statements": planned.statements().collect::<Vec<_>>(), "hazards": hazards, "locks": locks } }))
+                let locks = locks.as_ref().map_or_else(|reason| json!({ "unresolved": reason }), |locks| json!(locks));
+                let first = self
+                    .schema
+                    .filter(|input| creating || is_initial && matches!(input, SchemaInput::Captured(captured) if matches!(captured.reviewed, Some(Reviewed::Initial))))
+                    .and_then(SchemaInput::files);
+                let readers = planned.hazards.iter().any(|hazard| hazard.kind == HazardKind::ExposeRows).then(|| self.roles.runtime());
+                let schema = json!({ "first": first, "steps": planned.steps, "hazards": planned.hazards, "source": planned.source, "target": planned.target, "locks": locks, "select": readers });
+                (interruption, data, json!({ "schema": schema }))
             }
         };
-        let is_first = self.share.origin == Origin::Create
-            && match observed.databases.get(name).map(|held| &held.schema) {
-                Some(SchemaState::Empty) => compared.is_some(),
-                Some(SchemaState::Pending) => compared.is_some_and(|compared| compared.is_ok_and(|compared| compared.changes.hazards.is_empty())),
-                _ => false,
-            };
-        let schema = if is_first { self.schema.map_or(Value::Null, SchemaInput::first) } else { stated };
+        if creating {
+            return ResourceObservation { effects: (interruption, data), ..ResourceObservation::absent(schema) };
+        }
         let crowded = self.roles.runtime().into_iter().filter_map(|login| Some(format!("{} new copies find no direct connection as `{login}`", unserved.get(login)?))).collect::<Vec<_>>();
         let raised = enough.map(|enough| format!("`max_connections` of {enough} gives every copy its own"));
         let crowded = (!crowded.is_empty()).then(|| ("release".to_owned(), crowded.into_iter().chain(raised).collect()));
-        let shown = match (schema, crowded) {
-            (schema, None) => schema,
-            (Value::Object(schema), crowded) => schema.into_iter().chain(crowded).collect(),
-            (_, crowded) => crowded.into_iter().collect(),
+        let retained = matches!(self.schema, Some(SchemaInput::Applied(_)));
+        let service = changes.filter_map(|change| match change {
+            DatabaseChange::Configure { settings } if retained => Some(("settings".to_owned(), json!(settings))),
+            DatabaseChange::UpdateExtensions { extensions, .. } if retained => Some(("extensions".to_owned(), json!(extensions))),
+            _ => None,
+        });
+        let schema = match schema {
+            Value::Object(fields) => fields,
+            _ => serde_json::Map::new(),
         };
-        ResourceObservation { status: ObservedState::Differs(differs.map(str::to_owned).collect()), effects: (if is_upgraded { Interruption::Unknown } else { interruption }, data), shown }
+        let fields = schema.into_iter().chain(crowded).chain(service).collect::<serde_json::Map<_, _>>();
+        let shown = if fields.is_empty() { Value::Null } else { Value::Object(fields) };
+        let mut evidence = held.map_or_default(|found| self.drift(found, state));
+        let compared = compared.and_then(Result::ok);
+        evidence.extend(compared.and_then(|compared| {
+            let before = held.and_then(|held| held.schema_basis.as_ref()).map(|basis| json!(basis)).map_or(Reading::Unknown, Reading::from);
+            Field::compared("schema.basis", [json!(compared.declared_basis).into(), before, json!(compared.observed_basis).into()])
+        }));
+        ResourceObservation { status: ObservedState::Differs(differs.map(str::to_owned).collect()), effects: (if is_upgraded { Interruption::Unknown } else { interruption }, data), shown, evidence }
+    }
+
+    fn logins(&self, observed: &LiveState, stored: &Instance) -> impl Iterator<Item = Field> {
+        let owner = self.schema.map(|_| self.roles.owner.as_str());
+        self.roles.runtime().into_iter().chain(owner).filter(move |role| Some(*role) != observed.administrator.as_deref()).flat_map(move |role| {
+            let held = stored.shares.contains_key(role);
+            let found = observed.roles.get(role);
+            let active = match found.map(|login| login.state) {
+                Some(RoleState::Active) => json!(true).into(),
+                Some(RoleState::Disabled | RoleState::PasswordMismatch | RoleState::Terminating) => json!(false).into(),
+                Some(RoleState::Unmanaged) => Reading::Unknown,
+                None => Reading::Absent,
+            };
+            let compare = |field: &str, expected: Reading, live| {
+                let before = if held { expected.clone() } else { Reading::Unknown };
+                Field::compared(format!("roles.{role}.{field}"), [expected, before, live])
+            };
+            let login = compare("active", json!(true).into(), active);
+            let restrictions = found.and_then(|found| compare("restrictions", json!([]).into(), json!(found.restrictions).into()));
+            login.into_iter().chain(restrictions)
+        })
+    }
+
+    fn drift(&self, found: &zirbana_postgres::databases::Database, state: &Snapshot) -> Vec<Field> {
+        let recorded = state.record(&self.share.owner).and_then(|record| record.standing.as_ref()).map(|request| &request.work);
+        let is_managed = !self.share.is_read();
+        let read_settings = |work: &Value| work.get("settings").and_then(|value| serde_path_to_error::deserialize::<_, BTreeMap<String, SettingValue>>(value).ok()).map(|settings| written(&settings));
+        let held_settings = recorded.and_then(read_settings);
+        let settings = found.settings.as_ref().filter(|_| is_managed).into_iter().flat_map(|actual| {
+            let actual = if found.settings_drifted { actual } else { &self.settings };
+            let known = held_settings.as_ref();
+            let fields = self.settings.keys().chain(actual.keys()).chain(known.into_iter().flat_map(BTreeMap::keys)).unique();
+            fields.filter_map(move |name| {
+                let reading = |value: Option<&String>| value.map(String::as_str).map(Value::from).into();
+                let before = known.map_or(Reading::Unknown, |known| reading(known.get(name)));
+                Field::compared(format!("settings.{name}"), [reading(self.settings.get(name)), before, reading(actual.get(name))])
+            })
+        });
+        let extensions = recorded.and_then(|work| work.get("extensions")).and_then(|versions| serde_path_to_error::deserialize::<_, BTreeSet<Extension>>(versions).ok());
+        let installed = extensions.as_ref().map(requested_extensions);
+        let wanted = self.extensions.iter().filter(|_| is_managed).flat_map(|(extension, version)| {
+            let previous = installed.as_ref().and_then(|held| held.get(extension));
+            let live = found.extensions.get(extension);
+            let presence = Field::compared(format!("extensions.{extension}.installed"), [json!(true).into(), previous.map_or(Reading::Unknown, |_| json!(true).into()), json!(live.is_some()).into()]);
+            let reading = |release: Option<&String>| release.map(String::as_str).map_or(Reading::Unknown, |text| Value::from(text).into());
+            let version = Field::compared(format!("extensions.{extension}.version"), [reading(version.as_ref()), reading(previous.and_then(Option::as_ref)), reading(live)]);
+            presence.into_iter().chain(version)
+        });
+        let owner = is_managed
+            .then(|| {
+                let before = recorded.and_then(|work| {
+                    let roles = role_names(work.get("name")?.as_str()?);
+                    Some(json!(roles.database_owner(!work.get("structure")?.is_null())))
+                });
+                Field::compared("owner", [json!(self.roles.database_owner(self.schema.is_some())).into(), before.map_or(Reading::Unknown, Reading::from), json!(found.owner).into()])
+            })
+            .flatten();
+        let grants =
+            Field::compared("writerPrivileges", [json!(true).into(), recorded.map_or(Reading::Unknown, |_| json!(true).into()), json!(found.granted_writers.contains(&self.roles.writer)).into()]);
+        settings.chain(wanted).chain(owner).chain(grants).collect()
     }
 }
 
@@ -309,7 +414,7 @@ pub(crate) async fn reconcile(
     (transfers, retires): (&Transfers, bool),
     created: impl AsyncFnOnce(&BTreeSet<&Address>) -> Result<(), DeploymentError>,
     opened: impl AsyncFn(&DatabaseRequest<'_>, Option<u64>) -> Result<(), DeploymentError>,
-    settled: impl Fn(&Address, Result<(), DeploymentError>),
+    settled: Option<impl Fn(&Address, Result<(), DeploymentError>)>,
 ) -> Result<Reconciled, DeploymentError> {
     let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
     let recorded = recorded_roles(desired, stored.instance);
@@ -330,6 +435,15 @@ pub(crate) async fn reconcile(
     let failed = unreviewed.into_iter().map(|(database, failure)| (database.to_owned(), failure)).chain(unplanned);
     let failed = failed.filter(|(database, _)| is_selected(database)).collect::<BTreeMap<_, _>>();
     let mut plan = plan.without(&spec, |database| failed.contains_key(database)).of(&spec, is_selected);
+    let credentials = &stored.instance.credentials;
+    let aliases = || credentials.logins.iter().chain(&credentials.overlapping_logins);
+    if let Some(limits) = &mut plan.pooler_limits {
+        for (principal, login) in aliases() {
+            if let Some(&allowed) = limits.users.get(principal) {
+                _ = limits.users.insert(login.user.clone(), allowed);
+            }
+        }
+    }
     let is_postponed = |change: &mut RoleChange| !retires && matches!(change, RoleChange::LeaveDatabases(_));
     let postponed = plan.roles.values_mut().map(|changes| changes.extract_if(.., is_postponed).count()).sum::<usize>();
     let making = plan.created().collect::<BTreeSet<_>>();
@@ -338,20 +452,25 @@ pub(crate) async fn reconcile(
     let undeclared = Mutex::new(Vec::new());
     let finish = |database: &str, result: Result<(), DeploymentError>| {
         let mut owners = sharing.get(database).into_iter().flatten().filter(|request| request.is_selected).map(|request| &request.share.owner);
-        match owners.next() {
-            Some(first) => {
+        match (owners.next(), &settled) {
+            (Some(first), Some(settled)) => {
                 let unfinished = |_: &DeploymentError| DeploymentError::Resource { address: Box::new(first.clone()), reason: format!("did not finish, and both use database `{database}`") };
                 owners.for_each(|owner| settled(owner, result.as_ref().copied().map_err(unfinished)));
                 settled(first, result);
             }
-            None => undeclared.lock().extend(result.err()),
+            _ => undeclared.lock().extend(result.err()),
         }
     };
     failed.into_iter().for_each(|(database, failure)| finish(&database, Err(failure)));
     let pooled = ConnectionLimits::divide(&spec, &observed, server.concurrency).pooled;
+    let modifying_logins = tokio::sync::Mutex::new(());
     let attached = async |database: &str, is_ready: &(dyn Fn(&str) -> bool + Sync)| {
         if let Some(queued) = work.get(database) {
             queues::apply(server, database, queued, is_ready).await?;
+        }
+        for (principal, login) in aliases().filter(|(principal, login)| login.object == database && is_ready(principal)) {
+            let _changing = modifying_logins.lock().await;
+            server.configure_login(principal, &login.user, &login.password).await?;
         }
         for request in sharing.get(database).into_iter().flatten() {
             opened(request, pooled.get(request.roles.writer.as_str()).copied()).await?;
@@ -359,5 +478,9 @@ pub(crate) async fn reconcile(
         Ok(())
     };
     let left = server.apply(&plan, &ready, &|role| stored.instance.share_secret(role, Generated::Password), attached, async |database: &str, result| finish(database, result)).await;
-    Ok(Reconciled { leaves_databases: postponed > 0, failures: left.into_iter().chain(undeclared.into_inner()).collect() })
+    let active = spec.databases.iter().flat_map(|database| database.roles.runtime()).chain(spec.logins.iter().map(|login| login.role)).collect::<BTreeSet<_>>();
+    let stale = aliases().filter(|(principal, login)| retires && is_selected(&login.object) && !active.contains(principal.as_str()));
+    let stale = stream::iter(stale).map(async |(_, login)| server.remove_login(&login.user).await.map_err(DeploymentError::from));
+    let stale = stale.buffered(server.concurrency.get()).collect::<Vec<_>>().await;
+    Ok(Reconciled { leaves_databases: postponed > 0, failures: left.into_iter().chain(undeclared.into_inner()).chain(stale.into_iter().filter_map(Result::err)).collect() })
 }

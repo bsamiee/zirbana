@@ -130,6 +130,36 @@ async fn retrying_an_interrupted_transfer_preserves_the_latest_write(
 }
 
 #[tokio::test]
+async fn a_parent_reserves_the_destination_before_moving_its_children() -> Result<(), StateFailure> {
+    let [from, occupied, to] = [Memory::default(), Memory::default(), Memory::default()].map(over);
+    let child = from.partition("runs");
+    write_web(&from, "release").await?;
+    write_web(&child, "attempt").await?;
+    write_web(&occupied, "independent").await?;
+    let move_tree = async |target: &Environment| {
+        let ann = holder("ann");
+        let parent = from.claim::<String, String>(Scope::everything(), &ann).await?;
+        parent
+            .transfer(target, &ann, async |snapshot| {
+                assert_eq!(entries(&snapshot), vec![("web", "release")]);
+                assert_matches!(target.inspect::<String, String>().await, Err(StateFailure::Arriving { .. }));
+                transfer(&child, &target.partition("runs")).await
+            })
+            .await
+    };
+    assert_matches!(move_tree(&occupied).await, Err(StateFailure::Conflict { .. }));
+    assert_eq!(web_value(&child).await?.as_deref(), Some("attempt"));
+    let active = child.claim::<String, String>(Scope::everything(), &holder("bob")).await?;
+    assert_matches!(move_tree(&to).await, Err(StateFailure::Held { .. }));
+    assert_eq!(web_value(&from).await?.as_deref(), Some("release"));
+    active.release().await?;
+    move_tree(&to).await?;
+    assert_eq!((web_value(&to).await?.as_deref(), web_value(&to.partition("runs")).await?.as_deref()), (Some("release"), Some("attempt")));
+    assert_eq!((web_value(&from).await?, web_value(&child).await?), (None, None));
+    Ok(())
+}
+
+#[tokio::test]
 async fn transfer_requires_exclusive_access_and_fences_previous_holders() -> Result<(), Box<dyn core::error::Error>> {
     let folder = TempDir::new()?;
     let laptop = over(Files::new(folder.path().to_owned()));

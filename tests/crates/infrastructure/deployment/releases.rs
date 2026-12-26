@@ -1,5 +1,6 @@
 use core::{assert_matches, error::Error, iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use axum::http::Method;
 use jiff::Timestamp;
@@ -9,25 +10,29 @@ use proptest::property_test;
 use proptest::sample::{Index, select};
 use proptest::test_runner::TestCaseError;
 use rstest::rstest;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-use zirbana::project::{Document, Project, Version};
+use uuid::Uuid;
+use zirbana::project::{Document, Project, Rename, Version};
 use zirbana::reference::{Address, Segment};
 use zirbana::{app::App, app::source::Source, decoding::read, environment::Environment, literal};
 use zirbana_accounts::digitalocean::Client;
 use zirbana_accounts_tests::{Shelf, connected};
+use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::observation::import_releases;
 use zirbana_deployment::plan::{Apps, Executable, Target, inspect};
 use zirbana_deployment::record::{MountPoint, Replica, Retained};
+use zirbana_deployment::requests::workloads::{Status, WorkloadRun};
 use zirbana_deployment::retirement::{self, Difference, RemovalError, Selection, report};
 use zirbana_deployment::rollout::{Outcome, apply};
-use zirbana_deployment::state::{DeploymentIdentity, Snapshot};
+use zirbana_deployment::state::{DeploymentIdentity, ReviewedRelease, Snapshot};
 use zirbana_deployment::{DeploymentError, rollback};
 use zirbana_placement_tests::Backend;
-use zirbana_provisioning::execution::{self, Outputs};
+use zirbana_provisioning::execution::{self, ChangeError, Outputs};
 use zirbana_provisioning::graph::{Action, Graph};
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 use zirbana_telemetry::{Batch, TelemetryStore, signals::text, storage::Query};
@@ -57,7 +62,7 @@ enum Edit {
 }
 
 impl Edit {
-    fn make(self, at: Index, state: &mut Snapshot) -> Address {
+    fn make(self, at: Index, state: &mut Snapshot) -> Result<Address, ChangeError<Address>> {
         let (instance, machine) = (literal!(Name, "primary"), literal!(Name, "box"));
         let address = match self {
             Self::Added | Self::Interrupted => Address::from(Segment::App(literal!(Name, "wiki"))).child(Segment::Release),
@@ -66,26 +71,32 @@ impl Edit {
             Self::Forgotten | Self::Protected | Self::Replaced => at.get(&state.records.keys().cloned().collect::<Vec<_>>()).clone(),
         };
         match self {
-            Self::Added | Self::Replaced => replace(state, &address),
+            Self::Added | Self::Replaced => replace(state, &address)?,
             Self::Enrolled => state.hosts.extend([(machine, "ssh-ed25519".to_owned())]),
             Self::Stored => {
                 let replica = Replica { owner: address.clone(), machine: Some(machine), number: None };
-                state.volumes.0.insert(MountPoint { replica, path: "/data".to_owned() }, Retained { volume: instance.to_string(), created: None });
+                state.volumes.0.insert(MountPoint { replica, path: "/data".to_owned() }, Retained { volume: instance.to_string(), created: None, backing: None });
             }
-            Self::Interrupted => _ = state.records.entry(address.clone()).or_default().intend(Action::Update, json!({ "app": "wiki" }), running(), None),
+            Self::Interrupted => {
+                let record = state.records.entry(address.clone()).or_default();
+                record.reject("superseded by the fixture".to_owned());
+                record.intend(&address, Action::Update, json!({ "app": "wiki" }), running(), None)?;
+            }
             Self::Forgotten => state.records.retain(|held, _| *held != address),
             Self::Protected => state.records.entry(address.clone()).or_default().protect(true),
         }
-        address
+        Ok(address)
     }
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn replace(state: &mut Snapshot, address: &Address) {
+fn replace(state: &mut Snapshot, address: &Address) -> Result<(), ChangeError<Address>> {
     let record = state.records.entry(address.clone()).or_default();
-    record.intend(Action::Update, Value::Null, Value::Null, None);
+    record.reject("superseded by the fixture".to_owned());
+    record.intend(address, Action::Update, Value::Null, Value::Null, None)?;
     record.complete(Outputs::default());
+    Ok(())
 }
 
 fn guarded() -> Result<Document, Box<dyn Error>> {
@@ -102,12 +113,16 @@ fn guarded() -> Result<Document, Box<dyn Error>> {
     Ok(Project::from_json(document.to_string().as_bytes())?.into_document())
 }
 
-fn release(state: &mut Snapshot, app: &App, contents: &str, holder: Address) -> Result<(), Box<dyn Error>> {
-    let (fingerprint, covered, revision) = (Fingerprint::of(&contents)?, BTreeSet::from([holder]), Revision::new(Timestamp::now()));
-    let record = state.records.entry(Address::from(&app.id).child(Segment::Release)).or_default();
-    record.intend(Action::Update, json!({ "app": app, "place": [], "overrides": [], "routes": [], "schemas": [], "identity": fingerprint }), Value::Null, Some(revision.id));
+fn contents(app: &App, identity: Fingerprint) -> Value { json!({ "app": app, "place": [], "overrides": [], "routes": [], "schemas": [], "identity": identity }) }
+
+fn release(state: &mut Snapshot, app: &App, version: &str, holder: Address) -> Result<(), Box<dyn Error>> {
+    let (fingerprint, covered, revision) = (Fingerprint::of(&version)?, BTreeSet::from([holder]), Revision::new(Timestamp::now()));
+    let address = Address::from(&app.id).child(Segment::Release);
+    let record = state.records.entry(address.clone()).or_default();
+    record.reject("superseded by the fixture".to_owned());
+    record.intend(&address, Action::Update, contents(app, fingerprint), Value::Null, Some(revision.id))?;
     record.complete(Outputs::default().with("release", &running())?);
-    state.begin_release(&DeploymentIdentity { revision, fingerprint, source: None, restores: None }, &covered)?;
+    state.begin_release(&DeploymentIdentity { revision, fingerprint, source: None, restores: None, .. }, &covered)?;
     Ok(state.commit_release(&covered).map(drop)?)
 }
 
@@ -159,31 +174,141 @@ fn a_repair_of_one_app_takes_the_place_of_its_release(#[strategy = pasts()] past
     let (before, repaired) = (released(&state), Address::from(&app.get(&past.backend.document.apps).id));
     let covered = BTreeSet::from([repaired.clone()]);
     state.begin_release(before.first().ok_or(Failure::Missing("a committed release"))?, &covered)?;
-    replace(&mut state, &repaired.child(Segment::Release));
+    replace(&mut state, &repaired.child(Segment::Release))?;
     state.commit_release(&covered)?;
     prop_assert_eq!(released(&state), before, "after a repair of {}", repaired);
 }
 
 #[property_test(config = ProptestConfig::with_cases(16))]
 fn a_rename_moves_records_open_requests_and_history_once(#[strategy = pasts()] past: Past) {
-    let state = Past { backend: past.backend.clone(), steps: iter::once(WHOLE).chain(past.steps.iter().cloned()).collect() }.recorded()?.state;
+    let mut state = Past { backend: past.backend.clone(), steps: iter::once(WHOLE).chain(past.steps.iter().cloned()).collect() }.recorded()?.state;
+    let records = core::mem::take(&mut state.records);
     let [definition, recorded] = [serde_json::to_string(&past.backend.document)?, serde_json::to_string(&state)?].map(|text| text.replace("app:api", "app:store"));
     let mut renamed = Document::decode(definition.as_bytes())?;
-    let former = "app:api".parse::<Address>()?;
-    renamed.apps.iter_mut().take(1).for_each(|app| app.options.aliases = vec![former.clone()]);
-    let moved = read::<Snapshot>(recorded.as_bytes())?.basis()?;
+    let (former, current) = ("app:api".parse::<Address>()?, "app:store".parse::<Address>()?);
+    let mut moved = read::<Snapshot>(recorded.as_bytes())?;
+    moved.records = records.iter().map(|(address, record)| (address.moved(&former, &current).unwrap_or_else(|| address.clone()), record.clone())).collect();
+    state.records = records;
+    let mut app = past.backend.document.apps.first().ok_or(Failure::Missing("api"))?.clone();
+    let (name, process) = app.processes.iter_mut().next().ok_or(Failure::Missing("a process"))?;
+    let dependency = Segment::Process(name.clone());
+    process.entry = Some(nonempty_collections::nev![former.to_string()]);
+    let identity = Fingerprint::of(&app)?;
+    let address = former.child(Segment::Release);
+    let pending = state.records.entry(address.clone()).or_default();
+    pending.reject("superseded by the fixture".to_owned());
+    pending.intend(&address, Action::Update, contents(&app, identity), running(), None)?;
+    let request = pending.latest.as_mut().ok_or(Failure::Missing("open release"))?;
+    request.dependencies = BTreeSet::from([former.child(dependency.clone())]);
+    request.inputs = Outputs::default().with("data", &BTreeMap::from([(&former, &former), (&current, &current)]))?;
+    let store = renamed.apps.first_mut().ok_or(Failure::Missing("store"))?;
+    app.id = store.id.clone();
+    store.options.aliases = vec![former];
+    let expected = Request { work: contents(&app, identity), dependencies: BTreeSet::from([current.child(dependency)]), ..request.clone() };
+    moved.records.entry(current.child(Segment::Release)).or_default().latest = Some(expected);
     runtime()?.block_on(async {
         let checkout = Checkout::of(past.backend.document.clone())?;
         checkout.update(|held| *held = state).await?;
         let (renaming, at) = (checkout.store.clone().renaming(&renamed), &checkout.environment);
-        prop_assert_eq!(renaming.read(at).await?.basis()?, moved, "as a plan reads it");
+        let planned = renaming.read(at).await?;
+        prop_assert_eq!(&planned.records, &moved.records, "the pending release keeps its command and input data");
+        prop_assert_eq!(planned.history().collect::<Vec<_>>(), moved.history().collect::<Vec<_>>(), "the same requests run under the new name");
+        prop_assert_eq!((&planned.declared, planned.pending()), (&moved.declared, moved.pending()));
+        let renamed_basis = planned.basis()?;
         let blog = renaming.open(at, Scope::write(["app:blog"]), &holder()).await?;
-        prop_assert_eq!(checkout.state().await?.basis()?, moved, "as the first run wrote it");
+        prop_assert_eq!(checkout.state().await?.basis()?, renamed_basis, "as the first run wrote it");
         let beside = renaming.open(at, Scope::write(["app:store"]), &holder()).await?;
         beside.release().await.and(blog.release().await)?;
-        prop_assert_eq!(checkout.state().await?.basis()?, moved, "after two more runs");
+        prop_assert_eq!(checkout.state().await?.basis()?, renamed_basis, "after two more runs");
         Ok::<_, TestCaseError>(())
     })?;
+}
+
+#[rstest]
+#[case::occupied(false)]
+#[case::cycle(true)]
+#[tokio::test]
+async fn renames_refuse_to_merge_or_swap_owners(#[case] cycle: bool) -> Result<(), Box<dyn Error>> {
+    let mut document = guarded()?;
+    let checkout = Checkout::of(document.clone())?;
+    let web = document.apps.pop().ok_or("web")?;
+    let mut shop = App { id: "app:shop".parse()?, ..web.clone() };
+    shop.options.aliases = vec![(&web.id).into()];
+    document.apps.push(shop);
+    document.apps.extend(cycle.then(|| {
+        let mut web = web;
+        web.options.aliases = vec![Segment::App(literal!(Name, "shop")).into()];
+        web
+    }));
+    if !cycle {
+        let owners = ["app:web/process:serve".parse()?, "app:shop/database:db".parse()?];
+        checkout.update(|state| owners.iter().try_for_each(|address| replace(state, address))).await??;
+    }
+    let before = checkout.state().await?.records;
+    let store = checkout.store.clone().renaming(&document);
+    assert_matches!(store.read(&checkout.environment).await, Err(StateFailure::Conflict { .. }));
+    assert_matches!(store.open(&checkout.environment, Scope::everything(), &holder()).await, Err(StateFailure::Conflict { .. }));
+    assert_eq!(checkout.state().await?.records, before);
+    Ok(())
+}
+
+#[rstest]
+#[case::journal_only("app:web", "web", None)]
+#[case::machine_only("app:shop", "web", None)]
+#[case::before_journal_commit("app:web", "web", Some(true))]
+#[case::after_journal_commit("app:shop", "edge", Some(false))]
+#[tokio::test]
+async fn a_workload_rename_survives_either_commit(#[case] recorded: &str, #[case] on: &str, #[case] created_root: Option<bool>) -> Result<(), Box<dyn Error>> {
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+    #[display("history/{workload}/{run}")]
+    struct Finished {
+        workload: Address,
+        run: Uuid,
+    }
+
+    let mut document = guarded()?;
+    let checkout = Checkout::of(document.clone())?;
+    let app = document.apps.first_mut().ok_or("web")?;
+    app.options.aliases = vec![(&app.id).into()];
+    app.id = "app:shop".parse()?;
+    let machine = document.environments.first_mut().and_then(|named| named.machines.first_mut()).ok_or("web")?;
+    machine.options.aliases = vec![(&machine.id).into()];
+    machine.id = "machine:edge".parse()?;
+    let plan = document.renames(document.environments.first());
+    document.environments = document.environments.renamed(&plan);
+    let folder = EngineHome::User(&checkout.host.home).path(Location::Directory(Directory::Store));
+    let root = object_store::path::Path::from(document.backend.as_ref()).join(checkout.environment.as_ref());
+    let deployment = zirbana_state::Environment { store: Arc::new(zirbana_state::Files::new(folder)), root, .. };
+    let journal = deployment.partition(zirbana::daemon::WORKLOADS);
+    let (run, process) = (Uuid::new_v4(), Segment::Process(literal!(Name, "serve")));
+    let key = |owner: Address| Finished { workload: owner.child(process.clone()), run };
+    let entry = |finished: &Finished, assigned| {
+        json!({ "Completed": WorkloadRun {
+        id: run, workload: finished.workload.clone(), requested: Timestamp::UNIX_EPOCH, machine: Some(assigned), due: None,
+        status: Status::Unknown { reason: "app:web".to_owned(), output: Some("app:shop".to_owned()) },
+    } })
+    };
+    let earlier = key(recorded.parse()?);
+    let saved = journal.claim::<Finished, Value>(Scope::everything(), &holder()).await?;
+    saved.set(earlier.clone(), Some(entry(&earlier, on.parse()?))).await?;
+    saved.release().await?;
+    let store = match created_root {
+        None => checkout.store.clone().renaming(&document),
+        Some(created) => {
+            let pending = json!({ "workload_renames": { "renames": plan, "created": created }, "stopped": !created });
+            let held = deployment.claim::<Address, Value>(Scope::everything(), &holder()).await?;
+            held.set(Segment::Release.into(), Some(pending)).await?;
+            held.release().await?;
+            checkout.store.clone()
+        }
+    };
+    store.open(&checkout.environment, Scope::write(["app:blog"]), &holder()).await?.release().await?;
+    let moved = key("app:shop".parse()?);
+    let history = journal.read::<Finished, Value>(&Scope::everything()).await?;
+    assert_eq!(history.iter().collect::<Vec<_>>(), [(&moved, &entry(&moved, literal!(Name, "edge")))]);
+    let state = deployment.read::<Address, Value>(&Scope::everything()).await?;
+    assert_eq!(state.get(&Segment::Release.into()), (created_root == Some(false)).then(|| json!({ "stopped": true })).as_ref());
+    Ok(())
 }
 
 #[property_test(config = ProptestConfig::with_cases(16))]
@@ -251,15 +376,17 @@ fn an_apply_forgets_the_releases_whose_images_are_gone_and_leaves_the_others_as_
 
 #[property_test]
 fn an_operation_repeated_on_the_same_state_writes_no_record(#[strategy = pasts()] past: Past) {
-    let mut state = past.recorded()?.state;
-    let (before, whole) = (state.basis()?, BTreeSet::from([Segment::Release.into()]));
-    if let Some(identity) = state.applied().cloned().filter(|_| state.pending().is_none()) {
-        state.begin_release(&identity, &whole)?;
-        prop_assert_eq!(state.commit_release(&whole)?, identity);
+    let recorded = past.recorded()?;
+    let committed = recorded.committed();
+    let mut state = recorded.state;
+    let before = state.basis()?;
+    if let Some((identity, holders)) = committed {
+        state.begin_release(&identity, &holders)?;
+        prop_assert_eq!(state.commit_release(&holders)?, identity);
     }
     for (address, record) in &mut state.records {
         match record.open().cloned() {
-            Some(open) => prop_assert_eq!(record.intend(open.action, open.work, open.receipt.unwrap_or_default(), open.release), open.id, "{} continues its request", address),
+            Some(open) => prop_assert_eq!(record.intend(address, open.action, open.work, open.receipt.unwrap_or_default(), open.release)?, open.id, "{} continues its request", address),
             None => {
                 record.complete(Outputs::default());
                 record.reject("it was settled before".to_owned());
@@ -273,13 +400,14 @@ fn an_operation_repeated_on_the_same_state_writes_no_record(#[strategy = pasts()
 fn an_apply_of_the_same_definition_writes_no_record(#[strategy = pasts()] past: Past, #[strategy = select(&EDITS[..])] edit: Edit, #[strategy = any::<Index>()] at: Index) {
     runtime()?.block_on(async {
         let mut state = past.recorded()?.state;
-        edit.make(at, &mut state);
+        edit.make(at, &mut state)?;
         let checkout = left(&past.backend, state).await?;
         let (run, target) = (Run::new("apply", checkout.host.started), Target::Named(checkout.environment.clone()));
         let first = Box::pin(apply(&run, &checkout.document, (&target, &Apps::new()), &checkout.host)).await?.outcome;
         prop_assert!(first.failures.is_empty() && first.withheld.is_empty(), "{:?}", first);
         let settled = checkout.state().await?.basis()?;
         let second = Box::pin(apply(&run, &checkout.document, (&target, &Apps::new()), &checkout.host)).await?.outcome;
+        prop_assert!(second.failures.is_empty() && second.withheld.is_empty(), "{:?}", second);
         prop_assert_eq!((checkout.state().await?.basis()?, second.release), (settled, first.release), "a second apply after {:?}", edit);
         Ok::<_, TestCaseError>(())
     })?;
@@ -299,7 +427,7 @@ fn a_saved_plan_holds_until_a_record_changes_and_then_names_it(#[strategy = past
         }
 
         let before = checkout.state().await?;
-        let changed = checkout.update(|state| edit.make(at, state)).await?;
+        let changed = checkout.update(|state| edit.make(at, state)).await??;
         let edited = checkout.state().await?.basis()?;
         let refused = applied(&saved, &checkout).await;
         prop_assert!(is_refused_at(&refused, &changed), "{:?} of {}: {:?}", edit, changed, refused);
@@ -324,22 +452,32 @@ fn a_saved_plan_finishes_its_own_run_repeats_without_a_write_and_names_a_later_c
         let (saved, changes) = planned(&checkout).await?;
         let begun = changes.iter().take(stop.index(changes.len() + 1)).map(|change| change.address.clone()).collect::<BTreeSet<_>>();
         let (part, _) = changes.select(|change| begun.contains(&change.address));
-        let revision = read::<Revision>(serde_json::to_value(&saved)?.get("revision").cloned().unwrap_or_default().to_string().as_bytes())?;
-        let identity = DeploymentIdentity { revision, fingerprint: Fingerprint::of(&begun)?, source: None, restores: None };
+        let identity = DeploymentIdentity {
+            revision: Revision::deserialize(serde_json::to_value(&saved)?.get("revision").ok_or(Failure::Missing("saved plan revision"))?)?,
+            fingerprint: Fingerprint::of(&begun)?,
+            source: None,
+            restores: None,
+            reviewed: Some(ReviewedRelease { fingerprint: Fingerprint::of(&saved)?, scope: Scope::everything() }),
+            ..
+        };
         checkout.update(|state| state.begin_release(&identity, &BTreeSet::from([Segment::Release.into()]))).await??;
         let claim = checkout.store.open(&checkout.environment, Scope::everything(), &holder()).await?;
-        let partial =
-            part.execute(&execution::Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. }, async |_, _| Ok::<_, DeploymentError>(Outputs::default())).await;
-        prop_assert!(partial.failed.is_empty(), "{:?}", partial.failed);
+        let partial = part
+            .execute(&execution::Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), release: Some(identity.revision.id), .. }, async |_, _| {
+                Ok::<_, DeploymentError>(Outputs::default())
+            })
+            .await;
         claim.release().await?;
+        prop_assert!(partial.failed.is_empty() && partial.withheld.is_empty(), "failed: {:?}, withheld: {:?}", partial.failed, partial.withheld);
 
         let finished = applied(&saved, &checkout).await?;
         prop_assert!(finished.failures.is_empty() && finished.withheld.is_empty(), "after {:?}: {:?}", begun, finished);
         let settled = checkout.state().await?.basis()?;
         let repeated = applied(&saved, &checkout).await?;
+        prop_assert!(repeated.failures.is_empty() && repeated.withheld.is_empty(), "replayed: {:?}", repeated);
         prop_assert_eq!((checkout.state().await?.basis()?, finished.release, repeated.release), (settled, Some(identity.clone()), Some(identity)), "a completed plan repeats");
 
-        let changed = checkout.update(|state| edit.make(stop, state)).await?;
+        let changed = checkout.update(|state| edit.make(stop, state)).await??;
         let refused = applied(&saved, &checkout).await;
         prop_assert!(is_refused_at(&refused, &changed), "{:?} of {} after the release: {:?}", edit, changed, refused);
         Ok::<_, TestCaseError>(())
@@ -350,7 +488,7 @@ fn a_saved_plan_finishes_its_own_run_repeats_without_a_write_and_names_a_later_c
 fn a_saved_removal_holds_through_the_release_of_an_app_beside_it(#[strategy = pasts()] past: Past, #[strategy = any::<Index>()] app: Index) {
     let zone = "zone:example.com".parse::<Address>()?;
     let mut settled = past.recorded()?.after(&past.backend, &WHOLE)?;
-    replace(&mut settled.state, &zone);
+    replace(&mut settled.state, &zone)?;
     let chosen = vec![app.get(&past.backend.document.apps).id.name().clone()];
     runtime()?.block_on(async {
         let checkout = left(&past.backend, settled.state.clone()).await?;
@@ -359,7 +497,7 @@ fn a_saved_removal_holds_through_the_release_of_an_app_beside_it(#[strategy = pa
         let saved = Box::pin(retirement::plan(&run, document, environment, host, Selection::Obsolete { data: BTreeSet::new() })).await?;
         prop_assert_eq!(saved.actions.iter().map(|(target, _)| target).collect::<Vec<_>>(), [&report::Target::Resource(zone.clone())]);
 
-        checkout.update(|state| replace(state, &zone)).await?;
+        checkout.update(|state| replace(state, &zone)).await??;
         let refused = Box::pin(saved.apply(&run, document, host)).await;
         assert_matches!(refused, Err(DeploymentError::Retirement(failure)) if matches!(&*failure, RemovalError::Stale { difference: Difference::Recorded(address), .. } if **address == zone));
 
@@ -402,7 +540,7 @@ fn a_rollback_opens_ssh_to_its_operators_while_the_state_it_was_planned_on_holds
 
         let planned = Box::pin(rollback::plan(&run, document, environment, host, None)).await?;
         let beside = Address::from(Segment::App(literal!(Name, "wiki"))).child(Segment::Release);
-        checkout.update(|state| is_changed.then(|| replace(state, &beside))).await?;
+        checkout.update(|state| is_changed.then(|| replace(state, &beside)).transpose()).await??;
         let restored = Box::pin(planned.restore(&run, document, host)).await;
         let is_attempted = matches!(restored, Err(DeploymentError::PartialPlan(_)));
         assert!(before > 0, "`apply` opens SSH to the operators");

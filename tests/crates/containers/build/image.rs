@@ -149,7 +149,7 @@ fn an_evaluation_is_kept_under_a_key_that_each_of_its_inputs_changes() -> Result
     ]
     .map(|(image, path, text, folder, word, network, name)| {
         let image = &PinnedImage::parse(&format!("{image}@sha256:{}", "0".repeat(64)))?;
-        Ok::<_, RegistryError>(Evaluation { image, files: BTreeMap::from([(path, text.as_bytes())]), folder: folder.to_owned(), command: vec![word.to_owned()], network }.key(&platform(name)))
+        Ok::<_, RegistryError>(Evaluation { image, files: BTreeMap::from([(path, text.as_bytes())]), folder: folder.to_owned(), command: vec![word.to_owned()], network, .. }.key(&platform(name)))
     });
     let (count, distinct) = (keys.len(), keys.into_iter().collect::<Result<HashSet<_>, _>>()?);
     assert_eq!(distinct.len(), count, "{distinct:?}");

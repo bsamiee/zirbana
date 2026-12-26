@@ -8,8 +8,8 @@
 [dependencies]
 bollard = "0.22"
 nonempty-collections = "1.5"
-zirbana-docker = "0.0.0"
-zirbana-registry = "0.0.0"
+zirbana-docker = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+zirbana-registry = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
 This function starts or replaces a web server and returns its address on this computer. It needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
@@ -49,6 +49,14 @@ async fn deploy(image: PinnedImage) -> Result<Option<SocketAddr>, NEVec<DockerEr
 
 `PinnedImage::parse` reads a reference with a digest, and [zirbana-registry](../registry/README.md) finds the digest of a tag. `ContainerSpec::service` publishes ports on `127.0.0.1`, restarts the container after each exit and rotates its logs. `Host` also names an engine over SSH.
 
+Set `ContainerSpec::fixed_ports` to assign concrete host ports to dynamically published bindings when a container is created. Its bindings keep those ports when Docker starts the same container again.
+
+Set `ContainerSpec::allow_extra_networks` when other workloads attach their networks to this container. A plan still requires each declared network and its aliases. Extra attachments alone leave the container running.
+
+List projects that share these networks in `Project::network_peers`. The planner accepts a peer container when its project label belongs to the same namespace, it has no session owner and Docker reports its attachment to the network ID. Cleanup leaves peer containers alone.
+
+Set `Project::journal` to the container labels that should accompany each message to the Linux journal. Containers created for that project then use Docker's `journald` driver. The journal holds their output after Docker removes them and Docker can still read the active container's logs.
+
 `Plan::new` takes every container the project should have, and removes its containers and networks that your list omits. An empty list removes all of them. Read `Plan::steps` before you apply. To change one container and leave the others alone, call `Docker::converge`. Names, networks and volumes of somebody else are refused before anything changes.
 
 Sets, the third argument, hold containers that start in order. When one is replaced, those after it are replaced too, unless the project has an owner.
@@ -78,6 +86,10 @@ Such things are fixed host ports, writable volumes or folders, stated addresses 
 
 With `Retention::Keep`, the old container stays until you call `Docker::settle` with the ID of the new one. `Complete` removes the old one, `RollBack` returns to it, and `Archive` stops it and keeps it for a later `Docker::launch`. Settle before you plan the next version, which also removes archived containers unless `Observation::serving` names them.
 
+Use `Retention::KeepRunning` when the old container must serve until the new one is ready. `Plan::new` refuses a known conflict, such as a writable volume both containers need. Docker checks the image's volumes when it prepares the replacement and refuses any further conflict before it stops the old container.
+
+With `Retention::Keep`, call `Plan::interrupted` with the observation that produced the plan to find active containers that must stop first. Drain their traffic before applying the plan. Use `ContainerSpec::fixed_ports` to give a port with no requested host number a stable binding across Docker restarts.
+
 ## [03]-[READINESS]
 
 `Probe::check` decides when a new version is ready, within one minute by default. HTTP passes with a status below 400. HTTP and TCP probes dial the network address of the container, so its program has to listen on more than `127.0.0.1`. Without a check of yours, the one of the request or image counts, and then a connection to `Probe::port`, which `ContainerSpec::service` sets to its first port. Without any of them, a container is ready once it runs, also when its program ends right after.
@@ -98,9 +110,11 @@ When a running container fails its probe later, the next plan reports it and lea
 - `stop_and_remove` takes any container you name, also one of somebody else
 - `remove_scope` and `reaper` delete everything of a session, volumes with their data included
 
+Pass the `Volume` returned by `Docker::volume` to `archive_volume` or `extract_volume`. Both operations compare its identity and storage settings after mounting it. Extraction replaces all entries in that volume.
+
 Nothing locks a project. A second process takes a replacement under way for an interrupted one and can undo it, so let one change a project at a time. If you hold a lock or lease, pass a closure that asks for it to `Docker::fenced`, which asks before each write.
 
-When your process is killed during a replacement, the next plan completes it or goes back. If the old container had to stop, nothing serves until then. When you drop the future, the replacement ends in the background, so await `Docker::finished` before your process ends.
+When your process is killed during a replacement, the next plan completes it or goes back. If the old container had to stop, nothing serves until then. When you drop the future, the replacement ends in the background, so await `Docker::finished` before your process ends. Clients in one process wait for unfinished replacements of the same project on the same Docker daemon, even through different sockets.
 
 ## [05]-[TEMPORARY_CONTAINERS]
 

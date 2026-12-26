@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use serde::{Deserialize, Serialize};
+use serde_with::serde_as;
 
 use crate::errors::{Pointer, Refusal, Segment, Site, Subject, grouped};
 use crate::project::Document;
@@ -24,12 +26,13 @@ pub struct Diagnostic {
     pub refusal: Refusal,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[display("{}:{_1}", _0.display())]
 pub struct SourcePosition(pub PathBuf, pub NonZero<u32>);
 
-#[derive(Debug)]
-pub struct SourceMap(BTreeMap<Pointer, BTreeSet<SourcePosition>>);
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceMap(#[serde_as(as = "Vec<(_, _)>")] BTreeMap<Pointer, BTreeSet<SourcePosition>>);
 
 impl SourceMap {
     pub fn read(bytes: &[u8]) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> {

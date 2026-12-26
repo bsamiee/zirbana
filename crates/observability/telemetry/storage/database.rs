@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, Connection, Executor};
 use sqlx_sqlite::{Sqlite, SqliteAutoVacuum, SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use tokio::sync::OnceCell;
+use uuid::Uuid;
 
 use super::StoreError;
 
@@ -30,12 +31,48 @@ struct SchemaObject {
     sql: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
-pub struct Queued<Item: DeserializeOwned> {
-    pub sequence: i64,
-    pub destination: String,
-    #[sqlx(json)]
-    pub item: Item,
+impl SchemaObject {
+    fn identifier(&self) -> String { format!("\"{}\"", self.name.replace('"', "\"\"")) }
+
+    async fn replace(&self, file: &mut SqliteConnection) -> sqlx::Result<()> {
+        let (table, temporary) = (self.identifier(), Uuid::now_v7().simple().to_string());
+        file.execute(AssertSqlSafe(format!("ALTER TABLE {table} RENAME TO \"{temporary}\"; {};", self.sql))).await?;
+        let projection = sqlx::query_as::<_, (Option<String>, Option<String>)>(
+            "
+            SELECT group_concat(format('\"%w\"', prior.name)) FILTER (WHERE stated.hidden = 0),
+                   group_concat(format('\"%w\" IS NOT NULL', prior.name), ' OR ') FILTER (WHERE stated.hidden IS NOT 0)
+            FROM pragma_table_xinfo(?1) AS prior LEFT JOIN pragma_table_xinfo(?2) AS stated USING (name)
+            WHERE prior.hidden = 0
+            ",
+        );
+        let (shared, unclaimed) = projection.bind(&temporary).bind(&self.name).fetch_one(&mut *file).await?;
+        let unclaimed = match shared {
+            Some(_) => unclaimed,
+            None => Some("TRUE".to_owned()),
+        };
+        if let Some(columns) = unclaimed {
+            let lost = sqlx::query_scalar::<_, bool>(AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM \"{temporary}\" WHERE {columns})")));
+            if lost.fetch_one(&mut *file).await? {
+                return Err(sqlx::Error::Protocol(format!("no place in {table} for existing data where {columns}")));
+            }
+        }
+        if let Some(columns) = shared {
+            let copy = format!("INSERT OR ABORT INTO {table} ({columns}) SELECT {columns} FROM \"{temporary}\"");
+            file.execute(AssertSqlSafe(copy)).await?;
+        }
+        if self.sql.to_ascii_uppercase().contains("AUTOINCREMENT") {
+            let latest = sqlx::query(
+                "
+                INSERT INTO sqlite_sequence(name, seq)
+                SELECT ?2, seq FROM sqlite_sequence WHERE name = ?1 AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?2);
+                UPDATE sqlite_sequence SET seq = max(seq, coalesce((SELECT seq FROM sqlite_sequence WHERE name = ?1), 0)) WHERE name = ?2;
+                ",
+            );
+            latest.bind(&temporary).bind(&self.name).execute(&mut *file).await?;
+        }
+        file.execute(AssertSqlSafe(format!("DROP TABLE \"{temporary}\""))).await?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, sqlx::Type)]
@@ -101,27 +138,26 @@ impl Database {
         let mut file = SqliteConnection::connect_with(&options.clone().foreign_keys(false).pragma("legacy_alter_table", "ON")).await?;
         let mut transaction = file.begin_with("BEGIN IMMEDIATE").await?;
         let ((_, persistent, derived), stored) = (self.schema_template().await?, schema_objects(&mut *transaction).await?);
-        let is_replaced = |table: &str| persistent.iter().any(|object| object.name == table && !stored.contains(object));
+        let replaced =
+            persistent.iter().filter(|table| table.kind == "table" && stored.iter().any(|held| held.kind == "table" && held.name == table.name && held.sql != table.sql)).collect::<Vec<_>>();
         let is_reset = derived.iter().any(|object| matches!(&*object.kind, "table" | "trigger") && !stored.contains(object));
-        let is_left = |object: &SchemaObject| !is_replaced(&object.owner) && (persistent.contains(object) || !is_reset && derived.contains(object));
-        let ours = stored.iter().filter(|object| persistent.iter().chain(&derived).any(|declared| declared.owner == object.owner));
-        let changes = ours.filter(|object| !is_left(object)).map(|SchemaObject { kind, name, .. }| match &**kind {
-            "table" if is_replaced(name) => format!("ALTER TABLE \"{name}\" RENAME TO \"{name}_replaced\";"),
-            _ => format!("DROP {kind} IF EXISTS \"{name}\";"),
+        let changed = stored.iter().filter(|held| {
+            let owned = |declared: &SchemaObject| declared.kind == held.kind && declared.name == held.name && declared.owner == held.owner;
+            persistent.iter().any(owned) && held.kind != "table" && !persistent.contains(held) || derived.iter().any(owned) && (is_reset || !derived.contains(held))
         });
-        let declared = [&*changes.collect::<Vec<_>>().concat(), include_str!("database.sql"), self.persistent_schema, self.derived_schema].concat();
+        for object in changed {
+            transaction.execute(AssertSqlSafe(format!("DROP {} IF EXISTS {}", object.kind, object.identifier()))).await?;
+        }
+        for table in &replaced {
+            table.replace(&mut transaction).await?;
+        }
+        let declared = [include_str!("database.sql"), self.persistent_schema, self.derived_schema].concat();
         transaction.execute(AssertSqlSafe(declared)).await?;
-        let restored = sqlx::query_scalar::<_, String>(
-            "
-            SELECT format('INSERT OR REPLACE INTO \"%w\" (%s) SELECT %s FROM \"%w_replaced\"; DROP TABLE \"%w_replaced\";', owner, shared, shared, owner, owner) FROM (
-                SELECT held.name AS owner, group_concat(format('\"%w\"', declared.name)) AS shared
-                FROM sqlite_schema AS held JOIN pragma_table_xinfo(held.name) AS declared JOIN pragma_table_xinfo(held.name || '_replaced') AS replaced ON replaced.name = declared.name
-                WHERE held.type = 'table' AND declared.hidden = 0 AND replaced.hidden = 0 GROUP BY held.name
-            )
-            ",
-        );
-        let restored = restored.fetch_all(&mut *transaction).await?.concat();
-        transaction.execute(AssertSqlSafe(restored)).await?;
+        let attached =
+            stored.iter().filter(|held| held.kind != "table" && replaced.iter().any(|table| held.owner == table.name) && !persistent.iter().chain(&derived).any(|object| object.name == held.name));
+        for object in attached {
+            transaction.execute(AssertSqlSafe(object.sql.as_str())).await?;
+        }
         transaction.commit().await?;
         file.close().await?;
         SqlitePoolOptions::new().max_connections(1).connect_with(options).await
@@ -135,16 +171,6 @@ impl Database {
     pub async fn retain(&self, subject: &str, age: Duration) -> Result<(), StoreError> {
         let stated = sqlx::query("INSERT INTO retention (subject, age) VALUES (?, ?) ON CONFLICT (subject) DO UPDATE SET age = excluded.age");
         stated.bind(subject).bind(i64::try_from(age.as_nanos()).unwrap_or(i64::MAX)).execute(self.writer().await?).await?;
-        Ok(())
-    }
-
-    pub async fn pending<Item: DeserializeOwned + Send + Unpin + 'static>(&self, topic: &str, destination: Option<&str>) -> Result<Vec<Queued<Item>>, StoreError> {
-        let pending = sqlx::query_as("SELECT sequence, destination, item FROM delivery WHERE topic = ?1 AND NOT settled AND (?2 IS NULL OR destination = ?2) ORDER BY sequence");
-        Ok(pending.bind(topic).bind(destination).fetch_all(&self.reader().await?).await?)
-    }
-
-    pub async fn settle(&self, sequence: i64) -> Result<(), StoreError> {
-        sqlx::query("UPDATE delivery SET settled = TRUE WHERE sequence = ?").bind(sequence).execute(self.writer().await?).await?;
         Ok(())
     }
 }

@@ -1,17 +1,22 @@
 use core::{num::NonZero, time::Duration};
 
+use futures::future::OptionFuture;
 use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
 use sqlx::{FromRow, PgExecutor, Row, ValueRef, postgres::PgBindIterExt, types::Json};
-use tokio::{sync::watch, time::Instant};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep},
+};
 use uuid::Uuid;
 
 use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, retry_transient, schema::Schema, with_connection};
 use crate::errors::JobsError;
 use crate::job::{Envelope, GroupChange, InitialPosition, Lease, NewJob};
-use crate::worker::state_machine::{DeliveryChange, LeaseRequest, LeaseStatus, Leased, Recorded, ScheduleState};
-use crate::workflow::{Operation, OperationKind, StepRequest};
+use crate::worker::Draining;
+use crate::worker::state_machine::{DeliveryChange, LeaseRequest, LeaseStatus, Leased, Recorded, ScheduleState, truncate_interval};
+use crate::workflow::{Answer, Operation, OperationKind, StepRequest};
 use crate::{schedule::PositiveDuration, worker::WorkerConfig, worker::driver::Store};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -82,6 +87,53 @@ impl Store for Consumer {
     async fn record_step(&self, step: &StepRequest) -> Recorded {
         retry_transient(async || with_connection(self.postgres.leases(), REQUEST_LIMIT, async |connection| self.postgres.schema().record_step(connection, step).await).await).await
     }
+
+    async fn observe_draining(&self, worker: Uuid, mut states: watch::Receiver<Option<Draining>>, config: &WorkerConfig) {
+        let (schema, pool) = (self.postgres.schema(), self.postgres.pool());
+        let limit = |until: Instant| RESPONSE_LIMIT.min(until.saturating_duration_since(Instant::now()));
+        let (mut retry, mut reported) = (false, None);
+        while tokio::select! {
+            biased;
+            changed = states.changed() => changed.is_ok(),
+            () = sleep(RESPONSE_LIMIT), if retry => true,
+        } {
+            let Some(held) = states.borrow_and_update().clone() else { break };
+            reported = Some(held.shutdown_until);
+            retry = with_connection(pool, limit(held.shutdown_until), async |connection| {
+                let now = Instant::now();
+                let remaining = |until: Instant| truncate_interval(until.saturating_duration_since(now));
+                sqlx::query(schema.sql(
+                    "INSERT INTO jobs.draining_worker (id, queue, stream_group, version, handling, settling, leasing, cancellations, handling_until, shutdown_until, process)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, jobs.now() + $9, jobs.now() + $10, $11)
+                     ON CONFLICT (id) DO UPDATE SET handling = excluded.handling, settling = excluded.settling,
+                        leasing = excluded.leasing, cancellations = excluded.cancellations, handling_until = excluded.handling_until, shutdown_until = excluded.shutdown_until",
+                ))
+                .bind(worker)
+                .bind(&self.name)
+                .bind(self.group.as_ref().map(|(name, _)| name))
+                .bind(&config.version)
+                .bind(&held.handling)
+                .bind(&held.settling)
+                .bind(held.leasing)
+                .bind(i64::try_from(held.cancellations).unwrap_or(i64::MAX))
+                .bind(remaining(held.handling_until))
+                .bind(remaining(held.shutdown_until))
+                .bind(i64::from(std::process::id()))
+                .execute(connection)
+                .await
+            })
+            .await
+            .is_err();
+        }
+        drop(
+            OptionFuture::from(
+                reported.map(|until| {
+                    with_connection(pool, limit(until), async |connection| sqlx::query(schema.sql("DELETE FROM jobs.draining_worker WHERE id = $1")).bind(worker).execute(connection).await)
+                }),
+            )
+            .await,
+        );
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -100,18 +152,19 @@ impl InitialPosition {
 
 impl Schema {
     pub async fn send(&self, executor: impl PgExecutor<'_>, queue: &str, job: &NewJob) -> Result<Uuid, JobsError> {
-        let NewJob { payload, key, delay, headers } = job;
-        let send = sqlx::query_scalar(self.sql("SELECT jobs.send($1, $2::json, $3, $4, $5)")).bind(queue).bind(payload.get());
-        Ok(send.bind(key.as_deref()).bind(delay.map(PositiveDuration::get)).bind(Json(headers)).fetch_one(executor).await?)
+        let NewJob { payload, key, key_retention, delay, headers } = job;
+        let send = sqlx::query_scalar(self.sql("SELECT jobs.send($1, $2::json, $3, $4, $5, $6)")).bind(queue).bind(payload.get());
+        Ok(send.bind(key.as_deref()).bind(delay.map(PositiveDuration::get)).bind(Json(headers)).bind(key_retention.map(PositiveDuration::get)).fetch_one(executor).await?)
     }
 
     pub async fn send_batch<'row>(&self, executor: impl PgExecutor<'_>, jobs: impl Iterator<Item = (&'row str, &'row NewJob)> + Clone + 'row) -> Result<Vec<Uuid>, JobsError> {
-        let send = sqlx::query_scalar(self.sql("SELECT * FROM jobs.send_batch($1, $2, $3, $4, $5)"))
+        let send = sqlx::query_scalar(self.sql("SELECT * FROM jobs.send_batch($1, $2, $3, $4, $5, $6)"))
             .bind(jobs.clone().map(|(name, _)| name).bind_iter())
             .bind(jobs.clone().map(|(_, job)| job.payload.get()).bind_iter())
             .bind(jobs.clone().map(|(_, job)| job.key.as_deref()).bind_iter())
             .bind(jobs.clone().map(|(_, job)| job.delay.map(PositiveDuration::get)).bind_iter())
-            .bind(jobs.map(|(_, job)| Json(&job.headers)).bind_iter());
+            .bind(jobs.clone().map(|(_, job)| Json(&job.headers)).bind_iter())
+            .bind(jobs.map(|(_, job)| job.key_retention.map(PositiveDuration::get)).bind_iter());
         Ok(send.fetch_all(executor).await?)
     }
 
@@ -127,13 +180,29 @@ impl Schema {
 
     pub async fn step(&self, executor: impl PgExecutor<'_>, lease: &Lease, (name, number): (&str, NonZero<u32>), result: Option<&RawValue>) -> Result<Option<Box<RawValue>>, JobsError> {
         let operation = Operation { kind: OperationKind::Step, name: name.to_owned() };
-        self.record_step(executor, &StepRequest { lease: *lease, operation, number, within: None, result: result.map(ToOwned::to_owned), delay: None }).await
+        let id = StepRequest::identify(lease, None, &operation, number);
+        let step = StepRequest { lease: *lease, id, operation, parent: None, result: result.map(ToOwned::to_owned), delay: None, external: false, receipt: None };
+        self.record_step(executor, &step).await.map(Answer::recorded)
     }
 
-    pub(super) async fn record_step(&self, executor: impl PgExecutor<'_>, StepRequest { lease, operation, number, within, result, delay }: &StepRequest) -> Recorded {
-        let recorded = sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>(self.sql("SELECT jobs.record_step($1, $2, $3::jobs.operation_kind, $4, $5, $6, $7, $8)"));
-        let recorded = recorded.bind(lease.id).bind(lease.delivery).bind(operation.kind).bind(&operation.name).bind(NonZero::<i64>::from(*number)).bind(within);
-        Ok(recorded.bind(result.as_deref().map(Json)).bind(*delay).fetch_one(executor).await?.map(|Json(value)| value))
+    pub(super) async fn record_step(&self, executor: impl PgExecutor<'_>, step: &StepRequest) -> Recorded {
+        let StepRequest { lease, id, operation, parent, result, delay, external, receipt } = step;
+        let recording =
+            sqlx::query_as::<_, (Option<Json<Box<RawValue>>>, Option<bool>, Option<String>)>(self.sql("SELECT * FROM jobs.record_step($1, $2, $3, $4::jobs.operation_kind, $5, $6, $7, $8, $9, $10)"));
+        let (recorded, unknown, receipt) = recording
+            .bind(lease.id)
+            .bind(lease.delivery)
+            .bind(id)
+            .bind(operation.kind)
+            .bind(&operation.name)
+            .bind(parent)
+            .bind(result.as_deref().map(Json))
+            .bind(*delay)
+            .bind(*external)
+            .bind(receipt.as_deref())
+            .fetch_one(executor)
+            .await?;
+        Ok(step.answer(recorded.map(|Json(value)| value), unknown.unwrap_or(false), receipt))
     }
 
     pub async fn seek(&self, executor: impl PgExecutor<'_>, stream: &str, group: &str, target: InitialPosition) -> Result<GroupChange, JobsError> {

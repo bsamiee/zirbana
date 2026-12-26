@@ -21,6 +21,8 @@ public sealed record SendOptions
 {
     public string? Key { get; init; }
 
+    public TimeSpan? KeyRetention { get; init; }
+
     public TimeSpan? Delay { get; init; }
 
     public IReadOnlyDictionary<string, string> Headers { get; init; } = ReadOnlyDictionary<string, string>.Empty;
@@ -52,21 +54,23 @@ public static class Jobs
             ResumeAsync(queue, connection, name, Serialize(payload, json), cancellationToken);
     }
 
-    private static async Task<string> EnqueueAsync(IJobSender queue, DbConnection connection, string payload, SendOptions? options, CancellationToken cancellationToken)
+    private static Task<string> EnqueueAsync(IJobSender queue, DbConnection connection, string payload, SendOptions? options, CancellationToken cancellationToken)
     {
         JsonObject headers = new((options?.Headers ?? ReadOnlyDictionary<string, string>.Empty).Select(static header => KeyValuePair.Create(header.Key, (JsonNode?)header.Value)));
         DistributedContextPropagator.Current.Inject(Activity.Current, headers, static (carrier, name, value) => ((JsonObject)carrier!).TryAdd(name, value));
-        return await SelectAsync<string>(
-            queue, connection, "SELECT jobs.send($1, $2::json, $3, $4::interval, $5::jsonb)::text", [queue.Name, payload, options?.Key, options?.Delay, headers.ToJsonString()], cancellationToken).ConfigureAwait(false);
+        return SelectAsync<string>(
+            connection, null, "SELECT jobs.send($1, $2::json, $3, $4::interval, $5::jsonb, $6::interval)::text", [QueueName(queue), payload, options?.Key, options?.Delay, headers.ToJsonString(), options?.KeyRetention], cancellationToken);
     }
 
-    private static async Task<int> ResumeAsync(IJobQueue queue, DbConnection connection, string name, string payload, CancellationToken cancellationToken) =>
-        await SelectAsync<int>(queue, connection, "SELECT jobs.signal($1, $2, $3::json)", [queue.Name, name, payload], cancellationToken).ConfigureAwait(false);
+    private static Task<int> ResumeAsync(IJobQueue queue, DbConnection connection, string name, string payload, CancellationToken cancellationToken) =>
+        SelectAsync<int>(connection, null, "SELECT jobs.signal($1, $2, $3::json)", [QueueName(queue), name, payload], cancellationToken);
 
-    private static async Task<TResult> SelectAsync<TResult>(IJobQueue queue, DbConnection connection, string sql, IEnumerable<object?> values, CancellationToken cancellationToken)
+    private static string QueueName(IJobQueue queue) => queue.Store is "postgres" ? queue.Name : throw new NotSupportedException($"{queue.Name} is on {queue.Store}, which joins no transaction");
+
+    internal static async Task<TResult> SelectAsync<TResult>(DbConnection connection, DbTransaction? transaction, string sql, IEnumerable<object?> values, CancellationToken cancellationToken)
     {
-        if (queue.Store is not "postgres") throw new NotSupportedException($"{queue.Name} is on {queue.Store}, which joins no transaction");
         await using DbCommand command = connection.CreateCommand();
+        if (transaction is not null) command.Transaction = transaction;
         command.CommandText = sql;
         foreach (object? value in values)
         {

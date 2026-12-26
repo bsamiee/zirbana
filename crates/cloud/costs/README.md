@@ -10,8 +10,8 @@ Sign in with [`zirbana-accounts`](../accounts/README.md). Reads leave account re
 [dependencies]
 jiff = "1"
 rust_decimal = "1"
-zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
-zirbana-costs = { version = "0.0.0", features = ["digitalocean"] }
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
+zirbana-costs = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
 ```
 
 Sum November charges by currency. Return a warning as an error when the provider returns an incomplete statement.
@@ -49,7 +49,7 @@ Provider features are disabled by default. `Billing::statement` covers the whole
 | [INDEX] | [FEATURE]      | [ACCOUNT]                 | [DETAIL]                                                 |
 | :-----: | :------------- | :------------------------ | :------------------------------------------------------- |
 |  [01]   | `aws`          | `aws::Account`            | Resource for the last 14 days, region and service before |
-|  [02]   | `azure`        | `azure::Subscription`     | Resource, region, service and meter, before tax          |
+|  [02]   | `azure`        | `azure::Subscription`     | Resource and charge type, before tax                     |
 |  [03]   | `digitalocean` | `digitalocean::Client`    | Product and region, as estimates                         |
 |  [04]   | `google`       | `charges::google::Export` | What your BigQuery export holds, less discounts          |
 |  [05]   | `hostinger`    | `hostinger::Client`       | Subscriptions with renewal price and date, and a warning |
@@ -66,10 +66,12 @@ Hostinger returns subscription prices and warns that billed charges are unavaila
 - AWS bills $0.01 for each page of Cost Explorer. A statement reads up to four lists, with one page or more each
 - AWS names resources only if you turn that on in the preferences of Cost Management. The amounts are complete without it, but a warning remains
 - Azure shows charges under an Enterprise or Customer Agreement only once the agreement lets account owners view them
+- DigitalOcean warns and returns available estimates for periods starting before Billing Insights began on December 1, 2025
 - Google Cloud has charges only in a billing export to BigQuery. Name its table in `Export::table`. Only the detailed export names resources
+- Google Cloud uses the export's billing account. When accounts differ, the statement omits its account ID and lists them in a warning
 - BigQuery bills each scan. Name the export table itself, as a view is scanned whole
 
-Compare an account's first statement with its invoice.
+Compare an account's first statement with its invoice. [DigitalOcean Billing Insights](https://docs.digitalocean.com/platform/billing/insights/)
 
 ## [03]-[PRICES]
 

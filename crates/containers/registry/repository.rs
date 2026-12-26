@@ -4,7 +4,6 @@ use std::io;
 
 use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, TryStreamExt};
-use http::StatusCode;
 use itertools::Itertools;
 use oci_client::errors::OciDistributionError;
 use oci_client::manifest::{IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE};
@@ -49,8 +48,9 @@ impl Repository<'_> {
 
     pub(crate) async fn manifest_digest(&self, target: &Reference) -> Result<Option<Digest>, RegistryError> {
         match self.request(target, || self.client.fetch_manifest_digest(target, &RegistryAuth::Anonymous)).await {
-            Err(absent) if absent.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
-            found => digest(&target.whole(), &found?).map(Some),
+            Err(error) if error.is_missing_manifest() => Ok(None),
+            Ok(reported) => digest(&target.whole(), target.digest().unwrap_or(&reported)).map(Some),
+            Err(error) => Err(error),
         }
     }
 
@@ -82,27 +82,26 @@ impl Repository<'_> {
     pub(crate) async fn copy_blob(&self, descriptor: &Descriptor, source: &impl ContentSource, origin: Option<&Reference>) -> Result<(), RegistryError> {
         let id = descriptor.digest();
         let target = self.at_digest(id);
-        let is_mounted = match origin {
-            Some(from) => self.request(&target, || self.client.mount_blob(&self.reference, from, id.as_ref())).await.is_ok(),
-            None => false,
-        };
-        if is_mounted || self.request(&target, || self.client.blob_exists(&self.reference, id.as_ref())).await? {
-            return Ok(());
+        match (self.request(&target, || self.client.blob_exists(&self.reference, id.as_ref())).await?, origin) {
+            (true, _) => Ok(()),
+            (false, Some(from)) if self.request(&target, || self.client.mount_blob(&self.reference, from, id.as_ref())).await.is_ok() => Ok(()),
+            (false, _) => {
+                let _upload = self.uploads.acquire().await.map_err(io::Error::other)?;
+                let send = async || {
+                    let content = source.blob(id).await.map_err(io::Error::other)?.map_err(|broken| OciDistributionError::TransportError(broken.into()));
+                    self.client.push_blob_stream(&self.reference, content, id.as_ref(), Some(descriptor.size())).await
+                };
+                self.request(&target, send).await.map(drop)
+            }
         }
-        let _upload = self.uploads.acquire().await.map_err(io::Error::other)?;
-        let send = async || {
-            let content = source.blob(id).await.map_err(io::Error::other)?.map_err(|broken| OciDistributionError::TransportError(broken.into()));
-            self.client.push_blob_stream(&self.reference, content, id.as_ref(), Some(descriptor.size())).await
-        };
-        self.request(&target, send).await.map(drop)
     }
 
     #[cfg(feature = "layout")]
     pub(crate) async fn download_blob(&self, descriptor: &Descriptor) -> Result<File, RegistryError> {
         let save = async || {
-            let held = tempfile::tempfile()?;
-            let written = tokio::fs::File::from_std(held.try_clone()?);
-            self.client.pull_blob(&self.reference, descriptor.digest().as_ref(), written).await.map(|()| held)
+            let mut file = tokio::fs::File::from_std(tokio::task::spawn_blocking(tempfile::tempfile).await.map_err(io::Error::from)??);
+            self.client.pull_blob(&self.reference, descriptor.digest().as_ref(), &mut file).await?;
+            Ok(file.into_std().await)
         };
         self.request(&self.at_digest(descriptor.digest()), save).await
     }
@@ -112,6 +111,15 @@ impl ContentSource for Repository<'_> {
     fn reference(&self) -> Option<&Reference> { Some(&self.reference) }
 
     async fn manifest(&self, id: &Digest) -> Result<ManifestDocument, RegistryError> { self.read_manifest(&self.at_digest(id)).await }
+
+    async fn bytes(&self, id: &Digest) -> Result<Vec<u8>, RegistryError> {
+        self.request(&self.at_digest(id), async || {
+            let mut bytes = Vec::new();
+            self.client.pull_blob(&self.reference, id.as_ref(), &mut bytes).await?;
+            Ok(bytes)
+        })
+        .await
+    }
 
     async fn blob(&self, id: &Digest) -> Result<BlobStream, RegistryError> {
         let target = self.at_digest(id);

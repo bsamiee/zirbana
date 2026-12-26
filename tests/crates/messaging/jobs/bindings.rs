@@ -1,5 +1,5 @@
 use core::{error::Error, future::pending};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rstest::rstest;
 use schemars::schema_for;
@@ -19,6 +19,8 @@ struct Exchange {
     served: Vec<Scenario>,
     faulted: Vec<Scenario>,
     asked: Vec<Scenario>,
+    transactions: BTreeMap<String, Scenario>,
+    external: BTreeMap<String, Scenario>,
 }
 
 #[derive(Deserialize)]
@@ -53,8 +55,8 @@ impl Exchange {
     }
 
     fn messages(&self, side: impl Fn(&Turn) -> &[Value]) -> Vec<Value> {
-        let turns = [&self.served, &self.faulted, &self.asked].into_iter().flatten().flat_map(|scenario| &scenario.turns);
-        let lines = turns.flat_map(side).filter(|line| !line.is_null()).map(|line| self.expand(line));
+        let scenarios = self.served.iter().chain(&self.faulted).chain(&self.asked).chain(self.transactions.values()).chain(self.external.values());
+        let lines = scenarios.flat_map(|scenario| &scenario.turns).flat_map(side).filter(|line| !line.is_null()).map(|line| self.expand(line));
         lines.map(|line| if line.get("outcome").is_some() { json!({ "complete": line }) } else { line }).collect()
     }
 }

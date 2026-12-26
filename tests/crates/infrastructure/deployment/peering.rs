@@ -37,9 +37,9 @@ enum Request {
 impl Request {
     const fn may_stand(self) -> bool { matches!(self, Self::Open | Self::Confirmed) }
 
-    fn record(self, needs: &[&str]) -> Result<Record<Address>, Box<dyn Error>> {
+    fn record(self, address: &Address, needs: &[&str]) -> Result<Record<Address>, Box<dyn Error>> {
         let mut record = Record::default();
-        let id = record.intend(Action::Create, Value::Null, Value::Null, None);
+        let id = record.intend(address, Action::Create, Value::Null, Value::Null, None)?;
         let dependencies = needs.iter().map(|network| format!("network:{network}").parse()).collect::<Result<BTreeSet<Address>, _>>()?;
         record.latest.iter_mut().for_each(|request| request.dependencies.clone_from(&dependencies));
         let made = Outputs::default().with("object", &json!({ "identity": { "id": id, "immutable": id }, "owner": id }))?;
@@ -70,8 +70,16 @@ fn document(networks: &[&str], peerings: &[(&str, &str)]) -> Result<Document, Do
 async fn withdrawn(recorded: &[((&str, &str), Request)], declared: Document) -> Result<BTreeMap<String, bool>, Box<dyn Error>> {
     let checkout = Checkout::of(declared)?;
     let whole = document(&NETWORKS, &recorded.iter().map(|(pair, _)| *pair).collect_vec())?;
-    let networks = NETWORKS.iter().map(|name| Ok((format!("network:{name}").parse()?, Request::Confirmed.record(&[])?)));
-    let peerings = recorded.iter().map(|((from, to), request)| Ok((format!("network:{from}/peering:{to}").parse()?, request.record(&[from, to])?)));
+    let networks = NETWORKS.iter().map(|name| {
+        let address = format!("network:{name}").parse()?;
+        let record = Request::Confirmed.record(&address, &[])?;
+        Ok((address, record))
+    });
+    let peerings = recorded.iter().map(|((from, to), request)| {
+        let address = format!("network:{from}/peering:{to}").parse()?;
+        let record = request.record(&address, &[from, to])?;
+        Ok((address, record))
+    });
     let records = networks.chain(peerings).collect::<Result<Vec<(Address, _)>, Box<dyn Error>>>()?;
     let recording = checkout.update(|state| {
         state.declared = whole.environment(&checkout.environment).cloned().map(Box::new);

@@ -13,7 +13,7 @@ use crate::scheduling::Evidence;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum PathKind {
     #[display("peered with {destination_network}")]
@@ -24,14 +24,16 @@ pub enum PathKind {
     Overlay,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivatePath {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<PathKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<Name>,
+    #[schemars(with = "String")]
     pub destination: IpNet,
+    #[schemars(with = "String")]
     pub source: IpNet,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed: Option<IpAddr>,
@@ -100,7 +102,7 @@ impl<'run> Attachments<'run> {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Routes(BTreeMap<Id<{ Kind::Machine }>, BTreeMap<Id<{ Kind::Machine }>, Vec<PrivatePath>>>);
 
 impl Routes {

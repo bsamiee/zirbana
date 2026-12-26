@@ -1,11 +1,12 @@
 use core::fmt::{self, Display};
-use core::{future::ready, pin::pin, time::Duration};
+use core::{future::ready, iter, pin::pin, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::future::{OptionFuture, join_all};
+use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
 use jiff::SignedDuration;
 use object_store::{UpdateVersion, path::Path};
 use serde::{Deserialize, Serialize};
@@ -98,8 +99,53 @@ struct LoadedSnapshot<A, V> {
     state: Snapshot<A, V>,
 }
 
+impl<A: Address, V: Value> Claim<A, V> {
+    pub async fn reset(self) -> Result<(), StateFailure> {
+        self.rewrite(async {
+            let store = &self.environment;
+            let (records, opened) = tokio::join!(store.list_state_records(), store.read_head());
+            let listed = records?;
+            let (version, head) = opened?.filter(|(_, head)| head.is_held(self.id())).ok_or_else(|| store.ended())?;
+            let checkpoint = store.save_checkpoint(b"[]".to_vec(), &Seal::of(None, None)?).await?;
+            let mut empty = Head { lineage: vec![Uuid::new_v4()], departures: Vec::new(), claims: Vec::new(), checkpoint, vault: None, ..head };
+            self.require_current().await?;
+            store.write_head(Some(&version), &mut empty).await?.ok_or_else(|| store.ended())?;
+            store.remove_obsolete_records(listed, &empty, self.id()).await;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn share(self, readers: &Readers, nested: impl AsyncFnOnce(Snapshot<A, V>) -> Result<(), StateFailure>) -> Result<(), StateFailure> {
+        self.rewrite(async {
+            self.environment.keeps_reader(readers)?;
+            nested(self.state()).await?;
+            self.seal(readers).await
+        })
+        .await
+    }
+
+    async fn seal(&self, readers: &Readers) -> Result<(), StateFailure> {
+        let shared = self.release_with_readers(Some(readers)).await?;
+        let is_shared = shared || self.environment.read_head().await?.is_some_and(|(_, head)| head.vault.is_some_and(|vault| vault.readers == *readers));
+        is_shared.ok_or_else(|| self.environment.ended())
+    }
+}
+
 impl Environment {
     // --- [SNAPSHOTS]
+
+    #[must_use]
+    pub fn partition(&self, name: &str) -> Self { Self { root: self.root.clone().join(name), ..self.clone() } }
+
+    pub async fn is_initialized(&self) -> Result<bool, StateFailure> { Ok(self.read_head().await?.is_some()) }
+
+    pub async fn location(&self) -> Result<Option<Uuid>, StateFailure> {
+        match self.read_head().await? {
+            Some((_, head)) => self.require_active(&head).map(|()| head.lineage.last().copied()),
+            None => Ok(None),
+        }
+    }
 
     pub async fn inspect<A: Address, V: Value>(&self) -> Result<Inspection<A, V>, StateFailure> {
         let loaded = self.load_snapshot(self.read_head().await?, &[], |_| true).await?;
@@ -112,7 +158,16 @@ impl Environment {
         ))
     }
 
-    pub async fn stored(&self) -> Result<BTreeSet<Path>, StateFailure> { Ok(self.store.list(&self.root).await?.iter().filter(|key| key.filename() == Some(HEAD)).filter_map(Path::parent).collect()) }
+    pub async fn read<A: Address, V: Value>(&self, scope: &Scope) -> Result<Snapshot<A, V>, StateFailure> {
+        let loaded = self.load_snapshot(self.read_head().await?, &[], |held| scope.write_conflict(&held.scope).is_some()).await?;
+        Ok(loaded.map_or_else(Snapshot::default, |loaded| loaded.state.within(scope)))
+    }
+
+    pub async fn stored(&self) -> Result<BTreeSet<Path>, StateFailure> {
+        let listed = self.store.list(&self.root).await?;
+        let heads = listed.iter().filter(|key| key.filename() == Some(HEAD));
+        Ok(heads.filter_map(Path::parent).filter(|root| root.parent().as_ref() == Some(&self.root)).collect())
+    }
 
     pub async fn readers(&self) -> Result<Option<Readers>, StateFailure> {
         match self.read_head().await? {
@@ -122,14 +177,27 @@ impl Environment {
     }
 
     async fn inherited_readers(&self) -> Result<Option<Readers>, StateFailure> {
-        let Some(key) = &self.key else { return Ok(None) };
-        let parent = Self { root: self.root.parent().unwrap_or_default(), ..self.clone() };
-        let siblings = stream::iter(parent.stored().await?).map(async |root| Self { root, ..self.clone() }.read_head().await).buffered(MAX_CONCURRENT_REQUESTS);
-        let shared = |(_, head): (UpdateVersion, Head)| {
-            head.vault.filter(|vault| head.transfer_status == TransferStatus::Active && vault.readers.shares(key)).map(|vault| vault.verify_reader(Some(key))).transpose()
-        };
-        let mut opened = pin!(siblings.try_filter_map(|opened| ready(opened.map_or(Ok(None), shared))));
-        Ok(Some(opened.try_next().await?.unwrap_or_else(|| key.readers().clone())))
+        let inherited = self.key.as_deref().map(async |key| {
+            let read = async |root| Self { root, ..self.clone() }.read_head().await;
+            let ancestors = stream::iter(iter::successors(self.root.parent(), Path::parent)).then(read);
+            let nearest = ancestors.try_filter_map(|opened| ready(Ok(opened.and_then(|(_, head)| head.vault))));
+            let selected = match pin!(nearest).try_next().await? {
+                Some(vault) => Some(vault),
+                None => {
+                    let parent = Self { root: self.root.parent().unwrap_or_default(), ..self.clone() };
+                    let siblings = stream::iter(parent.stored().await?).map(read).buffered(MAX_CONCURRENT_REQUESTS);
+                    let shared = siblings
+                        .try_filter_map(|opened| ready(Ok(opened.and_then(|(_, head)| head.vault.filter(|vault| head.transfer_status == TransferStatus::Active && vault.readers.shares(key))))));
+                    pin!(shared).try_next().await?
+                }
+            };
+            match selected {
+                Some(vault) if vault.readers.shares(key) => vault.verify_reader(Some(key)),
+                Some(_) => Err(StateFailure::Key(KeyFault::Excluded)),
+                None => Ok(key.readers().clone()),
+            }
+        });
+        OptionFuture::from(inherited).await.transpose()
     }
 
     async fn load_snapshot<A: Address, V: Value>(
@@ -156,7 +224,7 @@ impl Environment {
                 let state = Snapshot::replay(checkpoint.iter().chain(logged.iter().flatten()).chain(written));
                 return Ok(Some(LoadedSnapshot { version, head, seal, checkpoint, state }));
             }
-            next.as_ref().is_none_or(|(current, _)| *current != version).ok_or_else(|| StateFailure::altered(format_args!("a record that `{}` of {} names", self.head(), self.store)))?;
+            next.as_ref().is_some_and(|(current, _)| *current != version).ok_or_else(|| StateFailure::altered(format_args!("a record that `{}` of {} names", self.head(), self.store)))?;
             opened = next;
         }
         Ok(None)
@@ -164,12 +232,15 @@ impl Environment {
 
     fn last_log_sequence(&self, listed: &[Path], claim: Uuid) -> u64 {
         let log = self.log(claim);
-        listed.iter().filter(|key| key.prefix_matches(&log)).filter_map(|key| key.filename()?.parse().ok()).max().unwrap_or(0)
+        listed.iter().filter_map(|key| key.prefix_match(&log)?.exactly_one().ok()?.as_ref().parse().ok()).max().unwrap_or(0)
     }
 
     async fn changes<A: Address, V: Value>(&self, key: Path, seal: &Seal) -> Result<Option<Vec<Change<A, V>>>, StateFailure> {
-        let Some(found) = self.store.read(&key).await? else { return Ok(None) };
-        if found.bytes == CLOSED { Ok(Some(Vec::new())) } else { decode(&*self.store, &key, &seal.open(&key, &found.bytes)?).map(Some) }
+        match self.store.read(&key).await? {
+            Some(found) if found.bytes == CLOSED && key.prefix_matches(&self.claims()) => Ok(Some(Vec::new())),
+            Some(found) => decode(&*self.store, &key, &seal.open(&key, &found.bytes)?).map(Some),
+            None => Ok(None),
+        }
     }
 
     async fn read_head(&self) -> Result<Option<(UpdateVersion, Head)>, StateFailure> {
@@ -179,14 +250,29 @@ impl Environment {
 
     // --- [CLAIMS]
 
-    pub(crate) async fn require_held(&self, claim: Uuid) -> Result<(), StateFailure> { self.read_head().await?.is_some_and(|(_, head)| head.is_held(claim)).ok_or_else(|| self.ended()) }
+    pub(crate) async fn require_held(&self, claim: Uuid, renewed: Option<&watch::Sender<Option<Instant>>>) -> Result<(), StateFailure> {
+        self.require_live(renewed)?;
+        match self.read_head().await? {
+            Some((_, head)) if head.is_held(claim) => self.require_live(renewed),
+            _ => {
+                renewed.into_iter().for_each(|last| last.send_modify(|at| *at = None));
+                Err(self.ended())
+            }
+        }
+    }
 
     pub async fn claim<A: Address, V: Value>(&self, scope: Scope, holder: &Holder) -> Result<Claim<A, V>, StateFailure> {
         let id = Uuid::new_v4();
         let (guard, opened) = tokio::join!(self.acquire_claim_guard(id), self.read_head());
         let guard = guard?;
-        match Box::pin(async { self.register_claim(id, &scope, holder, opened?).await }).await {
-            Ok(LoadedSnapshot { state, seal, .. }) => Ok(Claim::new(self.clone(), id, scope, (state, seal), guard)),
+        let opening = async {
+            let LoadedSnapshot { state, seal, .. } = self.register_claim(id, &scope, holder, opened?).await?;
+            let claim = Claim::new(self.clone(), id, scope, (state, seal), guard);
+            claim.require_current().await?;
+            Ok(claim)
+        };
+        match Box::pin(opening).await {
+            Ok(claim) => Ok(claim),
             Err(refused) => {
                 drop(self.store.remove(&self.lease_path(id)).await);
                 Err(refused)
@@ -201,7 +287,7 @@ impl Environment {
             if conflicts.is_empty() {
                 break;
             }
-            join_all(conflicts.iter_mut().map(|held| self.close_claim_log(held))).await.into_iter().collect::<Result<(), _>>()?;
+            stream::iter(conflicts.iter_mut()).map(|held| self.close_claim_log(held)).buffer_unordered(MAX_CONCURRENT_REQUESTS).try_collect::<()>().await?;
             ended.extend(conflicts.iter().map(|held| (held.id, held.holder.clone())));
             if self.write_head(Some(&version), &mut head).await?.is_some() {
                 break;
@@ -239,7 +325,7 @@ impl Environment {
             let (registered, loaded) = tokio::join!(registering, loading);
             if registered? {
                 if loaded.is_err() {
-                    drop(self.release_claim::<A, V>(id, &[], None).await);
+                    drop(self.release_claim::<A, V>(id, &[], None, None).await);
                 }
                 return loaded?.ok_or_else(|| self.ended());
             }
@@ -262,7 +348,13 @@ impl Environment {
         Ok(())
     }
 
-    pub(crate) async fn release_claim<A: Address, V: Value>(&self, claim: Uuid, written: &[Change<A, V>], readers: Option<&Readers>) -> Result<bool, StateFailure> {
+    pub(crate) async fn release_claim<A: Address, V: Value>(
+        &self,
+        claim: Uuid,
+        written: &[Change<A, V>],
+        readers: Option<&Readers>,
+        renewed: Option<&watch::Sender<Option<Instant>>>,
+    ) -> Result<bool, StateFailure> {
         loop {
             let compacting = async {
                 let Some(opened) = self.read_head().await?.filter(|(_, head)| head.is_held(claim)) else { return Ok(None) };
@@ -280,6 +372,7 @@ impl Environment {
             let (records, compacted) = tokio::join!(self.list_state_records(), compacting);
             let Some((version, mut next)) = compacted? else { return Ok(false) };
             next.claims.retain(|held| !held.ended && held.id != claim);
+            self.require_live(renewed)?;
             if self.write_head(Some(&version), &mut next).await?.is_some() {
                 self.remove_obsolete_records(records.unwrap_or_default(), &next, claim).await;
                 return Ok(true);
@@ -290,10 +383,11 @@ impl Environment {
     // --- [READERS]
 
     pub async fn share<A: Address, V: Value>(&self, readers: &Readers, holder: &Holder) -> Result<(), StateFailure> {
-        let is_reader = self.key.as_deref().is_some_and(|key| readers.shares(key));
-        is_reader.ok_or_else(|| StateFailure::Key(KeyFault::Departing))?;
+        self.keeps_reader(readers)?;
         self.reseal::<A, V>(readers, holder).await
     }
+
+    fn keeps_reader(&self, readers: &Readers) -> Result<(), StateFailure> { self.key.as_deref().is_some_and(|key| readers.shares(key)).ok_or_else(|| StateFailure::Key(KeyFault::Departing)) }
 
     async fn encrypt_existing<A: Address, V: Value>(&self, holder: &Holder) -> Result<Option<(UpdateVersion, Head)>, StateFailure> {
         let (plain, readers) = (Self { key: None, ..self.clone() }, self.inherited_readers().await?);
@@ -307,12 +401,7 @@ impl Environment {
 
     async fn reseal<A: Address, V: Value>(&self, readers: &Readers, holder: &Holder) -> Result<(), StateFailure> {
         let claim = self.claim::<A, V>(Scope::everything(), holder).await?;
-        let shared = claim.release_with_readers(Some(readers)).await;
-        if shared.is_err() {
-            drop(claim.release().await);
-        }
-        let is_shared = shared? || self.read_head().await?.is_some_and(|(_, head)| head.vault.is_some_and(|vault| vault.readers == *readers));
-        is_shared.ok_or_else(|| self.ended())
+        claim.rewrite(claim.seal(readers)).await
     }
 
     // --- [WRITES]
@@ -323,10 +412,10 @@ impl Environment {
         let key = self.checkpoint(checkpoint);
         let empty = seal.seal(&key, b"[]".to_vec())?;
         let proving = async {
-            let first = write_confirmed(&*self.store, &key, None, &CLOSED).await?;
+            let first = write_confirmed(&*self.store, &key, None, &CLOSED).await?.ok_or_else(|| StateFailure::altered(&key))?;
             let repeated = write_confirmed(&*self.store, &key, None, &empty).await?;
-            let replaced = write_confirmed(&*self.store, &key, first.as_ref(), &empty).await?;
-            let stale = write_confirmed(&*self.store, &key, first.as_ref(), &CLOSED).await?;
+            let replaced = write_confirmed(&*self.store, &key, Some(&first), &empty).await?;
+            let stale = write_confirmed(&*self.store, &key, Some(&first), &CLOSED).await?;
             Ok::<_, StateFailure>(matches!((repeated, replaced, stale), (None, Some(_), None)))
         };
         let proven = proving.await;
@@ -345,14 +434,19 @@ impl Environment {
     async fn save_checkpoint(&self, contents: Vec<u8>, seal: &Seal) -> Result<Uuid, StateFailure> {
         let id = Uuid::new_v4();
         let key = self.checkpoint(id);
-        write_confirmed(&*self.store, &key, None, &seal.seal(&key, contents)?).await?;
+        write_confirmed(&*self.store, &key, None, &seal.seal(&key, contents)?).await?.ok_or_else(|| StateFailure::altered(&key))?;
         Ok(id)
     }
 
     async fn list_state_records(&self) -> Result<Vec<Path>, StateFailure> {
         let (checkpoints, claims) = (self.checkpoints(), self.claims());
-        let listed = self.store.list(&self.root).await?;
-        Ok(listed.into_iter().filter(|key| key.prefix_matches(&checkpoints) || key.prefix_matches(&claims)).collect())
+        let (saved, logs) = tokio::join!(self.store.list(&checkpoints), self.store.list(&claims));
+        let saved = saved?.into_iter().filter(|key| key.parent().as_ref() == Some(&checkpoints) && key.filename().is_some_and(|name| name.parse::<Uuid>().is_ok()));
+        let logs = logs?.into_iter().filter(|key| {
+            key.filename().is_some_and(|name| name == HELD || name.parse::<u64>().is_ok())
+                && key.parent().is_some_and(|log| log.parent().as_ref() == Some(&claims) && log.filename().is_some_and(|name| name.parse::<Uuid>().is_ok()))
+        });
+        Ok(saved.chain(logs).collect())
     }
 
     async fn remove_obsolete_records(&self, listed: Vec<Path>, next: &Head, claim: Uuid) {
@@ -362,36 +456,49 @@ impl Environment {
             Some(owner) => self.is_abandoned(owner, claim).await.is_ok_and(|abandoned| abandoned).then_some(key),
             None => Some(key),
         });
-        self.remove_records(unused.buffer_unordered(MAX_CONCURRENT_REQUESTS).filter_map(ready).collect().await).await;
+        drop(self.remove_records(unused.buffer_unordered(MAX_CONCURRENT_REQUESTS).filter_map(ready).collect().await).await);
     }
 
-    async fn remove_records(&self, keys: Vec<Path>) { stream::iter(keys).for_each_concurrent(MAX_CONCURRENT_REQUESTS, async |key| drop(self.store.remove(&key).await)).await; }
+    async fn remove_records(&self, keys: Vec<Path>) -> Result<(), StateFailure> {
+        stream::iter(keys).map(async |key| self.store.remove(&key).await).buffer_unordered(MAX_CONCURRENT_REQUESTS).fold(Ok(()), async |removed, result| removed.and(result)).await.map_err(Into::into)
+    }
 
     // --- [CLAIM_LEASES]
+
+    pub(crate) fn require_live(&self, renewed: Option<&watch::Sender<Option<Instant>>>) -> Result<(), StateFailure> {
+        renewed.is_none_or(|last| last.borrow().is_some_and(|at| at.elapsed() < self.lease)).ok_or_else(|| self.ended())
+    }
 
     async fn acquire_claim_guard(&self, claim: Uuid) -> Result<ClaimGuard, StateFailure> {
         let path = self.lease_path(claim);
         if let Some(held) = self.store.hold(&path).await? {
             return Ok(ClaimGuard::new(held, None));
         }
-        let (renewals, renewed) = watch::channel(Instant::now());
+        let renewed = watch::Sender::new(Some(Instant::now()));
+        let renewals = renewed.clone();
         let (store, lease) = (Arc::clone(&self.store), self.lease);
-        let contents = Bytes::from(serde_json::to_vec(&lease)?);
-        let mut version = write_confirmed(&*store, &path, None, &contents).await?.ok_or_else(|| self.ended())?;
+        let initial = Bytes::from(serde_json::to_vec(&(lease, 0_u64))?);
+        let mut version = write_confirmed(&*store, &path, None, &initial).await?.ok_or_else(|| self.ended())?;
         let mut renewing = JoinSet::new();
         renewing.spawn(async move {
-            loop {
+            'renew: for sequence in 1_u64.. {
                 sleep(lease / 3).await;
+                let Ok(contents) = serde_json::to_vec(&(lease, sequence)).map(Bytes::from) else { break };
                 let asked = Instant::now();
-                match timeout(lease / 6, write_confirmed(&*store, &path, Some(&version), &contents)).await {
-                    Ok(Ok(Some(next))) => {
-                        version = next;
-                        renewals.send_replace(asked);
+                loop {
+                    let Some(remaining) = renewals.borrow().and_then(|at| lease.checked_sub(at.elapsed())) else { break 'renew };
+                    match timeout(remaining.min(lease / 6), write_confirmed(&*store, &path, Some(&version), &contents)).await {
+                        Ok(Ok(Some(next))) => {
+                            version = next;
+                            renewals.send_modify(|last| *last = last.filter(|at| at.elapsed() < lease).map(|_| asked));
+                            break;
+                        }
+                        Ok(Ok(None)) => break 'renew,
+                        Ok(Err(_)) | Err(_) => sleep(lease / 6).await,
                     }
-                    Ok(Ok(None)) => break,
-                    Ok(Err(_)) | Err(_) => (),
                 }
             }
+            renewals.send_replace(None);
         });
         Ok(ClaimGuard::new(Box::new(renewing), Some(renewed)))
     }
@@ -401,10 +508,9 @@ impl Environment {
         if let Some(held) = self.store.is_held(&theirs).await? {
             return Ok(!held);
         }
-        let (held, now) = tokio::join!(self.store.read(&theirs), self.store.read(&ours));
-        let now = now?.ok_or_else(|| self.ended())?.modified;
-        held?.map_or(Ok(true), |held| {
-            let lease = decode::<Duration>(&*self.store, &theirs, &held.bytes)?;
+        let now = self.store.read(&ours).await?.ok_or_else(|| self.ended())?.modified;
+        self.store.read(&theirs).await?.map_or(Ok(true), |held| {
+            let (lease, _) = decode::<(Duration, u64)>(&*self.store, &theirs, &held.bytes)?;
             Ok(now.duration_since(held.modified) > SignedDuration::try_from(lease).unwrap_or(SignedDuration::MAX))
         })
     }

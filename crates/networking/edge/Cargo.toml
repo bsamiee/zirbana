@@ -20,7 +20,7 @@ path = "../../../tests/crates/networking/edge/suppliers.rs"
 
 [dependencies]
 async-trait.workspace = true
-futures = { workspace = true, features = ["alloc"] }
+futures = { workspace = true, features = ["std"] }
 itertools = { workspace = true, features = ["use_std"] }
 reqwest = { workspace = true, features = ["json", "query"] }
 secrecy.workspace = true

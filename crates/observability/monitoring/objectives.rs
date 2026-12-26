@@ -6,16 +6,19 @@ use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::Serialize;
 
+use crate::InvalidSetting;
 use crate::alerts::{Alert, parse_rule};
-use crate::probes::{CheckResult, InvalidSetting, ProbeIdentity};
+use crate::probes::{CheckResult, ProbeIdentity};
 use crate::timing::{Interval, format_duration, parse_duration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ServiceLevelObjective {
     name: String,
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
+    #[cfg_attr(feature = "schema", schemars(with = "f64"))]
     target: Decimal,
     pub(crate) window: Duration,
     interval: Interval,
@@ -23,11 +26,13 @@ pub struct ServiceLevelObjective {
     alerts: Vec<BurnRateRule>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
 #[display("{name}={budget}:{}:{}", format_duration(*short), format_duration(*long))]
 pub struct BurnRateRule {
     pub name: String,
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
+    #[cfg_attr(feature = "schema", schemars(with = "f64"))]
     pub budget: Decimal,
     pub short: Duration,
     pub long: Duration,
@@ -44,33 +49,41 @@ impl FromStr for BurnRateRule {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ObjectiveReport<'stated> {
     pub probe: ProbeIdentity<'stated>,
     pub objective: &'stated ServiceLevelObjective,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub through: Timestamp,
     pub measured: Availability,
-    #[serde(with = "rust_decimal::serde::float_option")]
+    #[serde(serialize_with = "rust_decimal::serde::float_option::serialize")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<f64>"))]
     pub availability: Option<Decimal>,
     pub met: Option<bool>,
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
+    #[cfg_attr(feature = "schema", schemars(with = "f64"))]
     pub budget_consumed: Decimal,
     pub outages: Vec<Outage>,
     pub alerts: Vec<BurnRateState>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BurnRateState {
     pub rule: BurnRateRule,
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
+    #[cfg_attr(feature = "schema", schemars(with = "f64"))]
     pub limit: Decimal,
-    #[serde(with = "rust_decimal::serde::float")]
+    #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
+    #[cfg_attr(feature = "schema", schemars(with = "f64"))]
     pub burn_rate: Decimal,
     pub long: Availability,
     pub short: Availability,
     pub firing: Option<bool>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Availability {
     pub available: u32,
@@ -78,9 +91,12 @@ pub struct Availability {
     pub unobserved: u32,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Outage {
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub began: Timestamp,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub recovered: Option<Timestamp>,
     pub measured: Availability,
     pub causes: BTreeSet<String>,

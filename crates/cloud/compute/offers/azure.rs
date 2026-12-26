@@ -53,7 +53,7 @@ impl ResourceSku {
         }
     }
 
-    fn storage(&self) -> Option<Storage> {
+    pub(crate) fn storage(&self) -> Option<Storage> {
         let (scsi, nvme) = (self.capability::<u64>("MaxResourceVolumeMB")?, self.optional("NvmeDiskSizeInMiB")?);
         scsi.checked_add(nvme)?.checked_mul(MIB).map(Storage::Local)
     }

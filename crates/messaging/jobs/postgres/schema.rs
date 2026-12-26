@@ -49,6 +49,7 @@ impl Definition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueDefinition {
     pub name: String,
+    pub address: Option<String>,
     pub senders: Vec<String>,
     #[serde(flatten)]
     pub location: QueueLocation,

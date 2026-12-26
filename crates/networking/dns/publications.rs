@@ -29,16 +29,18 @@ pub struct Publication {
     pub owner: Uuid,
     pub previous: Vec<RecordSet>,
     pub desired: Vec<RecordSet>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub is_challenge: bool,
     #[serde(default)]
     pub cached: Vec<Cached>,
 }
 
 impl Publication {
     #[must_use]
-    pub const fn new(zone: Observation<Zone>, owner: Uuid, desired: Vec<RecordSet>) -> Self { Self { zone, owner, previous: Vec::new(), desired, cached: Vec::new() } }
+    pub const fn new(zone: Observation<Zone>, owner: Uuid, desired: Vec<RecordSet>) -> Self { Self { zone, owner, previous: Vec::new(), desired, is_challenge: false, cached: Vec::new() } }
 
     #[must_use]
-    pub fn next(self, desired: Vec<RecordSet>) -> Self { Self { previous: self.desired, desired, ..self } }
+    pub fn next(self, desired: Vec<RecordSet>) -> Self { Self { previous: self.desired, desired, is_challenge: false, ..self } }
 
     #[must_use]
     pub fn withdrawn(self) -> Self { Self { previous: iter::chain(self.previous, self.desired).sorted_unstable().dedup().collect(), desired: Vec::new(), ..self } }
@@ -71,7 +73,8 @@ impl Publication {
             new.key().name == old.key().name && !is_hidden && (new.key().kind == RecordType::CNAME || query_types(new).iter().any(|kind| query_types(old).contains(kind)))
         };
         let withdrawn = self.previous.iter().filter(move |old| !self.desired.iter().any(|new| replaces_answer(new, old)));
-        self.desired.iter().cloned().map(Expectation::Published).chain(withdrawn.cloned().map(Expectation::Withdrawn))
+        let expected = if self.is_challenge { Expectation::Included } else { Expectation::Published };
+        self.desired.iter().cloned().map(expected).chain(withdrawn.cloned().map(Expectation::Withdrawn))
     }
 
     fn unconfirmed(&self, after: Option<Duration>, reason: impl fmt::Display) -> DnsError {
@@ -84,9 +87,11 @@ impl Publication {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ZoneClient {
-    pub async fn publish(&self, publication: &Publication, resumed: bool) -> Result<Vec<Operation>, DnsError> { self.send(&self.plan(publication, resumed).await?).await }
+    pub async fn publish(&self, publication: &Publication, resumed: bool) -> Result<Vec<Operation>, DnsError> { self.apply(&self.plan(publication, resumed).await?).await }
 
     pub async fn confirm(&self, publication: &Publication, operations: &[Operation], within: Duration) -> Result<Publication, DnsError> {
+        self.serves(publication)?;
+        self.zone.observed.require_public()?;
         let resolver = resolver()?;
         let proof = timeout(within, self.confirm_once(&resolver, publication, &mut operations.to_vec())).await;
         proof.unwrap_or_else(|_| Err(publication.unconfirmed(None, format_args!("the proof did not finish within {within:?}"))))
@@ -94,11 +99,10 @@ impl ZoneClient {
 
     pub async fn settle(&self, plan: &RecordPlan, within: Duration) -> Result<Publication, DnsError> {
         let publication = plan.publication();
-        self.serves(publication)?;
         self.zone.observed.require_public()?;
         let (started, resolver) = (Instant::now(), resolver()?);
         let left = || within.saturating_sub(started.elapsed());
-        let mut operations = self.send(plan).await?;
+        let mut operations = self.apply(plan).await?;
         let mut last = publication.unconfirmed(None, format_args!("the proof did not finish within {within:?}"));
         let proof = async {
             let mut backoff = PollingBackoff::default();

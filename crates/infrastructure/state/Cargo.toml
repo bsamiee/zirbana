@@ -18,6 +18,7 @@ bench   = false
 postgres = ["dep:jiff-sqlx", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-postgres"]
 
 [dependencies]
+schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
 age.workspace = true
 async-trait.workspace = true
 bytes.workspace = true

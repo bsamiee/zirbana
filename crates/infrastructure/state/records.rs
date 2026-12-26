@@ -1,6 +1,5 @@
 use core::fmt::{Debug, Display};
 use core::iter;
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -27,10 +26,14 @@ pub trait Address: Clone + Display + Ord + Value {}
 impl<T: Clone + Display + Ord + Value> Address for T {}
 
 #[serde_as]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(transparent)]
 #[display("{}", hex::encode(_0))]
-pub struct Fingerprint(#[serde_as(as = "Hex")] [u8; 32]);
+pub struct Fingerprint(
+    #[schemars(with = "String")]
+    #[serde_as(as = "Hex")]
+    [u8; 32],
+);
 
 impl Fingerprint {
     pub fn of(value: &impl Serialize) -> Result<Self, serde_json::Error> {
@@ -42,10 +45,11 @@ impl Fingerprint {
 
 // --- [RELEASES]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[display("{at}/{id}")]
 pub struct Revision {
+    #[schemars(with = "String")]
     pub at: Timestamp,
     pub id: Uuid,
 }
@@ -115,23 +119,27 @@ impl<A: Address, V: Value> Snapshot<A, V> {
 
     #[must_use]
     pub fn within(&self, scope: &Scope) -> Self {
+        if scope.covers(&"") {
+            return self.clone();
+        }
         let mut values = self.values.clone();
         self.values.keys().filter(|address| !scope.covers(address)).for_each(|address| _ = values.remove_mut(address));
         let releases = self.releases.iter().filter(|release| release.addresses.iter().any(|address| scope.overlaps(address))).cloned().collect();
         Self { values, releases, version: self.version }
     }
 
-    pub fn renamed(&self, moved: impl Fn(&A) -> A, rewritten: impl Fn(&V) -> Result<V, serde_json::Error>) -> Result<Self, StateFailure> {
-        let place = |mut held: BTreeMap<A, Arc<V>>, (address, value): (&A, &Arc<V>)| -> Result<BTreeMap<A, Arc<V>>, StateFailure> {
-            match held.entry(moved(address)) {
-                Entry::Vacant(free) => _ = free.insert(Arc::new(rewritten(value)?)),
-                Entry::Occupied(taken) => return Err(StateFailure::conflict(taken.key(), "already holds state, so what was recorded at its former address cannot move there")),
-            }
-            Ok(held)
-        };
-        let values = self.values.iter().try_fold(BTreeMap::new(), place)?.into_iter().collect();
+    pub fn addresses(&self) -> impl Iterator<Item = &A> { self.values.keys().chain(self.releases().flat_map(|release| release.addresses.iter().chain(release.values.keys()))) }
+
+    pub fn renamed(&self, moved: impl Fn(&A) -> A, rewritten: impl Fn(&V) -> Result<V, StateFailure>) -> Result<Self, StateFailure> {
+        let mut destinations = BTreeSet::new();
+        self.addresses().collect::<BTreeSet<_>>().into_iter().try_for_each(|address| {
+            let next = moved(address);
+            (moved(&next) == next && destinations.insert(next.clone())).ok_or_else(|| StateFailure::conflict(&next, "does not have a unique, stable address after the rename"))
+        })?;
+        let place = |(address, value): (&A, &Arc<V>)| Ok::<_, StateFailure>((moved(address), Arc::new(rewritten(value)?)));
+        let values = self.values.iter().map(place).collect::<Result<_, _>>()?;
         let releases = self.releases.iter().map(|release| {
-            let released = release.values.iter().try_fold(BTreeMap::new(), place)?;
+            let released = release.values.iter().map(place).collect::<Result<_, _>>()?;
             Ok(Arc::new(Release { revision: release.revision, addresses: release.addresses.iter().map(&moved).collect(), values: released }))
         });
         Ok(Self { values, releases: releases.collect::<Result<_, StateFailure>>()?, version: self.version })
@@ -203,6 +211,7 @@ impl<A: Address, V: Value> Draft<'_, A, V> {
     }
 
     pub fn release(&mut self, revision: Revision, addresses: BTreeSet<A>) -> Result<(), StateFailure> {
+        (!addresses.is_empty()).ok_or_else(|| StateFailure::conflict(&revision, "needs at least one release address"))?;
         let is_new = self.releases.iter().all(|held| !held.matches_revision(revision, &addresses));
         let release = is_new.then(|| {
             let covered = Scope::write(&addresses);
@@ -241,4 +250,4 @@ impl<A: Address, V: Value> Draft<'_, A, V> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn equivalent_values<T: Serialize>(held: &Arc<T>, next: &Arc<T>) -> Result<bool, serde_json::Error> { Ok(Arc::ptr_eq(held, next) || serde_json::to_vec(held)? == serde_json::to_vec(next)?) }
+fn equivalent_values<T: Serialize>(held: &Arc<T>, next: &Arc<T>) -> Result<bool, serde_json::Error> { Ok(Arc::ptr_eq(held, next) || Fingerprint::of(held)? == Fingerprint::of(next)?) }

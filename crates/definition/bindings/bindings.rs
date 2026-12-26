@@ -313,7 +313,9 @@ pub(crate) fn is_identifier(key: &str) -> bool { key.starts_with(|first: char| f
 
 pub(crate) fn function_name(source: &str) -> String { split_qualified(source).1.to_lower_camel_case() }
 
-fn suffixed(name: &str, words: impl IntoIterator<Item: AsRef<str>>) -> String { iter::once(name.to_owned()).chain(words.into_iter().map(|word| word.as_ref().to_upper_camel_case())).collect() }
+pub(crate) fn suffixed(name: &str, words: impl IntoIterator<Item: AsRef<str>>) -> String {
+    iter::once(name.to_owned()).chain(words.into_iter().map(|word| word.as_ref().to_upper_camel_case())).collect()
+}
 
 fn variant_name(name: &str, member: &SchemaNode<'_>) -> String { suffixed(name, member.schema_type.record().into_iter().flatten().filter(|(_, field)| field.required).map(|(key, _)| key)) }
 

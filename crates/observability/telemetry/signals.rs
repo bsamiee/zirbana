@@ -28,6 +28,7 @@ use crate::metrics::points;
 macro_rules! signals {
     ($($module:ident: $signal:ident($request:ident, $service:literal) $groups:ident: $group:ident, $scopes:ident: $scope:ident, $records:ident: $record:ident if $kept:expr),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, strum::IntoStaticStr, strum::Display, strum::EnumString, strum::VariantArray)]
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "TelemetrySignal"))]
         #[serde(rename_all = "snake_case")]
         #[strum(serialize_all = "snake_case")]
         pub enum Signal { $($signal),+ }
@@ -37,9 +38,10 @@ macro_rules! signals {
             pub(crate) const fn grpc_path(self) -> &'static str { match self { $(Self::$signal => concat!("/opentelemetry.proto.collector.", stringify!($module), ".v1.", $service, "/Export")),+ } }
         }
 
-        #[derive(Debug, Clone, Serialize)]
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         #[serde(tag = "signal", content = "data", rename_all = "snake_case")]
-        pub enum Batch { $($signal($module::v1::$request)),+ }
+        pub enum Batch { $($signal(#[cfg_attr(feature = "schema", schemars(with = "serde_json::Value"))] $module::v1::$request)),+ }
 
         impl Batch {
             #[must_use]
@@ -96,7 +98,8 @@ signals!(
     trace: Traces(ExportTraceServiceRequest, "TraceService") resource_spans: ResourceSpans, scope_spans: ScopeSpans, spans: Span if |_, held| held(),
 );
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "storage", derive(sqlx::FromRow), sqlx(default))]
 pub struct ServiceIdentity {
     pub namespace: Option<String>,

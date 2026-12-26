@@ -1,6 +1,6 @@
 # [NETWORKS]
 
-Zirbana creates a network where you declare a `vpc` with a `provider`. All other machines keep the network and the firewall they have.
+Declare a `vpc` with a `provider` to manage a cloud network. Omit `provider` to describe private connections between machines you already operate.
 
 ```ts
 import { app, backend, environment, machine, node, subnet, vpc } from 'zirbana';
@@ -17,84 +17,103 @@ const main = vpc('main', ['10.20.0.0/16'], subnet('10.20.1.0/24', { machines: [f
 export default backend('shop', app('shop', node('./shop')), environment('production', front, data, main));
 ```
 
-Libraries for [virtual networks](../../crates/networking/virtual-networks/README.md) and [mesh networks](../../crates/networking/mesh-networks/README.md) offer more than a deployment uses.
+Replace `operators` with the SSH source ranges of your deployment clients before `zirbana apply production`. Use [virtual networks](../../crates/networking/virtual-networks/README.md) to reconcile cloud networks from Rust and [mesh networks](../../crates/networking/mesh-networks/README.md) to enroll and remove peers.
 
 ## [01]-[OPEN_PORTS]
 
-After an `apply`, these programs listen on a machine:
+Docker publishes listeners on host addresses according to placement and [routes](routes.md).
 
-| [INDEX] | [PROGRAM]                         | [ADDRESS]                                                                 |
-| :-----: | :-------------------------------- | :------------------------------------------------------------------------ |
-|  [01]   | Proxy, port 80                    | Every address, once a public route has no tunnel                          |
-|  [02]   | Proxy, port 443                   | Same, with `acme`                                                         |
-|  [03]   | Proxy, port 8081                  | Addresses in a `vpc` or the mesh, with a private route                    |
-|  [04]   | Process without a route           | `127.0.0.1`                                                               |
-|  [05]   | Process or container with a route | Private address, if the proxy is on another machine                       |
-|  [06]   | Database or other service         | `127.0.0.1`, and the private address if an app on another machine uses it |
-|  [07]   | Daemon                            | What the program itself opens                                             |
+| [INDEX] | [LISTENER]               | [HOST_ADDRESS]                                                       |
+| :-----: | :----------------------- | :------------------------------------------------------------------- |
+|  [01]   | Direct HTTP, port 80     | All IPv4 addresses and, with public IPv6, all IPv6 addresses         |
+|  [02]   | HTTPS, port 443          | Same as HTTP, with `acme`                                            |
+|  [03]   | Private HTTP, port 8081  | Private addresses in declared subnets or mesh                        |
+|  [04]   | Process                  | Loopback and, for a remote proxy, a private address                  |
+|  [05]   | Routed container         | Private address for a remote proxy, Docker network for a local proxy |
+|  [06]   | Self-hosted data service | Loopback and private addresses for consumers on other machines       |
 
-SSH stays as the host has it. Zirbana writes no firewall rules on the machine itself, except that `firewalld` of a new server lets in its `connection.port`. `ufw` there does not guard ports 80 and 443, as Docker opens them ahead of its rules. Outside a created network, whoever reaches the machine reaches its SSH port and its daemons.
+Tunnel routes need no public listener at origin. Direct [previews](releases.md#061-previews) of the same backend on one machine [share a proxy](routes.md#04-new_versions) and its public ports. Hostnames distinguish previews. Arrange access on the template machine because previews omit provider networks and host upkeep.
+
+Daemons open their own sockets. New servers open SSH in `firewalld` where installed. Docker processes published traffic before host `ufw` rules.
 
 ## [02]-[SSH_ACCESS]
 
-In a network the engine creates, the supplier's firewall admits this traffic and refuses the rest:
-- SSH from the ranges in `operators`, on the SSH port of each machine with a public login
-- Ports 80 and 443 from everywhere, under the conditions above, while the ingress machine is in the network
-- All traffic between machines of the network and from its `peers`
+On a provider network it creates, `apply` opens public SSH ports to `operators`. Nonempty network ranges override environment ranges. Public logins need explicit ranges. Use `connection: { private: true, jump: front }` to reach a provider machine through another machine, or omit `jump` when clients can reach it directly. Private logins need no public SSH rule.
 
-Machines with `connection: { private: true }` or without a public address need no `operators`. Zirbana then has to reach them over a `jump` machine or from inside the network.
+Provider rules allow traffic inside a network and from its peers. Direct public ingress opens HTTP and, with ACME, HTTPS to all sources. Rules cover other listeners on those ports within their scope. Narrowing SSH sources requires a port distinct from public ingress.
 
-Rules cover the network and not single machines. While ports 80 and 443 are open for the proxy, another program that listens on one of them on any machine there is open too.
+| [INDEX] | [PROVIDER]   | [SCOPE]                                     |
+| :-----: | :----------- | :------------------------------------------ |
+|  [01]   | AWS          | Instances using the network's default group |
+|  [02]   | Azure        | Machines in declared subnets                |
+|  [03]   | DigitalOcean | Droplets in the network when `apply` runs   |
+|  [04]   | Google Cloud | Instances in the network                    |
 
-New rules open before the engine prepares a machine. Old ones close at the end of an `apply` for the whole environment that read and finished everything, once no resolver holds a DNS answer that needs them. After a failed `apply`, or one for chosen apps, they stay open.
+Manage access yourself for networks declared with `existing` or `adopt` and for EC2 instances with explicit `launch.securityGroups`. Declaring a subnet, route or gateway in such a network can manage that part independently.
 
-Rules somebody else made are never closed. `plan` lists each one, and says when one opens SSH to more than `operators`. Rules that deny, or that it cannot read, are printed with `It can change who reaches SSH`. When a denial shuts out a stated rule as a whole, `plan` reports the network as refused and names that denial. Delete such rules at the supplier.
+`plan` reports other owners' rules, wider SSH access and rules it cannot interpret. A denial covering an entire requested rule blocks the change. Partial denials can prevent access. AWS checks include network ACLs of subnets with an internet gateway route. Lowest matching rule number wins and replies need outbound ports 1024 through 65535. Private AWS subnet ACLs, Google Cloud firewall policies and Azure interface groups are outside the read.
 
-At AWS, the network ACL of each subnet with a way to the internet gateway counts too. Its entry with the lowest number that matches decides, and the answer needs an outbound entry for ports 1024 to 65535. ACLs of private subnets are not read.
+`apply` opens new provider rules before preparing machines. Closing former rules requires a complete environment apply and expiry of prior DNS answers. Failed or selected-app runs can leave both sets open.
 
-Old rules stay open when closing them would shut out the address this run logs in from. The plan names the address. `apply` opens the new rules and releases the apps, removes nothing, and ends with a failure until `operators` admits the address or somebody applies from one that it does. A new network gives no login to compare. If you leave yourself out there, the first `apply` cannot log in. State the right range and run `apply` again, which first opens SSH through the supplier's API and then connects.
+When closing a managed rule would exclude an observed SSH caller, `plan` names the address. New rules and releases can proceed, but closure fails. Add the address to `operators` or apply from an allowed address. New networks have no observed caller. If the initial login fails, correct `operators` and rerun `apply` to open access before reconnecting.
 
-EC2 machines with `securityGroups` are guarded by those groups alone. Zirbana neither changes nor reads them, and neither `operators` nor the ports of the proxy have an effect there. `plan` names each such machine with its groups. Networks under `existing` or `adopt` keep their firewall as it is, so open the ports for SSH and the proxy yourself.
+### [02.1]-[HOST_FIREWALL]
+
+Set `upkeep: { firewall: true }` on a machine to install one host-wide nftables table under systemd. The table admits traffic allowed by any participating environment across all projects on that host. If one project opens port 80 to everyone, that applies to every listener on that port, including daemons and projects without a policy. Other firewalls can further restrict access.
+
+- Host input drops traffic except established and related connections, loopback, ICMP, DHCP replies, allowed SSH and proxy traffic
+- Private sources include attached and peered network ranges and addresses of ready mesh peers named by the environment
+- `connection.private: true` also admits SSH from private sources. Only machines with this setting in a declared subnet can omit `operators`
+- Private proxy access requires a private source and destination. Public proxy ports accept all sources
+- New forwarded connections with destination NAT require a public proxy port or a private source and destination
+
+Live rules preserve the applying SSH session. Include jump hosts and controllers in the sources for future logins. `apply` opens the new policy alongside the previous one. A partial or interrupted run can leave both policies active across reboots.
+
+Whole-environment applies withdraw the former policy after deployment finishes. To withdraw all rules for this environment, set `upkeep.firewall` to `false` and apply while the machine remains declared. Other projects keep their rules. Removing the last policy removes the table and its boot service.
 
 ## [03]-[PROVIDER_NETWORKS]
 
-Networks exist at AWS, Azure, DigitalOcean and Google Cloud. You state all ranges, except that `ipv6: true` on a `vpc` at AWS takes a range AWS picks, and each subnet with `ipv6: true` a part of it. Zirbana refuses overlaps inside a network and between `peers`, but knows nothing of your office or VPN. Only AWS and Azure can add a range to `blocks` later, and none can be removed.
+Declare nonoverlapping CIDR blocks and subnets. Blocks of peered networks must be disjoint. DigitalOcean subnet ranges must be disjoint across networks using the same credential. Reserve ranges outside your office and VPN networks. AWS and Azure can add blocks. Existing blocks stay for the network's lifetime.
 
-Servers join their subnet when they are created. If you declare a running server in a subnet, it has to be there already, as the engine does not move it.
+Declare each machine in one provider subnet within its account and location, or supply an existing interface or subnet in launch settings. New AWS subnets need an Availability Zone and Google Cloud subnets a region. New machines join at launch. Listing an existing machine describes its attachment and never moves it. [Inventory](providers.md#031-inventory) lists native networks and subnets in configured scopes.
 
-`peers: [other]` on one network connects it with another of the same supplier. At AWS, Azure and Google Cloud they can be in different accounts. When AWS reports a peering as failed, `apply` ends with its reason, and a removal takes that peering as gone.
+AWS `ipv6: true` requests a provider-assigned range on a VPC and part of that range on a subnet. New AWS networks get an internet gateway and a route in the main table, including for other subnets using it. Set `launch.publicIp: false` to omit a public IPv4 address. Google Cloud assigns one only with `launch.externalIp: true`.
 
-`staticRoute(to, via)` sends traffic of a subnet through a machine, and Zirbana turns on forwarding there. It adds no address translation, so a machine that leads others to the internet needs that rule from you.
+Declare `peers: [other]` once to connect networks of one supplier in both directions. AWS, Azure and Google Cloud allow different accounts. DigitalOcean requires one. When AWS reports a failed peering, `apply` reports its reason and removal treats it as gone.
 
-Machines without a public address need an exit to the internet, as the engine installs Docker and pulls images on them. `nat()` on a subnet creates a NAT gateway at each of the four suppliers, with `addresses` you reserved or one the supplier picks. AWS needs `uplink`, the range of a subnet with its own way out, where the gateway stands. DigitalOcean needs `size` and takes one address, Azure up to 16. Subnets behind a gateway at AWS get no IPv6 route to the internet.
+Declare `staticRoute(to, via)` on a provider subnet to enable forwarding through a machine. DigitalOcean requires a next hop in that subnet. Other suppliers require another subnet of the same network. Configure address translation yourself on a machine providing internet access.
 
-AWS networks get an internet gateway, and new machines in them a public IPv4 address unless `publicIp` is `false`. The route to that gateway stands in the main route table, so subnets that somebody else adds to the network reach the internet too.
+Private machines need outbound access for packages and images. Add `nat` to an IPv4 subnet without another default route. Supply unassigned public IPv4 addresses in `addresses` or let the supplier allocate them.
+
+| [INDEX] | [PROVIDER]   | [GATEWAY]                                                                   |
+| :-----: | :----------- | :-------------------------------------------------------------------------- |
+|  [01]   | AWS          | `nat({ uplink: '10.20.1.0/24' })` names another subnet with internet access |
+|  [02]   | Azure        | `nat()` or up to 16 addresses                                               |
+|  [03]   | DigitalOcean | `nat({ size: 1 })` with at most one address                                 |
+|  [04]   | Google Cloud | `nat()` on a Cloud Router for that subnet                                   |
+
+AWS subnets behind a NAT gateway get no IPv6 internet route.
 
 ## [04]-[PRIVATE_PATHS]
 
-Apps reach databases and other services on another machine, and the proxy reaches the copies it routes to. These connections use private addresses alone: `10/8`, `172.16/12`, `192.168/16`, `100.64/10` and `fc00::/7`. Paths have to lead there and back:
-- Subnets of one `vpc`, directly or through the machine of a `staticRoute`
-- Networks that are `peers`
-- Mesh of the backend, the only path that encrypts the traffic
+Placement needs a path in both directions between machines for app connections to self-hosted services and proxy connections to backends. Eligible addresses belong to `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` or `fc00::/7`. References between processes require one machine.
 
-`vpc` without `provider` describes a network you made, such as the one of your hosting company. State its ranges and which machines are in it, and the engine compares them with the addresses the machines have.
+For a VPC, placement uses declared subnets, peerings and static routes. Plans can use subnet ranges provisionally for new machines. Deployment needs an observed address in the declared subnet. A declaration alone establishes no connectivity.
 
-`network: tailscale.tailnet('example.com')` or `netbird.network(...)` on `backend` names the mesh. Zirbana reads its device list and changes nothing there. Join each machine yourself, and give the device the name of the declared `machine`. The mesh is used only where exactly one connected and approved device has that name. Its access rules have to admit the ports.
+Set `network: tailscale.tailnet('example.com')` or `network: netbird.network('https://api.netbird.io/api')` on the backend for an encrypted mesh. Enroll machines under their declaration names and configure mesh access yourself. Placement requires exactly one ready peer of that name and an address shared by the peer and host observations. An unread mesh supplies no path.
+
+Before supplying a remote service address to a container, deployment tries its ports from the source machine's application network. It selects an address that reaches all required ports. The proxy uses Docker DNS on its own machine and fixed private port bindings on others.
 
 ## [05]-[CHANGES_AND_REMOVAL]
 
-- Subnets with another range are new subnets. The former one stays with its machines, unless the new range overlaps it
-- Former subnets under a new range go first, with their route table and NAT gateway, and `plan` names them
-- While somebody else stands in such a subnet, `plan` refuses. `apply` for chosen apps has to include its removal
-- DigitalOcean never removes the default subnet of a network, so its range cannot move
-- Machines keep forwarding while the route table of a subnet that left the definition leads to them
-- Dropped `peers` and `staticRoute` entries are removed by the next `apply` for the whole environment
-- Networks, subnets and NAT gateways that leave the definition stay, and cost money, until `zirbana destroy production --apply`
-- `destroy` keeps a subnet, its routes and its network while somebody else has something in it, and names that
-- That holds for the default subnet a supplier made too. At Google Cloud `destroy` sees machines and NAT gateways alone
+Changing a subnet range declares a new subnet. A disjoint former subnet stays with its machines until removal. An overlapping replacement must remove the former subnet, its route table and NAT gateway first. Plans refuse replacement of protected, borrowed, adopted, occupied or unfinished resources. DigitalOcean's default subnet cannot change range.
+
+Removing a peering between declared networks or a static route takes effect on a complete `apply`. Forwarding stays active while a retained route table needs it. Undeclared networks, subnets and NAT gateways can incur charges until `zirbana destroy production --apply`.
+
+Review `zirbana destroy production` for remaining occupants before removal. Destroy keeps occupied networks and subnets with their route tables, including supplier-created default subnets. At Google Cloud the occupancy read covers machines and NAT gateways alone.
 
 ## [06]-[NOT_BUILT]
 
-- Firewall rules on a host go in Docker's `DOCKER-USER` chain. Rules elsewhere do not see traffic to published ports
-- With plain WireGuard, each machine makes its own key pair, and the engine receives the public key alone. State that leaks then opens no tunnel
-- Machines stay in the old mesh until every connection uses the new one, as the engine can otherwise lose its own way to them
+- Enroll and remove mesh peers during deployment to connect newly ordered machines without manual enrollment
+- Generate WireGuard keys on each machine to keep private keys out of deployment state
+- Keep former mesh paths through a move until clients and workloads reach their destinations, as deployment itself can use those paths

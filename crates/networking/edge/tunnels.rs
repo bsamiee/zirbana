@@ -1,19 +1,19 @@
 use core::{ops::Deref, time::Duration};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use futures::future::{OptionFuture, join};
 use futures::{StreamExt, TryFutureExt, lock::Mutex, stream};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use reqwest::Method;
 use secrecy::SecretString;
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use serde_json::{Map, Value, json};
-use tokio::time::{Instant, sleep};
+use tokio::time::{sleep, timeout};
 use url::{Position, Url};
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::{Account, Client};
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, PollingBackoff, Provider, ProviderError, Recorded, Refusal, Resource, Scope, Standing, Submission, Supplier};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, PollingBackoff, Provider, ProviderError, Recorded, Refusal, Resource, Scope, Standing, Submission, Supplier, observed};
 
 use crate::hostnames::hostname;
 
@@ -43,6 +43,8 @@ pub struct Tunnel {
     pub status: Status,
     pub hostname: String,
     pub routes: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub shadowed: BTreeSet<String>,
 }
 
 impl Resource for Tunnel {
@@ -52,7 +54,8 @@ impl Resource for Tunnel {
     fn compare(found: &Observation<Self>, change: &Self::Change<'_>, _: Provider) -> Standing {
         match &found.observed.routes {
             None => Standing::Refused(Refusal::State("its routes are configured where its connector runs")),
-            Some(routes) if normalize_routes(change).is_ok_and(|changes| matches_routes(routes, &changes)) => Standing::Settled,
+            Some(routes) if normalize_routes(change).is_ok_and(|changes| changes.iter().all(|(host, service)| !found.observed.shadowed.contains(host) && routes.get(host) == service.as_ref())) =>
+                Standing::Settled,
             Some(_) => Standing::Differs,
         }
     }
@@ -67,33 +70,40 @@ pub struct Connector {
 #[derive(Debug, Clone)]
 pub struct Tunnels {
     api: Client,
-    account: Account,
+    account: String,
 }
 
 impl Tunnels {
-    pub async fn open(account: Account) -> Result<Self, ProviderError> { Ok(Self { api: account.at(["cfd_tunnel"]).await?, account }) }
+    pub async fn open(account: Account) -> Result<Self, ProviderError> {
+        let id = account.id().await?;
+        Ok(Self { api: account.client.at(["accounts", &id, "cfd_tunnel"])?.into(), account: id })
+    }
 
     pub async fn serve<E>(&self, held: &Recorded, routes: &BTreeMap<String, Option<Url>>, within: Duration, run: impl AsyncFnOnce(Connector) -> Result<(), E>) -> Result<String, E>
     where E: From<ProviderError> {
-        let (started, id) = (Instant::now(), held.identity.id.as_str());
-        let token = async { self.api.read::<String>(self.api.request(Method::GET, [id, "token"])?).await };
-        let (changed, token) = join(self.change(held, routes, Uuid::nil()), token).await;
-        changed?;
-        let arguments = ["tunnel", "--no-autoupdate", "run"].map(str::to_owned).into();
-        run(Connector { arguments, environment: BTreeMap::from([("TUNNEL_TOKEN".to_owned(), SecretString::from(token?))]) }).await?;
+        let id = held.identity.id.as_str();
+        let mut last = None;
+        let serving = async {
+            let token = async { self.api.read::<String>(self.api.request(Method::GET, [id, "token"])?).await };
+            let (changed, token) = join(self.change(held, routes, Uuid::nil()), token).await;
+            changed?;
+            let arguments = ["tunnel", "--no-autoupdate", "run"].map(str::to_owned).into();
+            run(Connector { arguments, environment: BTreeMap::from([("TUNNEL_TOKEN".to_owned(), SecretString::from(token?))]) }).await?;
 
-        let mut backoff = PollingBackoff::default();
-        loop {
-            let pending = match self.pending_connectors(id, routes).await {
-                Ok(None) => break Ok(tunnel_hostname(id)),
-                Err(error) if error.refusal().is_some() => break Err(error.into()),
-                Ok(Some(error)) | Err(error) => error,
-            };
-            match backoff.after(pending.retry_after()).min(within.saturating_sub(started.elapsed())) {
-                Duration::ZERO => break Err(pending.unconfirmed().into()),
-                wait => sleep(wait).await,
+            let mut backoff = PollingBackoff::default();
+            loop {
+                let pending = match self.pending_connectors(id, routes).await {
+                    Ok(None) => break Ok(tunnel_hostname(id)),
+                    Err(error) if error.refusal().is_some() => break Err(error.into()),
+                    Ok(Some(error)) | Err(error) => error,
+                };
+                let wait = backoff.after(pending.retry_after());
+                last = Some(pending);
+                sleep(wait).await;
             }
-        }
+        };
+        let outcome = timeout(within, serving).await;
+        outcome.unwrap_or_else(|_| Err(last.unwrap_or_else(|| PROVIDER.refuse(id, Refusal::State("the connector did not confirm its routes in time"))).unconfirmed().into()))
     }
 
     async fn pending_connectors(&self, id: &str, routes: &BTreeMap<String, Option<Url>>) -> Result<Option<ProviderError>, ProviderError> {
@@ -119,14 +129,13 @@ impl Tunnels {
         let changes = normalize_routes(routes)?;
         let _writing = CONFIG_WRITES.lock().await;
         let ConfigurationRevision { version, config } = self.configuration(id).await?;
-        match config {
-            Some(config) if matches_routes(&config.routes(), &changes) => Ok(version),
+        match config.unwrap_or_default() {
+            config if changes.iter().all(|(host, service)| config.matches(host, service.as_deref())) => Ok(version),
             config => {
-                let latest = config.as_ref().map_or(i64::MAX, |_| version.saturating_add(1));
-                let next = config.unwrap_or_default().with_routes(changes);
+                let next = config.with_routes(changes);
                 let written = self.api.write::<ConfigurationRevision>(self.api.request(Method::PUT, [id, "configurations"])?.json(&json!({ "config": next }))).await?.version;
                 let replaced = "it holds this change, which replaced another one written at the same moment. Apply the other one again";
-                (written <= latest).then_some(written).ok_or_else(|| PROVIDER.refuse(id, Refusal::State(replaced)).unconfirmed())
+                (written <= version.saturating_add(1)).then_some(written).ok_or_else(|| PROVIDER.refuse(id, Refusal::State(replaced)).unconfirmed())
             }
         }
     }
@@ -142,8 +151,14 @@ impl Tunnels {
     async fn observe(&self, TunnelDetails { id, name, config_src, remote_config, status, .. }: TunnelDetails) -> Result<Observation<Tunnel>, ProviderError> {
         let is_remote = config_src.as_deref().map_or(remote_config == Some(true), |source| source == CONFIG_SOURCE);
         let configuration = OptionFuture::from(is_remote.then(|| self.configuration(&id))).await.transpose()?;
-        let (revision, routes) = configuration.map(|current| (current.version.to_string(), current.config.unwrap_or_default().routes())).unzip();
-        let tunnel = Tunnel { status, hostname: tunnel_hostname(&id), routes };
+        let (revision, routes, shadowed) = match configuration {
+            Some(current) => {
+                let (routes, shadowed) = current.config.unwrap_or_default().routes();
+                (Some(current.version.to_string()), Some(routes), shadowed)
+            }
+            None => (None, None, BTreeSet::new()),
+        };
+        let tunnel = Tunnel { status, hostname: tunnel_hostname(&id), routes, shadowed };
         let owner = Owner::named("tunnel", &name);
         Ok(Observation { name: Some(name), revision, ..Observation::new(&id, &id, owner, true, tunnel) })
     }
@@ -159,12 +174,15 @@ impl Deref for Tunnels {
 impl Scope for Tunnels {
     fn provider(&self) -> Provider { PROVIDER }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { self.account.account().await }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.account.clone())) }
 }
 
 #[async_trait]
 impl Supplier<Tunnel> for Tunnels {
-    fn list(&self) -> Discovery<'_, Tunnel> { self.active_tunnels(None).map_ok(|tunnels| stream::iter(tunnels).map(|tunnel| self.observe(tunnel)).buffered(8)).try_flatten_stream().boxed() }
+    fn list(&self) -> Discovery<'_, Tunnel> {
+        let rows = self.active_tunnels(None).map_ok(|tunnels| stream::iter(tunnels.into_iter().map(Ok))).try_flatten_stream();
+        observed(rows.boxed(), |tunnel| self.observe(tunnel))
+    }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Tunnel>>, ProviderError> {
         let found = match lookup {
@@ -233,13 +251,24 @@ struct Configuration {
 }
 
 impl Configuration {
-    fn routes(&self) -> BTreeMap<String, String> {
+    fn origin(&self, host: &str) -> Option<&str> {
+        let rule = self.ingress.iter().find(|rule| rule.matches(host))?;
+        (rule.hostname.as_deref() == Some(host)).then_some(rule.service.as_str())
+    }
+
+    fn matches(&self, host: &str, service: Option<&str>) -> bool {
+        match service {
+            Some(_) => self.origin(host) == service,
+            None => !self.ingress.iter().any(|rule| rule.matches_all_paths() && rule.hostname.as_deref() == Some(host)),
+        }
+    }
+
+    fn routes(&self) -> (BTreeMap<String, String>, BTreeSet<String>) {
         let hosts = self.ingress.iter().filter(|rule| rule.matches_all_paths()).filter_map(|rule| rule.hostname.as_deref());
-        let route = |host: &str| {
-            let first = self.ingress.iter().find(|rule| rule.matches(host))?;
-            (first.hostname.as_deref() == Some(host)).then(|| (host.to_owned(), first.service.clone()))
-        };
-        hosts.unique().filter_map(route).collect()
+        hosts.unique().partition_map(|host| match self.origin(host) {
+            Some(service) => Either::Left((host.to_owned(), service.to_owned())),
+            None => Either::Right(host.to_owned()),
+        })
     }
 
     fn with_routes(self, changes: BTreeMap<String, Option<String>>) -> Self {
@@ -279,15 +308,14 @@ where D: Deserializer<'wire> {
 }
 
 fn normalize_routes(changes: &BTreeMap<String, Option<Url>>) -> Result<BTreeMap<String, Option<String>>, ProviderError> {
-    changes.iter().map(|(host, origin)| Ok((hostname(host)?, origin.as_ref().map(service).transpose()?))).collect()
+    let routes = changes.iter().map(|(host, origin)| Ok((hostname(host)?, origin.as_ref().map(service).transpose()?))).collect::<Result<BTreeMap<_, _>, ProviderError>>()?;
+    (routes.len() == changes.len()).then_some(routes).ok_or_else(|| PROVIDER.refuse("the tunnel routes", "each hostname can have only one change"))
 }
 
 fn service(origin: &Url) -> Result<String, ProviderError> {
     let is_connectable = matches!(origin.scheme(), "unix" | "unix+tls") || origin.has_host() && matches!(&origin[Position::BeforePath..], "" | "/");
     is_connectable.then(|| origin.as_str().trim_end_matches('/').to_owned()).ok_or_else(|| PROVIDER.refuse(origin, "an origin is a scheme, a host and a port. The path of the request is passed on"))
 }
-
-fn matches_routes(routes: &BTreeMap<String, String>, changes: &BTreeMap<String, Option<String>>) -> bool { changes.iter().all(|(host, service)| routes.get(host) == service.as_ref()) }
 
 fn replace_route(mut rules: Vec<IngressRule>, (host, service): (String, Option<String>)) -> Vec<IngressRule> {
     let first = rules.iter().position(|rule| rule.matches(&host)).unwrap_or(rules.len());

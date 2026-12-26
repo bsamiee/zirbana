@@ -28,7 +28,7 @@ pub(crate) struct Cluster {
     size: Option<String>,
     num_nodes: Option<NonZero<u32>>,
     storage_size_mib: Option<u64>,
-    region: String,
+    pub(crate) region: String,
     status: Option<String>,
     private_network_uuid: Option<String>,
     tags: Option<Vec<String>>,
@@ -96,8 +96,9 @@ impl Kind<Team> for Server {
 
     async fn observe(team: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let cluster = Provider::Digitalocean.decode::<Cluster>(native)?;
+        let ready = cluster.status.as_deref() == Some("online");
         let firewall = match cluster.rules {
-            None => team.client.find::<Answer<Option<Vec<FirewallRule>>>>(["databases", &cluster.id, "firewall"]).await?.map(|answer| answer.item.unwrap_or_default()),
+            None if ready => team.client.find::<Answer<Option<Vec<FirewallRule>>>>(["databases", &cluster.id, "firewall"]).await?.map(|answer| answer.item.unwrap_or_default()),
             stated => stated,
         };
         let sources = firewall.map(|rules| if rules.is_empty() { [Source::EVERYONE].into() } else { rules.into_iter().map(Source::from).collect() });
@@ -109,7 +110,6 @@ impl Kind<Team> for Server {
         ];
         let endpoints = connections.into_iter().filter_map(|(access, role, private)| access.as_ref()?.endpoint(role, private)).collect();
         let storage_bytes = cluster.storage_size_mib.and_then(|mib| mib.checked_mul(MIB)).and_then(NonZero::new);
-        let ready = cluster.status.as_deref() == Some("online");
         let observed = Self {
             engine: [Engine::Postgres, Engine::Valkey].into_iter().find(|&known| slug(known) == cluster.engine).map_or(Software::Other(cluster.engine), Software::Known),
             version: cluster.version,
@@ -127,15 +127,18 @@ impl Kind<Team> for Server {
 
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let Capacity { size, nodes, storage_bytes } = request.capacity;
-        let (version, restore) = match request.origin {
+        let (version, firewall, restore) = match request.origin {
             Origin::Empty { administrator: Some(login), .. } => Err(Provider::Digitalocean.refuse(&login.user, Refusal::Unsupported("DigitalOcean issues the administrator"))),
-            Origin::Empty { version, .. } => Ok((version.map(str::to_owned), None)),
+            Origin::Empty { version, .. } => Ok((version.map(str::to_owned), request.sources.map(rules).transpose()?, None)),
             Origin::Restored { server, point } => {
-                let source = Supplier::<Self>::find(team, Lookup::Id(server)).await?.ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::Absent));
-                source.map(|held| (held.observed.version.clone(), Some((held, point.timestamp_text()))))
+                let servers: &dyn Supplier<Self> = team;
+                let held = servers.read(Lookup::Id(server)).await?.ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::Absent))?;
+                held.observed.runs(request.engine, None).ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::Unsupported("a restored cluster keeps its engine")))?;
+                let name = held.name.ok_or_else(|| ProviderError::incomplete(Provider::Digitalocean, server))?;
+                let sources = request.sources.or(held.observed.sources.as_ref()).ok_or_else(|| ProviderError::incomplete(Provider::Digitalocean, server))?;
+                Ok((held.observed.version, Some(rules(sources)?), Some(json!({ "database_name": name, "backup_created_at": point.timestamp_text() }))))
             }
         }?;
-        let sources = request.sources.or_else(|| restore.as_ref()?.0.observed.sources.as_ref());
         let body = json!({
             "name": request.name,
             "engine": slug(request.engine),
@@ -145,9 +148,9 @@ impl Kind<Team> for Server {
             "storage_size_mib": storage_bytes.map(|bytes| bytes.get().div_ceil(MIB)),
             "region": team.region()?,
             "private_network_uuid": request.network.map(|network| &network.id),
-            "rules": sources.map(rules).transpose()?,
+            "rules": firewall,
             "tags": [owner_tag(owner)],
-            "backup_restore": restore.as_ref().map(|(held, at)| json!({ "database_name": held.name, "backup_created_at": at })),
+            "backup_restore": restore,
         });
         team.post(&["databases"], body).await
     }
@@ -160,6 +163,7 @@ impl Kind<Team> for Server {
                 ("resize", json!({ "size": capacity.size, "num_nodes": nodes, "storage_size_mib": grown }))
             }
             Change::Admit(sources) => ("firewall", json!({ "rules": rules(sources)? })),
+            Change::ManageAdministrator => return Err(Provider::Digitalocean.refuse(&found.identity.id, Refusal::Unsupported("managed administrator credentials"))),
         };
         team.client.submit(Method::PUT, ["databases", &found.identity.id, setting], Some(&stated(body))).await.map(|()| None)
     }

@@ -5,7 +5,7 @@ use itertools::Itertools;
 use serde_json::Value;
 use zirbana::app;
 use zirbana::resource::connection::{Encoding, Interface, Property};
-use zirbana::resource::postgres::Setting;
+use zirbana::values::SettingValue;
 
 use crate::discovery::Library;
 use crate::messages::{Body, Messages, Syntax, unique_name};
@@ -27,7 +27,7 @@ impl Syntax for Csharp {
         }
     }
 
-    fn constant(values: &[Setting]) -> csharp::Tokens {
+    fn constant(values: &[SettingValue]) -> csharp::Tokens {
         let kinds = values.iter().map(|value| quote!($(Self::scalar(Encoding::from(&app::Setting::Plain(value.clone()))))));
         Self::union(kinds.collect(), false)
     }

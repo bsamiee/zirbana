@@ -40,13 +40,13 @@ fn declared() -> Value {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
-fn a_hosted_server_is_restored_beside_itself_and_replaced_once() -> Outcome {
+fn a_hosted_restore_reuses_its_order_and_keeps_the_original_until_administrator_access() -> Outcome {
     let project = Project::declaring(&format!("...{}", declared()))?;
     let (runtime, order) = ("instance:rows/runtime".parse::<Address>()?, "instance:rows/backup".parse::<Address>()?);
     project.update_state("production", |state| {
         let held = state.records.entry(runtime.clone()).or_default();
         let provider = declared().pointer("/environments/0/instances/0/hosted").cloned();
-        held.intend(Action::Create, json!({ "instance": "rows", "resource": "db-rows", "provider": provider, "major": 18, "machines": [], "origin": {} }), Value::Null, None);
+        held.intend(&runtime, Action::Create, json!({ "instance": "rows", "resource": "db-rows", "provider": provider, "major": 18, "machines": [], "origin": {} }), Value::Null, None)?;
         held.complete(Outputs::default().with("object", &json!({ "identity": { "id": SERVER, "immutable": SERVER }, "owner": OWNER }))?);
         Ok(())
     })?;
@@ -63,17 +63,21 @@ fn a_hosted_server_is_restored_beside_itself_and_replaced_once() -> Outcome {
 
         let (planned, sent) = restoring(&[TAKEN])?;
         assert_eq!((planned.status.success(), sent), (true, 0), "a plan orders nothing: {planned:?}");
-        let (unknown, refused) = restoring(&["2026-12-23T03:00:00Z", "--apply"])?;
-        assert_eq!((unknown.status.success(), refused), (false, 0), "a backup nobody holds: {unknown:?}");
+        let (unknown, writes) = restoring(&["2026-12-23T03:00:00Z", "--apply"])?;
+        assert_eq!((unknown.status.success(), writes), (false, 0), "a backup nobody holds: {unknown:?}");
 
         let (first, ordered) = restoring(&[TAKEN, "--apply"])?;
         let (again, repeated) = restoring(&[TAKEN, "--apply"])?;
-        assert_eq!((ordered, repeated), (2, 0), "one order with its standby, though the apps cannot follow to an absent machine: {first:?}, then {again:?}");
+        assert_eq!((ordered, repeated), (2, 0), "one replacement is ordered and prepared: {first:?}, then {again:?}");
+        for refused in [first, again] {
+            let diagnostic = String::from_utf8_lossy(&refused.stderr);
+            assert!(!refused.status.success() && diagnostic.contains("connect to replacement") && diagnostic.contains("as its administrator"), "{refused:?}");
+        }
         project.update_state("production", |state| {
             let object = |address: &Address, name: &str| state.record(address)?.outputs()?.values.get(name)?.pointer("/identity/id").cloned();
             let (current, restored, former) = (object(&runtime, "object"), object(&order, "object"), object(&order, "former"));
-            assert_eq!((current == restored, former), (true, Some(json!(SERVER))), "the server of the instance, and the one it replaced");
-            assert_ne!(current, Some(json!(SERVER)), "the instance is served by the restored server");
+            assert_eq!((current.as_ref(), former.as_ref()), (Some(&json!(SERVER)), Some(&json!(SERVER))), "the original server still serves the instance");
+            assert!(restored.is_some() && restored != current, "the inaccessible replacement is recorded for the next attempt");
             Ok(())
         })
     })

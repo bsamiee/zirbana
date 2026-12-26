@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Build OCI images from Node, Python, .NET, Rust and static sources through BuildKit, with no Dockerfile"
+description = "Build OCI images from Node, Python, .NET, Rust, static sources and Dockerfiles through BuildKit"
 keywords = ["oci", "buildkit", "containers", "docker"]
 categories = ["development-tools::build-utils", "asynchronous"]
 
@@ -37,6 +37,8 @@ nonempty-collections = { workspace = true, features = ["serde"] }
 nutype.workspace = true
 oci-spec = { workspace = true, features = ["distribution", "image"] }
 prost.workspace = true
+quick-xml.workspace = true
+regex.workspace = true
 secrecy.workspace = true
 semver.workspace = true
 serde-saphyr.workspace = true

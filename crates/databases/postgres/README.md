@@ -6,12 +6,14 @@
 [dependencies]
 secrecy = "0.10"
 tokio = { version = "1", features = ["fs"] }
-zirbana-docker = "0.0.0"
-zirbana-postgres = { version = "0.0.0", features = ["docker"] }
-zirbana-registry = "0.0.0"
+zirbana-docker = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+zirbana-postgres = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["docker"] }
+zirbana-registry = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
 Feature `docker` adds servers in containers, archives, declared schemas and test databases. Feature `opentelemetry` turns samples of a server into metrics. Feature `client`, on by default, holds sessions with a server. Without it, `installation` and `hazards` still state names, ports, libraries and the kinds of loss a schema change can bring. Feature `schema` adds the JSON Schema of those kinds. The package needs a nightly Rust toolchain, and a server of a provider needs PostgreSQL 17 or later.
+
+Call `statistics::DatabaseSample::observe` through the `Sample` trait with a connection to a hosted or self-hosted database. It reads that database's connections, activity counters, size and statistics reset time. `ServerSample` reads cluster-wide statistics from PostgreSQL 19.
 
 ## [01]-[SERVER_ON_DOCKER]
 
@@ -63,24 +65,40 @@ async fn operate(image: &str, password: &SecretString, logins: [&SecretString; 3
 
 `run` and `reconcile` can be repeated, also after an interruption, and do what is left. Ports listen on `127.0.0.1` of the Docker host without TLS.
 
+`issue_login` gives a replacement login the principal's role, connection limit and session defaults. Call `configure_login` after changing those defaults. It removes settings the principal no longer has, both across the cluster and for individual databases, and asks PgBouncer to reconnect where the login has sessions.
+
+After administrator rotation, `Container::administrator` can recover the login name and password from the primary when the pooler is absent.
+
 Show changes before they happen: `reconcile` is `observe`, `plan` and `apply`, which you can call one by one. `Server::needs_restart` says whether `run` would restart the server, which ends every session.
 
 ## [02]-[RECOVERY]
 
 `dump` writes one database into a tar archive while clients go on writing. Store the returned `Snapshot` beside it. `rehearse` restores the archive in a server without network and compares it, so call it for each archive you count on.
 
-`recover` builds a copy beside the live database, on any server of this package. The copy gets its name once row counts and sequences match the archive, so a database of that name is complete. After an interruption, call `recover` again.
+`archived_database` reads the required `ArchiveReader`, source database size in bytes, inventory and database comment from the archive. The directory archive needs `pg_restore` with Zstandard and statistics support. Recovery requires at least the PostgreSQL major version recorded at capture. Archives without a reader declaration cannot be opened.
+
+`recover` builds a copy beside the live database. It compares row counts and available content fingerprints before naming the copy. A noncycling sequence can be ahead of the archive in its direction of travel. The comparison excludes extension-owned sequences. Read `VerifiedRestore::changed` for differences in extensions, their supplied rows, materialized views and subscriptions. Compare `archived_database` with `Server::inventory` to review the proposed changes.
 
 `switch` exchanges the names of the copy and the live database in one transaction and ends their sessions. Writes since the archive are in the former database alone, here `orders_before`. Copy those you need, then drop it yourself.
 
+For a resumable exchange, record the identity from `recovery_identity` before calling `stage_recovery`. The provisional database receives that OID at creation. The prepared copy carries the supplied marker and stays closed to application logins. Use `discard_staged_recovery` to dismiss an interrupted staging attempt using the same identity and marker.
+
+Use `admit_exchange` to find attachments that prevent a swap. `restore_connections` changes access to the database of a given OID. `replace` exchanges the names and keeps the former database offline. `discard_recovery` removes the specified copy by name and OID.
+
 - Archives hold the roles of the database without their passwords. `reconcile` sets them again
-- Copies need disk space for a second database. If you give up, drop `recovering <name>`
+- Copies need disk space for a second database
 
 ## [03]-[DECLARED_SCHEMAS]
 
 `schema::read` takes the `.sql` files at the top of a folder, which describe the whole schema. `reconcile` runs them on a temporary server, compares the result with the live database and changes what differs.
 
+After a statement fails, `PostgresError::SchemaApply` retains the statement and its error. For a declared schema, `remaining` holds the changes a fresh catalog comparison found or the reason the comparison failed. Earlier transactions and concurrent index operations can already have taken effect.
+
 What the files lack is dropped, also when somebody made it by hand. For a loss of data, `reconcile` refuses until `allowed_hazards` holds its kind, such as `HazardKind::DropColumn`. Renaming a table or a column in a file gives a new, empty one and drops the old one.
+
+Changing a stored generated column to an ordinary column keeps its values through PostgreSQL 19's [`DROP EXPRESSION`](https://www.postgresql.org/docs/19/sql-altertable.html#SQL-ALTERTABLE-DESC-DROP-EXPRESSION). A type change still requires `HazardKind::AlterColumnType`. Virtual columns have no stored values to keep.
+
+For an app rollback, pass `schema::Desired::Applied` with the release's declaration digest. The server compares that digest and the live catalog with the last successful application. A missing catalog fingerprint or a changed definition prevents rollback. This choice leaves the SQL folder alone. The server still reconciles settings and extensions from `DatabaseSpec`.
 
 Files cannot write rows, or change grants or settings. Extensions and settings belong in the `DatabaseSpec`. Publications, subscriptions, foreign tables, operators, casts, collations, text search objects and event triggers are refused in files, and those made by hand stay. [Declared schemas](../../../docs/design/postgresql.md#03-declarative_schema) explains losses, locks, the order of statements and what an interrupted change leaves.
 
@@ -141,6 +159,9 @@ Killed processes leave their database, or their server and volume, behind. Set a
 ## [06]-[LOSSES_AND_LIMITS]
 
 - Without its volume, a server starts empty. To refuse that in `run`, store the number from `docker::identity` and state it as `Server::system`
-- PostgreSQL takes the administrator's password when the volume is created. To change it, run `ALTER ROLE` first, then pass the new one
 - Archives hold one moment each. Nothing restores to a time between them, and nothing replicates or fails over
 - Extensions such as `pg_cron` load at the start of the server. Pass `parameters` of `Installation::requested` as `Configuration::settings`
+
+On Docker, call `Server::issue_administrator` with a new login to let both administrators connect through PostgreSQL and PgBouncer. Move clients, then call `Server::retire_administrator` as the successor. Retiring the built-in `postgres` administrator clears its password and keeps the role for local work. Read the current login from the running service with `Container::administrator`.
+
+On managed servers that let you set the administrator password, call `Server::change_password` to change it without changing the login name. After a lost reply, retry with the same password.

@@ -14,7 +14,7 @@ use crate::stores::{Hold, ObjectMetadata};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Subject {
     pub service: String,
     pub name: String,
@@ -49,11 +49,12 @@ pub struct Capture<'archive, Description: ?Sized> {
     pub retain_until: Option<Timestamp>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Archive {
     pub subject: Subject,
     pub id: Uuid,
+    #[schemars(with = "String")]
     pub captured: Timestamp,
     pub is_scheduled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,6 +68,20 @@ pub struct Archive {
 impl Archive {
     pub(crate) const fn capture_order(&self) -> (Timestamp, Uuid) { (self.captured, self.id) }
 
+    pub(crate) fn same_capture(&self, other: &Self) -> bool {
+        self.subject == other.subject
+            && self.id == other.id
+            && self.captured == other.captured
+            && self.is_scheduled == other.is_scheduled
+            && self.sha256 == other.sha256
+            && self.bytes == other.bytes
+            && self.description == other.description
+    }
+
+    pub(crate) fn revision(&self) -> Uuid { Self::version_id(self.id, self.version.as_deref()) }
+
+    pub(crate) fn version_id(id: Uuid, version: Option<&str>) -> Uuid { version.map_or(id, |version| Uuid::new_v5(&id, version.as_bytes())) }
+
     pub fn read_description<'archive, Description: Deserialize<'archive>>(&'archive self) -> Result<Description, RepositoryError> {
         serde_path_to_error::deserialize(&self.description).map_err(|source| RepositoryError::Description { subject: self.subject.clone(), id: self.id, source })
     }
@@ -79,9 +94,14 @@ pub struct ArchiveFormat {
 }
 
 impl ArchiveFormat {
-    pub(crate) fn encode_metadata(&self, Archive { captured, is_scheduled, sha256, .. }: &Archive, description: &str) -> [(&'static str, String); 4] {
+    pub(crate) fn encode_metadata(&self, Archive { captured, is_scheduled, sha256, description, .. }: &Archive) -> [(&'static str, String); 4] {
         const ESCAPED: &AsciiSet = &CONTROLS.add(b'%');
-        [(self.metadata_name, utf8_percent_encode(description, ESCAPED).to_string()), ("sha256", sha256.clone()), ("captured", captured.to_string()), ("scheduled", is_scheduled.to_string())]
+        [
+            (self.metadata_name, utf8_percent_encode(&description.to_string(), ESCAPED).to_string()),
+            ("sha256", sha256.clone()),
+            ("captured", captured.to_string()),
+            ("scheduled", is_scheduled.to_string()),
+        ]
     }
 
     pub(crate) fn decode_metadata(&self, subject: &Subject, id: Uuid, ObjectMetadata { version, bytes, content_type, metadata, hold }: ObjectMetadata) -> Result<Archive, RepositoryError> {
@@ -91,7 +111,8 @@ impl ArchiveFormat {
             let captured = metadata_field(&metadata, "captured", |text| text.parse().ok())?;
             let is_scheduled = metadata_field(&metadata, "scheduled", |text| text.parse().ok())?;
             let description = metadata_field(&metadata, self.metadata_name, |text| parse(&percent_decode_str(text).collect::<Vec<_>>()).ok())?;
-            Ok((captured, is_scheduled, metadata_field(&metadata, "sha256", |text| Some(text.to_owned()))?, description))
+            let sha256 = metadata_field(&metadata, "sha256", |text| (text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| text.to_ascii_lowercase()))?;
+            Ok((captured, is_scheduled, sha256, description))
         };
         match fields() {
             Ok((captured, is_scheduled, sha256, description)) => Ok(Archive { subject, id, captured, is_scheduled, version, bytes, sha256, hold, description }),
@@ -100,8 +121,8 @@ impl ArchiveFormat {
     }
 }
 
-#[derive(Debug, Clone, Serialize, thiserror::Error)]
-#[error("cannot read the archive for `{subject}` ({id}), as {defect}")]
+#[derive(Debug, Clone, Serialize, thiserror::Error, schemars::JsonSchema)]
+#[error("cannot read the archive for `{subject}` ({id}{}), as {defect}", .defect.version().map_or_default(|version| format!("@{version}")))]
 pub struct Unread {
     pub subject: Subject,
     pub id: Uuid,
@@ -109,7 +130,7 @@ pub struct Unread {
     pub defect: Defect,
 }
 
-#[derive(Debug, Clone, Serialize, thiserror::Error)]
+#[derive(Debug, Clone, Serialize, thiserror::Error, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Defect {
     #[error("its {field} is missing or in another form")]
@@ -122,9 +143,20 @@ pub enum Defect {
     },
     #[error("the store refuses to describe it: {}. Check what the login may read, as the archive can be whole", Report::new(.refusal))]
     Undescribed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
         #[serde(serialize_with = "serialize_refusal")]
+        #[schemars(with = "String")]
         refusal: Arc<ProviderError>,
     },
+}
+
+impl Defect {
+    fn version(&self) -> Option<&str> {
+        match self {
+            Self::Field { version, .. } | Self::Undescribed { version, .. } => version.as_deref(),
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

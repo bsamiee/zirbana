@@ -35,6 +35,7 @@
     "./engine": "./engine.ts",
     "./evaluation": "./evaluation.ts",
     "./jobs": "./jobs.ts",
+    "./operations": "./operations.ts",
     "./testing": "./testing.ts",
     "./*": "./providers/*.ts",
     "./package.json": "./package.json"
@@ -49,6 +50,7 @@
       "./engine": "./dist/engine.js",
       "./evaluation": "./dist/evaluation.js",
       "./jobs": "./dist/jobs.js",
+      "./operations": "./dist/operations.js",
       "./testing": "./dist/testing.js",
       "./*": "./dist/providers/*.js",
       "./package.json": "./package.json"

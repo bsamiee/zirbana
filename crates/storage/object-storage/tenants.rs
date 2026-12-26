@@ -18,8 +18,8 @@ use crate::s3::{ObjectStorage, compatible_config};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod rustfs;
-mod seaweedfs;
+pub mod rustfs;
+pub mod seaweedfs;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -51,6 +51,20 @@ impl Engine {
 pub struct UserIdentity {
     pub keys: BTreeMap<String, StatusType>,
     pub policy: Option<Value>,
+}
+
+impl UserIdentity {
+    fn issue<'key>(held: Option<&Self>, key: AccessKey<'key>) -> Option<UserChange<'key>> {
+        match held.and_then(|user| user.keys.get(key.id)) {
+            None => Some(UserChange::CreateKey(key)),
+            Some(StatusType::Active) => None,
+            Some(_) => Some(UserChange::ActivateKey(key.id)),
+        }
+    }
+
+    fn retire(&self, key: AccessKey<'_>, retire: Option<&str>) -> Option<UserChange<'static>> {
+        retire.filter(|id| *id != key.id && self.keys.contains_key(*id)).map(|id| UserChange::DeleteKey(id.to_owned()))
+    }
 }
 
 // --- [REQUESTS]
@@ -122,11 +136,7 @@ impl Tenant {
                 let made = (self.bucket.is_none() && manage_bucket).then_some(TenantChange::CreateBucket);
                 let joined = user.is_none().then_some(UserChange::Create);
                 let allowed = (user.and_then(|user| user.policy.as_ref()) != Some(&policy)).then_some(UserChange::PutPolicy(policy));
-                let issued = match user.and_then(|user| user.keys.get(key.id)) {
-                    None => Some(UserChange::CreateKey(key)),
-                    Some(StatusType::Active) => None,
-                    Some(_) => Some(UserChange::ActivateKey(key.id)),
-                };
+                let issued = UserIdentity::issue(user, key);
                 let confirmed = (!retired.is_empty()).then_some(TenantChange::ConfirmAccess(key));
                 let login = [joined, allowed, issued].into_iter().flatten().map(TenantChange::ChangeUser);
                 iter::chain(made, login).chain(settings).chain(confirmed).chain(retired).collect()
@@ -170,6 +180,15 @@ impl Server {
 
     #[must_use]
     pub const fn storage(&self) -> &ObjectStorage { &self.storage }
+
+    pub async fn rotate(&self, tenancy: Tenancy<'_>, key: AccessKey<'_>, retire: Option<&str>) -> Result<bool, ProviderError> {
+        let Some(held) = self.users.identity(tenancy.user).await? else { return Ok(false) };
+        let issue = UserIdentity::issue(Some(&held), key);
+        OptionFuture::from(issue.as_ref().map(|change| self.users.change(tenancy.user, change))).await.transpose()?;
+        self.change(tenancy, &TenantChange::ConfirmAccess(key)).await?;
+        let retire = held.retire(key, retire);
+        OptionFuture::from(retire.as_ref().map(|change| self.users.change(tenancy.user, change))).await.transpose().map(|_| true)
+    }
 
     pub async fn observe<'name>(
         &self,

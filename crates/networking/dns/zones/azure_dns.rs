@@ -76,7 +76,7 @@ impl Kind<Subscription> for Zone {
 
     async fn recover(account: &Subscription, domain: &&str, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { find_owned_zone(account, domain, owner).await }
 
-    async fn observe(_: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
+    async fn observe(account: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let (id, properties) = (native.path()?.to_ascii_lowercase(), native.decode::<ZoneProperties>()?);
         let visibility = match properties.zone_type.as_deref() {
             None | Some("Public") => Some(Visibility::Public),
@@ -84,7 +84,7 @@ impl Kind<Subscription> for Zone {
             Some(_) => None,
         };
         let name = native.name.as_deref().ok_or_else(|| native.incomplete())?;
-        let zone = Self { visibility, ..Self::new(name, Some(PROVIDER), properties.name_servers.iter().flatten()) };
+        let zone = Self { account: Some(account.id.clone()), visibility, ..Self::new(name, Some(PROVIDER), properties.name_servers.iter().flatten()) };
         Ok(Observation { revision: native.etag.clone(), ..Observation::new(&id, &id, native.owner(), true, zone) })
     }
 
@@ -127,7 +127,17 @@ impl ZoneProvider for Subscription {
             let is_alias = [&properties.target_resource, &properties.traffic_management_profile].into_iter().flatten().any(|target| target.id.is_some());
             let owner = Owner::among(properties.metadata.iter().flatten());
             let value = (!is_alias).then(|| properties.decode(&key));
-            Ok(Observation { owner, revision: row.etag, ..Record::observe(key, row.id, value, json!(properties.metadata)) })
+            let native = match &value {
+                Some(Ok(_)) => json!(properties.metadata),
+                _ => json!({
+                    "metadata": properties.metadata,
+                    "targetResource": properties.target_resource,
+                    "trafficManagementProfile": properties.traffic_management_profile,
+                    "ttl": properties.ttl,
+                    "records": properties.records
+                }),
+            };
+            Ok(Observation { owner, revision: row.etag, ..Record::observe(key, row.id, value, native) })
         };
         rows.into_iter().map(observe).collect()
     }

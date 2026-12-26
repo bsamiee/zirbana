@@ -7,5 +7,6 @@
   <ItemGroup>
     <None Update="$(PackageReadmeFile)" Pack="true" PackagePath="" />
     <Compile Include="../../../crates/definition/configuration/csharp/Reading.cs" />
+    <InternalsVisibleTo Include="Zirbana.Engine" />
   </ItemGroup>
 </Project>

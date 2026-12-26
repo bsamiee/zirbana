@@ -32,6 +32,7 @@ struct FaultyStore {
     can_read: bool = true,
     denied: Option<Path> = None,
     can_delete: bool = true,
+    can_finish: bool = true,
     modified: BTreeMap<Path, SystemTime> = BTreeMap::new(),
 }
 
@@ -43,7 +44,10 @@ fn connection_reset() -> object_store::Error { object_store::Error::Generic { st
 
 #[async_trait]
 impl ObjectStore for FaultyStore {
-    async fn put_opts(&self, path: &Path, payload: PutPayload, options: PutOptions) -> Result<PutResult> { self.line.call(self.objects.put_opts(path, payload, options), connection_reset).await }
+    async fn put_opts(&self, path: &Path, payload: PutPayload, options: PutOptions) -> Result<PutResult> {
+        (self.can_finish || !path.as_ref().contains("/.retention/finished/")).ok_or_else(connection_reset)?;
+        self.line.call(self.objects.put_opts(path, payload, options), connection_reset).await
+    }
 
     async fn put_multipart_opts(&self, path: &Path, options: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
         let upload = self.line.call(self.objects.put_multipart_opts(path, options), connection_reset).await?;
@@ -98,7 +102,7 @@ impl MultipartUpload for FaultyUpload {
 
 // --- [ARCHIVES]
 
-fn archive_store(store: Arc<dyn ObjectStore>) -> Arc<dyn Store> { Arc::new(Objects { store, provider: Provider::Google }) }
+fn archive_store(store: Arc<dyn ObjectStore>) -> Arc<dyn Store> { Arc::new(Objects::new(store, Provider::Google)) }
 
 fn repository(store: Arc<dyn ObjectStore>) -> Repository { Repository::new(archive_store(store), "production/".to_owned(), FORMAT) }
 
@@ -195,7 +199,7 @@ fn listing_and_removal_match_the_exact_subject(#[strategy = "[a-z0-9 ./=%é-]{1,
             repository.save(capture(subject, Uuid::nil(), source.path())).await?;
         }
         let (listed, _) = repository.list(Some(&own), one).await?;
-        repository.remove(&own, Uuid::nil(), None).await?;
+        assert!(repository.remove(&own, Uuid::nil(), None).await?.is_none());
         Ok((listed, repository.list(None, one).await?.0))
     })?;
     prop_assert_eq!(listed.iter().map(|archive| &archive.subject).collect::<Vec<_>>(), [&own]);
@@ -263,34 +267,39 @@ fn retention_removes_only_expired_scheduled_archives(
         }
         let latest = save(0, Timestamp::from_second(latest_second)?, true).await?;
         let modified = BTreeMap::from([(writer.key(&orders, latest.id).into(), Timestamp::from_second(latest_second - ahead)?.try_into()?)]);
-        let line = Arc::new(Line::intact());
-        let reader = repository(Arc::new(FaultyStore { objects, line: Arc::clone(&line), modified, .. }));
+        let reader = repository(Arc::new(FaultyStore { objects, line: Arc::new(Line::intact()), modified, .. }));
         let (removed, defects) = reader.retain(&latest, Duration::from_secs(keep.into()), one).await?;
-        let reads = line.met() - removed.len();
         let (listed, unread) = reader.list(Some(&orders), one).await?;
         let kept = listed.into_iter().map(|archive| archive.id.as_u128()).collect::<BTreeSet<_>>();
-        Ok((kept, removed.len(), reads, [defects, unread].map(|issues| issues.iter().map(defect).collect::<Vec<_>>())))
+        Ok((kept, removed.into_iter().map(|archive| archive.id.as_u128()).collect::<BTreeSet<_>>(), [defects, unread].map(|issues| issues.iter().map(defect).collect::<Vec<_>>())))
     })?;
     let expired = |(second, scheduled): &(i64, bool)| *scheduled && latest_second - ahead - second > i64::from(keep);
     let kept = iter::once(0).chain((1..).zip(&earlier).filter(|(_, archive)| !expired(archive)).map(|(id, _)| id)).collect::<BTreeSet<_>>();
-    let removed = earlier.len() + 1 - kept.len();
+    let removed = (1..).zip(&earlier).filter(|(_, archive)| expired(archive)).map(|(id, _)| id).collect::<BTreeSet<_>>();
     let unread = (100..).take(unreadable).map(|id| (Uuid::from_u128(id), Some("content-type"))).collect::<Vec<_>>();
-    prop_assert_eq!(outcome, (kept, removed, earlier.len() + unreadable, [unread.clone(), unread]));
+    prop_assert_eq!(outcome, (kept, removed, [unread.clone(), unread]));
 }
 
+#[rstest]
+#[case::deletion_denied(false)]
+#[case::completion_denied(true)]
 #[tokio::test]
-async fn denied_deletions_report_expired_and_unread_archives() -> Result<(), Box<dyn Error>> {
+async fn failed_retention_reports_what_was_deleted_and_what_was_unread(#[case] can_delete: bool) -> Result<(), Box<dyn Error>> {
     let (objects, orders, source, [older, newer, damaged]) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?, [1, 2, 3].map(Uuid::from_u128));
     let writer = repository(objects.clone());
     writer.save(capture(&orders, older, source.path())).await?;
     let saved = writer.save(Capture { captured: Timestamp::from_second(1)?, ..capture(&orders, newer, source.path()) }).await?;
     objects.put(&writer.key(&orders, damaged).into(), PutPayload::from_static(b"half")).await?;
-    let reader = repository(Arc::new(FaultyStore { objects, line: Arc::new(Line::intact()), can_delete: false, .. }));
+    let reader = repository(Arc::new(FaultyStore { objects, line: Arc::new(Line::intact()), can_delete, can_finish: !can_delete, .. }));
     assert_matches!(
         reader.retain(&saved, Duration::ZERO, NonZero::<usize>::MIN).await,
-        Err(RepositoryError::Unremoved { removed, left, unread })
-            if removed.is_empty() && matches!(left.as_slice(), [(_, id, _)] if *id == older) && matches!(unread.as_slice(), [archive] if archive.id == damaged),
-        "expected failed deletion of {older} and unread archive {damaged}"
+        Err(RepositoryError::Unremoved { removed, left, unsettled, unread })
+            if removed.iter().map(|archive| archive.id).eq(can_delete.then_some(older))
+                && left.iter().map(|(_, id, _)| *id).eq((!can_delete).then_some(older))
+                && unsettled.iter().map(|(_, id, _)| *id).eq(can_delete.then_some(older))
+                && matches!(unread.as_slice(), [archive] if archive.id == damaged),
+        "expected the deletion outcome of {older} and unread archive {damaged}"
     );
+    assert_eq!(writer.find(&orders, older).await?.is_none(), can_delete);
     Ok(())
 }

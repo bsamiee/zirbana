@@ -76,16 +76,16 @@ struct CompileGlob {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path) -> Result<GeneratedFile, ProjectError> {
+pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path, environment: &[(&str, &str)]) -> Result<GeneratedFile, ProjectError> {
     let is_project = fs_err::tokio::metadata(project).await.map_err(inaccessible(project))?.is_file() && project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"));
     is_project.then_some(()).ok_or_else(|| refused(project, "is no C# project file. Name the `.csproj` itself"))?;
     let folder = project.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let path = folder.join(FILE);
     let actual = existing(fs_err::tokio::canonicalize(&path).await).map_err(inaccessible(&path))?;
 
-    let evaluated = evaluate(workspace, folder, project, None).await?;
+    let evaluated = evaluate(workspace, folder, project, None, environment).await?;
     let frameworks = evaluated.properties.frameworks.split(';').map(str::trim).filter(|name| !name.is_empty() && evaluated.properties.framework.trim().is_empty());
-    let evaluations = join_all(frameworks.unique().map(|name| evaluate(workspace, folder, project, Some(name)))).await;
+    let evaluations = join_all(frameworks.unique().map(|name| evaluate(workspace, folder, project, Some(name), environment))).await;
     let mut referenced_everywhere = true;
     for evaluation in evaluations.is_empty().then_some(Ok(evaluated)).into_iter().chain(evaluations) {
         let evaluation = evaluation?;
@@ -99,7 +99,7 @@ pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path) -> Result<
     Ok(GeneratedFile { path, target: Target::CSharp { library } })
 }
 
-async fn evaluate(workspace: &Workspace<'_>, folder: &Path, project: &Path, framework: Option<&str>) -> Result<Evaluation, ProjectError> {
+async fn evaluate(workspace: &Workspace<'_>, folder: &Path, project: &Path, framework: Option<&str>, environment: &[(&str, &str)]) -> Result<Evaluation, ProjectError> {
     let mut command = Command::new("dotnet");
     command
         .current_dir(folder)
@@ -115,7 +115,7 @@ async fn evaluate(workspace: &Workspace<'_>, folder: &Path, project: &Path, fram
             "-getItem:Compile,MSBuildItemGlob,PackageReference,ProjectReference",
         ])
         .args(framework.map(|framework| format!("-p:TargetFramework={framework}")));
-    workspace.evaluate(command, project, "MSBuild").await
+    workspace.evaluate(command, project, "MSBuild", environment).await
 }
 
 async fn compiles(Evaluation { items, .. }: &Evaluation, folder: &Path, path: &Path, actual: Option<&Path>) -> bool {

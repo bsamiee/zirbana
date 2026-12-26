@@ -11,7 +11,7 @@ use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use super::{ExitStatus, relay_input_until, spawn_child, spawn_watchdog};
+use super::{ExitStatus, drain_output, relay_input_until, spawn_child, spawn_watchdog};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -49,7 +49,6 @@ impl Group {
 
     pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
         let status = self.child.wait().await;
-        self.watchdog = None;
         self.exited.cancel();
         status
     }
@@ -62,34 +61,33 @@ impl Group {
         interrupted: impl Future<Output = Reason>,
     ) -> io::Result<Result<ExitStatus, Reason>> {
         let (mut group, mut output, mut errors) = Self::piped(command.stdin(input.map_or_else(Stdio::null, |_| Stdio::piped())), Some(grace))?;
-        let (mut stdin, mut group) = (group.child.stdin.take(), group);
-        let receiving = async {
-            let (stdout_result, stderr_result) = tokio::join!(async move { copy(&mut output, &mut stdout).await }, async move { copy(&mut errors, &mut stderr).await });
-            stdout_result.and(stderr_result).map(drop)
-        };
-        let (mut relaying, mut relayed) = (pin!(relay_input_until(input.unwrap_or_default(), stdin.as_mut(), receiving)), None);
-        tokio::select! {
-            biased;
-            reason = interrupted => {
-                let asked = group.signal(Signal::TERM);
-                let ending = async {
-                    match relayed {
-                        Some(relayed) => relayed,
-                        None => relaying.await,
-                    }?;
-                    group.wait().await.map(drop)
-                };
-                timeout(grace, ending).await.unwrap_or(asked).map(|()| Err(reason))
+        let stdin = group.child.stdin.take();
+        let signal = group.signaller();
+        let result = {
+            let copies = drain_output(copy(&mut output, &mut stdout), copy(&mut errors, &mut stderr));
+            let receiving = async { drain_output(group.wait(), copies).await.map(ExitStatus::from) };
+            let mut running = pin!(relay_input_until(input.unwrap_or_default(), stdin, receiving));
+            tokio::select! {
+                biased;
+                reason = interrupted => {
+                    let asked = signal(Signal::TERM);
+                    timeout(grace, running).await.map_or(asked, |ended| ended.map(drop)).map(|()| Err(reason))
+                }
+                ended = &mut running => ended.map(Ok),
             }
-            (status, ()) = async { tokio::join!(biased; group.wait(), async { relayed = Some(relaying.as_mut().await) }) } =>
-                relayed.unwrap_or(Ok(())).and(status).map(|status| Ok(status.into())),
+        };
+        if let Some(mut watchdog) = group.watchdog.take_if(|_| matches!(&result, Ok(Ok(_)))) {
+            watchdog.kill().await?;
         }
+        result
     }
 
-    fn signal(&self, signal: Signal) -> io::Result<()> {
-        match self.watchdog.as_ref().unwrap_or(&self.child).id().and_then(|leader| Pid::from_raw(leader.cast_signed())) {
+    fn signaller(&self) -> impl Fn(Signal) -> io::Result<()> + use<> {
+        let leader = self.watchdog.as_ref().unwrap_or(&self.child).id().and_then(|leader| Pid::from_raw(leader.cast_signed()));
+        let elevated = self.is_elevated;
+        move |signal| match leader {
             None => Ok(()),
-            Some(group) if self.is_elevated => {
+            Some(group) if elevated => {
                 let mut sending = std::process::Command::new("sudo");
                 sending.args(["-n", "kill", &format!("-{}", signal.as_raw()), "--", &format!("-{group}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
                 sending.status()?.success().ok_or_else(|| ErrorKind::PermissionDenied.into())
@@ -113,7 +111,7 @@ impl Group {
 }
 
 impl Drop for Group {
-    fn drop(&mut self) { self.signal(Signal::KILL).unwrap_or_else(|error| tracing::warn!(%error, "could not stop a command")); }
+    fn drop(&mut self) { self.signaller()(Signal::KILL).unwrap_or_else(|error| tracing::warn!(%error, "could not stop a command")); }
 }
 
 #[derive(Debug)]

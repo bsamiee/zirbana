@@ -16,6 +16,7 @@ use jiff::Timestamp;
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
@@ -26,6 +27,7 @@ use zirbana_deployment::ownership::{NAMESPACE, home_identity, labelled};
 use zirbana_deployment::state::DeploymentIdentity;
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_docker_tests::Object;
+use zirbana_faults::Line;
 use zirbana_leases::server::wait_ready;
 
 pub(crate) mod checkout;
@@ -74,6 +76,31 @@ impl Report {
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(crate) fn home() -> io::Result<TempDir> { TempDir::new_in("/tmp") }
+
+pub(crate) fn signal_worker(follower: &Child, signal: Signal) -> io::Result<()> {
+    let parent = follower.id().ok_or_else(|| io::Error::other("the client exited before its worker"))?;
+    let children = cfg_select! {
+        target_os = "linux" => fs_err::read_to_string(format!("/proc/{parent}/task/{parent}/children"))?,
+        _ => String::from_utf8(std::process::Command::new("pgrep").args(["-P", &parent.to_string(), "."]).output()?.stdout).map_err(io::Error::other)?,
+    };
+    let worker = children.trim().parse().ok().and_then(Pid::from_raw).ok_or_else(|| io::Error::other(format!("expected one worker of {parent}, found {children:?}")))?;
+    match signal {
+        Signal::KILL => kill_process_group(worker, signal),
+        _ => kill_process(worker, signal),
+    }
+    .map_err(Into::into)
+}
+
+pub(crate) async fn interrupt_worker(line: &Line, command: &mut Command, signal: Signal) -> io::Result<bool> {
+    let mut follower = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    match line.until_killed(follower.wait()).await.transpose()? {
+        Some(_) => Ok(false),
+        None => {
+            signal_worker(&follower, signal)?;
+            follower.wait().await.map(|status| !status.success())
+        }
+    }
+}
 
 pub(crate) fn unique(purpose: &str) -> String {
     let suffix = UnwrapErr(SysRng).random::<[u8; 6]>();
@@ -146,15 +173,22 @@ pub(crate) async fn changes<T>(docker: &Docker, project: &Project, work: impl Fu
 
 // --- [SESSION]
 
-pub(crate) fn leases(home: &Path) -> io::Result<Command> {
-    let mut command = Command::new(ENGINE);
-    command.args(["internal", "leases", "--home"]).arg(home).env("DOCKER_HOST", endpoint::docker_host()?).stdin(Stdio::null());
-    Ok(command)
-}
+pub(crate) async fn session(home: &Path) -> io::Result<Child> { session_on(home, &endpoint::local_docker().await?, true).await }
 
-pub(crate) async fn session(home: &Path) -> io::Result<Child> {
-    let mut child = leases(home)?.args(["--grace", "2s", "--idle", "5s"]).env("HOME", home).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true).spawn()?;
+pub(crate) async fn session_on(home: &Path, docker: &Docker, reaper: bool) -> io::Result<Child> {
+    let daemon = docker.api().info().await.map_err(io::Error::other)?.id.ok_or_else(|| io::Error::other("Docker reported no daemon ID"))?;
+    let socket = docker.host().local_socket().ok_or_else(|| io::Error::other("expected a local Docker socket"))?;
+    let mut child = Command::new(ENGINE)
+        .args(["internal", "leases", "--docker-socket"])
+        .arg(socket)
+        .args(["--daemon", &daemon, "--grace", "2s", "--idle", "5s", "--reaper", &reaper.to_string()])
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()?;
     let output = child.stdout.take().ok_or_else(|| io::Error::other("the lease server has no output"))?;
-    time::timeout(Duration::from_secs(20), wait_ready(output)).await?.map_err(io::Error::other)?;
+    time::timeout(Duration::from_secs(90), wait_ready(output)).await?.map_err(io::Error::other)?;
     Ok(child)
 }

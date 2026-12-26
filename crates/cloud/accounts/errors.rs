@@ -16,7 +16,7 @@ pub struct Call {
     pub endpoint: Box<Url>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, derive_more::From)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, derive_more::From, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Refusal {
     #[display("it does not exist")]

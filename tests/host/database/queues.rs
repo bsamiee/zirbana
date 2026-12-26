@@ -1,3 +1,5 @@
+use core::assert_matches;
+use core::cell::Cell;
 use core::error::Error;
 use core::num::NonZero;
 use core::pin::pin;
@@ -10,8 +12,12 @@ use rstest::rstest;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use zirbana_jobs::postgres::schema::{Contents, QueueDefinition, QueueLocation, Schema, StreamStorage};
-use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, Postgres, Replay, Schedule, WorkerConfig};
+use zirbana_jobs::{
+    DeadLetterCause, DeadLetterFilter, EffectOutcome, ErrorCode, GroupChange, InitialPosition, JobsError, NewJob, Outcome, PositiveDuration, Postgres, Replay, Schedule, StepError, WorkerConfig,
+};
 use zirbana_jobs_tests::versions::an_older_version_finishes_its_runs_and_takes_no_new_job;
 use zirbana_jobs_tests::work;
 use zirbana_postgres::roles::privileges::grant_schema;
@@ -31,7 +37,7 @@ fn purposes(name: &str) -> [QueueDefinition; 4] {
 
 fn code<T>(answer: Result<T, JobsError>) -> Option<ErrorCode> { answer.err().and_then(|refusal| refusal.code()) }
 
-async fn defined(pool: &PgPool, name: &str) -> Result<Option<QueueDefinition>, JobsError> { Ok(Schema::default().queues(pool).await?.remove(name).map(|queue| queue.definition)) }
+async fn defined(pool: &PgPool, name: &str) -> Result<Option<QueueDefinition>, JobsError> { Ok(Schema::default().queue(pool, name).await?.map(|queue| queue.definition)) }
 
 async fn pid(connection: &mut PgConnection) -> Result<i32, sqlx::Error> { sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(connection).await }
 
@@ -174,7 +180,8 @@ async fn a_started_workflow_stays_with_its_version_until_it_is_routed_to_another
     second.step(&started.lease, "charge", NonZero::<u32>::MIN, Some(serde_json::value::to_raw_value(&1)?)).await?;
     second.complete(started.lease.completion(Outcome::Retry { delay: Some(Duration::from_millis(1)), reason: None })).await?;
     schema.send(&pool, ORDERS, &NewJob::new(&"fresh")?).await?;
-    schema.route_to_version(&pool, ORDERS, "v1").await?;
+    let route = || schema.route_to_version(&pool, ORDERS, "v1", None);
+    assert_eq!([route().await?, route().await?], [1, 0], "only the started workflow changes version, once");
     assert_eq!(work(&first).await?.lease.id, started.lease.id, "the run after it was routed to v1");
     assert_eq!(work(&second).await?.decode::<&str>()?, "fresh", "a new job beside it");
     Ok(server.dropped(&pool).await?)
@@ -253,9 +260,33 @@ async fn finished_work_goes_once_its_window_has_passed_and_unfinished_work_keeps
     for queue in [ORDERS, "idle"] {
         schema.signal(&pool, queue, "paid", &1).await?;
     }
-    for number in 0..2 {
-        schema.send(&pool, "events", &NewJob::new(&number)?).await?;
-    }
+    let order = NewJob::new(&"payment")?.with_key("order-7".to_owned());
+    schema.send(&pool, "events", &order).await?;
+    sqlx::query("CREATE TABLE charge (key uuid PRIMARY KEY, receipt uuid NOT NULL DEFAULT uuidv7())").execute(&pool).await?;
+    let reader = jobs.stream("events".to_owned(), "payments".to_owned(), InitialPosition::Start, WorkerConfig::default());
+    let (stop, payment) = (CancellationToken::new(), Cell::new(None));
+    let run = reader.run(NonZero::<u16>::MIN, stop.cancelled(), async |delivery| {
+        let lookup = async |key: Uuid, _: Option<&str>| {
+            let receipt = sqlx::query_scalar("SELECT receipt::text FROM charge WHERE key = $1").bind(key).fetch_optional(&pool).await?;
+            Ok(receipt.map_or(EffectOutcome::Absent, |receipt| EffectOutcome::Applied { result: (), receipt: Some(receipt) }))
+        };
+        let dispatch = async |key| {
+            let receipt = sqlx::query_scalar("INSERT INTO charge (key) VALUES ($1) RETURNING receipt::text").bind(key).fetch_one(&pool).await?;
+            Ok::<_, sqlx::Error>(EffectOutcome::Unknown { receipt: Some(receipt) })
+        };
+        let result = delivery.step_external("charge", lookup, dispatch).await;
+        payment.set(Some((delivery.envelope().lease.id, result)));
+        stop.cancel();
+        Outcome::Retry { delay: None, reason: None }
+    });
+    timeout(Duration::from_secs(30), run).await??;
+    let (payment, reported) = payment.into_inner().ok_or("the stream reader did not handle the payment")?;
+    let (key, receipt) = match reported {
+        Err(StepError::Worker(JobsError::ExternalUnknown { key, receipt: Some(receipt), source: None })) => Ok((key, receipt)),
+        other => Err(format!("expected an unresolved payment with a saved receipt, got {other:?}")),
+    }?;
+    assert!(schema.cancel(&pool, "events", payment).await?);
+    schema.send(&pool, "events", &NewJob::new(&1)?).await?;
     schema.send(&pool, "mail", &NewJob::new(&1)?).await?;
     while schema.statistics(&pool).await?.outboxes.is_empty() || sqlx::query_scalar("SELECT EXISTS (SELECT FROM jobs.stream_buffer)").fetch_one(&pool).await? {
         schema.maintain(&pool).await?;
@@ -269,17 +300,100 @@ async fn finished_work_goes_once_its_window_has_passed_and_unfinished_work_keeps
     )))
     .execute(&pool)
     .await?;
-    until(&pool, "pg_try_advisory_xact_lock(hashtextextended('jobs.maintain', 0)) AND jobs.maintain() >= '0'").await?;
+    let maintain = || until(&pool, "pg_try_advisory_xact_lock(hashtextextended('jobs.maintain', 0)) AND jobs.maintain() >= '0'");
+    maintain().await?;
+    let filter = DeadLetterFilter { cause: Some(DeadLetterCause::Cancelled), key: order.key, group: Some("payments".to_owned()), limit: NonZero::<u16>::MIN, .. };
+    let cancelled = schema.dead_letters(&pool, "events", filter).await?;
+    let [cancelled] = cancelled.as_array().ok_or_else(|| format!("expected the cancelled payment after maintenance, got {cancelled:?}"))?;
+    assert_eq!((cancelled.id, cancelled.decode::<&str>()?), (payment, "payment"));
+    assert_matches!(cancelled.pending_effects.as_slice(), [effect] if (effect.key, effect.name.as_str(), effect.receipt.as_deref()) == (key, "charge", Some(receipt.as_str())));
+    assert_eq!(schema.replay(&pool, "events", cancelled.id, cancelled.finished).await?, Replay::Unavailable);
+    assert!(schema.release_dead(&pool, "events", cancelled.id, cancelled.finished).await?);
+    maintain().await?;
+    assert_eq!(schema.delete_group(&pool, "events", "payments").await?, GroupChange::HeldDeadLetters);
+    assert!(schema.discard_dead(&pool, "events", cancelled.id, cancelled.finished).await?);
+    let letters = schema.dead_letters(&pool, ORDERS, NonZero::<u16>::MAX).await?;
+    let [letter] = letters.as_array().ok_or_else(|| format!("expected one failure after maintenance, got {letters:?}"))?;
+    assert_eq!((letter.cause, letter.decode::<usize>()?, letter.released_at), (DeadLetterCause::Failed, 1, None));
+    let failures = schema.dead_letter_events(&pool, NonZero::<u16>::MAX, None).await?;
+    assert_matches!(failures.as_slice(), [event] if (event.queue.as_str(), event.id, event.finished, event.cause) == (ORDERS, letter.id, letter.finished, letter.cause));
+    assert_eq!(schema.replay(&pool, ORDERS, letter.id, letter.enqueued).await?, Replay::Unavailable);
+    assert!(!schema.discard_dead(&pool, ORDERS, letter.id, letter.enqueued).await?);
+    let release = |finished| schema.release_dead(&pool, ORDERS, letter.id, finished);
+    assert_eq!([release(letter.enqueued).await?, release(letter.finished).await?, release(letter.finished).await?], [false, true, false], "only the observed failure can be released, once");
+    let retained = schema.dead_letter_events(&pool, NonZero::<u16>::MAX, None).await?;
+    assert_eq!(retained.len(), usize::from(kept > 0));
+    assert!(retained.iter().all(|event| event.id == letter.id && event.released_at.is_some()));
+    maintain().await?;
     let finished = sqlx::query_scalar::<_, i64>(
         "SELECT (SELECT count(*) FROM jobs.job WHERE finished_at IS NOT NULL) + (SELECT count(*) FROM jobs.signal WHERE queue = 'idle') + (SELECT count(*) FROM jobs.stream_record) + (SELECT \
             count(*) FROM jobs.outbox)",
     );
     assert_eq!(finished.fetch_one(&pool).await?, kept, "a done and a dead job, a signal, two records and a delivered message, {beyond} past their windows");
+    assert_eq!(schema.discard_dead(&pool, ORDERS, letter.id, letter.finished).await?, kept > 0, "only retained failures can be discarded");
+    assert_matches!(schema.status(&pool, ORDERS, letter.id).await?, None);
     let unfinished = sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT (SELECT count(*) FROM jobs.job WHERE finished_at IS NULL), (SELECT count(*) FROM jobs.workflow_step s JOIN jobs.job j ON j.id = s.job WHERE j.finished_at IS NULL), (SELECT \
             count(*) FROM jobs.signal WHERE queue = $1)",
     );
     assert_eq!(unfinished.bind(ORDERS).fetch_one(&pool).await?, (1, 1, 1), "the unfinished job, its step, and the signal it may still wait for");
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn a_dead_letter_scan_pages_across_shared_finish_times_and_releases_only_observed_failures() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let pool = installed(&server, "dead_pages", &[local(ORDERS), local("mail")]).await?;
+    let jobs = Postgres::new(pool.clone(), Schema::default());
+    let mut expected = Vec::new();
+    for queue in [ORDERS, "mail"] {
+        let worker = jobs.queue(queue.to_owned(), WorkerConfig::default());
+        for number in 0..2 {
+            let id = schema.send(&pool, queue, &NewJob::new(&number)?).await?;
+            worker.complete(work(&worker).await?.lease.completion(Outcome::Failed { reason: None })).await?;
+            expected.push((queue, id));
+        }
+    }
+    sqlx::query("UPDATE jobs.job SET finished_at = now()").execute(&pool).await?;
+    expected.sort_unstable();
+    let mut found = Vec::new();
+    for _ in &expected {
+        let page = schema.dead_letter_events(&pool, NonZero::<u16>::MIN, found.last()).await?;
+        found.extend(page);
+    }
+    assert_eq!(found.iter().map(|event| (event.queue.as_str(), event.id)).collect::<Vec<_>>(), expected);
+    let first = found.first().ok_or("no dead letters were read")?;
+    assert!(schema.discard_dead(&pool, &first.queue, first.id, first.finished).await?);
+    assert_eq!(schema.release_dead_batch(&pool, found.iter().take(3)).await?, 2);
+    assert_eq!(schema.release_dead_batch(&pool, found.iter().take(3)).await?, 0);
+    let retained = schema.dead_letter_events(&pool, NonZero::<u16>::MAX, None).await?;
+    assert_eq!(retained.iter().map(|event| event.released_at.is_some()).collect::<Vec<_>>(), [true, true, false]);
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn a_retained_key_survives_payload_expiry_and_can_be_reused_after_its_window() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let pool = installed(&server, "claims", &[local(ORDERS)]).await?;
+    let worker = Postgres::new(pool.clone(), schema.clone()).queue(ORDERS.to_owned(), WorkerConfig::default());
+    let hold = const { PositiveDuration::new(Duration::from_hours(14 * 24)).unwrap() };
+    let job = NewJob::new(&"charge order")?.with_key("order-7".to_owned()).with_key_retention(hold);
+    let id = schema.send(&pool, ORDERS, &job).await?;
+    let delivery = work(&worker).await?;
+    worker.complete(delivery.lease.completion(Outcome::Completed)).await?;
+    let mut aged = pool.begin().await?;
+    sqlx::query("UPDATE jobs.job SET finished_at = finished_at - interval '8 days' WHERE id = $1").bind(id).execute(&mut *aged).await?;
+    sqlx::query("UPDATE jobs.key_claim SET expires_at = expires_at - interval '8 days' WHERE job = $1").bind(id).execute(&mut *aged).await?;
+    aged.commit().await?;
+    until(&pool, "pg_try_advisory_xact_lock(hashtextextended('jobs.maintain', 0)) AND jobs.maintain() >= '0'").await?;
+    let status = schema.status(&pool, ORDERS, id).await?;
+    assert_eq!((status, schema.send(&pool, ORDERS, &job).await?), (None, id), "the payload expired and submitting its key returns the old job ID");
+    sqlx::query("UPDATE jobs.key_claim SET expires_at = expires_at - interval '7 days' WHERE job = $1").bind(id).execute(&pool).await?;
+    let fresh = schema.send(&pool, ORDERS, &job).await?;
+    assert_ne!(fresh, id, "a submit after the hold returns a new job ID");
+    let returned = work(&worker).await?;
+    assert_eq!((returned.lease.id, returned.decode::<&str>()?), (fresh, "charge order"), "one new charge is available to a worker");
+    worker.complete(returned.lease.completion(Outcome::Completed)).await?;
     Ok(server.dropped(&pool).await?)
 }
 
@@ -291,7 +405,7 @@ async fn a_stream_past_its_size_drops_its_oldest_records_and_tells_the_reader_ho
     for number in 0..25 {
         schema.send(&pool, "events", &NewJob::new(&number)?).await?;
     }
-    let reader = Postgres::new(pool.clone(), Schema::default()).stream("events".to_owned(), "mail".to_owned(), zirbana_jobs::InitialPosition::Start, WorkerConfig::default());
+    let reader = Postgres::new(pool.clone(), Schema::default()).stream("events".to_owned(), "mail".to_owned(), InitialPosition::Start, WorkerConfig::default());
     let first = work(&reader).await?;
     until(&pool, "NOT EXISTS (SELECT FROM jobs.stream_buffer)").await?;
     schema.define(&pool, &stored(Some(NonZero::<u64>::MIN))).await?;
@@ -323,7 +437,7 @@ async fn a_group_has_nothing_left_to_read_once_its_records_expired_though_a_dump
     let mut dump = pool.begin().await?;
     sqlx::query("LOCK TABLE jobs.stream_record IN ACCESS SHARE MODE").execute(&mut *dump).await?;
     schema.maintain(&pool).await?;
-    let reader = Postgres::new(pool.clone(), Schema::default()).stream("events".to_owned(), "mail".to_owned(), zirbana_jobs::InitialPosition::Start, WorkerConfig::default());
+    let reader = Postgres::new(pool.clone(), Schema::default()).stream("events".to_owned(), "mail".to_owned(), InitialPosition::Start, WorkerConfig::default());
     tokio::select! {
         early = work(&reader) => return Err(format!("{early:?} though every record expired").into()),
         opened = until(&pool, "EXISTS (SELECT FROM jobs.consumer_group)") => opened?,
@@ -337,10 +451,13 @@ async fn a_group_has_nothing_left_to_read_once_its_records_expired_though_a_dump
 #[tokio::test]
 async fn a_replayed_dead_letter_holds_its_reader_at_the_limit_until_it_ends() -> Result<(), Box<dyn Error>> {
     let (server, schema) = (shared::postgres().await?, Schema::default());
-    let pool = installed(&server, "replayed", &[stream("events", StreamStorage { partition_size: const { NonZero::new(2).unwrap() }, max_bytes: None })]).await?;
-    let reader = Postgres::new(pool.clone(), Schema::default()).stream("events".to_owned(), "mail".to_owned(), zirbana_jobs::InitialPosition::Start, WorkerConfig::default());
+    let events = stream("events", StreamStorage { partition_size: const { NonZero::new(2).unwrap() }, max_bytes: None });
+    let pool = installed(&server, "replayed", &[local(ORDERS), events]).await?;
+    let reader = Postgres::new(pool.clone(), schema.clone()).stream("events".to_owned(), "mail".to_owned(), InitialPosition::Start, WorkerConfig::default());
+    let order = NewJob::new(&7)?.with_key("order-7".to_owned());
     let job = NewJob::new(&1)?;
-    schema.send_batch(&pool, core::iter::repeat_n(("events", &job), 4)).await?;
+    schema.send(&pool, "events", &order).await?;
+    schema.send_batch(&pool, core::iter::repeat_n(("events", &job), 3)).await?;
     let dead = work(&reader).await?;
     reader.complete(dead.lease.completion(Outcome::Failed { reason: None })).await?;
     for _ in 1..4 {
@@ -348,10 +465,27 @@ async fn a_replayed_dead_letter_holds_its_reader_at_the_limit_until_it_ends() ->
         reader.complete(next.lease.completion(Outcome::Completed)).await?;
     }
     schema.send_batch(&pool, core::iter::repeat_n(("events", &job), 2)).await?;
-    let replayed = schema.replay(&pool, dead.lease.id).await?;
+    let letters = async |group: &str| {
+        let filter = DeadLetterFilter { limit: NonZero::<u16>::MIN, key: order.key.clone(), group: Some(group.to_owned()), .. };
+        schema.dead_letters(&pool, "events", filter).await
+    };
+    let matching = letters("mail").await?;
+    let [letter] = matching.as_array().ok_or_else(|| format!("expected the failed order, got {matching:?}"))?;
+    assert_eq!((letter.id, &letter.key), (dead.lease.id, &order.key));
+    assert_matches!(letters("audit").await?.as_slice(), []);
+    let seek = schema.seek(&pool, "events", "mail", InitialPosition::Start).await?;
+    let delete = schema.delete_group(&pool, "events", "mail").await?;
+    assert_eq!([seek, delete], [GroupChange::HeldDeadLetters; 2], "moving the group cannot erase an unreleased failure");
+    let refused = schema.replay(&pool, ORDERS, letter.id, letter.finished).await?;
+    let replayed = schema.replay(&pool, "events", letter.id, letter.finished).await?;
+    assert_eq!((refused, replayed), (Replay::Unavailable, Replay::Queued), "only the stream can replay its dead letter");
     let again = work(&reader).await?;
-    assert_eq!((replayed, again.position), (Replay::Queued, Some(0)), "the dead letter of the first record, replayed behind the position of its reader");
-    assert!(timeout(Duration::from_millis(500), work(&reader)).await.is_err(), "a reader four records past its oldest unfinished one read on, two allowed");
+    assert_eq!((again.lease.id, again.position), (dead.lease.id, Some(0)), "the dead letter replayed behind its reader");
+    let stats = schema.statistics_for(&pool, "events").await?;
+    assert_matches!(stats.queues.as_slice(), []);
+    assert_matches!(stats.consumer_groups.as_slice(), [group] if (group.position, group.oldest_unfinished, group.blocked, group.lag) == (4, Some(0), true, 3));
+    let next = sqlx::query_scalar::<_, i64>("SELECT l.position FROM jobs.lease('events', ARRAY[uuidv7()], 5, '1 min', NULL, 'mail', true) l").fetch_optional(&pool).await?;
+    assert_eq!(next, None, "the reader cannot advance past its lookahead limit");
     reader.complete(again.lease.completion(Outcome::Completed)).await?;
     assert_eq!(work(&reader).await?.position, Some(4), "the next record once the replayed one ended");
     Ok(server.dropped(&pool).await?)
@@ -371,7 +505,7 @@ async fn a_new_group_begins_at_the_first_record_though_it_opens_while_that_one_i
     let storer = pid(&mut storing).await?;
     sqlx::raw_sql(HOLD).execute(&mut *storing).await?;
     schema.maintain(&mut *storing).await?;
-    let reader = Postgres::new(pool.clone(), Schema::default()).stream("events".to_owned(), "mail".to_owned(), zirbana_jobs::InitialPosition::Start, WorkerConfig::default());
+    let reader = Postgres::new(pool.clone(), Schema::default()).stream("events".to_owned(), "mail".to_owned(), InitialPosition::Start, WorkerConfig::default());
     let opened = {
         let mut opening = pin!(work(&reader));
         tokio::select! {

@@ -1,6 +1,8 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
+use percent_encoding::percent_decode_str;
 use serde::de::{Error, IgnoredAny};
 use serde::{Deserialize, Deserializer};
 use serde_untagged::UntaggedEnumVisitor;
@@ -54,24 +56,16 @@ impl<'description> TryFrom<Keywords<'description>> for SchemaNode<'description> 
 
     fn try_from(keywords: Keywords<'description>) -> Result<Self, Self::Error> {
         let Keywords { description, annotation, r#type, reference, r#const, r#enum, any_of, all_of, items, min_items, properties, pattern_properties, additional_properties, required } = keywords;
-        let field = |(name, node)| (name, Self { required: required.contains(name), ..node });
         let stated = [
-            reference.map(|target| SchemaType::Reference(target.strip_prefix("#/$defs/").unwrap_or(target))),
-            properties.map(|fields| SchemaType::Record(fields.into_iter().map(field).collect())),
+            reference.map(reference_name).map(SchemaType::Reference),
+            properties.map(|fields| SchemaType::Record(required_fields(fields, &required).map(|(name, node, required)| (name, Self { required, ..node })).collect())),
             any_of.map(SchemaType::Union),
             items.map(|item| SchemaType::List { item, non_empty: min_items > 0 }),
             r#const.map(SchemaType::Literal),
             r#enum.map(|words| SchemaType::Union(words.into_iter().map(SchemaType::Literal).map(Self::new).collect())),
         ];
         let maps = pattern_properties.into_values().chain(additional_properties).map(|item| SchemaType::Map(Box::new(item)));
-        let plain = match r#type {
-            Some("string") => Some(SchemaType::String),
-            Some("integer") => Some(SchemaType::Integer),
-            Some("number") => Some(SchemaType::Number),
-            Some("boolean") => Some(SchemaType::Boolean),
-            Some("object") => Some(SchemaType::Record(BTreeMap::new())),
-            _ => None,
-        };
+        let plain = r#type.and_then(SchemaType::primitive);
         let shape = stated.into_iter().flatten().chain(maps).at_most_one().ok().filter(|_| all_of.is_none()).and_then(|shape| shape.or(plain));
         Ok(Self { description, annotation, ..Self::new(shape.ok_or("states no type or more than one. A flattened enum or map needs a field of its own")?) })
     }
@@ -94,6 +88,17 @@ pub(crate) enum SchemaType<'description> {
 }
 
 impl<'description> SchemaType<'description> {
+    pub(crate) fn primitive(name: &str) -> Option<Self> {
+        match name {
+            "string" => Some(Self::String),
+            "integer" => Some(Self::Integer),
+            "number" => Some(Self::Number),
+            "boolean" => Some(Self::Boolean),
+            "object" => Some(Self::Record(BTreeMap::new())),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn reference(&self) -> Option<&'description str> { if let Self::Reference(name) = self { Some(name) } else { None } }
 
     pub(crate) const fn record(&self) -> Option<&BTreeMap<&'description str, SchemaNode<'description>>> { if let Self::Record(fields) = self { Some(fields) } else { None } }
@@ -123,6 +128,17 @@ struct Keywords<'description> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn reference_name(reference: &str) -> &str { reference.strip_prefix("#/$defs/").unwrap_or(reference) }
+
+pub(crate) fn required_fields<'schema, T>(fields: impl IntoIterator<Item = (&'schema str, T)>, required: &BTreeSet<&str>) -> impl Iterator<Item = (&'schema str, T, bool)> {
+    fields.into_iter().map(move |(name, schema)| (name, schema, required.contains(name)))
+}
+
+pub(crate) fn reference_key(name: &str) -> Cow<'_, str> {
+    let decoded = percent_decode_str(name).decode_utf8_lossy();
+    if decoded.contains('~') { Cow::Owned(decoded.replace("~1", "/").replace("~0", "~")) } else { decoded }
+}
 
 fn deserialize_additional_properties<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<SchemaNode<'de>>, D::Error> {
     UntaggedEnumVisitor::new()

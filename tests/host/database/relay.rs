@@ -10,7 +10,8 @@ use uuid::Uuid;
 use zirbana_faults::{Fault, sweep, wire};
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema};
 use zirbana_jobs::postgres::{ConflictResolution, OutboxRelay};
-use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, Postgres, WorkerConfig};
+use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, PositiveDuration, Postgres, WorkerConfig};
+use zirbana_jobs_tests::work;
 
 use super::queue::{installed, local, remote};
 use super::server::until;
@@ -198,21 +199,16 @@ async fn a_restored_destination_receives_what_it_lost_and_nothing_it_had_finishe
 }
 
 #[tokio::test]
-async fn a_job_run_again_after_its_database_was_restored_sends_its_messages_again() -> Result<(), Box<dyn Error>> {
+async fn restoring_the_sender_repeats_only_messages_without_a_retained_key() -> Result<(), Box<dyn Error>> {
     let server = shared::postgres().await?;
     let (source, target) = pair(&server).await?;
     send(&source, ORDERS, "order").await?;
+    let messages = [NewJob::new(&"receipt")?.with_key("order".to_owned()).with_key_retention(PositiveDuration::week()), NewJob::new(&"invoice")?];
     let handled = async || {
         let worker = Postgres::new(source.clone(), Schema::default()).queue(ORDERS.to_owned(), WorkerConfig::default());
         let stop = tokio_util::sync::CancellationToken::new();
         let run = worker.run(NonZero::<u16>::MIN, stop.cancelled(), async |delivery| {
-            let sent = delivery.complete_in_transaction(async |connection| {
-                for payload in ["receipt", "invoice"] {
-                    let job = NewJob::new(&payload).map_err(JobsError::from)?;
-                    Schema::default().send(&mut *connection, MAIL, &job).await?;
-                }
-                Ok::<_, JobsError>(())
-            });
+            let sent = delivery.complete_in_transaction(async |connection| Schema::default().send_batch(connection, messages.iter().map(|job| (MAIL, job))).await.map(drop));
             let outcome = sent.await.map_or(Outcome::Failed { reason: None }, |()| Outcome::Completed);
             stop.cancel();
             outcome
@@ -221,8 +217,14 @@ async fn a_job_run_again_after_its_database_was_restored_sends_its_messages_agai
         relayed(&source, &target).await
     };
     taken_back(&server, &source, handled).await?;
+    let receiver = Postgres::new(target.clone(), Schema::default()).queue(MAIL.to_owned(), WorkerConfig::default());
+    for _ in &messages {
+        receiver.complete(work(&receiver).await?.lease.completion(Outcome::Completed)).await?;
+    }
     handled().await?;
-    assert_eq!(received(&target).await?, ["receipt", "invoice", "receipt", "invoice"], "messages of both runs");
+    let mut delivered = received(&target).await?;
+    delivered.sort_unstable();
+    assert_eq!(delivered, ["invoice", "invoice", "receipt"], "the receiver held the key after completing the first batch");
     server.dropped(&source).await?;
     Ok(server.dropped(&target).await?)
 }
@@ -246,7 +248,7 @@ async fn a_message_changed_after_its_receipt_waits_for_its_resolution_and_blocks
     relayed(&source, &target).await?;
     send(&source, MAIL, "later").await?;
     relayed(&source, &target).await?;
-    let conflicts = schema.conflicts(&source, MAIL, NonZero::<u16>::MAX).await?;
+    let conflicts = schema.conflicts(&source, MAIL, NonZero::<u16>::MAX, None).await?;
     let held = conflicts.iter().map(|held| (held.id, held.payload.get().to_owned())).collect::<BTreeMap<_, _>>();
     assert_eq!(held, BTreeMap::from([(id, r#""changed""#.to_owned())]), "messages whose content differs from their receipt");
     let unknown = schema.resolve_conflict(&source, "unknown", id, resolution).await;

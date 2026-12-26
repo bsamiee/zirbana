@@ -33,6 +33,7 @@ google = ["dep:futures", "dep:google-cloud-bigquery-v2", "dep:google-cloud-billi
 hostinger = ["zirbana-accounts/hostinger"]
 
 [dependencies]
+schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
 async-trait.workspace = true
 aws-sdk-costexplorer = { workspace = true, optional = true }
 aws-types = { workspace = true, optional = true }

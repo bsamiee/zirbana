@@ -71,9 +71,15 @@ impl Server<'_> {
         claimed(connection).await
     }
 
-    pub(crate) async fn record_schema(&self, database: &str, roles: &RoleNames, (digest, basis): (&str, String)) -> Result<(), PostgresError> {
+    pub(crate) async fn record_schema(&self, database: &str, roles: &RoleNames, digest: &str, (basis, catalog): (String, String)) -> Result<(), PostgresError> {
         let recording = self.endpoints.with_session(database, async |connection| {
-            OwnershipComment::update(connection, (database, self.owner), |mark| OwnershipComment { schema: Some(SchemaState::Applied(digest.to_owned())), schema_basis: Some(basis), ..mark }).await?;
+            OwnershipComment::update(connection, (database, self.owner), |mark| OwnershipComment {
+                schema: Some(SchemaState::Applied(digest.to_owned())),
+                schema_basis: Some(basis),
+                schema_catalog: Some(catalog),
+                ..mark
+            })
+            .await?;
             self.reconcile_privileges(connection, roles, PrivilegeScope::Managed).await
         });
         recording.await

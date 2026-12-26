@@ -46,7 +46,7 @@ impl Studio {
     async fn holding(change: impl FnOnce(&mut Snapshot) -> Result<(), Box<dyn Error>>) -> Result<Self, Box<dyn Error>> {
         let (home, environment, started) = (tempfile::tempdir()?, literal!(Name, "production"), Timestamp::now());
         let root = home.path().to_owned();
-        let host = Host { root: root.clone(), home: root, path: env::var_os("PATH").unwrap_or_default(), engine: Engine::read(env::current_exe()?)?, auth_config: None, doppler_token: None, started };
+        let host = Host { root: root.clone(), secret_root: None, sql: None, home: root, path: env::var_os("PATH").unwrap_or_default(), engine: Engine::read(env::current_exe()?)?, started };
         let store = ClaimStore::new(Files::new(EngineHome::User(&host.home).path(Location::Directory(Directory::Store))), &literal!(Name, "tools"), None);
         let holder = Holder { user: "ann".into(), host: "laptop".into(), program: "zirbana 0.1.0".into(), command: "apply production".into(), started };
         let claim = store.open(&environment, Scope::everything(), &holder).await?;
@@ -97,7 +97,7 @@ fn object(id: &str, owner: Option<Uuid>) -> Value { json!({ "identity": { "id": 
 
 fn volume_on(state: &mut Snapshot, machine: &str, owner: &str) -> Result<(), Box<dyn Error>> {
     let replica = Replica { owner: owner.parse()?, machine: Some(machine.parse()?), number: None };
-    state.volumes.0.insert(MountPoint { replica, path: "/data".to_owned() }, Retained { volume: "store".to_owned(), created: None });
+    state.volumes.0.insert(MountPoint { replica, path: "/data".to_owned() }, Retained { volume: "store".to_owned(), created: None, backing: None });
     Ok(())
 }
 

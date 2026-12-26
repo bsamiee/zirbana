@@ -33,7 +33,7 @@
             "processes": {
                 "web": { "port": 3000 },
                 "fill": { "run": { "seed": "db" }, "timeout": "10m" },
-                "import": { "run": { "seed": { "refused": "cache" } }, "port": { "refused": 4000 }, "keep": { "ready": { "refused": "notify" } } }
+                "import": { "run": { "seed": { "refused": "cache" } }, "port": { "refused": 4000 }, "keep": { "ready": { "refused": { "tcp": 4000 } } } }
             }
         },
         {
@@ -94,7 +94,7 @@
             "resources": { "api": { "process": "app:pair/process:api" }, "sent": { "refused": { "queue": { "name": "mail" } } } },
             "processes": {
                 "api": { "port": 3003, "keep": { "ready": { "http": "/health" } } },
-                "web": { "port": 3004, "keep": { "ready": { "refused": "notify" } } },
+                "web": { "port": 3004, "keep": { "ready": { "tcp": 3004 } } },
                 "work": { "keep": { "ready": { "refused": { "http": "/health" } } } },
                 "watch": { "timeout": { "refused": "5m" }, "keep": { "ready": { "http": ":9100/health" } } }
             }

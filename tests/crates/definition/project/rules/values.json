@@ -6,6 +6,9 @@
         {
             "id": "app:shop",
             "source": { "node": { "path": "./shop" } },
+            "env": {
+                "LABEL": { "join": { "parts": ["item-", { "join": { "parts": [{ "admitted": "blue", "excluded": [{ "join": { "parts": [false] } }] }] } }] } }
+            },
             "resources": {
                 "db": {
                     "postgres": {
@@ -18,10 +21,11 @@
                 },
                 "login": { "identity": { "callback": { "admitted": "/login", "excluded": ["/login?next=/"] } } }
             },
-            "processes": { "web": { "port": 3000, "keep": { "ready": { "admitted": { "tcp": 3000 }, "excluded": [{}, { "tcp": 3000, "exec": ["true"] }, "started"] } } } }
+            "processes": { "web": { "port": 3000, "keep": { "ready": { "admitted": { "tcp": 3000 }, "excluded": [{}, { "tcp": 3000, "exec": ["true"] }, "started", "notify"] } } } }
         }
     ],
     "local": {
+        "containers": [{ "id": "container:told", "image": "busybox:1.37.0", "keep": { "ready": { "admitted": { "exec": ["true"] }, "excluded": ["notify"] } } }],
         "daemons": [
             { "id": "daemon:net", "command": { "admitted": ["net"], "excluded": [[]] } },
             { "id": "daemon:sync", "command": ["sync"], "after": { "admitted": ["daemon:net"], "excluded": [["daemon:net", "daemon:net"]] } }

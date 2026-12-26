@@ -1,5 +1,6 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub mod discovery;
 pub mod dotnet;
 pub mod evaluation;
 mod node;
@@ -28,7 +29,7 @@ use crate::image::dockerfile::{Steps, exec_form};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const AUTOMATIC: [&str; 3] = ["BUILDPLATFORM", "TARGETARCH", "TARGETPLATFORM"];
+const AUTOMATIC: [&str; 4] = ["BUILDPLATFORM", "SOURCE_DATE_EPOCH", "TARGETARCH", "TARGETPLATFORM"];
 
 const REPOSITORY: &str = "/repo";
 
@@ -86,6 +87,7 @@ pub struct Application {
     pub arguments: BTreeMap<VariableName, String> = BTreeMap::new(),
     pub secrets: BTreeSet<VariableName> = BTreeSet::new(),
     pub images: Option<BaseImages> = None,
+    pub packages: SystemPackages = SystemPackages { .. },
 }
 
 impl Application {
@@ -112,6 +114,20 @@ impl Application {
 pub struct BaseImages {
     pub builder: PinnedImage,
     pub runtime: PinnedImage,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemPackages {
+    pub builder: BTreeSet<String> = BTreeSet::new(),
+    pub runtime: BTreeSet<String> = BTreeSet::new(),
+}
+
+pub(crate) fn install_packages(packages: &BTreeSet<String>) -> Result<Option<String>, EcosystemError> {
+    Ok((!packages.is_empty())
+        .then(|| {
+            shlex::try_join(packages.iter().map(String::as_str)).map(|packages| format!("apt-get update && apt-get install -y --no-install-recommends -- {packages} && rm -rf /var/lib/apt/lists/*"))
+        })
+        .transpose()?)
 }
 
 #[derive(Deserialize)]
@@ -154,6 +170,10 @@ pub enum EcosystemError {
     Unlisted { folder: PathBuf, root: PathBuf },
     #[error("`{}` is outside the repository", path.display())]
     Outside { path: PathBuf },
+    #[error("`{}` is outside the Dockerfile context `{}`", path.display(), named(context))]
+    OutsideContext { path: PathBuf, context: PathBuf },
+    #[error("runtime system packages need a Debian-based static file server image. Set `images.runtime` or remove `packages.runtime`")]
+    StaticPackages,
     #[error("could not read {input}")]
     Malformed { input: String, source: Box<dyn core::error::Error + Send + Sync> },
     #[error("`{}` states Node {range}, which none of {} satisfies", path.display(), offered.iter().format(", "))]
@@ -192,8 +212,21 @@ struct Workspace<'held> {
 
 impl<'held> Workspace<'held> {
     fn new<T: Copy>(project: &Path, markers: &[(&'static str, T)], held: &'held BTreeMap<String, Vec<u8>>) -> Result<(Self, Option<Marker<'held, T>>), EcosystemError> {
+        Self::with_fallback(project, markers, None, held)
+    }
+
+    fn with_fallback<T: Copy>(
+        project: &Path,
+        markers: &[(&'static str, T)],
+        fallback: Option<(&'static str, T)>,
+        held: &'held BTreeMap<String, Vec<u8>>,
+    ) -> Result<(Self, Option<Marker<'held, T>>), EcosystemError> {
         let folder = join_within("", project)?;
-        let marking = |at: &str| markers.iter().filter_map(|&(name, tool)| Some((name, (tool, held.get_key_value(&join(at, name))?)))).collect::<Vec<_>>();
+        let marking = |at: &str| {
+            let found = |(name, tool)| Some((name, (tool, held.get_key_value(&join(at, name))?)));
+            let markers = markers.iter().copied().filter_map(found).collect::<Vec<_>>();
+            if markers.is_empty() { fallback.and_then(found).into_iter().collect() } else { markers }
+        };
         let nearest = Path::new(&folder).ancestors().filter_map(Path::to_str).map(|at| (at, marking(at))).find(|(_, found)| !found.is_empty());
         let (root, found) = nearest.unwrap_or_default();
         let marker = uncontested(Path::new(root), found)?.map(|(tool, (path, bytes))| {

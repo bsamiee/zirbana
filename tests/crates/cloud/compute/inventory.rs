@@ -49,13 +49,13 @@ fn account(run: impl AsyncFnOnce(&Internet, &Team) -> Outcome) -> Outcome {
 
 async fn surveyed(compute: &dyn Compute) -> [SurveySummary; 5] {
     let recorded = [("1", "1", Some(Uuid::from_u128(1))), ("192.0.2.1", "192.0.2.1", None), ("2001:db8::1", "2001:db8::1@2025-06-01T00:00:00Z", None)];
-    let objects = recorded.map(|(id, immutable, owner)| Recorded { identity: Identity { id: id.to_owned(), immutable: immutable.to_owned() }, owner, account: None });
+    let objects = recorded.map(|(id, immutable, owner)| Recorded { identity: Identity { id: id.to_owned(), immutable: immutable.to_owned() }, owner, account: None, scope: None });
     let (size, web) = (Size::Named("s-2vcpu-2gb".to_owned()), Attachment { machine: "1".to_owned(), interface: None });
     let wanted = Declared {
-        machines: ["4", "5"].map(|id| Declaration { id, changes: vec![Change::Resize(&size)] }).into(),
+        machines: ["4", "5"].map(|id| Declaration::new(id, [Change::Resize(&size)])).into(),
         disks: vec![(AttachmentDeclaration { id: "data", attachment: Some(&web) }, None), (AttachmentDeclaration { id: "gone", .. }, None)],
-        snapshots: vec![Declaration { id: "nightly", changes: Vec::new() }],
-        images: vec![Declaration { id: "golden", changes: Vec::new() }],
+        snapshots: vec![Declaration::new("nightly", [])],
+        images: vec![Declaration::new("golden", [])],
         addresses: vec![AttachmentDeclaration { id: "192.0.2.1", attachment: Some(&web) }],
     };
     let Inventory { machines, disks, snapshots, images, addresses } = compute.survey(&Records { objects: objects.into(), requests: [Uuid::from_u128(2)].into() }, &wanted).await;

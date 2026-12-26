@@ -1,6 +1,6 @@
 use core::net::{Ipv4Addr, SocketAddr};
 use core::{num::NonZero, time::Duration};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
@@ -27,13 +27,14 @@ impl Administration {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Route<'route> {
+pub struct Route<'route, T = SocketAddr> {
     pub host: &'route str,
     pub path: Option<&'route str>,
     pub entry_point: &'route str,
     pub terminates_tls: bool,
-    pub backends: &'route NEBTreeSet<SocketAddr>,
+    pub backends: &'route NEBTreeSet<T>,
     pub response_timeout: Option<Duration>,
+    pub health: Option<&'route BTreeMap<T, configuration::Health>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +45,14 @@ pub enum RouteError {
     Duplicate { host: String, path: String, entry_point: String },
     #[error("Traefik upstream {0} has no replacement address")]
     Upstream(String),
+    #[error("Traefik upstream {0} has no health check in a monitored group")]
+    MissingHealth(String),
+    #[error("could not resolve Traefik upstream {host}")]
+    Resolve {
+        host: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("could not write a Traefik configuration as JSON")]
     Encode(#[from] serde_json::Error),
     #[error("could not read the JSON of a Traefik file or answer")]

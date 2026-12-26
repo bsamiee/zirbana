@@ -7,7 +7,7 @@ use itertools::Itertools;
 use zirbana::reference::{Address, Segment};
 use zirbana::resource::connection::Encoding;
 use zirbana::resource::message::{Form, Message};
-use zirbana::resource::postgres::Setting;
+use zirbana::values::SettingValue;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -17,7 +17,7 @@ pub(crate) trait Syntax: Lang<Item: Clone> {
 
     fn scalar(encoding: Encoding) -> &'static str;
 
-    fn constant(values: &[Setting]) -> Tokens<Self>;
+    fn constant(values: &[SettingValue]) -> Tokens<Self>;
 
     fn list(item: Tokens<Self>) -> Tokens<Self>;
 

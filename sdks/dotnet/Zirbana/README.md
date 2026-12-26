@@ -2,11 +2,15 @@
 
 `Zirbana` gives a .NET app typed connections to its PostgreSQL database, cache, bucket and queues, and sends jobs inside the app's own transactions. [Zirbana](https://github.com/bsamiee/zirbana) runs the app: a team declares its backend in `backend.ts` or `backend.py`, starts it on a laptop and deploys it to Linux machines.
 
+Download the [installation bundle](https://github.com/bsamiee/zirbana/blob/main/README.md#01-start). Add `<add key="local" value="vendor/zirbana" />` to `packageSources` in the repository's `NuGet.Config` and keep the packages in that repository. Replace `Shop` with the project folder.
+
 ```sh
-dotnet add package Zirbana
+mkdir -p vendor/zirbana
+cp "$bundle"/nuget/*.nupkg vendor/zirbana/
+(cd Shop && dotnet package add Zirbana --version "$version")
 ```
 
-It needs .NET 10 or later, and a driver such as Npgsql, as it holds none. No version is on NuGet before the first release. Until then, add a `ProjectReference` to `sdks/dotnet/Zirbana/Zirbana.csproj` in a checkout of the repository.
+Use .NET 10 or later and a PostgreSQL driver such as Npgsql. To develop the SDK itself, add a `ProjectReference` to `sdks/dotnet/Zirbana/Zirbana.csproj` in a checkout of the repository.
 
 To handle jobs, test against real databases or run commands, use [Zirbana.Engine](https://github.com/bsamiee/zirbana/blob/main/sdks/dotnet/Zirbana.Engine/README.md).
 
@@ -39,7 +43,7 @@ Console.WriteLine(await command.ExecuteScalarAsync());
 Run it with its database and variables. It prints `shop_db`.
 
 ```sh
-npx zirbana exec app:shop -- dotnet run --project Shop
+zirbana exec app:shop -- dotnet run
 ```
 
 - `PoolConnectionString` suits most queries. `ConnectionString` is a direct connection, for `LISTEN`, advisory locks and other session state
@@ -64,7 +68,7 @@ await using NpgsqlTransaction transaction = await connection.BeginTransactionAsy
 
 await using NpgsqlCommand insert = new("INSERT INTO orders (id) VALUES ($1)", connection) { Parameters = { new() { Value = "A-1" } } };
 await insert.ExecuteNonQueryAsync();
-string id = await Resources.Receipts.Read().SendAsync(connection, new Order("A-1"), new SendOptions { Delay = TimeSpan.FromMinutes(5) });
+string id = await Resources.Receipts.Read().SendAsync(connection, new Order("A-1"), new SendOptions { Delay = TimeSpan.FromMinutes(5), Key = "A-1", KeyRetention = TimeSpan.FromDays(1) });
 await transaction.CommitAsync();
 Console.WriteLine($"Sent job {id}");
 
@@ -74,9 +78,13 @@ internal sealed record Order(string Id);
 - Without an open transaction, the job is sent at once and stays when a later statement fails
 - With Entity Framework Core, pass `context.Database.GetDbConnection()` after `BeginTransactionAsync`
 - Payloads keep the property names of C#, here `Id`. Pass `JsonSerializerOptions.Web` for a handler that expects `id`
-- When a queue declares a `message`, its connection is a `MessageConnection<QueueSenderConnection, Order>`, and `SendAsync` takes an `Order` alone
+- With an object schema in `message`, the sender is a `MessageConnection<QueueSenderConnection, ReceiptsMessage>`
+- Pass the generated `ReceiptsMessage` to `SendAsync`
 - Trimmed apps and those compiled ahead of time pass the options of their own `JsonSerializerContext`, such as `ShopJson.Default.Options`
-- Streams take records with the same call. Records with one `Key` are handled one after another
+- Queues reserve `Key` while a job is unfinished. `KeyRetention` extends it after completion, failure or cancellation, even past payload expiry
+- Duplicate sends return the original job ID in the receiving database
+- Forwarded sends return the outbox ID before the receiver checks for duplicates
+- Streams handle records with one `Key` in order and reject `KeyRetention`
 
 `SignalAsync` answers the jobs of a queue that [wait for a name](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md#05-workflows), once its transaction commits. It returns how many of them resume, and 0 for a queue in another database.
 

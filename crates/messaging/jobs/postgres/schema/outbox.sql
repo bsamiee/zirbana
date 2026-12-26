@@ -11,6 +11,7 @@ declare
     sent record;
     built json;
 begin
+    perform jobs.prepare_write();
     update jobs.outbox o set acknowledged_at = null, accepted_position = null, retention = null from jobs.installation s
         where next_batch.answers is null and o.queue in (select json_array_elements_text(next_batch.target->'wanted')) and o.conflicted_at is null
           and o.accepted_position > coalesce((next_batch.target->'positions'->>s.origin::text)::bigint, 0);
@@ -23,7 +24,7 @@ begin
     select coalesce(array_agg(distinct concat_ws(': ', a.queue, a.refusal)) filter (where a.conflicted_at is not null), '{}') into conflicts from answered a;
     update jobs.queue q set receipts_pruned_through = a.position from json_to_recordset(next_batch.answers) a (queue text, position bigint, outcome text)
         where a.outcome = 'pruned' and q.name = a.queue and q.remote_app <> '';
-    for sent in select o.id, q.name as queue, q.stream, o.message, o.headers, o.key, o.signal, o.delay - least(o.delay, greatest(clock_timestamp() - o.sent_at, '0')) as delay, o.sent_at,
+    for sent in select o.id, q.name as queue, q.stream, o.message, o.headers, o.key, o.key_retention, o.signal, o.delay - least(o.delay, greatest(clock_timestamp() - o.sent_at, '0')) as delay, o.sent_at,
                        encode(o.digest, 'hex') as digest, o.position
                 from json_to_recordset(next_batch.target->'queues') t (name text, stream boolean) join jobs.queue q on (q.name, q.stream) = (t.name, t.stream) cross join lateral (
                     select o.* from jobs.outbox o where o.queue = q.name and o.acknowledged_at is null and o.conflicted_at is null order by o.position limit 1000
@@ -53,12 +54,11 @@ begin
         select r.*, coalesce(r.message, 'null') as body, m.turn,
                case when met.digest is null then 'accepted' when met.digest = decode(r.digest, 'hex') then 'duplicate' else 'conflict' end as outcome
         from unnest(messages) with ordinality m (sent, turn)
-            cross join lateral json_to_record(m.sent) r (id uuid, message json, headers jsonb, key text, signal text, delay interval, sent_at timestamptz, digest text, position bigint)
+            cross join lateral json_to_record(m.sent) r (id uuid, message json, headers jsonb, key text, key_retention interval, signal text, delay interval, sent_at timestamptz, digest text, position bigint)
             left join lateral (select i.digest from jobs.inbox i where i.id = r.id order by i.origin = source desc limit 1) met on true
     ), queued as (
-        insert into jobs.job (id, queue, message, headers, key, visible_at, enqueued_at)
-            select e.id, named.name, e.body, e.headers, e.key, jobs.now() + coalesce(e.delay, '0'), e.sent_at
-            from entry e where e.outcome = 'accepted' and e.signal is null and not named.stream order by e.turn on conflict do nothing
+        select jobs.enqueue(named.name, e.id, e.body, e.headers, e.key, e.key_retention, e.delay, e.sent_at)
+            from entry e where e.outcome = 'accepted' and e.signal is null and not named.stream order by e.key, e.turn
     ), buffered as (
         insert into jobs.stream_buffer (id, stream, key, payload, headers, sent_at)
             select e.id, named.name, e.key, e.body, e.headers, e.sent_at from entry e where e.outcome = 'accepted' and e.signal is null and named.stream on conflict do nothing
@@ -68,7 +68,8 @@ begin
         insert into jobs.inbox as i (id, origin, queue, outbox_position, digest) select e.id, source, named.name, e.position, decode(e.digest, 'hex') from entry e where e.outcome <> 'conflict'
             on conflict (id, origin) do update set outbox_position = greatest(i.outbox_position, excluded.outbox_position)
     )
-    select array_agg(json_build_object('id', e.id, 'position', reached, 'outcome', e.outcome, 'retention', named.retention)) into answers from entry e cross join (select count(*) from signalled) s;
+    select array_agg(json_build_object('id', e.id, 'position', reached, 'outcome', e.outcome, 'retention', named.retention)) into answers
+        from entry e cross join (select count(*) from signalled) s cross join (select count(*) from queued) q;
     return answers;
 exception when data_exception or check_violation or program_limit_exceeded then
     return case when half = 0 then array[json_build_object('id', messages[1]->'id', 'outcome', 'refused', 'refusal', sqlerrm)]
@@ -82,14 +83,19 @@ declare
     part record;
     answers json[];
 begin
-    insert into jobs.inbox_position as h (origin, position) values (source, 1) on conflict (origin) do update set position = h.position + 1 returning h.position into reached;
+    perform jobs.prepare_write();
+    insert into jobs.inbox_position as h (origin, position) values (source, (json_array_length(taken->'rows') > 0)::int)
+        on conflict (origin) do update set position = h.position + excluded.position returning h.position into reached;
     with relayed as (select p.key as queue, p.value::bigint as position from json_each_text(accept_messages.taken->'relayed') p),
          gone as (delete from jobs.inbox r using relayed p cross join lateral (
                       select i.id from jobs.inbox i where i.queue = p.queue and i.origin = source and i.outbox_position <= p.position order by i.outbox_position limit 1000) d
-                  where r.id = d.id and r.origin = source returning r.queue, r.outbox_position)
-    select array_agg(json_build_object('outcome', 'pruned', 'queue', p.queue, 'position', coalesce((select max(g.outbox_position) from gone g where g.queue = p.queue having count(*) >= 1000), p.position)))
-        into answers from relayed p;
-    for part in select r->>'queue' as queue, (r->>'stream')::boolean as stream, array_agg(r) as messages from json_array_elements(accept_messages.taken->'rows') r group by 1, 2 loop
+                  where r.id = d.id and r.origin = source returning r.queue, r.outbox_position),
+         pruned as (select p.queue, coalesce((select max(g.outbox_position) from gone g where g.queue = p.queue having count(*) >= 1000), p.position) as position from relayed p),
+         recorded as (update jobs.inbox_position h set pruned = h.pruned || coalesce((
+                         select jsonb_object_agg(p.queue, greatest(p.position, (h.pruned->>p.queue)::bigint)) from pruned p), '{}') where h.origin = source)
+    select array_agg(json_build_object('outcome', 'pruned', 'queue', p.queue, 'position', p.position)) into answers from pruned p;
+    for part in select r->>'queue' as queue, (r->>'stream')::boolean as stream, array_agg(r order by turn) as messages
+        from json_array_elements(accept_messages.taken->'rows') with ordinality m (r, turn) group by 1, 2 order by 1, 2 loop
         begin
             answers := answers || (select jobs.accept_queue(held.named, source, reached, part.messages)
                                    from (select q as named from jobs.queue q where q.name = part.queue and q.stream = part.stream and q.remote_app is null for key share) held);
@@ -102,8 +108,12 @@ begin
 end $$;
 
 create or replace function jobs.resolve_conflict(queue text, id uuid, resolution jobs.conflict_resolution) returns boolean language sql as $$
+    select jobs.prepare_write();
+    update jobs.outbox o set position = default where resolve_conflict.resolution = 'requeue' and o.queue = resolve_conflict.queue
+        and o.id = resolve_conflict.id and o.conflicted_at is not null;
     with resolved as (
-        update jobs.outbox o set id = n.id, digest = jobs.digest(o.queue, n.id, o.signal, o.key, o.delay, o.message, o.headers),
+        update jobs.outbox o set id = n.id, digest = case resolve_conflict.resolution when 'discard' then o.digest
+                                                      else jobs.digest(o.queue, n.id, o.signal, o.key, o.delay, o.message, o.headers, o.key_retention) end,
                                  acknowledged_at = case resolve_conflict.resolution when 'discard' then clock_timestamp() end,
                                  conflicted_at = null, accepted_position = null, retention = null, refusal = null
         from (select case resolve_conflict.resolution when 'discard' then resolve_conflict.id else uuidv7() end as id) n
@@ -111,9 +121,11 @@ create or replace function jobs.resolve_conflict(queue text, id uuid, resolution
     select exists (select from resolved) from jobs.find_queue(resolve_conflict.queue)
 $$;
 
-create or replace function jobs.conflicts(queue text, most int) returns setof json language sql stable as $$
+create or replace function jobs.conflicts(queue text, most int, after_at timestamptz default null, after_id uuid default null) returns setof json language sql stable as $$
     select row_to_json(c) from jobs.find_queue(conflicts.queue) q cross join lateral (
         select o.id, o.queue, o.signal, o.key, o.sent_at, o.conflicted_at, o.refusal, o.message as payload from jobs.outbox o
-        where o.queue = q.name and o.conflicted_at is not null order by o.conflicted_at, o.id limit conflicts.most
+        where o.queue = q.name and o.conflicted_at is not null
+          and (conflicts.after_at is null or (o.conflicted_at, o.id) > (conflicts.after_at, conflicts.after_id))
+        order by o.conflicted_at, o.id limit conflicts.most
     ) c order by c.conflicted_at, c.id
 $$;

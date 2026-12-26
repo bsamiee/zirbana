@@ -21,7 +21,7 @@ use crate::ownership::{NAMESPACE, WorkloadLabel, has_same_owner, labelled};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Launch {
     pub reference: ProcessReference,
@@ -29,12 +29,13 @@ pub struct Launch {
     pub name: String,
     pub id: Option<String>,
     pub port: Option<NonZero<u16>>,
+    #[schemars(with = "String")]
     pub image: Digest,
     pub predecessor: Option<String>,
     outcome: Outcome,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 enum Outcome {
     Ready { endpoint: Option<SocketAddr> },
@@ -85,7 +86,7 @@ impl AppHost<'_> {
 
     async fn replace(self, ProcessContainer { reference, replica, mut spec, port }: ProcessContainer) -> Result<Launch, DeploymentError> {
         let Self { docker, project, observed, bound, claim, .. } = self;
-        let claim = claim.to_string();
+        let claim = claim.id().to_string();
         spec.provenance.labels.insert(NAMESPACE.key(WorkloadLabel::Claim), claim.clone());
         let name = spec.name.as_str();
         let plan = Plan::new(project, slice::from_ref(&*spec), &[], observed)?;

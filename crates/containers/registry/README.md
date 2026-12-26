@@ -7,7 +7,7 @@
 ```toml
 [dependencies]
 oci-spec = "0.10"
-zirbana-registry = "0.0.0"
+zirbana-registry = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
 This function copies a tested image into the repository of releases, after a check that it runs on ARM servers. It needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
@@ -53,7 +53,7 @@ Some registries have no referrers API. Writers that `attach` to one image there 
 
 `AuthConfig::user` uses the sign-in of `docker login`, or the content of a `config.json` in the variable `DOCKER_AUTH_CONFIG`. A login stored for the registry itself counts before the general credential helper, also after it expired. To state credentials yourself, fill `AuthConfig::hosts`. Reading needs the right to pull, writing to push and pull.
 
-`RegistryError::Unauthorized` means that no credential was found. A refused one gives an error with the `status` 401 or 403. Registries also answer 404 for a repository they hide, so `None` from `find` does not prove that a private image is absent.
+`RegistryError::Unauthorized` means that no credential was found. A refused one gives an error with the `status` 401 or 403. `RegistryError::is_missing_manifest` recognizes a 404 for an unknown manifest or repository. A 404 during sign-in remains an error. Registries can hide a repository behind a manifest 404, so `None` from `find` does not prove that a private image is absent.
 
 Registries on a loopback address are reached over HTTP, and all others over HTTPS. State a registry that differs, by the host its images name:
 

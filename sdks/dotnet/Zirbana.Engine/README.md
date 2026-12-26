@@ -2,8 +2,12 @@
 
 `Zirbana.Engine` handles the jobs of a [Zirbana](https://github.com/bsamiee/zirbana) backend in .NET, gives tests a real PostgreSQL database and runs `zirbana` commands from a program. Zirbana runs a company's apps and their services from one definition, on a laptop and on Linux machines.
 
+Download the [installation bundle](https://github.com/bsamiee/zirbana/blob/main/README.md#01-start). Add `<add key="local" value="vendor/zirbana" />` to `packageSources` in the repository's `NuGet.Config` and keep the packages in that repository. Replace `Mail` with the project folder.
+
 ```sh
-dotnet add package Zirbana.Engine
+mkdir -p vendor/zirbana
+cp "$bundle"/nuget/*.nupkg vendor/zirbana/
+(cd Mail && dotnet package add Zirbana.Engine --version "$version")
 ```
 
 - .NET 11 or later, on Linux (x64, arm64) or a Mac with Apple silicon
@@ -11,7 +15,7 @@ dotnet add package Zirbana.Engine
 
 [`Zirbana`](https://github.com/bsamiee/zirbana/blob/main/sdks/dotnet/Zirbana/README.md) comes with this package. It reads connections and sends jobs. The definition is in [TypeScript](https://github.com/bsamiee/zirbana/blob/main/sdks/typescript/zirbana/README.md) or [Python](https://github.com/bsamiee/zirbana/blob/main/sdks/python/zirbana/README.md), whose package has the `zirbana` command.
 
-No version is on NuGet before the first release. Until then, [reference a checkout](#041-checkout).
+To develop the SDK itself, [reference a checkout](#041-checkout).
 
 ## [01]-[JOBS]
 
@@ -43,11 +47,16 @@ internal sealed class Receipts(Engine engine, ILogger<Receipts> logger) : Backgr
 }
 ```
 
-Jobs run at least once, and attempts of one job can overlap. `job.Id` is the same on every attempt, so pass it to an outside service as its idempotency key.
+Jobs run at least once, and attempts of one job can overlap. For a single delivery, pass `job.Id` to a supplier that deduplicates requests for the full retry period.
 
 - Throw to repeat a job after a wait. Return `Outcome.Retry(delay)` to choose the wait, and `Outcome.Failed(reason)` to give up
 - After 5 failed attempts, which can take only 15 seconds, a job is a dead letter. Set `Retry` to survive longer outages
-- Queues delete their dead letters after 7 days, unless `retention` states otherwise
+- Dead letters stay until an operator releases them or monitoring releases them after alert delivery
+- Released letters expire after the queue's `retention` from failure, seven days by default. Unresolved effects keep the letter from expiring
+- Use the queue, `--job` and `--finished` from `queue dead` to replay, release or discard a failure
+- `queue replay` resets attempts and keeps the job ID and steps. Cancellation or another job's reservation of the key blocks replay
+- Resolve pending effects with the supplier before `queue discard` deletes their keys and receipts
+- Seeking a stream back replaces delivery history and can repeat effects
 - State a `Timeout`. Without one, a handler that hangs keeps its job and slot forever
 - Pass `cancelled` on. Handlers that ignore it run on beside the next attempt
 - After SIGTERM, handlers have 8 seconds to finish, or the time in `GracePeriod`. Jobs that did not finish run again
@@ -55,38 +64,72 @@ Jobs run at least once, and attempts of one job can overlap. `job.Id` is the sam
 - `WorkAsync` throws when its database refuses it or its engine ends, which stops the host. Its container starts again
 - Set `Failed` to call your logger for a failed attempt. The worker ends if `Failed` throws
 - Add the `ActivitySource` named `Zirbana` to OpenTelemetry for one span per attempt
-- Queues that declare a `message` hand over a `Job<Order>` with an `Order` as `Payload`. The payload of others is a `JsonElement`
+- With an object schema in `message`, `Job<ReceiptsMessage>.Payload` has the generated type. Without a schema it is a `JsonElement`
 - `Json` states how payloads, signals and results of steps are read. Trimmed apps set the options of their `JsonSerializerContext`
 - `Schedules` sends jobs at the times of a cron expression, as in `Schedules = [new("0 4 * * * [Europe/Vienna]", "digest")]`
 
 ### [01.1]-[STEPS]
 
-Handlers of a job with more than one effect record each as a step, and suspend the job without holding a slot. Here `Charge`, `AuditAsync` and `MailAsync` belong to the app.
+Record work as steps and suspend the job without holding a slot. Here `QuoteAsync`, `AuditAsync` and `MailAsync` belong to the app.
 
 ```csharp
 await engine.WorkAsync(Resources.Receipts.Read(), async (job, cancelled) =>
 {
-    Task<Charge> charged = job.StepAsync("charge", () => ChargeAsync(job.Payload, $"{job.Id}/charge", cancelled));
-    await Task.WhenAll(charged, job.StepAsync("audit", () => AuditAsync(job.Payload, cancelled)));
+    Task<Quote> quoted = job.StepAsync("quote", () => QuoteAsync(job.Payload, cancelled));
+    await Task.WhenAll(quoted, job.StepAsync("audit", () => AuditAsync(job.Payload, cancelled)));
     try
     {
-        await job.WaitAsync<JsonElement>($"approved {(await charged).Id}", TimeSpan.FromDays(2));
+        await job.WaitAsync<JsonElement>($"approved {(await quoted).Id}", TimeSpan.FromDays(2));
     }
     catch (TimeoutException)
     {
-        return Outcome.Failed("Nobody approved the charge");
+        return Outcome.Failed("Nobody approved the quote");
     }
 
     await job.SleepAsync(TimeSpan.FromHours(1));
-    await job.StepAsync("mail", () => MailAsync(job.Payload, $"{job.Id}/mail", cancelled));
+    await job.StepAsync("mail", () => MailAsync(job.Payload, job.IdempotencyKey("mail"), cancelled));
     return Outcome.Completed;
 }, stopping: stopping);
 ```
 
-- After each retry, sleep and wait, the handler starts again from its first line, and recorded steps return their result without running
-- Steps run side by side, also inside the effect of another step. Sleeps and waits begin once the steps called before them are recorded
+`job.IdempotencyKey(name)` gives the same key anywhere in this job, including inside nested steps and across retries. Give each distinct request a distinct name.
+
+- Retries restart the handler and read recorded results. Ordinary steps can repeat if the worker dies before recording them
+- Ordinary steps can run side by side and call other steps. Sleeps and waits begin once the steps called before them are recorded
+- Calls of each name count within their enclosing step. Replaying a recorded parent skips its children
+- Unfinished parents must read their recorded children again before finishing
 - `SleepAsync` and `WaitAsync` end the attempt with an `OperationCanceledException`. Let it pass
 - When you catch the exception of a failed step, return `Outcome.Failed` or `Outcome.Retry`, as the attempt can no longer complete
+
+`StepInTransactionAsync` records a result with the app's writes. Make `CompleteInTransactionAsync` the last operation to commit final writes with job completion. Give each operation an open, idle connection to the database holding the job. Use the supplied `DbTransaction` for every write and let the SDK commit or roll back.
+
+```csharp
+await engine.WorkAsync(Resources.Receipts.Read(), async (job, cancelled) =>
+{
+    await using (NpgsqlConnection connection = await source.OpenConnectionAsync(cancelled))
+        await job.StepInTransactionAsync("reserve", connection, tx => ReserveOrderAsync(job.Payload, tx, cancelled));
+
+    Charge payment = await job.StepExternalAsync<Charge>(
+        "charge",
+        (key, receipt) => FindChargeAsync(key, receipt, cancelled),
+        key => ChargeOrderAsync(job.Payload, key, cancelled));
+
+    await using (NpgsqlConnection connection = await source.OpenConnectionAsync(cancelled))
+        await job.CompleteInTransactionAsync(connection, tx => RecordReceiptAsync(payment, tx, cancelled));
+}, stopping: stopping);
+```
+
+`StepExternalAsync` reserves a key for this occurrence of the step under its parent before calling `ChargeOrderAsync`. Pass that key to the supplier. After an interruption, `FindChargeAsync` receives the same key and any saved receipt. It must also work when the worker lost the reply before saving a receipt.
+
+- Call `StepExternalAsync` inside `StepAsync` or `StepInTransactionAsync`. Rolling back a transaction leaves the supplier request in place
+- Successful lookups skip dispatch. Supplier callbacks cannot run nested steps, sleeps or waits
+- Return `new EffectOutcome<Charge>.Applied(result, receipt)` for an applied charge. The receipt is optional
+- Return `new EffectOutcome<Charge>.Unknown(receipt)` to retry lookup with any saved receipt. `EffectUnknownException` reports the key and receipt
+- Return `new EffectOutcome<Charge>.Absent()` only when lookup confirms no request exists and repeating the request is safe
+- Timeouts and expired supplier records leave the outcome unknown
+- New jobs get new effect keys. Keep one charge per order in application data if resubmissions can outlive the queue key
+- After a lost commit reply, the SDK reads back the step or completion
+- Let the worker retry after `CommitUnknownException`, which identifies the job and delivery if the lookup fails
 
 ### [01.2]-[STREAMS]
 
@@ -127,24 +170,37 @@ This database has the tables, extensions and settings of `Resources.Db`. [Develo
 
 ## [03]-[COMMANDS]
 
-`Engine` runs any [command](https://github.com/bsamiee/zirbana/blob/main/cli/README.md) from a program.
+`Engine.InvokeAsync` takes typed operation arguments and returns a result or a failure with any partial result. Project commands search upward from `Directory` for the nearest definition. This example starts a deployment and follows its run.
 
 ```csharp
-using System.Diagnostics;
-using System.Text.Json;
 using Zirbana;
+using Zirbana.Operations;
 
 Engine engine = new() { Directory = "/srv/studio" };
-ProcessTextOutput plan = await engine.RunAsync(["plan", "production", "--json"]);
-if (plan.ExitStatus.ExitCode != 0) throw new InvalidOperationException(plan.StandardError);
-using JsonDocument document = JsonDocument.Parse(plan.StandardOutput);
-Console.WriteLine(document.RootElement);
+var started = await engine.InvokeAsync(Requests.Apply, new() { Environment = "production", Detach = true });
+switch (started)
+{
+    case OperationResultFailed<ApplyReport> failed:
+        Console.Error.WriteLine(failed.Failure);
+        break;
+    case OperationResultCompleted<ApplyReport> { Result: ApplyReportReceipt { Value: var run } }:
+        Console.WriteLine(run);
+        var followed = await engine.InvokeAsync(Requests.RunFollow, new() { Environment = run.Environment, Id = run.Id });
+        Console.WriteLine(followed);
+        break;
+}
 ```
 
-- `RunAsync` does not throw when a command fails, so look at its [exit status](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#03-results)
+- Keep `Environment` and `Id` for `Requests.RunFollow`, `Requests.RunResume` and `Requests.RunCancel`
+- Read `Failure.Diagnostics` for messages and source positions
+- `Failure.Run` identifies an accepted run. Use `Requests.RunResume` if the worker failed to start
+- For `Exec`, `Connect` and `Logs`, inspect `Result.ExitCode`, `Result.Signal` and `Result.Interruption` even on a completed call
+- Cancelling a follow through `cancellationToken` stops the call and leaves the worker running. Use `Requests.RunCancel` to request a stop
+- Match `Result.Status` of a completed follow against `RunStateFailed` to read `Failure.Partial`
+- Pass `IProgress<Progress>` to receive changes. To continue following, set `After` to the last saved `ProgressRunEvent.Sequence`
+- While `Requests.Up` follows local edits, read `ProgressSession.Value` for the current processes and ports
+- `RunAsync` returns the exit status and text of a [command](https://github.com/bsamiee/zirbana/blob/main/cli/README.md)
 - `Command` returns a `ProcessStartInfo` for `Process.Start`, for `logs --follow` and commands that need a terminal
-
-When you stop an `apply`, a part of its changes is made. [Repeat it](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#041-apply_stopped) for the rest.
 
 ## [04]-[ENGINE]
 
@@ -153,10 +209,10 @@ Commands, workers and fixtures run in the engine, a native program. The package 
 - Deploy the output of `dotnet publish`. `dotnet build` copies the engine of the build computer alone, which does not run on another platform
 - In a Dockerfile of your own with another `USER`, copy the app with `COPY --chmod=a+rX`. NuGet lets only the owner run the engine
 
-Update this package together with the npm or PyPI package of the definition. The engine refuses a definition of another version, and a worker whose protocol differs.
+See [definition versions](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md) for SDK releases the engine reads. Keep packages that handle jobs on the worker protocol of their engine.
 
 ### [04.1]-[CHECKOUT]
 
-Add a `ProjectReference` to `sdks/dotnet/Zirbana.Engine/Zirbana.Engine.csproj`. It contains no engine, so [build one](https://github.com/bsamiee/zirbana/blob/main/README.md#02-run) and state its path, as in `new Engine { Executable = "/path/to/zirbana/target/debug/zirbana" }`.
+Add a `ProjectReference` to `sdks/dotnet/Zirbana.Engine/Zirbana.Engine.csproj`. It contains no engine, so [build one](https://github.com/bsamiee/zirbana/blob/main/README.md#03-run) and state its path, as in `new Engine { Executable = "/path/to/zirbana/target/debug/zirbana" }`.
 
-Images hold neither a project outside your own folder nor that engine. Run a worker on your computer instead, with `zirbana exec app:mail -- dotnet run --project Mail`.
+Images omit projects outside your folder and the engine built there. Run a worker on your computer with `zirbana exec app:mail -- dotnet run`.

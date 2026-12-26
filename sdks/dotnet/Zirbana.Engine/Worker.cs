@@ -95,7 +95,9 @@ public sealed record SubscribeOptions : WorkerOptions
 
 // --- [PROTOCOL]
 
-internal sealed record Answer(string Delivery, int Request, JsonElement Result = default, string? Reason = null);
+internal sealed record Answer(string Delivery, int Request, JsonElement Result = default, string? Reason = null, string? Step = null, EffectReservation? Effect = null);
+
+internal sealed record EffectReservation(string Key, bool Unknown, string? Receipt = null);
 
 internal sealed record Cancellation(string Delivery, string Reason);
 

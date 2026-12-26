@@ -18,22 +18,27 @@
 <form>
   <label>View <select name="view">
     <option value="services" data-report="services">Service timings</option>
-    <option value="compare" data-report="services">Compare deployments</option>
+    <option value="compare" data-report="services">Compare service spans</option>
+    <option value="routes" data-report="routes">Ingress timings</option>
+    <option value="compare-routes" data-report="routes">Compare ingress by release</option>
     <option value="errors" data-report="errors">Errors</option>
     <option value="traces" data-report="batches" data-signal="traces">Traces</option>
     <option value="logs" data-report="batches" data-signal="logs">Logs</option>
     <option value="series" data-report="series">Metric series</option>
     <option value="metrics" data-report="batches" data-signal="metrics">Metrics</option>
     <option value="all" data-report="batches">All signals</option>
+    <option value="exports" data-report="exports">Export queues</option>
   </select></label>
   <label>From <input name="since" type="datetime-local" step="1"></label>
   <label>Through <input name="until" type="datetime-local" step="1"></label>
   <label>Namespace <input name="namespace"></label>
   <label>Environment <input name="environment"></label>
   <label>Service <input name="service"></label>
+  <label>Instance <input name="instance"></label>
+  <label data-views="services compare routes compare-routes errors traces logs series metrics all">Route <input name="route"></label>
   <label>Host <input name="host"></label>
   <label>Deployment <input name="deployment"></label>
-  <label data-views="compare">Baseline deployment <input name="baseline" required></label>
+  <label data-views="compare compare-routes">Baseline deployment <input name="baseline" required></label>
   <label data-views="services compare errors traces logs metrics all">Trace <input name="trace"></label>
   <label data-views="errors logs all">Severity from <select name="severity">
     <option value="">any</option><option>debug</option><option>info</option><option>warn</option><option>error</option><option>fatal</option>
@@ -53,17 +58,20 @@
 
   const ms = nanos => `${(nanos / 1e6).toLocaleString(undefined, { maximumFractionDigits: 3 })} ms`;
   const signed = (value, text) => `${value > 0 ? '+' : ''}${text}`;
-  const timing = side => side ? `${side.failed} of ${side.requests} requests failed, p50 ${ms(side.p50_ns)}, p95 ${ms(side.p95_ns)}, p99 ${ms(side.p99_ns)}` : 'no requests';
+  const timing = side => side ? `${side.failed} of ${side.requests} requests failed, p50 ${ms(side.p50_ns)}, p95 ${ms(side.p95_ns)}, p99 ${ms(side.p99_ns)}` : 'no measured requests';
   const titles = {
     batches: ({ sequence, batch, received }) => [`#${sequence}`, batch.signal, received],
     errors: ({ service, kind, name, message, last }) => [service, kind ?? name, message, last],
+    exports: ({ destination, signal, pending, bytes, dropped, refused, failure }) => [
+      destination, signal, `${pending} pending (${bytes} bytes)`, `${dropped} dropped`, `${refused} refused`, failure,
+    ],
     series: ({ name, unit, resource, attributes, samples }) => {
-      const { at, value, rate } = samples.at(-1);
+      const { at, age, value, rate } = samples.at(-1);
       const labels = Object.entries(attributes).map(([key, held]) => `${key}=${held}`);
-      return [resource['service.name'], name, ...labels, `${value ?? 'no value'} ${unit}`, rate != null && `${rate.toPrecision(4)} per second`, at];
+      return [resource['service.name'], name, ...labels, `${value ?? 'no value'} ${unit}`, rate != null && `${rate.toPrecision(4)} per second`, at, age];
     },
-    services: ({ namespace, service, kind, method, route, deployment, version, latency, baseline, change }) => [
-      [namespace, service ?? 'Unknown service', method, route ?? kind].filter(Boolean).join(' '), deployment, version, timing(latency),
+    routes: ({ namespace, environment, service, kind, method, route, deployment, version, latency, baseline, change }) => [
+      [namespace, environment, service ?? 'Unknown service', method, route ?? kind].filter(Boolean).join(' '), deployment, version, timing(latency),
       query.has('baseline') && `baseline ${timing(baseline)}`,
       change && `p95 ${signed(change.p95_ns, ms(change.p95_ns))}, error rate ${signed(change.error_rate, (100 * change.error_rate).toFixed(2))} points`,
     ],
@@ -77,16 +85,24 @@
 
   function row(record) {
     const traces = record.traces ?? [record.latest_trace].filter(Boolean);
-    return element('details', element('summary', titles[report](record).filter(Boolean).join(' · ')), element('pre', JSON.stringify(record.batch?.data ?? record, null, 2)), ...traces.map(trace => {
+    return element('details', element('summary', titles[report === 'services' ? 'routes' : report](record).filter(Boolean).join(' · ')), element('pre', JSON.stringify(record.batch?.data ?? record, null, 2)), ...traces.map(trace => {
       const open = element('a', `Open trace ${trace.slice(0, 8)} `);
-      open.href = `?${new URLSearchParams({ view: 'all', since: since.value, until: until.value, trace })}`;
+      const scope = new URLSearchParams({ view: 'all', since: since.value, until: until.value, trace });
+      for (const name of ['namespace', 'environment']) {
+        const value = record[name] ?? query.get(name);
+        if (value) scope.set(name, value);
+      }
+      open.href = `?${scope}`;
       return open;
     }));
   }
 
   function arrange() {
-    for (const label of form.querySelectorAll('[data-views]')) label.hidden = label.control.disabled = !label.dataset.views.split(' ').includes(view.value);
-    deployment.required = view.value === 'compare';
+    for (const label of form.querySelectorAll('label')) {
+      const views = label.dataset.views?.split(' ');
+      label.hidden = label.control.disabled = label.control !== view && (views ? !views.includes(view.value) : view.value === 'exports');
+    }
+    deployment.required = form.elements.baseline.required && !form.elements.baseline.disabled;
   }
 
   async function load() {
@@ -107,7 +123,7 @@
   arrange();
   view.onchange = () => { arrange(); form.requestSubmit(); };
   const { report, signal = '' } = view.selectedOptions[0].dataset;
-  const stated = [...new FormData(form), ['signal', signal]].filter(([, value]) => value.trim());
+  const stated = [...new FormData(form), ['signal', signal]].filter(([key, value]) => key !== 'view' && value.trim());
   const query = new URLSearchParams(stated.map(([name, value]) => [name, name === 'since' || name === 'until' ? new Date(value).toISOString() : value.trim()]));
   load();
 </script>

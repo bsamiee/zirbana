@@ -31,8 +31,9 @@ CREATE EVENT TRIGGER "folder effects" ON ddl_command_end EXECUTE FUNCTION "folde
 
 CREATE FUNCTION "folder effects".end_file() RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog BEGIN ATOMIC
     INSERT INTO "folder effects".effects (statement, effect)
-        SELECT format('SELECT setval(''%I.%I'', %s)', schemaname, sequencename, last_value), 'rows' FROM pg_sequences
-            WHERE sequenceowner = session_user AND last_value IS NOT NULL AND NOT EXISTS (SELECT FROM "folder effects".effects WHERE effect = 'rows')
+        SELECT format('SELECT setval(%L, %s%s)', c.oid::regclass, p.last_value, CASE WHEN NOT p.is_called THEN ', false' END), 'rows'
+            FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid CROSS JOIN LATERAL pg_get_sequence_data(s.seqrelid) p
+            WHERE c.relowner = (SELECT oid FROM pg_roles WHERE rolname = session_user) AND (p.is_called OR p.last_value <> s.seqstart) AND NOT EXISTS (SELECT FROM "folder effects".effects WHERE effect = 'rows')
         UNION ALL SELECT format('GRANT ON DATABASE %I', datname), 'privileges' FROM pg_database WHERE age(xmin) < (SELECT age(xmin) FROM pg_namespace WHERE nspname = 'folder effects')
         UNION ALL SELECT format('ALTER %s SET', concat_ws(' IN ', 'ROLE ' || nullif(setrole, 0)::regrole, 'DATABASE ' || quote_ident(datname))), 'settings'
             FROM pg_db_role_setting held LEFT JOIN pg_database d ON d.oid = setdatabase WHERE age(held.xmin) < (SELECT age(xmin) FROM pg_namespace WHERE nspname = 'folder effects')

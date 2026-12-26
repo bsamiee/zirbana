@@ -27,7 +27,7 @@ pub mod incus;
 
 // --- [OBSERVED]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Machine {
     pub state: String,
     pub power: PowerState,
@@ -35,6 +35,8 @@ pub struct Machine {
     #[serde(flatten)]
     pub hardware: Hardware,
     pub disks: Vec<MachineDisk> = Vec::new(),
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub ephemeral_data: bool = false,
     pub interfaces: Vec<NetworkInterface> = Vec::new(),
     pub public: Vec<IpAddr> = Vec::new(),
     pub private: Vec<IpAddr> = Vec::new(),
@@ -90,7 +92,7 @@ impl fmt::Display for Machine {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "lowercase")]
 pub enum PowerState {
@@ -110,7 +112,7 @@ impl PowerState {
     pub const fn is_settled(self) -> bool { matches!(self, Self::Running | Self::Halted | Self::Stopped | Self::Suspended) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Removal {
     Stopped,
@@ -118,7 +120,7 @@ pub enum Removal {
     TermEnd,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MachineDisk {
     pub id: Option<String> = None,
     pub interface: Option<String> = None,
@@ -126,7 +128,7 @@ pub struct MachineDisk {
     pub boot: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct NetworkInterface {
     pub id: String,
     pub primary: bool,
@@ -277,7 +279,7 @@ pub enum Power {
     Cut,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "lowercase")]
 pub enum DiskRetention {

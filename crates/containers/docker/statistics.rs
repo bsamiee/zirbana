@@ -10,6 +10,7 @@ use bytesize::ByteSize;
 use futures::{Stream, TryFutureExt, TryStreamExt, future, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
+use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::time::{Instant, sleep, sleep_until};
 use zirbana_machine::facts;
@@ -24,11 +25,13 @@ mod metrics;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct ContainerUsage {
     #[serde(serialize_with = "facts::outcome")]
+    #[schemars(with = "facts::Reading<ContainerState>")]
     pub container: Result<ContainerState, DockerError>,
     #[serde(serialize_with = "facts::outcome")]
+    #[schemars(with = "facts::Reading<Option<Measurements>>")]
     pub sample: Result<Option<Measurements>, DockerError>,
 }
 
@@ -47,16 +50,21 @@ impl fmt::Display for ContainerUsage {
 
 // --- [STATE]
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema)]
 pub struct ContainerState {
+    #[schemars(with = "String")]
     pub time: Timestamp,
+    #[schemars(with = "String")]
     pub status: ContainerStateStatusEnum,
+    #[schemars(with = "Option<String>")]
     pub started: Option<Timestamp>,
+    #[schemars(with = "Option<String>")]
     pub finished: Option<Timestamp>,
     pub exit_code: Option<i64>,
     pub oom_killed: Option<bool>,
     pub start_error: Option<String>,
     pub restarts: Option<i64>,
+    #[schemars(with = "Option<String>")]
     pub health: Option<HealthStatusEnum>,
     pub failing_streak: Option<i64>,
     pub cpu_limit: Option<f64>,
@@ -113,12 +121,15 @@ impl fmt::Display for ContainerState {
 
 // --- [MEASUREMENTS]
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema)]
 pub struct Measurements {
+    #[schemars(with = "String")]
     pub time: Timestamp,
+    #[schemars(with = "BTreeMap<String, serde_json::Value>")]
     pub cpu: ContainerCpuUsage,
     pub cores: Option<Cores>,
     pub online_cpus: Option<u32>,
+    #[schemars(with = "Option<BTreeMap<String, Option<u64>>>")]
     pub throttling: Option<ContainerThrottlingData>,
     pub memory_bytes: Option<u64>,
     pub working_set_bytes: Option<u64>,
@@ -127,12 +138,15 @@ pub struct Measurements {
     pub minor_faults: Option<u64>,
     pub major_faults: Option<u64>,
     pub tasks: Option<u64>,
+    #[schemars(with = "Option<BTreeMap<String, BTreeMap<String, Option<u64>>>>")]
     pub networks: Option<BTreeMap<String, ContainerNetworkStats>>,
+    #[schemars(with = "Option<Vec<BTreeMap<String, serde_json::Value>>>")]
     pub disk_bytes: Option<Vec<ContainerBlkioStatEntry>>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, JsonSchema)]
 pub struct Cores {
+    #[schemars(with = "String")]
     pub since: Timestamp,
     pub total: f64,
     pub user: Option<f64>,

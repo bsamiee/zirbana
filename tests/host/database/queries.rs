@@ -20,7 +20,7 @@ use tokio::time::timeout;
 use zirbana::app::App;
 use zirbana_configuration::Target;
 use zirbana_configuration::queries::Query;
-use zirbana_deployment::development::sessions::held;
+use zirbana_deployment::development::sessions::Broker;
 use zirbana_deployment::host::{Host, Run, processors};
 use zirbana_deployment::requests::defined;
 use zirbana_deployment::{DeploymentError, configuration};
@@ -191,7 +191,8 @@ async fn a_generation_that_fails_for_one_app_changes_the_file_of_none() -> Resul
     let host = &Host { home: short.path().to_owned(), ..services.host.clone() };
     own_home(&services.docker, &host.home)?;
     let mut leases = session(&host.home).await?;
-    let holder = Box::pin(held(&host.home, &host.engine, &LeaseKey::of_this_process()?)).await?;
+    let broker = Broker::connect(&host.home, &host.engine, &services.docker).await?;
+    let holder = Box::pin(broker.hold(&LeaseKey::of_this_process()?)).await?;
     fs_err::create_dir(host.root.join("node_modules"))?;
     fs_err::os::unix::fs::symlink(SDK, host.root.join("node_modules/zirbana"))?;
     fs_err::copy(format!("{ROOT}/tests/host/fixtures/generation.ts"), host.root.join("backend.ts"))?;

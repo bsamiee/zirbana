@@ -115,11 +115,15 @@ impl Supplier<Firewall> for Account {
 
     async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let client = &self.writer(&found.location);
-        let vpc_firewalls = vpc_firewalls(&Client::new(&self.at(&found.location)), Some(&found.identity.id)).await?;
-        let gateways = vpc_firewalls.iter().flat_map(|boundary| boundary.gateways.iter().map(move |gateway| (boundary, gateway)));
-        let owned = gateways.filter(|(_, gateway)| marked(gateway).is_some_and(|mark| found.is_owned_by(mark)));
-        let sent = MutationBatch::default().then(owned.map(|(boundary, gateway)| detach(client, boundary, gateway)).collect_vec()).await?;
-        sent.then([revoke(client, &found.identity.immutable, &found.observed.ingress)]).await.map(|sent| sent.operation)
+        let firewalls = vpc_firewalls(&Client::new(&self.at(&found.location)), Some(&found.identity.id)).await?;
+        let Some(boundary) = firewalls.first() else { return Ok(None) };
+        (boundary.id == found.identity.immutable).ok_or_else(|| PROVIDER.refuse(&found.identity.id, Refusal::Replaced))?;
+        let owner = PROVIDER.owner(found)?;
+        let gateways = boundary.gateways.iter().filter(|gateway| marked(gateway) == Some(owner));
+        let current = boundary.group.ip_permissions().iter().flat_map(|permission| rules(permission, &boundary.id));
+        let ingress = current.filter(|rule| rule.mark == Some(owner)).flat_map(|rule| rule.traffic.into_iter().flatten()).collect();
+        let sent = MutationBatch::default().then(gateways.map(|gateway| detach(client, boundary, gateway)).collect_vec()).await?;
+        sent.then([revoke(client, &boundary.id, &ingress)]).await.map(|sent| sent.operation)
     }
 }
 

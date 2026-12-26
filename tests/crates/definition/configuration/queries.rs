@@ -48,10 +48,10 @@ fn an_app_sends_the_text_of_each_sql_file_unchanged(#[case] target: Target) -> R
     let queries = iter::zip(["first", "second"], &statements).map(|(name, statement)| query("db", name, statement, &[])).collect::<Vec<_>>();
     let folder = TempDir::new()?;
     fs_err::write(folder.path().join("package.json"), r#"{ "type": "module" }"#)?;
-    fs_err::write(folder.path().join("app").with_extension(extension(&target)), target.render_with_queries(&app()?, &queries)?)?;
+    fs_err::write(folder.path().join("app").with_extension(extension(target)), target.render_with_queries(&app()?, &queries)?)?;
     let sent = match target {
         Target::Python => run_command(Command::new("python3").args(["-B", "-c", PYTHON]).current_dir(folder.path())),
-        _ => run_command(Command::new("node").args(["--input-type=module", "-e", &format!("import {{ queries }} from './app.{}'; {NODE}", extension(&target))]).current_dir(folder.path())),
+        _ => run_command(Command::new("node").args(["--input-type=module", "-e", &format!("import {{ queries }} from './app.{}'; {NODE}", extension(target))]).current_dir(folder.path())),
     };
     assert_eq!(zirbana::decoding::read::<Vec<String>>(sent?.as_bytes())?, statements);
     Ok(())

@@ -126,12 +126,23 @@ pub(crate) fn fields<'input, R: Deserialize<'input>>(raw: Option<&'input RawValu
 
 // --- [RESPONSES]
 
-pub(crate) fn response<T: Serialize + Clone + 'static>(id: &Id<'_>, answer: Result<T, ErrorObjectOwned>, limit: NonZero<usize>) -> Result<String, LeaseError> {
-    let encoded = |payload| serde_json::to_string(&Response::new(payload, id.clone()));
-    let frame = encoded(answer.map_or_else(ResponsePayload::Error, ResponsePayload::success))?;
-    let oversized = ResponsePayload::Error(ErrorObject::borrowed(OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG, None));
-    Ok(if frame.len() <= limit.get() { frame } else { encoded(oversized)? })
+pub(crate) fn success(id: &Id<'_>, value: &impl Serialize, limit: NonZero<usize>) -> Result<String, ErrorObjectOwned> {
+    let frame = serde_json::to_string(&Response::new(ResponsePayload::success(value), id.clone())).map_err(internal)?;
+    (frame.len() <= limit.get()).then_some(frame).ok_or_else(oversized)
 }
+
+pub(crate) fn response(id: &Id<'_>, answer: Result<String, ErrorObjectOwned>, limit: NonZero<usize>) -> Result<String, LeaseError> {
+    answer.or_else(|error| {
+        let encoded = |failure| serde_json::to_string(&Response::new(ResponsePayload::<()>::Error(failure), id.clone()));
+        let frame = encoded(error)?;
+        match frame.len() {
+            size if size <= limit.get() => Ok(frame),
+            _ => Ok(encoded(oversized())?),
+        }
+    })
+}
+
+fn oversized() -> ErrorObjectOwned { ErrorObject::borrowed(OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG, None) }
 
 pub(crate) fn internal(error: impl core::fmt::Display) -> ErrorObjectOwned { ErrorObject::owned(ErrorCode::InternalError.code(), error.to_string(), None::<()>) }
 

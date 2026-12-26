@@ -78,7 +78,7 @@ impl<T: ObjectStore> Store for T {
     }
 }
 
-pub(crate) async fn write_confirmed(store: &dyn Store, key: &Path, at: Option<&UpdateVersion>, bytes: &Bytes) -> Result<Option<UpdateVersion>> {
+pub async fn write_confirmed(store: &dyn Store, key: &Path, at: Option<&UpdateVersion>, bytes: &Bytes) -> Result<Option<UpdateVersion>> {
     let refused = match store.write(key, at, bytes.clone()).await {
         Ok(Some(version)) => return Ok(Some(version)),
         Ok(None) => None,
@@ -94,7 +94,10 @@ pub(crate) async fn write_confirmed(store: &dyn Store, key: &Path, at: Option<&U
 }
 
 pub(crate) fn decode<T: DeserializeOwned>(store: &dyn Store, key: &Path, bytes: &[u8]) -> Result<T, StateFailure> {
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes)).map_err(|source| StateFailure::unread(store, key, source))
+    let mut input = serde_json::Deserializer::from_slice(bytes);
+    let value = serde_path_to_error::deserialize(&mut input).map_err(|source| StateFailure::unread(store, key, source))?;
+    input.end().map_err(|source| StateFailure::unread(store, key, source))?;
+    Ok(value)
 }
 
 fn failed(store: &'static str, source: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> Error { Error::Generic { store, source: source.into() } }

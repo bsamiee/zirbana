@@ -58,17 +58,18 @@ impl Cache {
         let owner = path::absolute(&self.owner)?;
         let owner_link = self.owner_link(&owner);
         let purpose_link = owner_link.with_added_extension(purpose);
-        fs_err::create_dir_all(links(&self.folder))?;
+        let folder = links(&self.folder);
+        fs_err::create_dir_all(&folder)?;
         allow_existing(symlink(owner, owner_link))?;
-        existing(fs_err::remove_file(&purpose_link))?;
-        allow_existing(fs_err::hard_link(entry, purpose_link))
+        let staged = tempfile::Builder::new().suffix(".pending").make_in(folder, |path| fs_err::hard_link(entry, path))?;
+        fs_err::rename(staged.path(), purpose_link)
     }
 
     pub async fn retain(&self, purposes: impl IntoIterator<Item: AsRef<str>>) -> io::Result<()> {
         let cache = self.clone();
         let retained = purposes.into_iter().map(|purpose| hash_name(purpose.as_ref())).collect::<BTreeSet<_>>();
         blocking(move || {
-            let _lock = lock_cache(&cache.folder, Access::Shared)?;
+            let _lock = lock_cache(&cache.folder, Access::Exclusive)?;
             let owner = cache.owner_link(&path::absolute(&cache.owner)?);
             let is_unused = |link: &Path| link.file_stem() == owner.file_name() && link.extension().and_then(OsStr::to_str).is_some_and(|purpose| !retained.contains(purpose));
             remove_entries(&links(&cache.folder), |link| Ok(is_unused(link).then_some(()))).map(drop)

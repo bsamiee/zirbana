@@ -1,4 +1,4 @@
-use core::str::FromStr;
+use core::{num::NonZero, str::FromStr};
 use std::sync::LazyLock;
 
 use croner::parser::CronParser;
@@ -13,6 +13,7 @@ use crate::names::{pattern, text};
 use crate::quantities::Duration;
 use crate::reference::{Id, Kind};
 use crate::schema::{builder, record};
+use crate::secrets::Source;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,6 +49,8 @@ pub struct GitHub {
     pub drift: Option<CronExpression> = None,
     #[schemars(description = "GitHub Actions runner label for the workflow.")]
     pub runner: Option<Runner> = None,
+    #[schemars(description = "Engine release to install. By default, install the release of the engine that generated the workflow.")]
+    pub engine: Option<EngineRelease> = None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
@@ -80,12 +83,26 @@ pub struct PreviewPolicy {
     pub environment: Id<{ Kind::Environment }>,
     #[schemars(description = "Maximum lifetime from pull request creation.")]
     pub lifetime: Duration,
+    #[schemars(description = "Application secret source for previews. Keys are scoped to each preview's environment name.")]
+    pub application_secrets: Option<Source> = None,
+}
+
+#[record]
+#[schemars(rename = "github.EngineRelease")]
+pub struct EngineRelease {
+    #[schemars(description = "GitHub repository that publishes the engine release.")]
+    pub repository: Repository,
+    #[schemars(description = "Exact engine version, without the release tag's `v` prefix.")]
+    pub version: ReleaseVersion,
+    #[schemars(description = "GitHub Actions run ID with the private installation artifact. Omit to download the tagged release assets.")]
+    pub run: Option<NonZero<u64>> = None,
 }
 
 text! {
     Branch(named "a Git branch name such as `main` or `release/1.2`, without `refs/heads/`")
         where |branch: &str| !branch.starts_with('-') && !branch.starts_with("refs/heads/") && gix_validate::reference::branch_name(format!("refs/heads/{branch}").as_str().into()).is_ok();
     Runner(named "the label of a GitHub Actions runner such as `ubuntu-latest`") where |label: &str| !label.is_empty() && label.trim() == label;
+    ReleaseVersion(named "an exact engine version such as `1.2.3` or `1.2.3-alpha.1`") where |version: &str| semver::Version::parse(version).is_ok();
 }
 
 // --- [SCHEDULES]

@@ -1,6 +1,7 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod bindings;
+pub mod operations;
 mod python;
 mod schema;
 mod typescript;

@@ -121,6 +121,26 @@ function virtualNetwork(...stated: unknown[]): unknown {
     return build({"arguments":["subscription","resourceGroup","region"],"builder":"azure.virtualNetwork","kind":"NetworkProvider","tag":"azure.virtualNetwork"}, stated);
 }
 
+/** An Azure Key Vault secret holding a JSON object of string values. */
+function keyVault(vault: string, secret: string, options?: {
+    /** Credential variable prefix. Omit to allow the machine's Azure identity. */
+    readonly credential?: string;
+    /** Version identifier. Omit to read the current version. */
+    readonly version?: string;
+}): {
+    readonly "azure.keyVault": {
+        /** Credential variable prefix. Omit to allow the machine's Azure identity. */
+        readonly credential?: string;
+        readonly secret: string;
+        readonly vault: string;
+        /** Version identifier. Omit to read the current version. */
+        readonly version?: string;
+    };
+};
+function keyVault(...stated: unknown[]): unknown {
+    return build({"arguments":["vault","secret"],"builder":"azure.keyVault","kind":"SecretSource","tag":"azure.keyVault"}, stated);
+}
+
 /**
  * Existing Azure Blob Storage container.
  *
@@ -154,4 +174,4 @@ function dns(...stated: unknown[]): unknown {
     return build({"arguments":["id"],"builder":"azure.dns","identity":["id","zone"],"kind":"Zone","tag":"azure.dns"}, stated);
 }
 
-export const azure = { virtualMachine, flexibleServer, virtualNetwork, blob, dns };
+export const azure = { virtualMachine, flexibleServer, virtualNetwork, keyVault, blob, dns };

@@ -30,7 +30,6 @@ mod prune;
 mod rebind;
 mod restores;
 mod secrets;
-mod session;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -43,7 +42,7 @@ struct Project {
 
 impl Project {
     fn new(files: &[(&str, &str)]) -> io::Result<Self> {
-        let project = Self { folder: TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, home: TempDir::new_in("/tmp")? };
+        let project = Self { folder: TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?, home: TempDir::new_in("/tmp")? };
         files.iter().try_for_each(|(name, text)| {
             let path = project.folder.path().join(name);
             fs_err::create_dir_all(path.with_file_name(""))?;

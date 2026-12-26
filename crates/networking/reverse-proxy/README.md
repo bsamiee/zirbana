@@ -1,6 +1,6 @@
 # [REVERSE_PROXY]
 
-`zirbana-reverse-proxy` moves the traffic of a running Traefik proxy from old backends to new ones without losing a request. It waits until Traefik runs the new routes, says when the old backends can stop, and returns to the previous routes if the new ones do not load.
+`zirbana-reverse-proxy` switches traffic between backends on a running Traefik proxy. It waits for Traefik to load new routes, reports remaining connections and attempts to restore previous routes after a failed switch.
 
 It starts neither Traefik nor your backends, and sends no request through a route to test it. [Handover](../../../docs/design/processes.md#03-handover) describes what a Zirbana deployment does with it.
 
@@ -13,7 +13,7 @@ nonempty-collections = "1"
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "process", "rt", "time"] }
-zirbana-reverse-proxy = "0.0.0"
+zirbana-reverse-proxy = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
 Build with the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). This program moves `orders.example.com` to the address you pass it. Traefik runs in a container `traefik` and reads its routes from the folder `/srv/traefik` of the host.
@@ -90,15 +90,15 @@ impl Host for Container {
 
 pub async fn release(proxy: &Proxy<Container>, backend: SocketAddr) -> Result<BTreeSet<SocketAddr>, Box<dyn Error>> {
     let backends = NEBTreeSet::new(backend);
-    let route = Route { host: "orders.example.com", path: None, entry_point: "websecure", terminates_tls: true, backends: &backends, response_timeout: None };
+    let route = Route { host: "orders.example.com", path: None, entry_point: "websecure", terminates_tls: true, backends: &backends, response_timeout: None, health: None };
     let routes = Routes::new([route])?;
 
-    let unfinished = fs::read(CHANGE).ok().map(|held| serde_json::from_slice::<Switch>(&held)).transpose()?;
+    let unfinished = proxy.host.read(CHANGE).await?.map(|held| serde_json::from_slice::<Switch>(&held)).transpose()?;
     let change = proxy.prepare("orders", &routes, &proxy.loaded().await?, unfinished.as_ref()).await?;
-    fs::write(CHANGE, serde_json::to_vec(&change)?)?;
+    proxy.host.write(CHANGE, Some(&serde_json::to_vec(&change)?)).await?;
 
     let drain = proxy.hand_over(&change, &routes, Duration::from_secs(30), Duration::from_mins(5)).await?;
-    fs::remove_file(CHANGE)?;
+    proxy.host.write(CHANGE, None).await?;
     Ok(change.retired.into_iter().filter(|old| !drain.routed.contains(old) && !drain.connected.contains(old)).collect())
 }
 
@@ -122,11 +122,15 @@ New requests go to the new backends as soon as Traefik loads the file. Open requ
 
 Drains that run out of time are no error. Read the returned `Drain` before you stop anything:
 - `connected` names old backends with open connections. A WebSocket can last for hours, so decide how long you wait
-- `routed` names backends that another file still sends requests to. Leave them running
+- `routed` names backends in use at either end of a drain. Leave them running
+
+Use distinct files and router names for concurrent previews. Serialize changes to one file. When files share a backend, coordinate its removal with all writers. Another writer can start routing to it after a drain returns.
 
 ## [03]-[FAILURES]
 
-Store the `Switch` of `prepare` before you call `hand_over`, as the program does. After any interruption, run the program again, also with another backend. Without the stored `Switch` there is no way back to the previous routes, and nobody knows which old backends still run.
+Store each file's `Switch` before calling `hand_over`. After an interruption, pass it to `prepare` again. Recovery resolves previous names again and retains earlier socket addresses, so a backend can change addresses during a restart.
+
+Before skipping an update, call `proxy.is_current(file, &routes, &proxy.loaded().await?).await?`. It compares both live configuration and saved bytes. Traefik can still serve old routes after a file changes or disappears.
 
 When a hostname changes its entry point, visitors can already use the new one before a failure. Put the result of `previous.with_additional_entry_points(&routes)` in `previous` of the `Switch`, and the old backends come back at both entry points.
 
@@ -145,10 +149,12 @@ One invalid file in the folder keeps Traefik from loading any change, in other f
 - Files change as a whole, so give each hostname that you release separately its own. Empty `Routes` remove the file
 - `/api` matches `/api` and `/api/users` and not `/apis`. Longer paths win, and the backend receives the path unchanged
 - `*.example.com` covers one label. A route that names the full host wins over it
-- Backends are IP addresses with a port and speak plain HTTP. Requests are spread evenly, and a backend that is down keeps its share
+- Backends speak plain HTTP. Use sockets or `configuration::Endpoint` for names with a port
+- Map each backend to a `Health::http` probe in `Route::health` to let Traefik skip unhealthy backends until they recover
+- `Routes::health` returns the probe for a router ID and endpoint, even when backends expect different HTTP statuses
 - Without `response_timeout`, visitors wait forever for a backend that accepts and never answers. With it they get 504
 
-`Proxy::install` writes any other Traefik configuration. Servers you name there by hostname are not drained.
+`Proxy::install` writes other Traefik configurations. Give each backend generation a stable DNS name that follows its restarts. Use `Endpoint::Name` to keep that name in saved routes. For draining, `Host::resolve` must return addresses as Traefik sees them. Override its default lookup when Traefik uses a different DNS resolver.
 
 ## [05]-[TRAEFIK]
 
@@ -172,11 +178,14 @@ pub fn arguments(administration: NonZero<u16>) -> Vec<String> {
 
 Mount the folder of `Proxy::directory` at `routes`, here `/srv/traefik` at `/routes`, and keep it. It holds the routes and, in `acme.json`, the certificates.
 
+Append `Startup::metrics_arguments` to collect per-router Prometheus counters and latency histograms. `Proxy::metrics` reads them over the administration listener. `Router::identifier` gives the router name of an entry point, host and path.
+
 `Host` gives the library access to the place where Traefik runs. If you write your own, a mistake in it can cut visitors off:
 - `write` must replace the file in one step, as Traefik also loads half of a file. Deleting an absent file must succeed
 - To do so, write beside it under a name that does not end in `.toml`, `.yaml` or `.yml`, and rename
 - `get` must ask from inside the network of the proxy, as the administration listens on `127.0.0.1` there. It has no password, so do not publish it
 - `peers` must return every TCP connection of the proxy, also those being opened. A backend you leave out counts as drained
+- `resolve` uses the local resolver by default. Override it when the proxy reaches backends by names that resolve only in its own network
 
 ## [06]-[CERTIFICATES]
 
@@ -185,5 +194,6 @@ HTTPS routes order no certificate, and without one Traefik serves a self-signed 
 - If the time ends, `RouteError::Uncertified` holds what the certificate authority said
 - When your program is killed during an order, its file stays until the next `certify` for the same names
 - Orders go over HTTP, so there are no wildcard certificates
+- `Proxy::certificate_expirations` reads expiry dates for names covered in the current certificate store
 - Every entry point answers the authority, so a hostname behind a tunnel can get its certificate before you change its record
 - `Resolver` redirects every request on its `http` entry point to HTTPS. Give plain HTTP routes another entry point

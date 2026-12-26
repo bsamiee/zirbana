@@ -1,8 +1,15 @@
-use core::net::SocketAddr;
+use core::{
+    fmt::Display,
+    net::{IpAddr, SocketAddr},
+    num::NonZero,
+    time::Duration,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 use hex::FromHex;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use itertools::Itertools;
+use jiff::fmt::serde::unsigned_duration;
+use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
 use serde_path_to_error::Track;
 use sha2::{Digest, Sha256};
 use url::{Host, Position, Url};
@@ -31,19 +38,19 @@ pub struct Routes {
 }
 
 impl Routes {
-    pub fn new<'routes>(routes: impl IntoIterator<Item = Route<'routes>>) -> Result<Self, RouteError> {
-        routes.into_iter().try_fold(Self::default(), |mut configuration, Route { host, path, entry_point, terminates_tls, backends, response_timeout }| {
-            let path = path.unwrap_or("/");
-            (path.starts_with('/') && !path.contains(['?', '#'])).ok_or_else(|| RouteError::Path { host: host.to_owned(), path: path.to_owned() })?;
-            let (name, normalized) = (normalize_hostname(host), normalize_path(path));
-            let host_matcher = host_rule(&name);
-            let identifier = |content: &[u8]| format!("{entry_point}_{name}_{}", hex::encode(Sha256::digest(content)));
-            let limit = response_timeout.filter(|limit| !limit.is_zero()).and_then(|limit| i64::try_from(limit.as_nanos()).ok());
-            let limits = ForwardingTimeouts { response_header: limit.map(|nanos| format!("{nanos}ns")), idle_connection: Some("1000000000ns".to_owned()) };
-            let transport = Transport { max_idle_conns_per_host: u16::MAX.into(), forwarding_timeouts: Some(limits) };
-            let (id, transport_id) = (identifier(&normalized), identifier(&serde_json::to_vec(&transport)?));
-            let specificity = 2 * name.trim_start_matches('*').len() + usize::from(name.starts_with("*."));
-            let earlier = configuration.routers.insert(id.clone(), Router {
+    pub fn route(&mut self, host: &str, path: Option<&str>, entry_point: &str, terminates_tls: bool, response_timeout: Option<Duration>) -> Result<(String, String), RouteError> {
+        let path = path.unwrap_or("/");
+        (path.starts_with('/') && !path.contains(['?', '#'])).ok_or_else(|| RouteError::Path { host: host.to_owned(), path: path.to_owned() })?;
+        let (name, normalized) = (normalize_hostname(host), normalize_path(path));
+        let host_matcher = host_rule(&name);
+        let identifier = |content: &[u8]| route_identifier(entry_point, &name, content);
+        let limit = response_timeout.filter(|limit| !limit.is_zero()).and_then(|limit| i64::try_from(limit.as_nanos()).ok());
+        let limits = ForwardingTimeouts { response_header: limit.map(|nanos| format!("{nanos}ns")), idle_connection: Some("1000000000ns".to_owned()) };
+        let transport = Transport { max_idle_conns_per_host: u16::MAX.into(), forwarding_timeouts: Some(limits) };
+        let (id, transport_id) = (identifier(&normalized), identifier(&serde_json::to_vec(&transport)?));
+        let specificity = 2 * name.trim_start_matches('*').len() + usize::from(name.starts_with("*."));
+        self.routers
+            .try_insert(id.clone(), Router {
                 entry_points: BTreeSet::from([entry_point.to_owned()]),
                 rule: match path {
                     "/" => host_matcher,
@@ -54,11 +61,39 @@ impl Routes {
                 middlewares: Vec::new(),
                 tls: terminates_tls.then_some(Tls { cert_resolver: None }),
                 responding_timeouts: Some(RespondingTimeouts { read_timeout: Some("0ns".to_owned()) }),
-            });
-            earlier.is_none().ok_or_else(|| RouteError::Duplicate { host: host.to_owned(), path: path.to_owned(), entry_point: entry_point.to_owned() })?;
-            let servers = backends.iter().map(|endpoint| Server { url: format!("http://{endpoint}") }).collect();
-            configuration.services.insert(id, Service::LoadBalancer { servers, servers_transport: Some(transport_id.clone()) });
-            configuration.transports.insert(transport_id, transport);
+            })
+            .map_err(|_| RouteError::Duplicate { host: host.to_owned(), path: path.to_owned(), entry_point: entry_point.to_owned() })?;
+        self.transports.insert(transport_id.clone(), transport);
+        Ok((id, transport_id))
+    }
+
+    pub fn new<'routes, T: Display + Ord + 'routes>(routes: impl IntoIterator<Item = Route<'routes, T>>) -> Result<Self, RouteError> {
+        routes.into_iter().try_fold(Self::default(), |mut configuration, Route { host, path, entry_point, terminates_tls, backends, response_timeout, health }| {
+            let (id, transport_id) = configuration.route(host, path, entry_point, terminates_tls, response_timeout)?;
+            let upstreams = backends
+                .iter()
+                .map(|endpoint| {
+                    let probe = health.map(|checks| checks.get(endpoint).ok_or_else(|| RouteError::MissingHealth(endpoint.to_string()))).transpose()?;
+                    Ok::<_, RouteError>((Server { url: format!("http://{endpoint}") }, probe))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let balancing = |servers, health_check| Service::LoadBalancer { servers, servers_transport: Some(transport_id.clone()), health_check };
+            let service = match upstreams.iter().map(|(_, check)| *check).all_equal_value() {
+                Ok(uniform) => balancing(upstreams.into_iter().map(|(server, _)| server).collect(), uniform.cloned()),
+                Err(_) => {
+                    let services = upstreams
+                        .into_iter()
+                        .map(|(server, check)| {
+                            let service = balancing(vec![server], check.cloned());
+                            let name = format!("{id}_{}", hex::encode(Sha256::digest(serde_json::to_vec(&service)?)));
+                            drop(configuration.services.insert(name.clone(), service));
+                            Ok::<_, RouteError>(WeightedServer { name, weight: 1 })
+                        })
+                        .collect::<Result<_, _>>()?;
+                    Service::Weighted { services, health_check: Some(WeightedHealth {}) }
+                }
+            };
+            configuration.services.insert(id, service);
             Ok(configuration)
         })
     }
@@ -79,11 +114,34 @@ impl Routes {
     }
 
     pub fn with_upstreams(mut self, addresses: &BTreeMap<SocketAddr, SocketAddr>) -> Result<Self, RouteError> {
-        self.services.values_mut().flat_map(|Service::LoadBalancer { servers, .. }| servers).try_for_each(|server| server.replace_address(addresses))?;
+        let servers = self.services.values_mut().filter_map(|service| match service {
+            Service::LoadBalancer { servers, .. } => Some(servers),
+            Service::Weighted { .. } => None,
+        });
+        servers.flatten().try_for_each(|server| server.replace_address(addresses))?;
         Ok(self)
     }
 
     pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ { self.services.values().flat_map(Service::upstreams) }
+
+    pub fn endpoints(&self) -> impl Iterator<Item = Endpoint> + '_ { self.services.values().flat_map(Service::endpoints) }
+
+    pub fn health_targets(&self) -> impl Iterator<Item = (Endpoint, &Health)> {
+        let active = self.services.values().filter_map(|service| match service {
+            Service::LoadBalancer { health_check: Some(health), .. } => Some((service, health)),
+            Service::LoadBalancer { health_check: None, .. } | Service::Weighted { .. } => None,
+        });
+        active.flat_map(|(service, health)| service.endpoints().map(move |endpoint| (endpoint, health)))
+    }
+
+    #[must_use]
+    pub fn health(&self, router: &str, backend: &Endpoint) -> Option<&Health> {
+        let url = format!("http://{backend}");
+        match self.services.get(&self.routers.get(router)?.service)? {
+            service @ Service::LoadBalancer { .. } => service.health(&url),
+            Service::Weighted { services, .. } => services.iter().find_map(|child| self.services.get(&child.name)?.health(&url)),
+        }
+    }
 
     pub fn read(file: &[u8]) -> Result<Self, RouteError> { Ok(decode::<Document<Self>>(file)?.http.unwrap_or_default()) }
 
@@ -106,6 +164,11 @@ pub struct Router {
     pub tls: Option<Tls>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub responding_timeouts: Option<RespondingTimeouts>,
+}
+
+impl Router {
+    #[must_use]
+    pub fn identifier(entry_point: &str, host: &str, path: Option<&str>) -> String { route_identifier(entry_point, &normalize_hostname(host), &normalize_path(path.unwrap_or("/"))) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,13 +201,71 @@ pub enum Service {
         servers: Vec<Server>,
         #[serde(skip_serializing_if = "Option::is_none")]
         servers_transport: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        health_check: Option<Health>,
+    },
+    Weighted {
+        services: Vec<WeightedServer>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        health_check: Option<WeightedHealth>,
     },
 }
 
 impl Service {
     pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ {
-        let Self::LoadBalancer { servers, .. } = self;
-        servers.iter().filter_map(|server| server.endpoint().map(|(_, socket)| socket))
+        self.endpoints().filter_map(|endpoint| match endpoint {
+            Endpoint::Socket(socket) => Some(socket),
+            Endpoint::Name { .. } => None,
+        })
+    }
+
+    pub(super) fn endpoints(&self) -> impl Iterator<Item = Endpoint> + '_ {
+        let servers = match self {
+            Self::LoadBalancer { servers, .. } => servers.as_slice(),
+            Self::Weighted { .. } => &[],
+        };
+        servers.iter().filter_map(|server| server.endpoint().map(|(_, endpoint)| endpoint))
+    }
+
+    fn health(&self, url: &str) -> Option<&Health> {
+        match self {
+            Self::LoadBalancer { servers, health_check, .. } => health_check.as_ref().filter(|_| servers.iter().any(|server| server.url == url)),
+            Self::Weighted { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightedServer {
+    pub name: String,
+    pub weight: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(clippy::empty_structs_with_brackets, reason = "Traefik enables health propagation with an empty JSON object")]
+pub struct WeightedHealth {}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Endpoint {
+    Socket(SocketAddr),
+    Name { host: String, port: NonZero<u16> },
+}
+
+impl Endpoint {
+    pub(super) const fn port(&self) -> u16 {
+        match self {
+            Self::Socket(socket) => socket.port(),
+            Self::Name { port, .. } => port.get(),
+        }
+    }
+}
+
+impl Display for Endpoint {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Socket(socket) => Display::fmt(socket, out),
+            Self::Name { host, port } => write!(out, "{host}:{port}"),
+        }
     }
 }
 
@@ -154,28 +275,54 @@ pub struct Server {
 }
 
 impl Server {
-    fn endpoint(&self) -> Option<(Url, SocketAddr)> {
+    fn endpoint(&self) -> Option<(Url, Endpoint)> {
         let url = Url::parse(&self.url).ok()?;
-        let address = match url.host()? {
-            Host::Ipv4(address) => address.into(),
-            Host::Ipv6(address) => address.into(),
-            Host::Domain(domain) => domain.parse().ok()?,
+        let port = NonZero::new(url.port_or_known_default()?)?;
+        let endpoint = match url.host()? {
+            Host::Ipv4(address) => Endpoint::Socket((address, port.get()).into()),
+            Host::Ipv6(address) => Endpoint::Socket((address, port.get()).into()),
+            Host::Domain(host) => host.parse::<IpAddr>().map_or_else(|_| Endpoint::Name { host: host.to_owned(), port }, |ip| Endpoint::Socket((ip, port.get()).into())),
         };
-        let socket = SocketAddr::new(address, url.port_or_known_default()?);
-        Some((url, socket))
+        Some((url, endpoint))
     }
 
     fn replace_address(&mut self, addresses: &BTreeMap<SocketAddr, SocketAddr>) -> Result<(), RouteError> {
-        let moved = self.endpoint().and_then(|(url, prior)| {
+        let moved = self.endpoint().and_then(|(url, endpoint)| {
             let target = match &url[Position::AfterPort..] {
                 "/" => "",
                 target => target,
             };
-            Some(format!("{}{}{target}", &url[..Position::BeforeHost], addresses.get(&prior)?))
+            match endpoint {
+                Endpoint::Socket(prior) => Some(format!("{}{}{target}", &url[..Position::BeforeHost], addresses.get(&prior)?)),
+                Endpoint::Name { .. } => None,
+            }
         });
         self.url = moved.ok_or_else(|| RouteError::Upstream(self.url.clone()))?;
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Health {
+    pub path: String,
+    pub hostname: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(serialize_with = "Health::duration", deserialize_with = "unsigned_duration::required::deserialize")]
+    interval: Duration,
+    #[serde(serialize_with = "Health::duration", deserialize_with = "unsigned_duration::required::deserialize")]
+    timeout: Duration,
+    follow_redirects: bool,
+}
+
+impl Health {
+    #[must_use]
+    pub fn http(hostname: String, path: String, interval: Duration, timeout: Duration, status: Option<u16>) -> Self {
+        Self { path, hostname, status: status.filter(|code| *code > 0), interval, timeout, follow_redirects: false }
+    }
+
+    fn duration<S: Serializer>(value: &Duration, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&format_args!("{}ns", value.as_nanos())) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +344,8 @@ pub struct ForwardingTimeouts {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [RULES]
+
+fn route_identifier(entry: &str, host: &str, normalized: &[u8]) -> String { format!("{entry}_{host}_{}", hex::encode(Sha256::digest(normalized))) }
 
 fn literal(value: &[u8]) -> String { format!("\"{}\"", value.escape_ascii()).replace(r"\'", "'") }
 

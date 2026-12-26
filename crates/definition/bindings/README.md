@@ -56,8 +56,12 @@ When a module leaves the schema, delete its old file yourself. Generated files s
 |  [06]   | `Key`        | Text                  | Takes text or what the builder of the variant with this tag returns                         |
 |  [07]   | `Copied`     | Definition            | Takes what that builder returns and copies its fields                                       |
 |  [08]   | `Version`    | Text                  | Is written as the version given to `render`, and callers do not pass it                     |
+|  [09]   | `Inferred`   | Argument or option    | Retains the type of the supplied value in the TypeScript result                             |
+|  [10]   | `Program`    | Program value         | Lists the connection fields each resource can supply to TypeScript environment variables    |
 
 Builders are named after the tag of their variant, or else after their definition. A dot makes a module, so `aws.ec2` is `ec2` in `aws`.
+
+TypeScript infers connection fields from the supplying app's resource and source. A static file app exposes public fields alone. Use `connectionField(key, field, { app })` to keep that selection when another app reads the value inside a join.
 
 ## [03]-[SCHEMAS]
 
@@ -68,3 +72,19 @@ Builders are named after the tag of their variant, or else after their definitio
 - `allOf`, maps of any value, and fields beside variants or a map are refused. `#[serde(flatten)]` can make those
 
 Names with a digit first get an underscore before them, as in `_2fa`. A variant `delete` has the builder `delete_` in TypeScript, where the word is reserved. Fields that become one parameter are refused, such as `max-size` beside `max_size`. Spell definitions as identifiers. Nothing refuses another name there, and the generated file does not parse.
+
+## [04]-[OPERATIONS]
+
+`operations::Operations` takes the Rust types of an operation result, failure and progress event. Use `ResultParameter` where a result or failure holds the output of one call. Register each operation with its name and Rust input and output types. The generator reads inputs using their deserialization schema and results using their serialization schema.
+
+```rust
+use zirbana_bindings::operations::{Operations, ResultParameter, Sources};
+use zirbana_deployment::requests::{Failure, OperationResult, PROGRESS_PREFIX, Progress, releases::Apply};
+use zirbana_deployment::requests::releases::ApplyReport;
+
+let mut operations = Operations::new::<OperationResult<ResultParameter>, Failure<ResultParameter>, Progress>(PROGRESS_PREFIX);
+operations.register::<Apply, ApplyReport<'static>>("apply");
+let Sources { typescript, python, dotnet } = operations.render();
+```
+
+Each source string defines the models and operations for an SDK's engine client. `cargo xtask generate` registers every operation and writes the files. [SDK generator](../../../xtask/sdks.rs)

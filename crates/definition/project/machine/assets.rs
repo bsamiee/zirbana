@@ -136,6 +136,9 @@ pub struct Disk {
     pub kind: Option<DiskKind> = None,
     #[schemars(description = "Snapshot whose contents a new disk starts with.")]
     pub snapshot: Option<Id<{ Kind::Snapshot }>> = None,
+    #[schemars(description = "Filesystem to mount at boot and grow on the attached Linux machine. A blank new disk gets this filesystem. \
+        An existing filesystem keeps its data and must have this type.")]
+    pub filesystem: Option<DiskFilesystem> = None,
     #[schemars(description = "Keep the disk in the machine's location without attaching it.")]
     pub detached: bool = false,
     pub slot: Option<DiskSlot> = None,
@@ -146,6 +149,12 @@ pub struct Disk {
     pub origin: Origin = Origin::Create,
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
+}
+
+#[words]
+pub enum DiskFilesystem {
+    Ext4,
+    Xfs,
 }
 
 #[record]
@@ -259,7 +268,7 @@ pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
         let unmade = source.and_then(|(field, source)| {
             let reason = match assets.get(&source) {
                 None => scope.absent(source)?,
-                Some(_) if looped.contains(&address) => format!("`{address}` is made from itself, through `{source}`"),
+                Some(_) if looped.contains_key(&address) => format!("`{address}` is made from itself, through `{source}`"),
                 Some(&held) if held.compatible_with(offering_for_asset(scope, assets, held)?.scope, offering?.scope) => return None,
                 Some(_) => format!("`{source}` is at another provider, account or location than `{address}`"),
             };

@@ -10,22 +10,29 @@ use std::sync::nonpoison::Mutex;
 use aws_sdk_s3::primitives::ByteStream;
 use hyper::Method;
 use rstest::rstest;
+use rustix::process::Signal;
 use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
 use zirbana_accounts::aws_sdk::AccessKey;
+use zirbana_backup::{Archive, Subject};
 use zirbana_deployment::machines::daemons::service_prefix;
+use zirbana_docker::containers::id_of;
 use zirbana_docker_tests::{Store, docker, store};
 use zirbana_faults::{Broken, Fault, Line, sweep};
 use zirbana_object_storage::{AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::{Generated, REGION, ServiceEngine};
 use zirbana_postgres::installation::PORT;
+use zirbana_valkey::{ADMINISTRATOR, container::Engine, key_prefix};
 
 use crate::database::server::{login, sqlstate};
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
+use crate::support::interrupt_worker;
 use crate::support::machine::{Machine, app, with};
 use crate::support::services::{recorded_port, secret};
+use crate::support::shared::archive_store;
 use crate::support::succeeded;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -54,15 +61,6 @@ impl Kind {
     }
 
     fn options(self) -> Value { if matches!(self, Self::Bucket | Self::Rustfs) { json!({ "lock": true }) } else { json!({}) } }
-
-    const fn adding_by_hand(self) -> &'static str {
-        match self {
-            Self::Postgres => "psql -U postgres -c 'CREATE DATABASE ledger'",
-            Self::Bucket => "echo 's3.bucket.create -name ledger' | weed shell",
-            Self::Rustfs => r#"curl -sSf --aws-sigv4 aws:amz:us-east-1:s3 --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" --request PUT http://127.0.0.1:8333/ledger"#,
-            Self::Kv => "valkey-cli SET ledger:entry 1",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +90,11 @@ fn removal(machine: &Machine, data: &[&str]) -> Command {
 }
 
 fn printed(Output { status, stdout, stderr }: &Output) -> String { format!("{status}\n{}{}", String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr)) }
+
+fn write_key(unit: &str, engine: Engine, (user, password): (&str, &SecretString), namespace: &str) -> io::Result<String> {
+    let auth = format!("{}={}", Engine::PASSWORD_VARIABLE, password.expose_secret());
+    docker(&["exec", "--env", &auth, unit, &format!("{engine}-cli"), "-e", "--user", user, "SET", &format!("{}entry", key_prefix(namespace)), "1"], "")
+}
 
 fn on_its_volume(unit: &str, script: &str, input: &str) -> Result<String, Box<dyn Error>> {
     let (volume, image) = (format!("--volume={unit}:/var/lib/postgresql"), ServiceEngine::Postgres.image().to_string());
@@ -179,35 +182,32 @@ async fn protected_data_of_a_lost_machine_is_given_up_by_name_and_its_app_starts
 
 #[tokio::test]
 async fn archives_of_a_protected_database_stay_also_where_an_app_only_reads_it() -> Result<(), Box<dyn Error>> {
-    const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
-    let (machine, endpoint) = (Machine::start("archived").await?, store(Store::Seaweedfs, KEY.id, KEY.secret)?);
-    let run = async |arguments: &[&str]| machine.engine(arguments).envs([("S3_ACCESS_KEY_ID", KEY.id), ("S3_SECRET_ACCESS_KEY", KEY.secret)]).output().await;
+    let machine = Machine::start("archived").await?;
+    let (storage, endpoint, [writer, deletion]) = archive_store("archives", false).await?;
     let declare = |names: &[&str], overrides: &Value| {
         let apps = names.iter().map(|name| holding(name, &json!({ "db": { "postgres": { "protect": true } } }))).collect::<Vec<_>>();
-        let backup = json!({ "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": "us-east-1" } } });
+        let backup = json!({ "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": "us-east-1" } }, "deletion": { "credential": "ARCHIVE_DELETE" } });
         machine.define(&json!(apps), &json!({ "instances": [sharing("postgres", "instance:rows", &apps)], "backup": backup, "overrides": overrides }))
     };
-    let storage = ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path);
-    storage.s3().create_bucket().bucket("archives").send().await?;
 
     declare(&["blog"], &json!([]))?;
     machine.converge().await?;
     sqlx::query("CREATE DATABASE ledger").execute(&mut machine.postgres("postgres").await?).await?;
     declare(&["blog", "web"], &json!([{ "app": "app:web", "resources": { "db": { "existing": "ledger" } } }]))?;
     machine.converge().await?;
-    let saved = succeeded(run(&["backup", "create", "--json", "production"]).await?)?.parse::<Value>()?;
-    let archives = saved.pointer("/archives").and_then(Value::as_array).ok_or("a backup lists its archives")?;
-
+    let saved = succeeded(machine.engine(&["backup", "create", "--json", "production"]).envs(writer).output().await?)?.parse::<Value>()?;
+    let archives = <[Archive; 2]>::deserialize(saved.get("archives").ok_or("no saved archives")?)?;
+    let objects = async || storage.s3().list_objects_v2().bucket("archives").send().await;
+    let before = objects().await?;
+    assert_eq!(before.contents().len(), archives.len(), "one capture per protected database");
     let mut refused = BTreeSet::new();
-    for archive in archives {
-        let part = |path: &str| archive.pointer(path).and_then(Value::as_str).ok_or("an archive names its database and ID");
-        let (service, database) = (part("/subject/service")?, part("/subject/name")?);
-        let removal = run(&["backup", "remove", "production", service, database, part("/id")?, "--apply"]).await?;
+    for Archive { subject: Subject { service, name }, id, .. } in archives {
+        let removal = machine.engine(&["backup", "remove", "production", &service, &name, &id.to_string(), "--apply"]).envs(deletion).output().await?;
         let owner = ["app:blog/database:db is protected", "app:web/database:db is protected"].into_iter().find(|owner| String::from_utf8_lossy(&removal.stderr).contains(owner));
-        refused.insert((database.to_owned(), removal.status.code(), owner));
+        refused.insert((name, removal.status.code(), owner));
     }
     assert_eq!(refused, BTreeSet::from([("blog_db".to_owned(), Some(65), Some("app:blog/database:db is protected")), ("ledger".to_owned(), Some(65), Some("app:web/database:db is protected"))]));
-    assert_eq!(storage.s3().list_objects_v2().bucket("archives").send().await?.contents().len(), archives.len());
+    assert_eq!(objects().await?.contents(), before.contents(), "both protected archives remain unchanged");
     Ok(())
 }
 
@@ -244,18 +244,27 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
     let selected = servers.iter().any(|(kind, _)| *kind == Kind::Rustfs).then_some("rustfs");
     machine.define(&json!(apps.concat()), &json!({ "instances": instances, "selfHosted": selected.as_slice() }))?;
     machine.converge().await?;
-    for held in machine.state().await?.services.instances.values().filter(|held| held.secrets.contains_key(&Generated::AccessKeyId)) {
-        let endpoint = format!("http://127.0.0.1:{}", held.ports.values().next().ok_or("the store has no recorded port")?);
-        let key = AccessKey { id: secret(held, Generated::AccessKeyId)?.expose_secret(), secret: secret(held, Generated::SecretAccessKey)?.expose_secret(), session_token: None };
-        let storage = ObjectStorage::compatible(&endpoint, REGION, key, AddressingStyle::Path);
-        for bucket in held.shares.keys() {
-            storage.s3().put_object().bucket(bucket).key("locked").body(ByteStream::from_static(b"kept")).send().await?;
-            let stored = storage.s3().head_object().bucket(bucket).key("locked").send().await?;
-            assert!(stored.object_lock_retain_until_date.is_some(), "the lock holds the object: {stored:?}");
+    let services = machine.state().await?.services;
+    for (index, (unit, &(kind, beside))) in iter::zip(&units, servers).enumerate() {
+        let held = services.instances.get(format!("s{index}").as_str()).ok_or("missing server")?;
+        match (kind, beside) {
+            (Kind::Bucket | Kind::Rustfs, _) => {
+                let endpoint = format!("http://127.0.0.1:{}", held.ports.values().next().ok_or("the store has no recorded port")?);
+                let key = AccessKey { id: secret(held, Generated::AccessKeyId)?.expose_secret(), secret: secret(held, Generated::SecretAccessKey)?.expose_secret(), session_token: None };
+                let storage = ObjectStorage::compatible(&endpoint, REGION, key, AddressingStyle::Path);
+                for bucket in held.shares.keys() {
+                    storage.s3().put_object().bucket(bucket).key("locked").body(ByteStream::from_static(b"kept")).send().await?;
+                    let stored = storage.s3().head_object().bucket(bucket).key("locked").send().await?;
+                    assert!(stored.object_lock_retain_until_date.is_some(), "the lock holds the object: {stored:?}");
+                }
+                if beside == Beside::MadeByHand {
+                    storage.s3().create_bucket().bucket("ledger").send().await?;
+                }
+            }
+            (Kind::Postgres, Beside::MadeByHand | Beside::MadeBeforeAKill) => drop(docker(&["exec", unit, "psql", "-U", "postgres", "-c", "CREATE DATABASE ledger"], "")?),
+            (Kind::Kv, Beside::MadeByHand) => assert_eq!(write_key(unit, Engine::Valkey, (ADMINISTRATOR, secret(held, Generated::Password)?), "ledger")?, "OK"),
+            _ => (),
         }
-    }
-    for (unit, (kind, _)) in iter::zip(&units, servers).filter(|(_, (_, beside))| matches!(beside, Beside::MadeByHand | Beside::MadeBeforeAKill)) {
-        docker(&["exec", unit, "sh", "-ec", kind.adding_by_hand()], "")?;
     }
     for (unit, _) in iter::zip(&units, servers).filter(|(_, (_, beside))| *beside == Beside::MadeBeforeAKill) {
         docker(&["kill", unit], "")?;
@@ -335,7 +344,7 @@ async fn a_removal_killed_after_any_deletion_is_finished_by_the_same_command_and
         deploy(&machine, &json!([])).await?;
 
         machine.through(line, |method, _| *method == Method::DELETE)?;
-        drop(line.until_killed(removal(&machine, &DATA).output()).await);
+        interrupt_worker(line, &mut removal(&machine, &DATA), Signal::KILL).await?;
         machine.reconnect()?;
         succeeded(removal(&machine, &DATA).output().await?)?;
         assert_eq!(machine.volumes().await?, BTreeSet::new());
@@ -498,26 +507,23 @@ async fn a_cache_keeps_its_login_through_a_replacement_and_leaves_nothing_behind
     machine.converge().await?;
     let state = machine.state().await?;
     let (name, held) = state.services.instances.iter().find(|(_, held)| !held.shares.is_empty()).ok_or("no record of the cache")?;
-    let (unit, user) = (machine.project.container_name(name), held.shares.keys().next().ok_or("the cache has no login")?);
-    let password = held.share_secret(user, Generated::Password).ok_or("the login has no password")?.expose_secret();
-    let writes = |client: &str| {
-        let script = format!("until {client} -e ping > /dev/null; do sleep 0.1; done; {client} --no-auth-warning --user {user} -a {password} SET {user}:entry 1");
-        docker(&["exec", &unit, "sh", "-ec", &script], "")
-    };
-    let stored = async || -> Result<(String, String), Box<dyn Error>> {
+    let (unit, namespace) = (machine.project.container_name(name), held.shares.keys().next().ok_or("the cache has no namespace")?);
+    let login = held.login(namespace).ok_or("the cache has no login")?;
+    let stored = async || -> Result<_, Box<dyn Error>> {
         let container = machine.docker.container(&unit).await?.ok_or("the cache does not stand")?;
-        let volume = container.mounts.into_iter().flatten().find_map(|mount| mount.name).ok_or("the cache keeps its logins in no volume")?;
-        Ok((container.id.ok_or("the container has no ID")?, volume))
+        let volume = container.mounts.iter().flatten().find_map(|mount| mount.name.clone()).ok_or("the cache keeps its logins in no volume")?;
+        Ok((container, volume))
     };
 
     let first = stored().await?;
-    docker(&["restart", &unit], "")?;
-    assert_eq!(writes("valkey-cli")?.trim(), "OK", "a restart keeps the login of the app");
+    machine.docker.restart(id_of(&first.0)?).await?;
+    machine.docker.wait_ready_as_recorded(&machine.project, &first.0).await?;
+    assert_eq!(write_key(&unit, Engine::Valkey, login, namespace)?, "OK", "a restart keeps the login of the app");
     declare(&shop, &["redis"])?;
     machine.converge().await?;
     let second = stored().await?;
-    assert_eq!((first.0 == second.0, &first.1), (false, &second.1), "another engine takes over the volume with the logins");
-    assert_eq!(writes("redis-cli")?.trim(), "OK", "so does a replacement");
+    assert_eq!((id_of(&first.0)? == id_of(&second.0)?, &first.1), (false, &second.1), "another engine takes over the volume with the logins");
+    assert_eq!(write_key(&unit, Engine::Redis, login, namespace)?, "OK", "so does a replacement");
 
     declare(&holding("web", &json!({})), &[])?;
     machine.converge().await?;

@@ -19,16 +19,13 @@ use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::Name;
-use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_deployment::continuity::{self, Rehearsal};
 use zirbana_deployment::host::Run;
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::record::Record;
 use zirbana_deployment::worker::VARIABLE;
 use zirbana_docker::{Docker, Host};
-use zirbana_docker_tests::{Store, store};
 use zirbana_faults::{Fault, sweep, wire};
-use zirbana_object_storage::{AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::{Generated, ServiceEngine, instance};
 use zirbana_postgres::backup::VerifiedRestore;
 use zirbana_postgres::docker::Container;
@@ -341,8 +338,6 @@ async fn a_database_with_pg_cron_waits_for_room_and_the_one_other_name_it_can_ta
 
 // --- [DEPLOYMENT]
 
-const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
-
 #[tokio::test]
 async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_command_restores_them() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-recovery").await?;
@@ -356,21 +351,24 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
     let mut app = login(address.server, "docs_db", credential(&held, "docs_db", Generated::Password)?, "docs_db").await?;
     sqlx::raw_sql("CREATE TABLE note (id int PRIMARY KEY); INSERT INTO note SELECT generate_series(1, 37)").execute(&mut app).await?;
 
-    let endpoint = store(Store::Seaweedfs, KEY.id, KEY.secret)?;
-    let storage = ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path);
-    storage.s3().create_bucket().bucket("archives").send().await?;
+    let (storage, endpoint, [writer, deletion]) = shared::archive_store("archives", false).await?;
     let environment = case.project.name.strip_prefix(&format!("{}.", case.backend)).ok_or("the project names no environment")?;
+    let destination = json!({"s3Compatible": {"bucket": "archives", "endpoint": endpoint, "region": "us-east-1"}});
     let scheduled = json!({"archive": {
-        "backend": case.backend, "environment": environment,
-        "store": {"s3Compatible": {"bucket": "archives", "endpoint": endpoint, "region": "us-east-1"}},
-        "schedule": {"every": "5m", "keep": "1us"},
+        "backend": case.backend, "environment": environment, "store": destination,
         "databases": [{"instance": name, "name": "docs_db"}, {"instance": store_name, "name": "0"}],
-        "record": Record { instances },
-        "credentials": {"S3_ACCESS_KEY_ID": KEY.id, "S3_SECRET_ACCESS_KEY": KEY.secret},
+        "data": [], "volumes": [], "record": Record { instances },
+        "credentials": BTreeMap::from(writer),
     }});
-    let fired = async || {
+    let retention = json!({"prune": {
+        "backend": case.backend, "environment": environment, "store": destination,
+        "schedule": {"every": "5m", "keep": "1us"},
+        "subjects": [{"service": name, "name": "docs_db"}, {"service": store_name, "name": "0"}],
+        "credential": "ARCHIVE_DELETE", "credentials": BTreeMap::from(deletion),
+    }});
+    let fired = async |duty: &serde_json::Value| {
         let mut engine = Command::new(ENGINE);
-        engine.args(["internal", "maintain"]).env_clear().env(VARIABLE, scheduled.to_string()).stdin(Stdio::null()).kill_on_drop(true);
+        engine.args(["internal", "maintain"]).env_clear().env(VARIABLE, duty.to_string()).stdin(Stdio::null()).kill_on_drop(true);
         let output = timeout(Duration::from_mins(2), engine.output()).await??;
         Ok::<_, Box<dyn Error>>((output.status.code(), String::from_utf8(output.stderr)?))
     };
@@ -378,13 +376,23 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
     storage.s3().put_object().bucket("archives").key(&unread).send().await?;
     for (statement, expected) in [("INSERT INTO note VALUES (38)", 69), ("INSERT INTO note VALUES (39)", 0)] {
         sqlx::raw_sql(statement).execute(&mut app).await?;
-        let (status, failure) = fired().await?;
+        let (saved, message) = fired(&scheduled).await?;
+        assert_eq!(saved, Some(0), "{message} after {statement}");
+        let (status, failure) = fired(&retention).await?;
         let is_told = ["`backup remove`".to_owned(), format!("backup list {environment}")].map(|command| failure.contains(&command));
         assert_eq!((status, is_told), (Some(expected), [expected != 0; 2]), "{failure} after {statement}");
         storage.s3().delete_object().bucket("archives").key(&unread).send().await?;
         sleep(Duration::from_secs(1)).await;
     }
-    let listed = async |service: &Name| storage.list_objects("archives", &format!("{}/{environment}/backups/{service}/", case.backend)).try_collect::<Vec<_>>().await;
+    let listed = async |service: &Name| {
+        let objects = storage.list_objects("archives", &format!("{}/{environment}/backups/{service}/", case.backend)).try_collect::<Vec<_>>().await?;
+        let (markers, kept): (Vec<_>, Vec<_>) = objects.into_iter().partition(|object| object.key().is_some_and(|key| key.contains("/.retention/")));
+        let Some([deleting, finished]) = markers.iter().filter_map(|object| object.key.as_deref()).sorted_unstable().collect_array() else {
+            return Err(format!("{markers:?} where pruning records one deletion for {service}").into());
+        };
+        assert_eq!(deleting.replace("/.retention/deleting/", "/.retention/finished/"), finished);
+        Ok::<_, Box<dyn Error>>(kept)
+    };
     let (kept, copies) = (listed(&name).await?, listed(&store_name).await?);
     let ([object], [_]) = (kept.as_slice(), copies.as_slice()) else { return Err(format!("{kept:?} and {copies:?} where the schedule keeps one archive each").into()) };
     let archive = storage.s3().get_object().bucket("archives").set_key(object.key.clone()).send().await?.body.collect().await?.into_bytes();

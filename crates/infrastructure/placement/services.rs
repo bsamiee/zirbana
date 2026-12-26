@@ -1,10 +1,13 @@
 use core::{iter, num::NonZero};
+use std::collections::BTreeMap;
 
 use serde::Serialize;
 use zirbana::environment::Environment;
 use zirbana::errors::{Site, Subject};
 use zirbana::hosting::{HostedService, ServiceKind};
+use zirbana::quantities::{Cpus, Size};
 use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::values::SettingValue;
 use zirbana::{names::Name, project::Document};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 
@@ -21,7 +24,7 @@ mod shares;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Instance<P = ServiceEngine> {
     pub name: Name,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -29,9 +32,21 @@ pub struct Instance<P = ServiceEngine> {
     pub category: ServiceKind,
     pub shares: Vec<Share>,
     pub placed: P,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Size>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<Cpus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<Id<{ Kind::Volume }>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, SettingValue>,
 }
 
 impl<P> Instance<P> {
+    const fn inferred(name: Name, category: ServiceKind, shares: Vec<Share>, placed: P) -> Self {
+        Self { name, declared: None, category, shares, placed, memory: None, cpus: None, volume: None, settings: BTreeMap::new() }
+    }
+
     #[must_use]
     pub const fn name(&self) -> &Name { &self.name }
 
@@ -41,6 +56,10 @@ impl<P> Instance<P> {
     pub(crate) fn site(&self, within: &Subject) -> Site {
         let owner = self.declared.as_ref().map(Address::from).or_else(|| self.shares.first().map(|share| share.owner.clone()));
         Site::from(owner.map_or_else(|| within.clone(), Subject::from))
+    }
+
+    pub fn startup(&self, defaults: &BTreeMap<String, SettingValue>) -> BTreeMap<String, SettingValue> {
+        defaults.iter().chain(&self.settings).map(|(name, value)| (name.to_ascii_lowercase(), value.clone())).collect()
     }
 }
 
@@ -56,14 +75,14 @@ impl Instance<InstancePlacement<Candidates>> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct InstancePlacement<Machine = Id<{ Kind::Machine }>> {
     #[serde(flatten)]
     pub hosting: Hosting<Machine>,
     pub major: Option<NonZero<u16>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Hosting<Machine = Id<{ Kind::Machine }>> {
     Machine { engine: ServiceEngine, on: Machine },
@@ -128,7 +147,7 @@ pub fn hosted_service<'scope>(document: &'scope Document, environment: &'scope E
 #[must_use]
 pub fn reverse_proxy<P>(machine: Option<&Name>, placed: impl FnOnce(ServiceEngine) -> P) -> Instance<P> {
     let name = machine.map_or_else(|| instance(ServiceKind::ReverseProxy), |machine| derived(ServiceKind::ReverseProxy, machine.as_ref()));
-    Instance { name, declared: None, category: ServiceKind::ReverseProxy, shares: Vec::new(), placed: placed(ServiceEngine::Traefik) }
+    Instance::inferred(name, ServiceKind::ReverseProxy, Vec::new(), placed(ServiceEngine::Traefik))
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
@@ -136,5 +155,5 @@ pub fn reverse_proxy<P>(machine: Option<&Name>, placed: impl FnOnce(ServiceEngin
 pub(crate) use assignment::{instances, local_instances};
 pub use names::{NativeNames, resource_name};
 pub(crate) use names::{collisions, sender_role};
-pub(crate) use requests::{connection_copies, owned};
+pub(crate) use requests::owned;
 pub use shares::{BucketPolicy, DeliveryMode, MessageBinding, Share, ShareKind};

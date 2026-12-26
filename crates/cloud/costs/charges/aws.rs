@@ -1,9 +1,11 @@
 use core::{iter, ops::Range};
+use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use aws_sdk_costexplorer::Client;
 use aws_sdk_costexplorer::types::{DateInterval, Dimension, DimensionValues, Expression, Granularity, Group, GroupDefinition, GroupDefinitionType, ResultByTime};
 use futures::{StreamExt, future::join3, stream};
+use itertools::Itertools;
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use rust_decimal::Decimal;
 use zirbana_accounts::aws::{Account, account_id, read_error};
@@ -30,7 +32,7 @@ impl Billing for Account {
     async fn statement(&self, period: Range<Date>, at: Timestamp) -> Result<Statement, ProviderError> {
         let account = account_id(self.config()).await?;
         let client = Client::new(self.config());
-        let resource_window_start = TimeZone::UTC.to_datetime(at).date().saturating_sub(13.days()).clamp(period.start, period.end);
+        let resource_window_start = TimeZone::UTC.to_datetime(at).date().saturating_sub(13.days()).max(period.start).min(period.end);
         let (by_resource, older_by_region, non_usage) = Box::pin(join3(
             charges(&client, &account, &Dimension::ResourceId, resource_window_start..period.end),
             charges(&client, &account, &Dimension::Region, period.start..resource_window_start),
@@ -40,8 +42,10 @@ impl Billing for Account {
         let complete_by_resource = by_resource.iter().all(Result::is_ok);
         let recent_start = if complete_by_resource { period.end } else { resource_window_start };
         let recent_by_region = charges(&client, &account, &Dimension::Region, recent_start..period.end).await;
-        let by_resource = by_resource.into_iter().filter(|row| complete_by_resource || row.is_err());
-        Ok(Statement::new(Provider::Aws, Some(account), period, by_resource.chain(recent_by_region).chain(older_by_region).chain(non_usage)))
+        let covered =
+            recent_by_region.iter().any(Result::is_err).then(|| recent_by_region.iter().filter_map(|row| row.as_ref().ok()).map(|row| (row.period_start, &row.service_name)).collect::<BTreeSet<_>>());
+        let recent = by_resource.into_iter().filter_ok(|row| complete_by_resource || covered.as_ref().is_some_and(|seen| !seen.contains(&(row.period_start, &row.service_name)))).collect::<Vec<_>>();
+        Ok(Statement::new(Provider::Aws, Some(account), period, recent.into_iter().chain(recent_by_region).chain(older_by_region).chain(non_usage)))
     }
 }
 
@@ -66,7 +70,8 @@ async fn charges(client: &Client, account: &str, detail: &Dimension, Range { sta
             Dimension::RecordType => read!(client.get_cost_and_usage(), "read Cost Explorer fees, taxes, credits and refunds"),
             _ => read!(client.get_cost_and_usage(), "read Cost Explorer usage by region"),
         };
-        Ok((days.iter().flatten().flat_map(|day| day.groups().iter().map(|group| charge(detail, day, group))).collect::<Vec<_>>(), Ok(next.map(Some))))
+        let days = days.ok_or_else(|| ProviderError::sdk(Provider::Aws, "read Cost Explorer charges")("the response omitted ResultsByTime"))?;
+        Ok((days.iter().flat_map(|day| day.groups().iter().map(|group| charge(detail, day, group))).collect::<Vec<_>>(), Ok(next.filter(|page| !page.is_empty()).map(Some))))
     });
     stream::iter((start < end).then_some(listed)).flatten().map(Result::flatten).collect().await
 }

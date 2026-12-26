@@ -90,6 +90,34 @@ function vpc(...stated: unknown[]): unknown {
 }
 
 /**
+ * A Google Secret Manager version holding a JSON object of string values.
+ *
+ * @param secret Full secret resource name, such as projects/my-project/secrets/application.
+ */
+function secretManager(secret: string, options?: {
+    /** Credential variable prefix. Omit to allow Google Application Default Credentials. */
+    readonly credential?: string;
+    /** API endpoint for a regional secret. Omit to use the global endpoint. */
+    readonly endpoint?: string;
+    /** Version number or alias. Omit to read latest. */
+    readonly version?: string;
+}): {
+    readonly "google.secretManager": {
+        /** Credential variable prefix. Omit to allow Google Application Default Credentials. */
+        readonly credential?: string;
+        /** API endpoint for a regional secret. Omit to use the global endpoint. */
+        readonly endpoint?: string;
+        /** Full secret resource name, such as projects/my-project/secrets/application. */
+        readonly secret: string;
+        /** Version number or alias. Omit to read latest. */
+        readonly version?: string;
+    };
+};
+function secretManager(...stated: unknown[]): unknown {
+    return build({"arguments":["secret"],"builder":"google.secretManager","kind":"SecretSource","tag":"google.secretManager"}, stated);
+}
+
+/**
  * Existing Google Cloud Storage bucket.
  *
  * @param bucket Provider-assigned bucket name.
@@ -121,4 +149,4 @@ function dns(...stated: unknown[]): unknown {
     return build({"arguments":["id"],"builder":"google.dns","identity":["id","zone"],"kind":"Zone","tag":"google.dns"}, stated);
 }
 
-export const google = { compute, cloudSql, vpc, storage, dns };
+export const google = { compute, cloudSql, vpc, secretManager, storage, dns };

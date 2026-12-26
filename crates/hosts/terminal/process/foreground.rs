@@ -1,9 +1,9 @@
 use core::{mem::DropGuard, pin::pin, time::Duration};
-use std::io;
+use std::io::{self, PipeWriter, Write};
 use std::os::fd::{AsFd, OwnedFd};
 
 use rustix::fs::{Mode, OFlags, open};
-use rustix::io::{Errno, write};
+use rustix::io::Errno;
 use rustix::process::{Pid, Signal, getpgid, getpgrp, getpid, getsid, kill_process};
 use rustix::termios::{isatty, tcgetpgrp};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
@@ -45,19 +45,27 @@ pub async fn run<Stop>(mut command: Command, grace: Duration, stopped: impl Futu
         while test "$tenths" -gt 0 && is_alive; do sleep 0.1; tenths=$((tenths - 1)); done
         kill -s KILL -- $(for process in $tree; do freeze "$process"; done)"#;
     let running = during("run the command");
-    let is_hangup_ignored = Command::new("sh").args(["-c", "kill -HUP $$"]).status().await.is_ok_and(|ended| ended.success());
-    let caught = (!is_hangup_ignored).then_some(SignalKind::hangup()).into_iter().chain([SignalKind::terminate(), SignalKind::interrupt(), SignalKind::quit()]);
-    let (mut received, mut stopped) = (pin!(wait_for_signal(caught)?), pin!(stopped));
+    let mut received = pin!(wait_for_signal([SignalKind::terminate(), SignalKind::interrupt(), SignalKind::quit()])?);
+    let mut stopped = pin!(stopped);
+    let mut probe = Command::new("sh");
+    let is_hangup_ignored = tokio::select! {
+        biased;
+        reason = &mut stopped => return Ok(Err(reason)),
+        ended = probe.args(["-c", "kill -HUP $$"]).kill_on_drop(true).status() => ended.is_ok_and(|ended| ended.success()),
+    };
+    let mut hangup = pin!(wait_for_signal((!is_hangup_ignored).then_some(SignalKind::hangup()))?);
     let (stdin, stdout, stderr) = (io::stdin(), io::stdout(), io::stderr());
     let terminal = [stdout.as_fd(), stderr.as_fd(), stdin.as_fd()].into_iter().find_map(|fd| Terminal::open(fd, fd).transpose()).transpose()?;
     let restore = if isatty(&stdout) { Terminal::reset } else { Terminal::restore };
     let controlling = open("/dev/tty", OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).ok();
-    let watchdog = spawn_watchdog(&[PROCESSES, TREE].concat(), grace, "").map_err(running)?;
+    let mut watchdog = spawn_watchdog(&[PROCESSES, TREE].concat(), grace, "").map_err(running)?;
+    let missing = || running(Errno::PIPE.into());
+    let mut input = PipeWriter::from(watchdog.stdin.take().ok_or_else(missing)?.into_owned_fd().map_err(running)?);
     let mut child = spawn_child(&mut command).map_err(running)?;
     let recovering = DropGuard::new(terminal, |held| held.iter().for_each(|held| restore(held).unwrap_or_else(log_restore_failure)));
-    let tree = DropGuard::new(child.id(), |process| process.into_iter().for_each(kill_tree));
-    let told = child.id().zip(watchdog.stdin.as_ref()).map_or(Err(Errno::PIPE), |(process, input)| write(input, format!("{process}\n").as_bytes()));
-    told.map_err(|refused| running(refused.into()))?;
+    let leader = child.id().ok_or_else(missing)?;
+    let tree = DropGuard::new(leader, kill_tree);
+    input.write_all(format!("{leader}\n").as_bytes()).map_err(running)?;
     let status = loop {
         tokio::select! {
             biased;
@@ -67,11 +75,12 @@ pub async fn run<Stop>(mut command: Command, grace: Duration, stopped: impl Futu
                 drop(child.kill().await);
                 return Ok(Err(reason));
             }
-            kind = &mut received => child.id().into_iter().for_each(|process| forward_signal(kind, process, controlling.as_ref())),
+            kind = &mut received => forward_signal(kind, leader, controlling.as_ref()),
+            kind = &mut hangup => forward_signal(kind, leader, controlling.as_ref()),
         }
     };
-    drop(watchdog);
     _ = DropGuard::dismiss(tree);
+    watchdog.kill().await.map_err(running)?;
     if matches!(status, ExitStatus::Exited(_)) {
         drop(DropGuard::dismiss(recovering));
     }

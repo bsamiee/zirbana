@@ -1,6 +1,6 @@
 use core::net::{IpAddr, SocketAddr};
 use core::{fmt, future::ready, hash::BuildHasher};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::RandomState;
 
 use futures::{StreamExt, stream};
@@ -12,6 +12,7 @@ use itertools::Itertools;
 use serde::Serialize;
 use zirbana_accounts::Provider;
 
+use crate::changes::RecordSets;
 use crate::delegation::{addresses, delegation, exchange};
 use crate::records::{RecordKey, RecordSet, Ttl, canonical};
 use crate::zones::{Visibility, Zone, ZoneClient};
@@ -186,7 +187,12 @@ impl NameServerQuery<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn propagation(resolver: &TokioResolver, zone: &Zone, expected: Vec<Expectation>) -> Result<Vec<Propagation>, DnsError> {
+struct Responses {
+    servers: Result<BTreeMap<Name, Result<BTreeSet<IpAddr>, String>>, String>,
+    answers: HashMap<IpAddr, Vec<Answer>>,
+}
+
+async fn query_servers(resolver: &TokioResolver, zone: &Zone, expected: &[Expectation]) -> Result<Responses, DnsError> {
     let apex = zone.apex()?;
     expected.iter().try_for_each(|each| zone.check_record_name(each.records().key()))?;
     zone.require_public()?;
@@ -195,7 +201,12 @@ pub async fn propagation(resolver: &TokioResolver, zone: &Zone, expected: Vec<Ex
     let query = NameServerQuery { resolver, apex: &apex, flattens: zone.provider == Some(Provider::Cloudflare) };
     let ips = servers.iter().flatten().filter_map(|(_, addresses)| addresses.as_ref().ok()).flatten().copied().collect::<BTreeSet<_>>();
     let share = concurrent.div_ceil(ips.len().max(1));
-    let answers = stream::iter(ips).map(async |ip| (ip, query.answers(ip, &expected, share).await)).buffer_unordered(concurrent).collect::<HashMap<_, _>>().await;
+    let answers = stream::iter(ips).map(async |ip| (ip, query.answers(ip, expected, share).await)).buffer_unordered(concurrent).collect().await;
+    Ok(Responses { servers, answers })
+}
+
+pub async fn propagation(resolver: &TokioResolver, zone: &Zone, expected: Vec<Expectation>) -> Result<Vec<Propagation>, DnsError> {
+    let Responses { servers, answers } = query_servers(resolver, zone, &expected).await?;
     let seen = expected.into_iter().enumerate().map(|(position, expected)| {
         let objections = match &servers {
             Err(reason) => vec![reason.clone()],
@@ -224,6 +235,35 @@ fn objections(server: &Name, answers: Result<Vec<(IpAddr, &Answer)>, &String>, e
 }
 
 impl ZoneClient {
+    pub(crate) async fn authoritative(&self, records: &[RecordSet]) -> Result<RecordSets, DnsError> {
+        let zone = &self.zone.observed;
+        let expected = records.iter().cloned().map(Expectation::Published).collect::<Vec<_>>();
+        let Responses { servers, answers } = query_servers(&resolver()?, zone, &expected).await?;
+        let servers = servers.map_err(DnsError::protocol(format_args!("find name servers of {}", zone.domain)))?;
+        let sets = records.iter().enumerate().map(|(position, records)| {
+            let key = records.key();
+            let observed = servers
+                .iter()
+                .map(|(server, ips)| {
+                    let ips = ips.as_ref().map_err(|error| DnsError::protocol(format_args!("locate {server}"))(error.clone()))?;
+                    ips.iter()
+                        .filter_map(|ip| answers.get(ip)?.get(position))
+                        .filter(|answer| !matches!(answer, Answer::Silent(_)))
+                        .all_equal_value()
+                        .map_err(|_| DnsError::refused(format_args!("{key} on {server}"), "its addresses gave no consistent answer"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            match observed.into_iter().all_equal_value() {
+                Ok(Answer::Served { ttl, values }) => RecordSet::new(key.name.clone(), Ttl::Seconds(*ttl), values.iter().cloned()).map(Some),
+                Ok(Answer::Absent(_)) => Ok(None),
+                Ok(other) => Err(DnsError::protocol(format_args!("read {key}"))(other.to_string())),
+                Err(_) => Err(DnsError::refused(key, "the name servers gave no consistent answer")),
+            }
+        });
+        let (sets, unread) = sets.zip(records).filter_map(|(set, records)| set.map_err(|error| (records.key().clone(), error)).transpose()).partition_result();
+        Ok(RecordSets { sets, unread })
+    }
+
     pub async fn private_resolution(&self, server: SocketAddr, records: &RecordSet) -> Result<Answer, DnsError> {
         let (zone, key) = (&self.zone.observed, records.key());
         zone.check_record_name(key)?;

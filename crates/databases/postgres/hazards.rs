@@ -17,7 +17,7 @@ pub enum HazardKind {
     ExposeRows,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
 #[display("{kind} at {path}")]
 pub struct Hazard {
     pub kind: HazardKind,

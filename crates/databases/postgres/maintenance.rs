@@ -9,6 +9,7 @@ use crate::errors::PostgresError;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, FromRow)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ExtensionIndex {
     pub name: String,
     pub extensions: Vec<String>,
@@ -76,5 +77,5 @@ async fn rebuild(connection: &mut PgConnection, database: &str, indexes: &[Strin
 
 pub(crate) async fn change(connection: &mut PgConnection, database: &str, statement: String) -> Result<(), PostgresError> {
     let changed = execute(connection, statement.clone()).await;
-    changed.map_err(|source| PostgresError::SchemaApply { database: database.to_owned(), statement, source: Box::new(source.into()) })
+    changed.map_err(|source| PostgresError::SchemaApply { database: database.to_owned(), statement, source: Box::new(source.into()), remaining: None })
 }

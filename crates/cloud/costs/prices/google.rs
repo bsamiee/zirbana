@@ -37,7 +37,9 @@ pub fn price(sku: &Sku) -> Result<Price, ProviderError> {
         });
         let tiers = tiers.collect::<Option<Vec<_>>>()?;
         let (_, amount, currency) = *tiers.last()?;
-        let has_flat_rate = tiers.is_sorted_by(|(left, ..), (right, ..)| left < right) && tiers.iter().skip_while(|(_, rate, _)| rate.is_zero()).all(|(_, rate, _)| *rate == amount);
+        let has_flat_rate = tiers.is_sorted_by(|(left, ..), (right, ..)| left < right)
+            && tiers.iter().all(|(_, _, code)| *code == currency)
+            && tiers.iter().skip_while(|(_, rate, _)| rate.is_zero()).all(|(_, rate, _)| *rate == amount);
         Some(((amount, currency.clone()), &pricing.usage_unit, if has_flat_rate { "" } else { ", with other rates for other amounts" }))
     };
     let (rate, unit, limits) = read_rate().ok_or_else(|| {

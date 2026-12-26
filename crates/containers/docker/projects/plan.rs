@@ -164,7 +164,7 @@ impl<'plan> Planner<'plan> {
             let foreign = || ConflictOwner::Container(held.id.map(str::to_owned));
             spec.project.conflict(held.labels, foreign()).or_else(|| (!managers.iter().all_equal()).then(foreign))
         };
-        let taken = named(self.observed).filter_map(|held| Some((held.name, self.specs.iter().filter(|spec| spec.name == held.name).find_map(|spec| conflict(spec, &held))?)));
+        let taken = named(self.observed).filter_map(|held| Some((held.name, self.specs.iter().filter(|spec| spec.names().any(|name| name == held.name)).find_map(|spec| conflict(spec, &held))?)));
         taken.collect::<BTreeMap<_, _>>().into_iter().map(|(name, owner)| Conflict { name: name.to_owned(), owner })
     }
 
@@ -178,15 +178,25 @@ impl<'plan> Planner<'plan> {
     }
 
     fn foreign_endpoints(&self) -> impl Iterator<Item = Conflict> {
-        let joined = self.requests.keys().filter_map(move |name| Some((name, self.observed.network_members.get(self.networks.get(name.as_str())?.id.as_ref()?)?)));
-        joined.flat_map(move |(name, members)| {
-            let foreign = members.iter().filter(move |id| !self.known.contains(id.as_str()));
+        let joined = self.requests.keys().filter_map(move |name| {
+            let network = self.networks.get(name.as_str())?.id.as_ref()?;
+            Some((name, network, self.observed.network_members.get(network)?))
+        });
+        joined.flat_map(move |(name, network, members)| {
+            let foreign = members.iter().filter(move |id| {
+                !self.known.contains(id.as_str())
+                    && !self.observed.listed.iter().any(|held| {
+                        held.id.as_ref() == Some(*id)
+                            && self.project.network_peer(held)
+                            && held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()?.get(name)?.network_id.as_ref()) == Some(network)
+                    })
+            });
             foreign.map(move |id| Conflict { name: name.clone(), owner: ConflictOwner::ForeignEndpoint(id.clone()) })
         })
     }
 
     fn foreign_networks(&self) -> impl Iterator<Item = Conflict> {
-        let standing = self.specs.iter().filter_map(move |spec| self.ours.get_key_value(spec.name.as_str()));
+        let standing = self.specs.iter().filter(|spec| !spec.allow_extra_networks).filter_map(move |spec| spec.names().find_map(|name| self.ours.get_key_value(name.as_str())));
         standing.flat_map(move |(container, held)| {
             let mode = held.host_config.as_ref().and_then(|host| host.network_mode.as_ref());
             let attached = held.network_settings.iter().flat_map(|settings| settings.networks.iter().flat_map(HashMap::keys));
@@ -264,7 +274,7 @@ impl<'plan> Planner<'plan> {
 
     fn missing(&self, spec: &ContainerSpec) -> impl Iterator<Item = Change> {
         let networks = spec.networks().filter_map(move |(name, _)| self.requests.get(name)).filter(move |request| !self.networks.contains_key(request.name.as_str()));
-        let volumes = spec.volumes().filter(move |volume| !self.observed.volumes.iter().any(|held| held.name == *volume));
+        let volumes = spec.volumes().filter(move |volume| !spec.existing_volumes.contains(*volume) && !self.observed.volumes.iter().any(|held| held.name == *volume));
         let volumes = volumes.map(move |volume| {
             let labels = self.project.volume_labels(&spec.identity);
             Change::CreateVolume(Box::new(VolumeCreateRequest { name: Some(volume.to_owned()), labels: Some(labels), ..VolumeCreateRequest::default() }))
@@ -333,7 +343,7 @@ impl<'plan> Planner<'plan> {
     }
 
     fn unused_networks(&self, releases: &BTreeMap<String, Resource>) -> impl Iterator<Item = Step> {
-        let unused = self.networks.iter().filter(move |(name, _)| !(self.observed.retain_others || self.requests.contains_key(**name)));
+        let unused = self.networks.iter().filter(move |(name, network)| !self.observed.retain_others && !self.requests.contains_key(**name) && self.project.matches(network.labels.as_ref()));
         unused.filter_map(move |(name, network)| {
             let id = network.id.as_ref()?;
             let needs = self.observed.network_members.get(id)?.iter().map(|member| releases.get(member).cloned()).collect::<Option<_>>()?;
@@ -374,7 +384,30 @@ impl Plan {
         let mut ordered = leaving.collect::<Vec<_>>();
         ordered.extend(steps);
         ordered.extend(index.unused_networks(&releases));
-        Ok(Self::include_prerequisites(&provisions.into_values().map(|change| Step { change, .. }).collect::<Vec<_>>(), ordered))
+        let plan = Self::include_prerequisites(&provisions.into_values().map(|change| Step { change, .. }).collect::<Vec<_>>(), ordered);
+        let refused = plan.replacements(observed).find(|(_, held, retention, overlaps)| !retention.permits(held, *overlaps));
+        refused.map_or(Ok(()), |(spec, ..)| Err(DockerError::Unretainable { name: spec.name.clone() }))?;
+        Ok(plan)
+    }
+
+    fn replacements<'plan>(&'plan self, observed: &'plan Observation) -> impl Iterator<Item = (&'plan ContainerSpec, &'plan ContainerInspectResponse, Retention, bool)> {
+        let installed = self.steps.iter().filter_map(|step| match &step.change {
+            Change::Install(members) => Some(members),
+            _ => None,
+        });
+        installed.flat_map(move |members| {
+            let retention = members.nonempty_iter().map(|member| member.spec.retention).max();
+            members.iter().filter_map(move |member| {
+                let id = member.predecessor.as_ref()?;
+                let held = observed.containers.iter().find(|held| held.id.as_ref() == Some(id))?;
+                let overlaps = members.len() == NonZero::<usize>::MIN && member.spec.started && Occupancy::from(&member.spec.body).can_run_beside(held);
+                Some((&member.spec, held, retention, overlaps))
+            })
+        })
+    }
+
+    pub fn interrupted<'plan>(&'plan self, observed: &'plan Observation) -> impl Iterator<Item = &'plan ContainerSpec> {
+        self.replacements(observed).filter_map(|(spec, held, _, overlaps)| (!overlaps && is_active(held)).then_some(spec))
     }
 
     fn include_prerequisites(provisions: &[Step], steps: Vec<Step>) -> Self {
@@ -514,8 +547,15 @@ impl Docker {
     }
 
     pub async fn advance_plan(&self, project: &Project, plan: Plan, bound: NonZero<usize>) -> Progress<DockerError> {
-        project.orphans_finished().await;
-        plan.execute(bound, async |change| Box::pin(self.apply(project, change)).await).await
+        match self.orphans_finished(project).await {
+            Ok(()) => plan.execute(bound, async |change| Box::pin(self.apply(project, change)).await).await,
+            Err(failure) => {
+                let blocked = Resource::Replacement(project.to_string());
+                let resources = plan.steps.iter().flat_map(|step| step.change.resources());
+                let withheld = resources.map(|resource| (resource, BTreeSet::from([blocked.clone()]))).collect();
+                Progress { completed: BTreeMap::new(), failed: vec![(blocked, failure)], withheld }
+            }
+        }
     }
 
     async fn apply(&self, project: &Project, change: Change) -> Result<Vec<String>, NEVec<DockerError>> {
@@ -527,7 +567,7 @@ impl Docker {
             }
             Change::CreateVolume(request) => Ok(vec![self.ensure_volume(&project.namespace, *request).await?.name]),
             Change::Install(members) => match members.as_ref().as_slice() {
-                [Member { spec, predecessor: None, .. }] if spec.uploads.is_empty() && spec.retention != Retention::Keep => {
+                [Member { spec, predecessor: None, .. }] if spec.uploads.is_empty() && spec.retention == Retention::Remove && !spec.fixed_ports => {
                     let (body, storage) = self.container_body(spec).await?;
                     let id = self.create_named(spec, &spec.name, inherit_storage(spec, body, &storage, &[])?).await?;
                     self.start(spec, &id).await?;

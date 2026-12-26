@@ -59,6 +59,7 @@ enum Outcome {
     Accepted { warnings: usize },
     Refused { records: u64 },
     Waiting,
+    Throttled,
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -109,17 +110,18 @@ async fn answering(first: Response) -> io::Result<(String, JoinSet<io::Result<()
 #[case::accepted(Protocol::HttpProtobuf, http(StatusCode::OK), Outcome::Accepted { warnings: 0 })]
 #[case::accepted_with_a_warning(Protocol::HttpProtobuf, partial(0, "retention shortened"), Outcome::Accepted { warnings: 1 })]
 #[case::accepted_in_part(Protocol::HttpProtobuf, partial(3, "series limit"), Outcome::Refused { records: 3 })]
+#[case::invalid_count(Protocol::HttpProtobuf, partial(-1, "invalid"), Outcome::Waiting)]
 #[case::broken_off_and_sent_again(Protocol::HttpProtobuf, broken_off(), Outcome::Accepted { warnings: 0 })]
 #[case::reply_over_the_limit(Protocol::HttpProtobuf, partial(0, &"x".repeat(4 << 20)), Outcome::Refused { records: 2 })]
 #[case::page_of_a_proxy(Protocol::HttpProtobuf, "welcome".into_response(), Outcome::Waiting)]
 #[case::malformed(Protocol::HttpProtobuf, http(StatusCode::BAD_REQUEST), Outcome::Refused { records: 2 })]
 #[case::too_large(Protocol::HttpProtobuf, http(StatusCode::PAYLOAD_TOO_LARGE), Outcome::Refused { records: 2 })]
 #[case::failed_for_good(Protocol::HttpProtobuf, http(StatusCode::INTERNAL_SERVER_ERROR), Outcome::Refused { records: 2 })]
-#[case::credentials(Protocol::HttpProtobuf, http(StatusCode::UNAUTHORIZED), Outcome::Waiting)]
-#[case::path(Protocol::HttpProtobuf, http(StatusCode::NOT_FOUND), Outcome::Waiting)]
-#[case::throttled(Protocol::HttpProtobuf, http(StatusCode::TOO_MANY_REQUESTS), Outcome::Waiting)]
+#[case::credentials(Protocol::HttpProtobuf, http(StatusCode::UNAUTHORIZED), Outcome::Refused { records: 2 })]
+#[case::path(Protocol::HttpProtobuf, http(StatusCode::NOT_FOUND), Outcome::Refused { records: 2 })]
+#[case::throttled(Protocol::HttpProtobuf, http(StatusCode::TOO_MANY_REQUESTS), Outcome::Throttled)]
 #[case::overloaded_and_sent_again(Protocol::HttpProtobuf, StatusCode::SERVICE_UNAVAILABLE.into_response(), Outcome::Accepted { warnings: 0 })]
-#[case::overloaded_until_a_date(Protocol::HttpProtobuf, overloaded_until(Timestamp::now() + LATER), Outcome::Waiting)]
+#[case::overloaded_until_a_date(Protocol::HttpProtobuf, overloaded_until(Timestamp::now() + LATER), Outcome::Throttled)]
 #[case::grpc_accepted_in_part_and_packed(Protocol::Grpc, grpc_partial(1, "series limit"), Outcome::Refused { records: 1 })]
 #[case::grpc_malformed(Protocol::Grpc, Status::invalid_argument("answered").into_http(), Outcome::Refused { records: 2 })]
 #[case::grpc_too_large(Protocol::Grpc, Status::resource_exhausted("answered").into_http(), Outcome::Refused { records: 2 })]
@@ -127,8 +129,8 @@ async fn answering(first: Response) -> io::Result<(String, JoinSet<io::Result<()
 #[case::grpc_failed_for_good(Protocol::Grpc, Status::internal("answered").into_http(), Outcome::Refused { records: 2 })]
 #[case::grpc_overloaded_and_sent_again(Protocol::Grpc, Status::unavailable("answered").into_http(), Outcome::Accepted { warnings: 0 })]
 #[case::grpc_page_of_a_proxy(Protocol::Grpc, "welcome".into_response(), Outcome::Waiting)]
-#[case::grpc_throttled(Protocol::Grpc, Status::with_error_details(Code::ResourceExhausted, "quota", ErrorDetails::with_retry_info(Some(LATER))).into_http(), Outcome::Waiting)]
-#[case::grpc_credentials(Protocol::Grpc, Status::unauthenticated("answered").into_http(), Outcome::Waiting)]
+#[case::grpc_throttled(Protocol::Grpc, Status::with_error_details(Code::ResourceExhausted, "quota", ErrorDetails::with_retry_info(Some(LATER))).into_http(), Outcome::Throttled)]
+#[case::grpc_credentials(Protocol::Grpc, Status::unauthenticated("answered").into_http(), Outcome::Refused { records: 2 })]
 #[tokio::test]
 async fn an_answer_settles_a_batch_or_holds_back_its_signal_alone(#[case] protocol: Protocol, #[case] answer: Response, #[case] expected: Outcome) -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
@@ -137,14 +139,27 @@ async fn an_answer_settles_a_batch_or_holds_back_its_signal_alone(#[case] protoc
     }
     let (endpoint, _serving) = answering(answer).await?;
     let exporter = exporter(&endpoint, protocol, &[])?;
-    let runs = [store.deliver(&exporter, "collector", at(9)).await?, store.deliver(&exporter, "collector", at(9)).await?];
+    let runs = [store.deliver(&exporter, "collector", at(9)).await?, store.deliver(&exporter, "collector", at(10)).await?, store.deliver(&exporter, "collector", at(10) + LATER).await?];
     let seen = runs.each_ref().map(|run| (run.accepted, run.warnings.len(), run.refused.iter().map(|batch| batch.records).collect::<Vec<_>>(), run.pending));
     let expected = match expected {
-        Outcome::Accepted { warnings } => [(3, warnings, vec![], 0), (0, 0, vec![], 0)],
-        Outcome::Refused { records } => [(2, 0, vec![records], 0), (0, 0, vec![], 0)],
-        Outcome::Waiting => [(1, 0, vec![], 2), (2, 0, vec![], 0)],
+        Outcome::Accepted { warnings } => [(3, warnings, vec![], 0), (0, 0, vec![], 0), (0, 0, vec![], 0)],
+        Outcome::Refused { records } => [(2, 0, vec![records], 0), (0, 0, vec![], 0), (0, 0, vec![], 0)],
+        Outcome::Waiting => [(1, 0, vec![], 2), (2, 0, vec![], 0), (0, 0, vec![], 0)],
+        Outcome::Throttled => [(1, 0, vec![], 2), (0, 0, vec![], 2), (2, 0, vec![], 0)],
     };
-    assert_eq!(seen, expected, "accepted, warnings, refused records and pending of two runs: {runs:?}");
+    assert_eq!(seen, expected, "accepted, warnings, refused records and pending at each attempt: {runs:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_receiver_answer_after_expiry_does_not_settle_a_displaced_delivery() -> Result<(), Failure> {
+    let (_folder, store) = temporary_store()?;
+    store.record(&note("first"), at(9), None, &["collector"]).await?;
+    let expire = async |State(history): State<zirbana_telemetry::TelemetryStore>| history.expire(at(9) + Duration::from_hours(8 * 24)).await.map_err(|error| error.to_string());
+    let (endpoint, _serving) = served(Router::new().fallback(expire).with_state(store.clone())).await?;
+    let report = store.deliver(&exporter(&endpoint, Protocol::HttpProtobuf, &[])?, "collector", at(9)).await?;
+    assert_eq!((report.accepted, report.failures.len(), report.pending), (1, 1, 0));
+    assert!(!report.is_complete());
     Ok(())
 }
 
@@ -173,7 +188,7 @@ async fn a_refused_batch_is_named_with_its_reason_though_the_store_fails_after_i
         store.record(&batch, at(9), None, &["collector"]).await?;
     }
     let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
-    sqlx::raw_sql("CREATE TRIGGER failing BEFORE UPDATE OF settled ON delivery BEGIN SELECT RAISE(ABORT, 'disk full'); END").execute(&mut file).await?;
+    sqlx::raw_sql("CREATE TRIGGER failing BEFORE UPDATE OF outcome ON telemetry_delivery BEGIN SELECT RAISE(ABORT, 'disk full'); END").execute(&mut file).await?;
     let (endpoint, _serving) = served(Router::new().fallback(async || (StatusCode::BAD_REQUEST, "page ".repeat(100_000)))).await?;
     let export = store.deliver(&exporter(&endpoint, Protocol::HttpProtobuf, &[])?, "collector", at(9)).await?;
     assert!(export.refused.iter().all(|batch| batch.reason.contains("page page") && batch.reason.len() < 65_536), "{:?}", export.refused);
@@ -212,8 +227,8 @@ async fn a_delivery_cut_at_any_request_loses_no_batch(#[values(Fault::Unsent, Fa
         let (torn, _torn) = served(receiver.router().layer(cutting)).await?;
         let ended = line.until_killed(store.deliver(&exporter(&torn, Protocol::HttpProtobuf, &[])?, "collector", at(9))).await;
         let whole = exporter(&sound, Protocol::HttpProtobuf, &[])?;
-        store.deliver(&whole, "collector", at(9)).await?;
-        assert_eq!(store.deliver(&whole, "collector", at(9)).await?.accepted, 0, "a settled batch is not sent again");
+        store.deliver(&whole, "collector", at(10) + LATER).await?;
+        assert_eq!(store.deliver(&whole, "collector", at(10) + LATER).await?.accepted, 0, "a settled batch is not sent again");
         let held = collected.batches(&Query { since: Some(at(0)), ..Query::default() }, Timestamp::now()).await?.records;
         let mut arrived = held.iter().rev().map(|stored| format!("{:?}", stored.batch)).collect::<Vec<_>>();
         arrived.dedup();

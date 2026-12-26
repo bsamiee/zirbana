@@ -3,6 +3,7 @@ use core::num::NonZero;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
+use jiff::Timestamp;
 use proptest::prelude::{ProptestConfig, Strategy, TestCaseError, any};
 use proptest::sample::Index;
 use proptest::test_runner::TestRunner;
@@ -27,7 +28,7 @@ const GROUP: &str = "mail";
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) fn local(name: &str) -> QueueDefinition {
-    QueueDefinition { name: name.to_owned(), senders: Vec::new(), location: QueueLocation::Local { retention: PositiveDuration::week(), stream: None } }
+    QueueDefinition { name: name.to_owned(), address: None, senders: Vec::new(), location: QueueLocation::Local { retention: PositiveDuration::week(), stream: None } }
 }
 
 pub(super) fn remote(name: &str) -> QueueDefinition { QueueDefinition { location: QueueLocation::Remote { app: "mail".to_owned(), database: None, is_stream: false }, ..local(name) } }
@@ -67,7 +68,7 @@ impl Store for Held {
 
     async fn signal(&self, name: &str, payload: u32) -> Result<usize, JobsError> { self.twice(async |connection| self.jobs.schema().signal(connection, &self.name, name, &payload).await).await }
 
-    async fn replay(&self, id: Uuid) -> Result<Replay, JobsError> { self.twice(async |connection| self.jobs.schema().replay(connection, id).await).await }
+    async fn replay(&self, id: Uuid, finished: Timestamp) -> Result<Replay, JobsError> { self.twice(async |connection| self.jobs.schema().replay(connection, &self.name, id, finished).await).await }
 
     async fn dead_letters(&self) -> Result<Vec<DeadLetter>, JobsError> { self.jobs.schema().dead_letters(&self.pool, &self.name, NonZero::<u16>::MAX).await }
 
@@ -98,7 +99,7 @@ impl Store for Held {
     async fn status(&self, id: Uuid) -> Result<Option<JobStatus>, JobsError> { self.jobs.schema().status(&self.pool, &self.name, id).await }
 
     async fn counts(&self) -> Result<Option<Counts>, JobsError> {
-        let held = self.jobs.schema().statistics(&self.pool).await?.queues.into_iter().find(|queue| queue.name == self.name);
+        let held = self.jobs.schema().statistics_for(&self.pool, &self.name).await?.queues.into_iter().next();
         let count = |number| usize::try_from(number).unwrap_or(usize::MAX);
         Ok(held.map(|held| Counts {
             ready: count(held.ready),
@@ -128,7 +129,7 @@ impl Store for Streamed {
 
     async fn signal(&self, name: &str, payload: u32) -> Result<usize, JobsError> { self.0.signal(name, payload).await }
 
-    async fn replay(&self, id: Uuid) -> Result<Replay, JobsError> { self.0.replay(id).await }
+    async fn replay(&self, id: Uuid, finished: Timestamp) -> Result<Replay, JobsError> { self.0.replay(id, finished).await }
 
     async fn dead_letters(&self) -> Result<Vec<DeadLetter>, JobsError> { self.0.dead_letters().await }
 
@@ -158,10 +159,10 @@ impl Store for Streamed {
     }
 
     async fn counts(&self) -> Result<Option<Counts>, JobsError> {
-        let held = self.0.jobs.schema().statistics(&self.0.pool).await?.consumer_groups.into_iter().find(|group| group.stream == self.0.name);
+        let held = self.0.jobs.schema().statistics_for(&self.0.pool, &self.0.name).await?.consumer_groups.into_iter().next();
         let count = |number| usize::try_from(number).unwrap_or(usize::MAX);
         Ok(Some(held.map_or_else(Counts::default, |held| Counts {
-            position: usize::try_from(held.position).unwrap_or(usize::MAX),
+            finished_through: usize::try_from(held.oldest_unfinished.unwrap_or(held.position)).unwrap_or(usize::MAX),
             lag: count(held.lag),
             leased: count(held.leased),
             ..Counts::default()
@@ -191,7 +192,7 @@ impl Store for Relayed {
 
     async fn signal(&self, name: &str, payload: u32) -> Result<usize, JobsError> { self.delivered(Schema::default().signal(&self.source, &self.target.name, name, &payload).await).await }
 
-    async fn replay(&self, id: Uuid) -> Result<Replay, JobsError> { self.target.replay(id).await }
+    async fn replay(&self, id: Uuid, finished: Timestamp) -> Result<Replay, JobsError> { self.target.replay(id, finished).await }
 
     async fn dead_letters(&self) -> Result<Vec<DeadLetter>, JobsError> { self.target.dead_letters().await }
 
@@ -223,8 +224,6 @@ fn modelled<S: Store>(cases: u32, commands: &impl Strategy<Value = Vec<Command>>
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
-
-// --- [MODEL]
 
 #[test]
 fn a_queue_in_postgresql_follows_the_model() -> Result<(), Box<dyn Error>> {

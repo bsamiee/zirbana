@@ -165,7 +165,7 @@ impl ReadinessWait<'_> {
 impl Docker {
     pub async fn wait_ready(&self, spec: &ContainerSpec, container: &str) -> Result<(), DockerError> { self.wait_probe(&spec.project, &spec.name, container, &spec.probe).await }
 
-    pub(crate) async fn wait_ready_as_recorded(&self, project: &Project, held: &ContainerInspectResponse) -> Result<(), DockerError> {
+    pub async fn wait_ready_as_recorded(&self, project: &Project, held: &ContainerInspectResponse) -> Result<(), DockerError> {
         let name = name_of(held).unwrap_or("container");
         let recorded = project.namespace.value(labels(held), Label::Readiness).ok_or_else(|| DockerError::missing(format!("recorded probe of {name}")))?;
         self.wait_probe(project, name, id_of(held)?, &decode(&format!("recorded probe of {name}"), recorded.as_bytes())?).await
@@ -223,7 +223,7 @@ impl Docker {
     }
 }
 
-fn pauses(longest: Duration) -> impl Stream<Item = ()> {
+pub(super) fn pauses(longest: Duration) -> impl Stream<Item = ()> {
     let delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(longest).with_jitter().without_max_times().build();
     stream::iter(delays).then(sleep)
 }

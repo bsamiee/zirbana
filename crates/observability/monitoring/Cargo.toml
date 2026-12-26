@@ -26,30 +26,40 @@ required-features = ["storage"]
 # --- [FEATURES] -------------------------------------------------------------------------
 
 [features]
-opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
-storage = ["dep:serde_json", "dep:sqlx", "dep:zirbana-telemetry", "reqwest/json", "zirbana-telemetry/storage"]
+default = ["probes"]
+opentelemetry = ["probes", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
+probes = ["dep:futures", "dep:itertools", "dep:reqwest", "dep:rust_decimal", "dep:rustls-platform-verifier", "dep:tokio", "dep:tokio-rustls", "dep:url", "dep:x509-cert"]
+schema = ["dep:schemars"]
+storage = ["probes", "dep:hex", "dep:lettre", "dep:opentelemetry-semantic-conventions", "dep:secrecy", "dep:serde_json", "dep:serde_path_to_error", "dep:sha2", "dep:sqlx", "dep:sqlx-sqlite", "dep:zirbana-telemetry", "reqwest/json", "zirbana-telemetry/storage"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
 
 [dependencies]
 derive_more = { workspace = true, features = ["display"] }
-futures = { workspace = true, features = ["alloc"] }
-itertools = { workspace = true, features = ["use_std"] }
+futures = { workspace = true, features = ["alloc"], optional = true }
+hex = { workspace = true, optional = true }
+itertools = { workspace = true, features = ["use_std"], optional = true }
 jiff = { workspace = true, features = ["serde", "std"] }
+lettre = { workspace = true, features = ["aws-lc-rs", "builder", "pool", "rustls-native-certs", "smtp-transport", "tokio1-rustls"], optional = true }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
-reqwest = { workspace = true, features = ["gzip", "rustls"] }
-rust_decimal = { workspace = true, features = ["serde-with-float", "std"] }
-rustls-platform-verifier.workspace = true
+reqwest = { workspace = true, features = ["gzip", "rustls"], optional = true }
+rust_decimal = { workspace = true, features = ["serde-with-float", "std"], optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
+schemars = { workspace = true, features = ["derive", "std"], optional = true }
+secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
-sqlx = { workspace = true, optional = true }
+serde_path_to_error = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+sqlx = { workspace = true, features = ["derive"], optional = true }
+sqlx-sqlite = { workspace = true, features = ["json"], optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "time"] }
-tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
-url.workspace = true
-x509-cert.workspace = true
+tokio = { workspace = true, features = ["net", "time"], optional = true }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"], optional = true }
+url = { workspace = true, optional = true }
+x509-cert = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }
 
 [dev-dependencies]

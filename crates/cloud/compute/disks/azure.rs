@@ -13,9 +13,9 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, DISK_API, Resource, ResourceType, Subscription, VIRTUAL_MACHINES};
 use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, ProviderError, Refusal, Submission, http::stated, is_same};
 
-use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes, require_ready_snapshot};
+use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes};
 use crate::machines::Machine;
-use crate::machines::azure::{InstanceView, PROVIDER, VirtualMachine, command, enrich_listing, read_resources};
+use crate::machines::azure::{PROVIDER, VirtualMachine, command, current, enrich_listing, read_resources};
 use crate::offers::azure::STANDARD_DISK;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -56,14 +56,6 @@ struct CopyFailure {
     error_message: String,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Source {
-    #[serde(default)]
-    security_profile: Value,
-    instance_view: Option<InstanceView>,
-}
-
 // --- [DISKS]
 
 #[async_trait]
@@ -89,7 +81,7 @@ impl Kind<Subscription> for Disk {
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        require_ready_snapshot(subscription, request.snapshot).await?;
+        let snapshot = request.source(subscription).await?;
         let kind = request.kind;
         let is_zonal = kind.and_then(|kind| kind.name.rsplit_once('_')).is_none_or(|(_, redundancy)| !is_same(PROVIDER, redundancy, "ZRS"));
         let body = json!({
@@ -97,7 +89,7 @@ impl Kind<Subscription> for Disk {
             "sku": { "name": kind.map_or(STANDARD_DISK, |kind| kind.name.as_str()) },
             "properties": {
                 "diskSizeGB": PROVIDER.gibibytes::<u32>(request.bytes)?,
-                "creationData": { "createOption": if request.snapshot.is_some() { "Copy" } else { "Empty" }, "sourceResourceId": request.snapshot.map(|source| &source.id) },
+                "creationData": { "createOption": if snapshot.is_some() { "Copy" } else { "Empty" }, "sourceResourceId": snapshot.map(|source| source.id) },
                 "publicNetworkAccess": "Disabled",
                 "diskIOPSReadWrite": kind.and_then(|kind| kind.iops),
                 "diskMBpsReadWrite": kind.and_then(|kind| kind.throughput),
@@ -117,6 +109,13 @@ impl Kind<Subscription> for Disk {
             }
             Change::Detach(place) => (place, json!({ "dataDisksToDetach": [{ "diskId": id }] })),
         };
+        let machine = current(subscription, place.machine).await?;
+        let attached = machine.disks().find(|slot| slot.id.as_deref().is_some_and(|held| is_same(PROVIDER, held, id)));
+        match (change, attached) {
+            (Change::Detach(_), Some(slot)) if !slot.boot && place.interface.is_none_or(|wanted| slot.interface.as_deref() == Some(wanted)) => (),
+            (Change::Attach(_), None) => (),
+            _ => return Err(PROVIDER.refuse(id, Refusal::State("the machine's disk attachment changed"))),
+        }
         command(subscription, &place.machine.identity.id, "attachDetachDataDisks", None, request, Some(&stated(body))).await
     }
 }
@@ -144,7 +143,7 @@ impl Kind<Subscription> for Snapshot {
         let observed = Self { bytes: bytes(taken.gibibytes), source: taken.creation_data.and_then(|data| data.source_resource_id), created_at: taken.time_created };
         let found = native.observe(taken.unique_id, observed)?;
         let failure = found.failure.or_else(|| taken.copy_completion_error.map(|failure| failure.error_message));
-        Ok(Observation { ready: found.ready && taken.snapshot_access_state != Some(SnapshotAccess::Pending), failure, ..found })
+        Ok(Observation { ready: found.ready && failure.is_none() && taken.snapshot_access_state != Some(SnapshotAccess::Pending), failure, ..found })
     }
 
     async fn create(subscription: &Subscription, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -178,7 +177,7 @@ impl Kind<Subscription> for Image {
 
     async fn create(subscription: &Subscription, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
         let id = &machine.identity.id;
-        let source = <Machine as Kind<Subscription>>::fetch(subscription, id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?.decode::<Source>()?;
+        let source = current(subscription, machine).await?;
         let view = match (source.security_profile.get("securityType").and_then(Value::as_str), source.instance_view) {
             _ if machine.observed.hardware.architectures.contains(&Arch::ARM64) => Err(Refusal::Unsupported("a managed image holds no Arm machine. Capture it in an Azure Compute Gallery")),
             (Some("TrustedLaunch" | "ConfidentialVM"), _) => Err(Refusal::Unsupported(

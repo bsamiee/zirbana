@@ -15,27 +15,28 @@ impl Machine {
             case $(uname -s) in Darwin) lock='/usr/bin/lockf -k';; *) lock=flock;; esac
             exec $lock -- "$2" sh -c 'printf "\000" && exec cat >/dev/null'"#;
         let work = Box::pin(work);
-        async move {
-            let locked = async {
-                if self.has_local_privilege(privilege) {
-                    let _guard = Lock::acquire_async(path, Access::Exclusive).await?;
-                    Ok(work.await)
-                } else {
-                    let file = Path::new(".").join(path);
-                    let mut holder = self.reconnect().await?.open(shell(HOLD, [file.parent().unwrap_or(&file), &file]), privilege).await?;
-                    let outcome = match holder.read_u8().await {
-                        Ok(0) => tokio::select! {
-                            biased;
-                            outcome = work => Some(outcome),
-                            _ = holder.read_u8() => None,
-                        },
-                        _ => None,
-                    };
-                    let released = holder.success(tokio::io::empty()).await;
-                    outcome.ok_or_else(|| released.err().unwrap_or_else(|| self.failed(format!("keep the lock at `{}`", path.display()), None)))
+        let locked = async move {
+            if self.has_local_privilege(privilege) {
+                let _guard = Lock::acquire_async(path, Access::Exclusive).await?;
+                Ok(work.await)
+            } else {
+                let file = Path::new(".").join(path);
+                let mut holder = self.reconnect().await?.open(shell(HOLD, [file.parent().unwrap_or(&file), &file]), privilege).await?;
+                let outcome = match holder.read_u8().await {
+                    Ok(0) => tokio::select! {
+                        biased;
+                        _ = holder.read_u8() => None,
+                        outcome = work => Some(outcome),
+                    },
+                    _ => None,
+                };
+                let released = holder.success(tokio::io::empty()).await;
+                match outcome.transpose() {
+                    Err(error) => Ok(Err(error)),
+                    Ok(value) => released.and_then(|_| value.ok_or_else(|| self.failed(format!("keep the lock at `{}`", path.display()), None))).map(Ok),
                 }
-            };
-            locked.await.map_err(failed).flatten()
-        }
+            }
+        };
+        async move { locked.await.map_err(failed).flatten() }
     }
 }

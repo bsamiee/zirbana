@@ -26,7 +26,9 @@ pub trait Sample: DeserializeOwned + Send + Unpin + 'static {
 // --- [SERVER]
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ServerSample {
+    #[cfg_attr(feature = "schema", schemars(with = "String", extend("format" = "date-time")))]
     pub time: Timestamp,
     pub version: u32,
     pub has_monitor_privileges: bool,
@@ -52,33 +54,42 @@ pub struct ServerSample {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Checkpoints {
     pub scheduled: u64,
     pub requested: u64,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
     pub reset: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WalActivity {
     pub records: u64,
     pub bytes: u64,
     pub full_page_images: u64,
     pub buffers_full: u64,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
     pub reset: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ArchiverActivity {
     pub archived: u64,
     pub failed: u64,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
     pub last_archive: Option<Timestamp>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
     pub last_failure: Option<Timestamp>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
     pub reset: Option<Timestamp>,
 }
 
 // --- [SESSIONS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Backends {
     pub database: String,
     pub role: Option<String>,
@@ -96,6 +107,7 @@ pub struct Backends {
     application.as_ref().filter(|name| !name.is_empty()).map_or_default(|name| format!(" ({name})")),
     transaction.map_or_default(|seconds| format!(" with a transaction open for {}", elapsed(seconds)))
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Session {
     pub pid: u32,
     pub kind: String,
@@ -109,14 +121,17 @@ pub struct Session {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LockActivity {
     pub waits: u64,
     pub wait_seconds: f64,
     pub fastpath_exceeded: u64,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
     pub reset: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LockWait {
     pub waited: f64,
     pub blockers: u64,
@@ -126,6 +141,7 @@ pub struct LockWait {
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display)]
 #[display("`{name}` on {database} for {}", elapsed(*transaction))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PreparedTransaction {
     pub name: String,
     pub database: String,
@@ -142,6 +158,7 @@ pub struct PreparedTransaction {
     replay_lag_bytes.map_or_default(|bytes| format!(", {} behind", ByteSize(bytes))),
     replay_lag.map_or_default(|seconds| format!(", {} replay lag", elapsed(seconds)))
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WalSender {
     pub client: String,
     pub application: Option<String>,
@@ -161,6 +178,7 @@ pub struct WalSender {
     replay_backlog_bytes.map_or_default(|bytes| format!(", {} waiting", ByteSize(bytes))),
     replay_delay.map_or_default(|seconds| format!(", {} behind", elapsed(seconds)))
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Standby {
     pub receiver: Option<String>,
     pub is_disconnected: bool,
@@ -176,6 +194,7 @@ pub struct Standby {
     safe_wal_bytes.map_or_default(|bytes| format!(", {} before it is lost", ByteSize(bytes))),
     invalidation_reason.as_ref().map_or_default(|reason| format!(" ({reason}). Its consumer needs a new copy"))
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Slot {
     pub name: String,
     pub state: SlotState,
@@ -188,6 +207,7 @@ pub struct Slot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum SlotState {
     Active,
     Synced,
@@ -198,6 +218,7 @@ pub enum SlotState {
 // --- [DATABASES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DatabaseActivity {
     pub commits: u64,
     pub rollbacks: u64,
@@ -208,20 +229,43 @@ pub struct DatabaseActivity {
     pub transaction_age: u64,
     pub multixact_age: u64,
     pub nears_wraparound: bool,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
     pub reset: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Checksums {
     pub failures: u64,
     pub databases: Vec<String>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
     pub last_failure: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DatabaseSizes {
+    #[cfg_attr(feature = "schema", schemars(with = "String", extend("format" = "date-time")))]
     pub time: Timestamp,
     pub databases: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DatabaseSample {
+    #[cfg_attr(feature = "schema", schemars(with = "String", extend("format" = "date-time")))]
+    pub time: Timestamp,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
+    pub reset: Option<Timestamp>,
+    pub database: String,
+    pub connections: u64,
+    pub commits: u64,
+    pub rollbacks: u64,
+    pub blocks_read: u64,
+    pub blocks_hit: u64,
+    pub deadlocks: u64,
+    pub temp_bytes: u64,
+    pub bytes: u64,
 }
 
 // --- [PROBLEMS]
@@ -262,6 +306,14 @@ impl Sample for DatabaseSizes {
         and (has_database_privilege(oid, 'CONNECT') or pg_has_role('pg_read_all_stats', 'USAGE') and has_database_privilege(oid, 'CONNECT') is not null)";
 }
 
+impl Sample for DatabaseSample {
+    const QUERY: &'static str = "select json_build_object(
+        'time', statement_timestamp(), 'reset', stats_reset, 'database', datname,
+        'connections', greatest(numbackends - 1, 0), 'commits', xact_commit, 'rollbacks', xact_rollback,
+        'blocks_read', blks_read, 'blocks_hit', blks_hit, 'deadlocks', deadlocks, 'temp_bytes', temp_bytes,
+        'bytes', pg_database_size(datid)) from pg_catalog.pg_stat_database where datname = current_database()";
+}
+
 impl ServerSample {
     pub fn clients(&self) -> impl Iterator<Item = &Backends> { self.backends.iter().filter(|backends| backends.kind == "client backend") }
 
@@ -290,8 +342,6 @@ impl ServerSample {
         )
     }
 }
-
-// --- [TEXT]
 
 fn elapsed(seconds: f64) -> impl fmt::Display {
     let unit = match seconds {

@@ -44,10 +44,11 @@ google-cloud-compute-v1 = { workspace = true, features = ["addresses", "firewall
 async-trait.workspace = true
 derive_more = { workspace = true, features = ["deref", "deref_mut", "display", "from", "from_str", "try_into"] }
 futures = { workspace = true, features = ["alloc"] }
-ipnet = { workspace = true, features = ["serde"] }
+ipnet = { workspace = true, features = ["serde", "schemars1"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["std"] }
 reqwest = { workspace = true, optional = true }
+schemars = { workspace = true, features = ["derive", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_with.workspace = true

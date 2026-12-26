@@ -82,8 +82,8 @@ fn a_machine_and_its_disk_are_changed_and_retired_across_a_cut_at_any_write() ->
         let is_refused = |answer: Result<Submission, ProviderError>| answer.is_err_and(|error| matches!(error.refusal(), Some(Refusal::State(_))));
         let launched = async || {
             let (server, owner) = (server(client, image).await?, Uuid::new_v4());
-            let machine = Recorded { identity: bought(machines, ordered(&server), owner).await?.identity, owner: Some(owner), account: None };
-            let disk = Recorded { identity: bought(disks, DISK, owner).await?.identity, owner: Some(owner), account: None };
+            let machine = Recorded { identity: bought(machines, ordered(&server), owner).await?.identity, owner: Some(owner), account: None, scope: None };
+            let disk = Recorded { identity: bought(disks, DISK, owner).await?.identity, owner: Some(owner), account: None, scope: None };
             let is_kept = is_refused(machines.change(&machine, &Change::Resize(&larger), owner).await) && is_refused(machines.remove(&machine, owner).await);
             assert!(is_kept, "a running machine keeps its size and stays");
             Ok((machine, disk))
@@ -124,7 +124,7 @@ fn a_spot_machine_is_removed_as_it_runs_and_its_order_buys_no_other() -> Outcome
         };
         let id = open().await?.pop().ok_or("the order launched nothing")?;
         let found = machines.read(Lookup::Id(&id)).await?.ok_or("the instance is gone")?;
-        let machine = Recorded { identity: found.identity, owner: Some(owner), account: None };
+        let machine = Recorded { identity: found.identity, owner: Some(owner), account: None, scope: None };
         machines.adopt(&machine, None).await?;
         machines.remove(&machine, Uuid::new_v4()).await?;
         assert_eq!((machines.read(Lookup::Id(&id)).await?, open().await?), (None, Vec::new()), "the running machine and the request that would replace it");

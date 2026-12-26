@@ -15,7 +15,6 @@ use zirbana_provisioning::graph::{self, Interruption, Reason};
 use zirbana_service_manager::plan::{Action, Plan};
 
 use super::ObservedContainer;
-use crate::development::guest::Needed;
 use crate::host::paths::LIMA_INSTANCE;
 use crate::machines::bootstrap::Installation;
 use crate::ownership::{WorkloadLabel, labelled};
@@ -69,6 +68,7 @@ pub fn supervised(kind: &str, plan: &Plan) -> impl Iterator<Item = Effect> {
         let (action, interruption) = match change.action {
             Action::Start(_) => ("start", Interruption::None),
             Action::Restart(_) => ("restart", Interruption::Service),
+            Action::Install(_) if change.stop => ("stop and install", Interruption::Service),
             Action::Install(_) => ("install", Interruption::None),
             Action::Remove(_) => ("remove", Interruption::Service),
             Action::Overridden(_) => (BLOCKED, Interruption::None),
@@ -98,10 +98,9 @@ pub fn engine(missing: &[docker::Change]) -> impl Iterator<Item = Effect> {
 }
 
 #[must_use]
-pub fn guest(Needed { needs_tools, change }: &Needed, restarted: &[String], is_shared: bool) -> Vec<Effect> {
+pub fn guest(needs_tools: bool, change: Option<&zirbana_lima::Change>, restarted: &[String], shared: &[String]) -> Vec<Effect> {
     let subject = || format!("guest {LIMA_INSTANCE}");
-    let declared =
-        |settings: &serde_json::Map<String, Value>| if is_shared { Reason::Required("another checkout of this computer".to_owned()) } else { Reason::Declared(settings.keys().cloned().collect()) };
+    let declared = |settings: &serde_json::Map<String, Value>| if shared.is_empty() { Reason::Declared(settings.keys().cloned().collect()) } else { Reason::Required(shared.join(", ")) };
     let tools = needs_tools.then(|| Effect { action: "install", subject: "program Lima".to_owned(), reason: Reason::Missing, .. });
     let guest = match change {
         Some(zirbana_lima::Change::Create) => Some(Effect { action: "create", subject: subject(), reason: Reason::Missing, .. }),
@@ -109,7 +108,7 @@ pub fn guest(Needed { needs_tools, change }: &Needed, restarted: &[String], is_s
         Some(zirbana_lima::Change::Restart(settings)) if settings.is_empty() => Some(Effect { action: "restart", subject: subject(), reason: Reason::Unfinished, interruption: Interruption::Service }),
         Some(zirbana_lima::Change::Edit(settings)) => Some(Effect { action: "edit and start", subject: subject(), reason: declared(settings), .. }),
         Some(zirbana_lima::Change::Restart(settings)) => Some(Effect { action: "restart", subject: subject(), reason: declared(settings), interruption: Interruption::Service }),
-        None if *needs_tools => Some(Effect { action: "planned once its programs are installed", subject: subject(), .. }),
+        None if needs_tools => Some(Effect { action: "planned once its programs are installed", subject: subject(), .. }),
         Some(zirbana_lima::Change::Unchanged) | None => None,
     };
     let containers = restarted.iter().map(|container| Effect { action: "restart", subject: format!("container `{container}`"), interruption: Interruption::Service, .. });

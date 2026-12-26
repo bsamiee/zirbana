@@ -1,12 +1,13 @@
 use core::mem::DropGuard;
 use std::error::Report;
-use std::io::{self, ErrorKind};
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::fs::File;
+use std::io::{self, ErrorKind, Write};
+use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Once, Weak};
 use std::{panic::update_hook, sync::nonpoison::Mutex};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::{Errno, retry_on_intr, write};
+use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{Signal, getpgrp};
 use rustix::termios::{OptionalActions, SpecialCodeIndex, Termios, Winsize, isatty, tcgetattr, tcgetpgrp, tcgetwinsize, tcsetattr};
 use tokio::signal::unix::SignalKind;
@@ -40,16 +41,16 @@ pub struct TerminalError {
 
 #[derive(Debug)]
 pub struct Terminal {
-    fd: Arc<OwnedFd>,
+    fd: Arc<File>,
     settings: Termios,
 }
 
 impl Terminal {
     pub fn open(input: BorrowedFd<'_>, output: BorrowedFd<'_>) -> Result<Option<Self>, TerminalError> {
-        (isatty(input) && isatty(output)).then(|| output.try_clone_to_owned().map_err(during("open a stream for terminal I/O")).and_then(|fd| Self::snapshot(Arc::new(fd)))).transpose()
+        (isatty(input) && isatty(output)).then(|| output.try_clone_to_owned().map_err(during("open a stream for terminal I/O")).and_then(|fd| Self::snapshot(Arc::new(fd.into())))).transpose()
     }
 
-    fn snapshot(fd: Arc<OwnedFd>) -> Result<Self, TerminalError> { tcgetattr(&fd).map(|settings| Self { fd, settings }).map_err(during("read terminal settings")) }
+    fn snapshot(fd: Arc<File>) -> Result<Self, TerminalError> { tcgetattr(&fd).map(|settings| Self { fd, settings }).map_err(during("read terminal settings")) }
 
     pub fn size(&self) -> Result<Winsize, TerminalError> { tcgetwinsize(&self.fd).map_err(during("read terminal size")) }
 
@@ -92,7 +93,7 @@ impl Terminal {
         let restored = self.restore();
         let patience = Timespec { tv_sec: 1, tv_nsec: 0 };
         if self.is_foreground() && retry_on_intr(|| poll(&mut [PollFd::new(&self.fd, PollFlags::OUT)], Some(&patience))).is_ok_and(|ready| ready > 0) {
-            _ = write(&self.fd, RESET_SEQUENCES.as_bytes());
+            drop(self.fd.as_ref().write_all(RESET_SEQUENCES.as_bytes()));
         }
         restored
     }

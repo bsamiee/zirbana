@@ -5,6 +5,7 @@ def engine:
     | {arm64: "aarch64", x64: "x86_64"}[$cpu] as $arch
     | {
         platform: "\($os)-\($cpu)",
+        artifact: "engine-\($os)-\($cpu)",
         system: "\($arch)-\($os)",
         target: "\($arch)-\({darwin: "apple-darwin", linux: "unknown-linux-musl"}[$os])",
         wheel: ({linux: "--zig --auditwheel check --compatibility manylinux2014 musllinux_1_2"}[$os] // "")
@@ -13,7 +14,7 @@ def engine:
 def builds($engines):
     .artifacts
     | map(select(.expired | not))
-    | select([$engines[].platform] - map(.name) == [])
+    | select([$engines[].artifact] - map(.name) == [])
     | first.workflow_run.id;
 
 def plan:

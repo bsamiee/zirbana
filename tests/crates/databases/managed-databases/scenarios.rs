@@ -50,7 +50,7 @@ pub(crate) async fn resizes_and_replaces_firewall_rules(
     let adopted = async || {
         stage().await?;
         let found = census(servers).await?.into_iter().next().ok_or("the account holds no server")?;
-        let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()), account: None };
+        let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()), account: None, scope: None };
         servers.adopt(&held, None).await?;
         Ok(held)
     };
@@ -96,7 +96,7 @@ pub(crate) async fn resizes_and_replaces_firewall_rules(
 pub(crate) async fn retains_a_restorable_backup(internet: &Internet, servers: &dyn Access, order: &Order, copy: &str) -> Outcome {
     let opened = async || {
         let owner = Uuid::new_v4();
-        Ok(Recorded { identity: bought::<Server>(servers, order.request(), owner).await?.identity, owner: Some(owner), account: None })
+        Ok(Recorded { identity: bought::<Server>(servers, order.request(), owner).await?.identity, owner: Some(owner), account: None, scope: None })
     };
     let supplier: &dyn Supplier<Server> = servers;
     let left = async |_: &Recorded| {

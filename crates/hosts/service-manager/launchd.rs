@@ -167,6 +167,26 @@ fn is_absent(error: &MachineError) -> bool {
 pub(crate) fn render_job(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
     const ENTRIES: usize = 1_000;
     const LIMITED: &str = "alarm shift; exec { $ARGV[0] } @ARGV or die $!";
+    const COMMAND: &str = "
+use Time::HiRes qw(alarm);
+my $limit = shift;
+my $child = fork // die $!;
+$child or exec { $ARGV[0] } @ARGV or die $!;
+$SIG{ALRM} = sub {
+    kill 'KILL', $child;
+    waitpid $child, 0;
+    $SIG{ALRM} = 'DEFAULT';
+    kill 'ALRM', $$;
+};
+alarm $limit;
+waitpid $child, 0;
+my $status = $?;
+alarm 0;
+my $signal = $status & 127;
+$SIG{ALRM} = 'DEFAULT';
+kill $signal, $$ if $signal;
+exit ($status >> 8);
+";
     const DATED: &str = r"
 my ($stated, $moved, $job) = (splice(@ARGV, 0, 2), $ENV{XPC_SERVICE_NAME});
 unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job || /bin/launchctl blame user/$</$job; } 2>/dev/null` =~ /^(?!xpc event)\S/) {
@@ -180,13 +200,14 @@ unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job 
 }
 ";
     let Service { id, arguments, user, limits, logs, start, schedule, background, restart, stop, .. } = service;
-    let refused = |field, found| Err(manager.unsupported(&id.name, field, found));
+    let unsupported = |field, found| manager.unsupported(&id.name, field, found);
+    service.environment_file.as_ref().map_or(Ok(()), |path| Err(unsupported(Field::Environment, path.display().to_string())))?;
     let (program, folder) = manager.execution(service)?;
     let (timing, dates) = match schedule {
         None => (None, None),
-        Some(Schedule { timing: Timing::Calendar { zone: Some(zone), .. }, .. }) => return refused(Field::TimeZone, format!("{zone:?}")),
+        Some(Schedule { timing: Timing::Calendar { zone: Some(zone), .. }, .. }) => return Err(unsupported(Field::TimeZone, format!("{zone:?}"))),
         Some(Schedule { timing, .. }) => match timing.calendar_entries(manager, &id.name, calendar_intervals)? {
-            stated if stated.len() > ENTRIES => return refused(Field::Schedule, format!("{} calendar entries, more than {ENTRIES}", stated.len())),
+            stated if stated.len() > ENTRIES => return Err(unsupported(Field::Schedule, format!("{} calendar entries, more than {ENTRIES}", stated.len()))),
             stated => {
                 let leap = stated.iter().filter(|row| (row.get("Month"), row.get("Day")) == (Some(&2), Some(&29)));
                 let moved = leap.map(|row| iter::chain(row.clone(), [("Month", 4), ("Day", 1)]).collect::<BTreeMap<_, _>>()).collect::<BTreeSet<_>>();
@@ -204,14 +225,18 @@ unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job 
     };
     let listed = |words: &[&str]| Value::from(words.iter().map(|&word| Value::from(word)).collect::<Vec<_>>());
     let whole = |within: Duration| within.as_secs().saturating_add(u64::from(within.subsec_nanos() > 0)).max(1);
-    let within = schedule.as_ref().map(|schedule| whole(schedule.within).to_string());
+    let within = schedule.as_ref().map(|schedule| schedule.within).into_iter().chain(service.runtime_limit).min().map(|within| match schedule {
+        Some(_) => whole(within).to_string(),
+        None => within.max(Duration::from_micros(1)).as_secs_f64().to_string(),
+    });
     let limited = within.as_deref().map(|seconds| match &dates {
+        None if schedule.is_none() => vec!["/usr/bin/perl", "-e", COMMAND, seconds],
         None => vec!["/usr/bin/perl", "-e", LIMITED, seconds],
         Some([stated, moved]) => vec!["/usr/bin/perl", "-e", DATED, "-e", LIMITED, stated, moved, seconds],
     });
     let words = limited.into_iter().flatten().chain([program.as_str()]).chain(arguments.iter().map(String::as_str)).collect::<Vec<_>>();
     if let Some(text) = words.iter().copied().chain(folder.as_deref()).chain(user.as_deref()).find(|text| text.contains('\0')) {
-        return refused(Field::Text, text.to_owned());
+        return Err(unsupported(Field::Text, text.to_owned()));
     }
     let log = manager.text(&id.name, &manager.log_path(id))?;
     let files = limits.files.map(|files| Value::from(Dictionary::from_iter([("NumberOfFiles", files.get())])));

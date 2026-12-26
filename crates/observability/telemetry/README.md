@@ -10,7 +10,7 @@ It needs a nightly Rust toolchain and a Tokio runtime. [Observability](../../../
 [dependencies]
 jiff = "1"
 opentelemetry-proto = { version = "0.33", features = ["gen-tonic-messages", "metrics"] }
-zirbana-telemetry = { version = "0.0.0", features = ["export", "storage"] }
+zirbana-telemetry = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["export", "storage"] }
 ```
 
 This function records one measurement for a collector, sends everything that collector has not received and reads the last hour back.
@@ -64,41 +64,54 @@ pub async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 |  [04]   | `viewer`     | Page that shows the store at `/` of the receiver. Includes `receive`   |
 |  [05]   | `prometheus` | `prometheus::scrape`, which reads a Prometheus or OpenMetrics endpoint |
 
-Queries cover the hour before `now` unless you state `since` and `until`. `batches` returns the records, `series` the metrics over time, `errors` the exceptions by service, and `latencies` the duration of requests by route. Each returns at most 100 records unless you set `Query::limit`, and `Page` tells what is left.
+Queries cover the hour before `now` unless you state `since` and `until`. `batches` returns the records, `series` the metrics over time, `errors` the exceptions by service, and `latencies` the duration of requests from spans. Each returns at most 100 records unless you set `Query::limit`, and `Page` tells what is left.
+
+`Query::trace` accepts an OpenTelemetry trace ID or a release UUID. Use it to find related spans, logs and metric exemplars. A request span can supply its route and server address. Missing values come from its resource.
+
+When spans share a start time, trace and span ID within a namespace and environment, errors and latency use the latest copy received by `now`. Series and ingress timings use the same rule for repeated measurements at one timestamp. Batch sequence breaks ties and determines the order of raw pages, even when an older batch arrives from another store.
+
+`routes` reads the ingress proxy's `route.request.duration` histograms by host name, path, method and deployment. Set `Query::deployment` and `Query::baseline` to compare releases. A new group of counters starts with the proxy or the release. When a group predates the query, its first sample establishes the starting counts. The report counts HTTP 5xx responses as failures and estimates percentiles by interpolation within buckets. In the last, open bucket it reports the largest finite boundary.
 
 ## [02]-[STORE]
 
-Once `record` returns, the batch is on the disk. If the program dies before that, the batch is lost as a whole.
+`record` returns after the batch and its deliveries are on disk. `record_checkpoint` also saves a source position in the same transaction. A program that reads from a journal can resume from `checkpoint` after a restart. Repeating the last committed position skips the batch. Positions are opaque, so keep one ordered reader per source. An empty batch can advance the position.
 
-- Batches stay for 7 days after the `received` time you pass, and longer while a destination is owed them
-- `retain` changes these days for every program that uses the file
-- `record`, `deliver`, `retain`, `abandon` and `expire` delete what is no longer needed, and the file shrinks with it
-- Nothing limits the size of the file. When the disk is full, free space elsewhere first, since deleting records needs some too
+- By default each batch expires 7 days after the `received` time you pass, even when a receiver is offline
+- `retain` changes a signal's age for every program that uses the file
+- `apply_retention` sets age, optional size and export backlog limits per signal. Expiration removes the oldest batches first
+- Batches larger than the size limit fail with `StoreError::Oversized`
+- `Retention::backlog` defaults to 256 MiB per signal and destination. Full queues drop the oldest deliveries, retaining batches until expiry
+- Both size limits count compressed payload bytes. Destinations share a batch on disk. Allow additional space for indexes and the SQLite journal
+- Writes, deliveries and `expire` enforce retention. A running receiver also expires batches between writes
 - Without an `identity`, a repeated `record` stores a second copy. With one, the same content is stored once, and other content replaces it
 - Processes on one computer can share the file. A write that waits for more than 5 seconds fails
-- All of them need the same version of this package. Another version converts the file when it opens it, and drops columns it does not know
+- Use one package version across processes sharing the file
+- Schema changes copy rows by column name. Unmapped populated columns or constraint conflicts leave the original file intact
 
 ## [03]-[EXPORT]
 
 `record` takes the names of the destinations that are to get the batch. You choose these names. `deliver` sends one destination what it has not received yet. Nothing is sent between your calls, so call it on a schedule or after each `record`. An `OtlpReceiver` calls it for you.
 
-`deliver` also returns `Ok` when the collector is away. Read `failures` and `refused` of its result:
+`deliver` claims one pending batch at a time per signal and sends up to 128 per signal in parallel with the other signals. Another sender can resume an interrupted delivery once its timeout and a five-second grace period pass. Inspect `pending`, `failures` and `refused` even when the call succeeds. A receiver can accept a batch after the queue has evicted it or another sender has claimed it. The report counts that acceptance and records the lost claim in `failures`.
 
-| [INDEX] | [ANSWER]                                                                           | [BATCH]                                |
-| :-----: | :--------------------------------------------------------------------------------- | :------------------------------------- |
-|  [01]   | Accepted in part                                                                   | `refused` counts the lost records      |
-|  [02]   | HTTP 400, 413, 422, 500                                                            | In `refused`, never sent again         |
-|  [03]   | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `ALREADY_EXISTS`, `INTERNAL`, `UNKNOWN` | In `refused`, never sent again         |
-|  [04]   | `RESOURCE_EXHAUSTED` without a time to retry                                       | In `refused`, never sent again         |
-|  [05]   | Request over 64 MiB, or answer over 4 MiB                                          | In `refused`, never sent again         |
-|  [06]   | No answer within 10 seconds, or any other error, such as HTTP 401 or 503           | In `failures`, waits for the next call |
+| [INDEX] | [ANSWER]                                                               | [BATCH]                                 |
+| :-----: | :--------------------------------------------------------------------- | :-------------------------------------- |
+|  [01]   | Accepted in part                                                       | `refused` counts the lost records       |
+|  [02]   | HTTP 408, 429, 502, 503, 504                                           | Waits until the receiver allows a retry |
+|  [03]   | Other HTTP errors, including 401 and 500                               | In `refused`, never sent again          |
+|  [04]   | Permanent gRPC errors and `RESOURCE_EXHAUSTED` without a time to retry | In `refused`, never sent again          |
+|  [05]   | Request or answer over its limit, 64 MiB and 4 MiB by default          | In `refused`, never sent again          |
+|  [06]   | No answer within 10 seconds by default, or a network outage            | In `failures`, waits for the next call  |
 
 - Only this one call names a refused batch, so log it. The store owes it to that destination no longer
-- Collectors can receive a batch twice, for example after a lost answer
-- Waiting batches stay until they are sent, however old, so the file grows while a collector is away
-- Call `abandon` with the name of a destination you give up, or its waiting batches stay for good
+- `Destinations::identify_batches` sends a batch identity so `OtlpReceiver` keeps one copy when a sender retries after a lost reply
+- Call `abandon` to cancel deliveries for a retired destination
 
-`OtlpExporter::new` prefers your `Destinations` to `OTEL_EXPORTER_OTLP_ENDPOINT`. Headers, compression, certificates and timeout come from the other variables of that family. `Destinations::variables` returns the endpoints, protocols and headers as such variables for another program, with the header values in plain text. `OtlpExporter::send` works without a store and keeps no copy. `DeliveryError::disposition` says whether to drop the batch, send it again or wait for a change.
+Use `exports` to inspect pending batches and bytes, the oldest pending receipt, the last attempt, next availability, failure and cumulative dropped and refused batch counts by destination and signal. Use `Query::signal` or `Query::limit` to narrow the results.
+
+When a shared store moves, `replicate` keeps existing deliveries and fills the remaining backlog with the newest retained batches. Use `identify_batches` with `OtlpReceiver` to recognize copies. Historical copies keep their original receipt time, expire against the receiver's clock and skip onward delivery. Retries keep that receipt time. Older copies cannot replace a newer batch with the same identity.
+
+`OtlpExporter::new` uses endpoints and headers from `Destinations` first, then the `OTEL_EXPORTER_OTLP` environment variables. Variables also set compression, certificates and timeout. `Destinations::variables` returns the endpoints, protocols and headers as such variables for another program, with the header values in plain text. `OtlpExporter::send` works without a store and keeps no copy. `DeliveryError::disposition` says whether to drop the batch, send it again or wait for a change.
 
 ## [04]-[RECEIVER]
 
@@ -125,23 +138,31 @@ pub async fn collect(shutdown: impl Future<Output = ()> + Send + 'static) -> Res
 
 One port accepts OTLP over HTTP and gRPC, and answers queries at `/query/<kind>`. It has no login and no TLS, so whoever reaches the address can read and write the store. For another address than loopback, put `OtlpReceiver::router` behind a login in your own `axum` server.
 
-Each batch is stored as owed to every destination, or to none when you pass `[]`. While `serve` runs, it calls `deliver` for each destination on its own, and again `Limits::delivery_interval` after the last call ended, 5 seconds by default. Refused batches and failures go to `tracing`. `serve` returns an error at once for a destination that is its own address, which would receive each batch without end. It knows itself by `localhost` and by IP address, not by another name.
+`QueryKind::fetch` takes a client, receiver URL, `Query` and `Limits`. It reads the same report as `TelemetryStore::search` and limits the response to `Limits::body_bytes`. Use `instance` to select a service instance and `route` for an HTTP path such as `/orders` or a host and path such as `api.example.org/orders`.
+
+Each new batch is stored as owed to every destination, or to none when you pass `[]`. While `serve` runs, it calls `deliver` independently for each destination. It drains a healthy queue immediately and polls idle or failing destinations every `Limits::delivery_interval`, 5 seconds by default. Refused batches and failures go to `tracing`. `serve` rejects a destination that points to its own address by IP or `localhost`. A different name for the same address can create a loop.
 
 `serve` owns this work and starts no task for it. After `shutdown`, it stops sending once the open connections end. What is still owed waits in the store for the next `serve` or `deliver` with the same name, and a batch cut off on its way can arrive twice. With `router`, await `OtlpReceiver::forward` beside your server. It never returns, and dropping it ends it in the same way.
 
-Senders get a success once their batch is stored. By the rules of OTLP, a refusal decides whether they lose it:
+Senders get a success once their batch is stored. They can lose records when the receiver refuses data or accepts only part of it.
 - Records that cannot be read are left out, and the answer tells the sender how many and why
 - They drop a malformed batch, one over 64 MiB and one in another format. `Limits` changes the size
 - They send it again after HTTP 503, when it took over 10 seconds or the write failed, as on a full disk
-- Senders that repeat a batch after a lost answer leave both copies in the store
-- Causes of failed writes go to `tracing`, and `/metrics` counts refused batches by reason
+- Repeating a batch without its identity after a lost answer leaves both copies in the store
+- `tracing` reports failed writes. `/metrics` counts receiving refusals by reason
+- `/metrics` also reports pending batches and bytes, dropped deliveries and export refusals per signal and destination
 - After `shutdown`, `serve` stores each batch that arrived whole and returns
 
 ## [05]-[LIMITS_OF_QUERIES]
 
 - Steps without a measurement have no sample, and the store cannot tell why one is missing
+- Each series sample gives its original time and its age when queried
+- `StoredSeries::subject` keeps the metric name, unit and instrument
+- When a point and its resource share a label, the point label takes the prefix `point.`
+- Labels that conflict with a metric field or a prefixed label take `resource.` or `point.` according to their source
 - `latencies` counts the spans it holds. When an app samples its traces, it counts the sample
 - `prometheus::scrape` reads an endpoint without a retry. It leaves out series that OTLP cannot hold and names them in `Scrape::refused`
+- `prometheus::parse` reads a Prometheus or OpenMetrics text response from another transport
 - It prefers protobuf, which alone has native histograms. When it cannot read a family of that answer, it asks once for text in the time left
 - Text states native histograms as count and sum, with classic buckets if the endpoint has any
 - Without a text answer, it returns the protobuf one, with what it lost in `Scrape::refused`

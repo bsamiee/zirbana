@@ -12,7 +12,7 @@ use uuid::{Uuid, uuid};
 use zirbana::decoding::read;
 use zirbana::names::Name;
 use zirbana::project::{Document, Project, Version};
-use zirbana::reference::Address;
+use zirbana::reference::{Address, Segment};
 use zirbana_accounts::digitalocean::{Client, owner_tag};
 use zirbana_accounts::{Owner, hostinger};
 use zirbana_accounts_tests::{Objects, Outcome, Shelf, connected};
@@ -48,7 +48,7 @@ impl Trial {
     async fn of(named: Value, recorded: impl FnOnce(&mut Snapshot, Timestamp) -> Outcome) -> Outcome<Self> {
         let (document, home, started) = (document(named)?, TempDir::new()?, Timestamp::now());
         let engine = Engine::read(env::current_exe()?)?;
-        let host = Host { root: home.path().to_owned(), home: home.path().to_owned(), path: OsString::new(), engine, auth_config: None, doppler_token: None, started };
+        let host = Host { root: home.path().to_owned(), secret_root: None, sql: None, home: home.path().to_owned(), path: OsString::new(), engine, started };
         let store = ClaimStore::new(Files::new(EngineHome::User(home.path()).path(Location::Directory(Directory::Store))), &document.backend, None);
         let trial = Self { document, environment: "production".parse()?, host, store, _home: home };
         trial.record(recorded).await?;
@@ -264,7 +264,12 @@ fn a_new_subnet_takes_the_range_of_a_former_one_and_no_other_former_one_leaves(#
             trial.document = document(json!({ "networks": [office(&["10.30.1.0/24", "10.30.2.0/25"])] }))?;
             let (plan, leaving, applied) = trial.apply().await?;
             let former = stranger.is_none().then(|| "network:office/subnet:10.30.2.0/24".parse::<Address>()).transpose()?;
-            assert_eq!((leaving, stranger.is_none_or(|stranger| plan.contains(stranger))), (former.into_iter().collect(), true), "the plan removes the former subnet, or names {stranger:?}: {plan}");
+            let former = former.into_iter().flat_map(|subnet| [subnet.child(Segment::RouteTable), subnet]);
+            assert_eq!(
+                (leaving, stranger.is_none_or(|stranger| plan.contains(stranger))),
+                (former.collect(), true),
+                "the plan removes the former subnet and its route table, or names {stranger:?}: {plan}"
+            );
             let moved = if stranger.is_some() { "10.30.2.0/24" } else { "10.30.2.0/25" };
             let want = ["10.30.1.0/24", moved, "10.30.3.0/24"].map(str::to_owned).to_vec();
             assert_eq!((subnets(&supplier).await?.into_keys().collect::<Vec<_>>(), applied.is_ok()), (want, stranger.is_none()), "{applied:?} after {plan}");

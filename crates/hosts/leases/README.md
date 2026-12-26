@@ -63,6 +63,8 @@ async fn serve(folder: &Path) -> Result<(), Box<dyn Error>> {
 - Keep the `Client`. Its connection holds the lease, and dropping it lets go
 - Give the server a process group of its own, as here, or Ctrl+C ends it together with its callers
 
+Choose one `Endpoint` per cleanup scope. For Docker, derive the socket and both lock paths from the user home, program version, daemon ID and selected Docker socket. Pass that socket to the child and confirm that it reaches the expected daemon before cleanup. Use the same identity for resource labels, the reaper and `try_reclaim`. Keep both locks returned by `try_reclaim` until removal finishes.
+
 ## [02]-[SHARED_LEASES]
 
 One key can have many holders, and its resource goes after the last one. Create the resource only if it is absent, because another holder can have made it.
@@ -90,6 +92,9 @@ Between `Endpoint::claim` and `report_ready`, remove what a killed server left. 
 `server::Exclusive` gives each request a resource of its own, such as a database for one test. It serves one connection, for instance the standard streams of a process. Your function `acquire` creates a resource and returns the values its user needs. Your function `release` removes it when the user returns it, when its time is over, or when the connection ends. In Rust, the user calls `Client::attach`, `acquire` and `return_lease`.
 
 - When the user cancels or disconnects, `acquire` is dropped and has to undo what it began. Wait for that work before the process ends
+- If the server cannot encode a grant within the frame limit, it releases the resource
+- Dropping a Rust acquisition queues cancellations for the batch, including received grants. Drive the client to send them or close it
+- At `max_pending`, the server refuses new requests as busy and continues reading cancellations
 - `serve` returns each resource that could not be released
 - If this process is killed, nothing is released. Let it hold a shared lease whose cleanup removes all its resources
 
@@ -109,4 +114,4 @@ Clients in other languages exchange JSON-RPC 2.0, one message for each line of a
 |  [06]   | `fixture` | Exclusive | `request`, optional `instance`: `shared`, `own`, `ttl_ms` | `handle`, `values`      |
 |  [07]   | `release` | Exclusive | `handle`                                                  | `null`                  |
 
-Exclusive servers start with an unasked answer to request 0, whose result is their key. Notification `$/cancel` with an `id` cancels a waiting request, which is answered with code -32800.
+Exclusive servers start with an unasked answer to request 0, whose result is their key. Notification `$/cancel` with an `id` cancels a waiting request, which is answered with code -32800. On an exclusive server it also returns a grant already sent for that ID until the client reuses the ID.

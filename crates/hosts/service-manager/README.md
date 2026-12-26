@@ -7,8 +7,8 @@
 ```toml
 [dependencies]
 nonempty-collections = "1.5"
-zirbana-machine = "0.0.0"
-zirbana-service-manager = "0.0.0"
+zirbana-machine = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+zirbana-service-manager = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
 This function uploads the program `dist/relay`, runs it as a system service, and waits up to 30 seconds until it answers over HTTP. It needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
@@ -56,6 +56,7 @@ async fn install(machine: Machine) -> Result<(), NEVec<ServiceError>> {
 
 - `recover` undoes what an interrupted run left, so call it first
 - `observe` and `plan` change nothing, and `apply` does what the plan says
+- `statuses` reads a group of services through one supervisor connection and accepts a login for Linux user services
 - `reconcile` makes all four calls at once
 
 Pass `Machine::Local` for this computer, or `Machine::from` with an SSH client that `Client::open` returned. Create the `working` folder yourself. Services run in it unless they state another.
@@ -67,11 +68,16 @@ Your list is complete: `plan` removes every service under the prefix that the li
 - `Scope::System` starts a service at boot, as `root` unless `user` names somebody else
 - `Scope::User` starts it at login and stops it with the last session of the user, so use system scope on a server
 - `home` has to be the home of the user whose systemd runs
-- Without a systemd of the user in that `home`, `apply` writes the units and warns, and `control` fails with `ServiceError::Offline`
+- Without a user manager for `home` at planning time, `apply` installs files and warns
+- If a planned start loses its manager, `apply` reports `ServiceError::Offline`
 - `upload` sends a file of this computer. Without it, `program` is a path on the host, whose updates no plan notices
 - `restart` is `Never` by default. `OnFailure` leaves a program alone that ended with success, `Always` starts it again
 - `after` names services of your list, or units of the host such as `postgresql`, that start first
-- `environment` is all a service gets beside a default `PATH`. Nothing of your shell reaches it
+- `environment` adds variables to a default `PATH`
+- On systemd, `environment_file` names an absolute path on the host. Its values take precedence and the file stays in place
+- Set `stopped` to stop a running copy when installing its unit. Pair it with `Start::Manual` to keep it stopped at boot
+- `runtime_limit` bounds each run
+- On systemd, `retain_exit` keeps a successful unscheduled command and its result active after exit until you stop it
 
 State `readiness` for each service that matters. Without it, a program that exits a moment after its start counts as started, and the former version does not return. `Readiness::Check` repeats a TCP connection, an HTTP request or a command until it succeeds. `Readiness::Notify` waits for `READY=1`, which the program sends to systemd.
 
@@ -117,7 +123,7 @@ fn export() -> Result<Service, Box<dyn std::error::Error>> {
 }
 ```
 
-- `within` kills a run that takes longer. Times that come during a run start no second one
+- Scheduled runs use the shorter of `within` and `runtime_limit` and skip triggers while running
 - Without a `zone`, the clock of the host counts, and times that it skips in spring are skipped
 - Missed calendar times are made up by one run, under systemd at the next boot, under launchd after sleep alone
 - `Timing::Interval` takes a `Period`, which divides a day into whole minutes or a week into whole hours, so 36 hours is none
@@ -130,13 +136,18 @@ Under launchd, `within` ends a run with the signal `ALRM`, so the program has to
 
 ## [05]-[CONTROL_AND_LOGS]
 
-`control` starts, stops or signals one service at once, `status` reads its state and `logs` streams its output. The next plan still follows your list, and starts a service that you stopped.
+`control` starts, stops or signals one service. `status` reads its state, `statuses` reads a group by prefix and `logs` streams its output.
+
+For a systemd timer, `Control::Start` and `Control::Restart` run its command immediately. `Control::Stop` stops the timer before its command. Call `resume` to arm the timer again. A missed time can trigger one catch-up run. Activation state and trigger times describe the timer. Process, exit time and result describe its command.
+
+`update_systemd_environment` edits one variable in the manager's own environment file. It returns `false` when the file or variable is absent or your callback returns `None`. The next start reads the new value. Restart a running service with `control` if it needs the change immediately.
 
 Log files of launchd grow without end. Call `rotate_logs` on a schedule on that Mac. It keeps `Logs::max_files` files of about `Logs::max_size`, by default one of 50 MB, and deletes logs of services that are gone.
 
 ## [06]-[REQUIREMENTS_AND_LIMITS]
 
-- Linux hosts need systemd 244 or newer, over SSH also `systemd-stdio-bridge` and `flock`
+- Linux hosts require systemd 244 or later, with `systemd-stdio-bridge` and `flock` for SSH
+- Restarts wait one second before systemd 254 and use increasing delays from 254 onward
 - System scope needs `root`, or `sudo` without a password. On this computer, `sudo` can ask in the terminal
 - Macs are managed from themselves alone, not over SSH
 - Under launchd, `plan` refuses memory and CPU limits, `after`, `attempts`, `Readiness::Notify`, signals beside `TERM` and a time zone

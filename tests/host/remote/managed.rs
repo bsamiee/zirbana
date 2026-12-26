@@ -3,6 +3,7 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::process::Output;
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
@@ -15,18 +16,23 @@ use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 use tokio::runtime::Runtime;
 use tokio::time::timeout;
+use zirbana::reference::Address;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, online, reply};
 use zirbana_docker_tests::docker;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::installation::PORT;
 
 use crate::database::settings::Own;
-use crate::support::Report;
 use crate::support::machine::{Machine, WITHIN, app, with};
+use crate::support::{Report, succeeded};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const CLUSTER: &str = "9cc10173-e9ea-4176-9dbc-a4cee4c4ff30";
+
+const REPLACEMENT: &str = "3423c1b5-ebc4-4917-900d-078b088bd9e0";
+
+const TAKEN: &str = "2026-12-24T03:00:00Z";
 
 const PASSWORD: &str = "managed-trial";
 
@@ -37,7 +43,8 @@ struct Digitalocean {
     connection: Value,
     authority: String,
     cluster: Mutex<Option<Value>>,
-    pools: Mutex<BTreeMap<String, Value>>,
+    replacement: Mutex<Option<Value>>,
+    pools: Mutex<BTreeMap<String, BTreeMap<String, Value>>>,
     admitted: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -45,17 +52,18 @@ struct Digitalocean {
 impl Cloud for Digitalocean {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
         let body = str::from_utf8(request.body()).ok().and_then(|text| text.parse::<Value>().ok()).unwrap_or_default();
-        let (Self { connection, authority, .. }, mut held, mut pools) = (self, self.cluster.lock(), self.pools.lock());
+        let (Self { connection, authority, .. }, mut held, mut restored, mut pools) = (self, self.cluster.lock(), self.replacement.lock(), self.pools.lock());
         let pooled = |name: &str| {
             let reached = with(connection.clone(), &json!({ "database": body.get("db") }));
             with(body.clone(), &json!({ "name": name, "connection": reached }))
         };
         let cluster =
-            |ordered: &Value| with(with(json!({ "rules": [] }), ordered), &json!({ "id": CLUSTER, "engine": "pg", "version": "19", "num_nodes": 1, "status": "online", "connection": connection }));
+            |id, ordered: &Value| with(with(json!({ "rules": [] }), ordered), &json!({ "id": id, "engine": "pg", "version": "19", "num_nodes": 1, "status": "online", "connection": connection }));
         let path = request.uri().path().trim_start_matches("/v2/").split('/').collect::<Vec<_>>();
+        let pools = pools.entry(path.get(1).copied().unwrap_or_default().to_owned()).or_default();
         let answer = match (request.method().as_str(), path.as_slice()) {
             ("GET", ["", ""]) => Some("198.51.100.9\n".into()),
-            ("PUT", ["databases", CLUSTER, "firewall"]) => held.as_mut().map(|ordered| {
+            ("PUT", ["databases", id @ (CLUSTER | REPLACEMENT), "firewall"]) => (if *id == CLUSTER { held.as_mut() } else { restored.as_mut() }).map(|ordered| {
                 self.admitted.lock().extend(body.get("rules").cloned());
                 *ordered = with(ordered.clone(), &body);
                 json!({})
@@ -69,18 +77,26 @@ impl Cloud for Digitalocean {
                 let attributes = [("vcpu", "1"), ("memory_gb", "1"), ("cpu_type", "Shared")].map(|(name, value)| json!({ "name": name, "value": value }));
                 Some(json!({ "skus": [{ "sku": SIZE, "attributes": attributes, "prices": [{ "currency": "USD", "rate": "0.02", "unit": "ITEM_PER_HOUR" }] }] }))
             }
-            ("GET", ["databases"]) => Some(json!({ "databases": held.iter().map(cluster).collect::<Vec<_>>() })),
-            ("POST", ["databases"]) => Some(json!({ "database": cluster(held.insert(body)) })),
-            ("GET", ["databases", CLUSTER]) => held.as_ref().map(|ordered| json!({ "database": cluster(ordered) })),
-            ("GET", ["databases", CLUSTER, "ca"]) => Some(json!({ "ca": { "certificate": BASE64_STANDARD.encode(authority) } })),
-            ("GET", ["databases", CLUSTER, "pools"]) => Some(json!({ "pools": pools.values().collect::<Vec<_>>() })),
-            ("GET", ["databases", CLUSTER, "pools", name]) => pools.get(*name).map(|pool| json!({ "pool": pool })),
-            ("POST", ["databases", CLUSTER, "pools"]) => {
+            ("GET", ["databases"]) => {
+                let databases = held.iter().map(|ordered| cluster(CLUSTER, ordered)).chain(restored.iter().map(|ordered| cluster(REPLACEMENT, ordered))).collect::<Vec<_>>();
+                Some(json!({ "databases": databases }))
+            }
+            ("POST", ["databases"]) if let Some(point) = body.get("backup_restore") => (restored.is_none()
+                && held.as_ref().is_some_and(|server| point == &json!({ "database_name": server.get("name"), "backup_created_at": TAKEN })))
+            .then(|| json!({ "database": cluster(REPLACEMENT, restored.insert(body)) })),
+            ("POST", ["databases"]) => Some(json!({ "database": cluster(CLUSTER, held.insert(body)) })),
+            ("GET", ["databases", CLUSTER]) => held.as_ref().map(|ordered| json!({ "database": cluster(CLUSTER, ordered) })),
+            ("GET", ["databases", REPLACEMENT]) => restored.as_ref().map(|ordered| json!({ "database": cluster(REPLACEMENT, ordered) })),
+            ("GET", ["databases", CLUSTER | REPLACEMENT, "ca"]) => Some(json!({ "ca": { "certificate": BASE64_STANDARD.encode(authority) } })),
+            ("GET", ["databases", CLUSTER, "backups"]) => Some(json!({ "backups": [{ "created_at": TAKEN, "size_gigabytes": 1.5 }] })),
+            ("GET", ["databases", CLUSTER | REPLACEMENT, "pools"]) => Some(json!({ "pools": pools.values().collect::<Vec<_>>() })),
+            ("GET", ["databases", CLUSTER | REPLACEMENT, "pools", name]) => pools.get(*name).map(|pool| json!({ "pool": pool })),
+            ("POST", ["databases", CLUSTER | REPLACEMENT, "pools"]) => {
                 let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
                 Some(json!({ "pool": pools.entry(name.to_owned()).insert_entry(pooled(name)).get() }))
             }
-            ("PUT", ["databases", CLUSTER, "pools", name]) => Some(json!({ "pool": pools.entry((*name).to_owned()).insert_entry(pooled(name)).get() })),
-            ("DELETE", ["databases", CLUSTER, "pools", name]) => pools.remove(*name).map(|_| json!({})),
+            ("PUT", ["databases", CLUSTER | REPLACEMENT, "pools", name]) => Some(json!({ "pool": pools.entry((*name).to_owned()).insert_entry(pooled(name)).get() })),
+            ("DELETE", ["databases", CLUSTER | REPLACEMENT, "pools", name]) => pools.remove(*name).map(|_| json!({})),
             _ => None,
         };
         match answer {
@@ -112,24 +128,64 @@ async fn served_over_tls(own: &Own, (host, reached): (&str, NonZero<u16>), clust
         sqlx::raw_sql(statement).execute(&mut administrator).await?;
     }
     let connection = json!({ "host": host, "port": reached, "user": "doadmin", "password": PASSWORD, "database": "defaultdb", "ssl": true });
-    Ok(Digitalocean { connection, authority: cert.pem(), cluster: Mutex::new(cluster), pools: Mutex::default(), admitted: Arc::default() })
+    Ok(Digitalocean { connection, authority: cert.pem(), cluster: Mutex::new(cluster), replacement: Mutex::default(), pools: Mutex::default(), admitted: Arc::default() })
 }
 
 fn authorities() -> OsString { env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into()) }
 
-async fn applied(machine: &Machine, trusted: &OsStr) -> Outcome {
+async fn execute(machine: &Machine, trusted: &OsStr, arguments: &[&str]) -> Result<Output, Box<dyn Error>> {
     let both = machine.path("authorities.pem");
     fs_err::write(&both, [fs_err::read(trusted)?, fs_err::read(authorities())?].concat())?;
-    let mut command = machine.engine(&["apply", "--json", "production"]);
+    let mut command = machine.engine(arguments);
     command
         .envs(env::var_os("HTTPS_PROXY").map(|proxy| ("HTTPS_PROXY", proxy)))
         .env("NO_PROXY", "public.ecr.aws,cloudfront.net,ghcr.io,githubusercontent.com")
         .env("SSL_CERT_FILE", &both)
         .env("DIGITALOCEAN_TOKEN", "token");
-    Report::read(&timeout(WITHIN, command.output()).await??)?.whole()
+    Ok(timeout(WITHIN, command.output()).await??)
 }
 
+async fn applied(machine: &Machine, trusted: &OsStr) -> Outcome { Report::read(&execute(machine, trusted, &["apply", "--json", "production"]).await?)?.whole() }
+
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[test]
+fn an_administrator_session_switches_the_hosted_server_once_across_a_saved_restore_replay() -> Outcome {
+    let (runtime, trusted) = (Runtime::new()?, authorities());
+    let (machine, _own, cloud) = runtime.block_on(async {
+        let own = Own::start("host-restored", ServiceEngine::Postgres.image(), &BTreeMap::new()).await?;
+        let cloud = served_over_tls(&own, ("127.0.0.1", own.ports[0]), None).await?;
+        Ok::<_, Box<dyn Error>>((Machine::start("managed-restore").await?, own, cloud))
+    })?;
+    online(cloud, async move |internet| {
+        let web = app("web", &json!({ "db": { "postgres": {} } }), &json!({ "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } }));
+        let provider = json!({ "digitalocean.postgres": { "region": "nyc3", "size": SIZE, "admits": ["203.0.113.0/24", "runner"] } });
+        let cluster = json!({ "service": "postgres", "id": "instance:rows", "serves": ["app:web"], "hosted": provider });
+        machine.define(&json!([web]), &json!({ "instances": [cluster] }))?;
+        applied(&machine, &trusted).await?;
+        let address = "instance:rows/runtime".parse::<Address>()?;
+        let order = "instance:rows/backup".parse::<Address>()?;
+        assert_eq!(machine.state().await?.held(&address)?.map(|held| held.identity.id).as_deref(), Some(CLUSTER));
+        internet.written();
+        succeeded(execute(&machine, &trusted, &["backup", "restore", "production", "rows", TAKEN, "--out", "restore.json"]).await?)?;
+        assert_eq!(internet.written(), 0, "the restore preview leaves its supplier untouched");
+        let restore = ["apply", "--plan", "restore.json"];
+        let first = succeeded(execute(&machine, &trusted, &restore).await?)?;
+        let ordered = internet.written();
+        let again = succeeded(execute(&machine, &trusted, &restore).await?)?;
+        assert_eq!((ordered > 0, internet.written()), (true, 0), "the replacement is ordered once: {first:?}, then {again:?}");
+        let state = machine.state().await?;
+        let current = state.held(&address)?.map(|held| held.identity.id);
+        let replacement = state.held(&order)?.map(|held| held.identity.id);
+        let former = state.record(&order).and_then(|record| record.outputs()).and_then(|outputs| outputs.values.get("former")).and_then(|former| former.pointer("/identity/id"));
+        assert_eq!(
+            (current.as_deref(), replacement.as_deref(), former),
+            (Some(REPLACEMENT), Some(REPLACEMENT), Some(&json!(CLUSTER))),
+            "the reachable replacement serves the instance: {first:?}, then {again:?}"
+        );
+        Ok(())
+    })
+}
 
 #[test]
 fn an_app_given_a_database_of_its_own_on_a_managed_cluster_leaves_the_one_it_read() -> Outcome {

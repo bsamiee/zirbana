@@ -23,7 +23,7 @@ use zirbana_placement::placement::{Addressed, Placement};
 use zirbana_provisioning::execution::{Outputs, Step};
 
 use super::Ingress;
-use super::gateway::{Entry, proxy_name};
+use super::gateway::{Entry, Gateway, proxy_name};
 use crate::accounts::Accounts;
 use crate::state::{Snapshot, object};
 use crate::storage::refused;
@@ -59,14 +59,14 @@ pub(crate) async fn create(named: &Environment, accounts: &Accounts, step: &mut 
     let address = &step.change.address;
     let origin = &serde_path_to_error::deserialize::<_, Origin>(&step.request.work)?;
     let tunnels = client(named, accounts, address).await?;
-    let (held, _) = obtain(&*tunnels, origin, state.acquired(address, origin)?, step, async |ordering| Ok(ordering.create(&*tunnels, ()).await?)).await?;
+    let (held, _) = obtain(&*tunnels, origin, state.acquired(address, origin, Some(tunnels.provider()))?, step, async |ordering| Ok(ordering.create(&*tunnels, ()).await?)).await?;
     object(step, &held, origin)
 }
 
 impl Ingress<'_> {
     pub(crate) async fn connect(&self, tunnel: &Address, held: &Recorded, accounts: &Accounts, within: Duration) -> Result<(), DeploymentError> {
         let Self { gateway, observed, environment, placement, .. } = self;
-        let origin = Url::parse(&format!("http://{}:{}", gateway.name, Entry::Edge.port()));
+        let origin = Url::parse(&origin(&gateway.name));
         let origin = origin.map_err(|source| DeploymentError::foreign(FailureClass::Defect, source).during(format!("form the address of {}", gateway.name)))?;
         let tunnelled = placement.routes.iter().filter(|stated| stated.route.edge.is_some() && tunnel_of(&stated.address.zone) == *tunnel);
         let origins = tunnelled.map(|stated| (stated.address.fqdn.to_string(), Some(origin.clone()))).collect();
@@ -76,7 +76,7 @@ impl Ingress<'_> {
                 env: Some(connector.environment.iter().map(|(name, value)| format!("{name}={}", value.expose_secret())).collect()),
                 ..ContainerCreateBody::default()
             };
-            let spec = gateway.service(&connector_name(&gateway.name, &held.identity.id), ServiceEngine::Cloudflared, Probe::default(), body);
+            let spec = Gateway::service(gateway.project, &connector_name(gateway.project, &held.identity.id), ServiceEngine::Cloudflared, Probe::default(), body);
             gateway.docker.converge_from(&spec, observed).await.map(drop).map_err(DeploymentError::from)
         };
         let hostname = Box::pin(client(environment, accounts, tunnel).await?.serve(held, &origins, within, connect)).await?;
@@ -86,9 +86,17 @@ impl Ingress<'_> {
 }
 
 pub(crate) async fn find(named: &Environment, accounts: &Accounts, address: &Address, held: Option<Recorded>) -> Result<Option<String>, DeploymentError> {
-    let Some(held) = held else { return Ok(None) };
-    Ok(client(named, accounts, address).await?.recorded(&held).await?.map(|found| found.identity.id))
+    Ok(observe(named, accounts, address, held).await?.map(|found| found.identity.id))
 }
+
+pub(crate) async fn observe(named: &Environment, accounts: &Accounts, address: &Address, held: Option<Recorded>) -> Result<Option<Observation<zirbana_edge::Tunnel>>, DeploymentError> {
+    let Some(held) = held else { return Ok(None) };
+    Ok(client(named, accounts, address).await?.recorded(&held).await?)
+}
+
+pub(crate) fn proxy_origin(project: &Project) -> String { origin(&proxy_name(&crate::ownership::ingress_project(project))) }
+
+fn origin(proxy: &str) -> String { format!("http://{proxy}:{}", Entry::Edge.port()) }
 
 pub(crate) async fn remove<'docker>(
     (named, project): (&Environment, &Project),
@@ -98,8 +106,12 @@ pub(crate) async fn remove<'docker>(
     step: &mut Step<'_, Address, DeploymentError>,
 ) -> Result<Outputs, DeploymentError> {
     let address = &step.change.address;
-    let connector = connector_name(&proxy_name(project), &held.identity.id);
-    let stopped = join_all(dockers.into_iter().map(|docker| docker.stop_and_remove(&connector))).await;
+    let connector = connector_name(project, &held.identity.id);
+    let stopped = join_all(dockers.into_iter().map(async |docker| match docker.container(&connector).await?.and_then(|container| container.id) {
+        Some(id) => docker.remove_owned(project, &id).await,
+        None => Ok(()),
+    }))
+    .await;
     DeploymentError::all(stopped.into_iter().filter_map(Result::err).map(DeploymentError::from))?;
     step.remove(&*client(named, accounts, address).await?, held).await?;
     Ok(Outputs::default())
@@ -115,9 +127,9 @@ pub(super) async fn withdraw(accounts: &Accounts, state: &Snapshot, zone: &DnsZo
     }
 }
 
-fn connector_name(gateway: &str, tunnel: &str) -> String { format!("{gateway}-{tunnel}") }
+fn connector_name(project: &Project, tunnel: &str) -> String { format!("{}-{tunnel}", proxy_name(project)) }
 
-async fn client(named: &Environment, accounts: &Accounts, address: &Address) -> Result<Tunnels, DeploymentError> {
+pub(crate) async fn client(named: &Environment, accounts: &Accounts, address: &Address) -> Result<Tunnels, DeploymentError> {
     let (zone, tunnel) = tunnels(named).remove(address).ok_or_else(|| refused(address, "has no recorded declaration"))?;
     accounts.edge(zone, tunnel).await
 }

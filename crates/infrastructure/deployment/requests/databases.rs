@@ -8,6 +8,7 @@ use crate::continuity::Database;
 use crate::host::{Host, Run};
 use crate::plan::Target;
 use crate::services::postgres::indexes;
+pub use crate::services::postgres::indexes::Rebuilt;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,7 +24,7 @@ pub struct Reindex {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn reindex(Reindex { environment, database }: Reindex, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+pub(super) async fn reindex(Reindex { environment, database }: Reindex, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Reindex>) -> Result<(), DeploymentError> {
     declared(lifetime, host, environment.name(), async |run, document| {
         let rebuilt = Box::pin(indexes::rebuild(run, document, &environment, host, database.as_ref())).await?;
         reply.send_partial(rebuilt, |rebuilt| rebuilt.failures)

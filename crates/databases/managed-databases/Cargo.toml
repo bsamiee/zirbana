@@ -40,6 +40,7 @@ digitalocean = ["dep:base64", "dep:futures", "dep:reqwest", "dep:rust_decimal", 
 google = ["dep:futures", "dep:google-cloud-gax", "dep:google-cloud-sql-v1", "dep:google-cloud-wkt", "uuid/v5", "zirbana-accounts/google-sql"]
 
 [dependencies]
+schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
 async-trait.workspace = true
 aws-sdk-rds = { workspace = true, optional = true }
 aws-sdk-secretsmanager = { workspace = true, optional = true }
@@ -52,7 +53,7 @@ futures = { workspace = true, features = ["alloc", "async-await"], optional = tr
 google-cloud-gax = { workspace = true, optional = true }
 google-cloud-sql-v1 = { workspace = true, optional = true }
 google-cloud-wkt = { workspace = true, optional = true }
-ipnet = { workspace = true, features = ["serde"] }
+ipnet = { workspace = true, features = ["serde", "schemars1"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 reqwest = { workspace = true, optional = true }

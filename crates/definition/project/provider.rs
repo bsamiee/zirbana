@@ -235,6 +235,14 @@ macro_rules! zones {
 
         impl DnsZone {
             #[must_use]
+            pub fn observing(&self) -> Self {
+                match self {
+                    $(Self::$provider(zone) => Self::$provider(Zone { origin: zone.origin.observing(), options: ResourceOptions { .. }, ..zone.clone() }),)+
+                    Self::External { .. } => self.clone(),
+                }
+            }
+
+            #[must_use]
             pub const fn id(&self) -> &ZoneId {
                 match self {
                     $(Self::$provider(Zone { id, .. }))|+ | Self::External { id } => id,

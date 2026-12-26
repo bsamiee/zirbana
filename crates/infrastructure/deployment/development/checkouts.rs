@@ -11,7 +11,7 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
-use zirbana::{app::process::Ready, literal, reference::LOCAL};
+use zirbana::{literal, reference::LOCAL};
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::{Docker, DockerError, Label, Project, projects::plan::Plan};
 use zirbana_filesystem::existing;
@@ -19,8 +19,8 @@ use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_filesystem::replacement::{Content, Placement, place};
 use zirbana_state::{Holder, Scope, StateFailure};
 
-use super::cleanup::{entries, services, vacant};
-use super::guest;
+use super::cleanup::{entries, remembered, services, vacant};
+use super::{guest, sessions};
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};
 use crate::machines::daemons::service_prefix;
@@ -30,7 +30,7 @@ use crate::{DeploymentError, application::image::discard_unneeded};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Checkout {
     pub folder: OsString,
@@ -39,14 +39,14 @@ pub struct Checkout {
     pub guest: Option<zirbana::local::Docker>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckoutDocker {
     pub daemon: String,
     pub socket: PathBuf,
 }
 
-#[derive(Debug, Serialize, derive_more::Display)]
+#[derive(Debug, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[display("checkout {} uses Docker engine {} at {} in place of {former}\n", folder.display(), docker.daemon, docker.socket.display())]
 pub struct Rebound {
     pub folder: PathBuf,
@@ -77,10 +77,12 @@ pub enum CheckoutError {
 
 impl CheckoutDocker {
     fn reached(docker: &Docker, id: Option<&str>, root: &Path) -> Result<Self, CheckoutError> {
-        match (docker.host(), id.filter(|text| !text.is_empty())) {
-            (zirbana_docker::Host::Socket(socket) | zirbana_docker::Host::VirtualMachine(socket), Some(daemon)) => Ok(Self { daemon: daemon.to_owned(), socket: socket.to_path_buf() }),
-            _ => Err(CheckoutError::Identity { root: root.to_owned() }),
-        }
+        docker
+            .host()
+            .local_socket()
+            .zip(id.filter(|text| !text.is_empty()))
+            .map(|(socket, daemon)| Self { daemon: daemon.to_owned(), socket: socket.to_owned() })
+            .ok_or_else(|| CheckoutError::Identity { root: root.to_owned() })
     }
 }
 
@@ -95,7 +97,13 @@ impl Checkout {
 
     pub(crate) fn bound(self, docker: &Docker, id: Option<&str>) -> Result<Self, CheckoutError> {
         self.require(id)?;
-        Ok(Self { docker: Some(CheckoutDocker::reached(docker, id, self.folder.as_ref())?), ..self })
+        let binding = CheckoutDocker::reached(docker, id, self.folder.as_ref())?;
+        Ok(self.using_engine(binding, docker.host()))
+    }
+
+    fn using_engine(self, binding: CheckoutDocker, host: &zirbana_docker::Host) -> Self {
+        let guest = self.guest.filter(|_| matches!(host, zirbana_docker::Host::VirtualMachine(_)));
+        Self { docker: Some(binding), guest, ..self }
     }
 
     pub(super) async fn is_gone(&self) -> io::Result<bool> {
@@ -181,37 +189,38 @@ pub(super) async fn recorded(home: EngineHome<'_>) -> Result<Vec<(String, Checko
     Ok(held.collect())
 }
 
-async fn identified(docker: Docker) -> Result<(String, Docker), DockerError> {
-    let native = docker.clone().with_request_timeout(Ready::within().into()).api().info().await?;
-    Ok((native.id.unwrap_or_default(), docker))
-}
+pub(super) async fn identified(docker: Docker) -> Result<(String, Docker), DockerError> { Ok((sessions::native(&docker).await?, docker)) }
 
-pub(super) async fn engines(home: EngineHome<'_>, selected: Option<Docker>) -> Result<BTreeMap<String, Docker>, DeploymentError> {
-    let selected = OptionFuture::from(selected.map(identified)).await.transpose()?;
-    let held = recorded(home).await?.into_iter().filter_map(|(_, held)| held.docker);
-    let elsewhere = held.filter(|held| selected.as_ref().is_none_or(|(daemon, _)| *daemon != held.daemon)).map(|held| held.socket).collect::<BTreeSet<_>>();
+pub(super) async fn engines(home: EngineHome<'_>, selected: Option<(String, Docker)>, checkouts: &[(String, Checkout)]) -> (BTreeMap<String, Docker>, Vec<DeploymentError>) {
+    let held = checkouts.iter().filter_map(|(_, held)| held.docker.as_ref().map(|docker| docker.socket.clone()));
+    let (sockets, unread) = remembered(home).await.unwrap_or_else(|failure| (Vec::new(), vec![failure]));
+    let current = selected.as_ref().and_then(|(_, docker)| docker.host().local_socket());
+    let elsewhere = held.chain(sockets).filter(|socket| Some(socket.as_path()) != current).collect::<BTreeSet<_>>();
     let reaching = elsewhere.iter().map(async |socket| {
         let reached = ready(Docker::connect(zirbana_docker::Host::socket(socket))).and_then(identified).await;
         reached.inspect_err(|failure| tracing::debug!(error = %Report::new(failure), socket = %socket.display(), "the engine of a checkout does not answer")).ok()
     });
-    Ok(join_all(reaching).await.into_iter().flatten().chain(selected).collect())
+    (join_all(reaching).await.into_iter().flatten().chain(selected).collect(), unread)
 }
 
 pub(crate) async fn rebind(host: &Host, folder: &Path, former: &str, bound: NonZero<usize>) -> Result<Rebound, DeploymentError> {
     let home = EngineHome::User(&host.home);
     let (id, docker) = identified(guest::connect(home).await?).await?;
     let current = CheckoutDocker::reached(&docker, Some(&id), folder)?;
-    let answering = engines(home, Some(docker)).await?.remove(former);
-    let projects = recorded(home).await?.into_iter().filter(|(_, held)| held.folder == *folder).map(|(project, _)| project);
+    let checkouts = recorded(home).await?;
+    let (mut engines, unread) = engines(home, Some((id, docker.clone())), &checkouts).await;
+    DeploymentError::all(unread)?;
+    let answering = engines.remove(former);
+    let projects = checkouts.into_iter().filter(|(_, held)| held.folder == *folder).map(|(project, _)| project);
     let rebinding = projects.map(async |project| {
         let Some((_holding, claim)) = reclaimed(home, &project, &host.claimant("rebind")).await? else { return Ok(false) };
         let binding = async {
             let held = claim.state().checkout.as_ref().and_then(|held| held.docker.clone());
             let Some(held) = held.filter(|held| held.daemon == former) else { return Ok(false) };
             let records = home.path(Location::Checkout { project: &project });
-            give_up(answering.as_ref(), held, &Project::new(NAMESPACE, &project), folder, records, bound).await?;
+            give_up(answering.clone(), held, &Project::new(NAMESPACE, &project), folder, records, bound).await?;
             let recording = claim.update(|state| {
-                state.checkout.iter_mut().for_each(|record| record.docker = Some(current.clone()));
+                state.checkout = state.checkout.take().map(|checkout| checkout.using_engine(current.clone(), docker.host()));
                 Ok::<_, DeploymentError>(())
             });
             recording.await.map(|()| true)
@@ -224,12 +233,17 @@ pub(crate) async fn rebind(host: &Host, folder: &Path, former: &str, bound: NonZ
     Ok(Rebound { folder: folder.to_owned(), former: former.to_owned(), docker: current })
 }
 
-async fn give_up(answering: Option<&Docker>, former: CheckoutDocker, project: &Project, root: &Path, records: PathBuf, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    match answering {
+async fn give_up(answering: Option<Docker>, former: CheckoutDocker, project: &Project, root: &Path, records: PathBuf, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    let answering = match answering {
+        Some(engine) => Ok(Some(engine)),
         None => match ready(Docker::connect(zirbana_docker::Host::socket(&former.socket))).and_then(identified).await {
             Err(unread) if !unread.is_stopped() => Err(DeploymentError::from(unread).during(format!("learn whether Docker engine `{}` still answers at `{}`", former.daemon, former.socket.display()))),
-            Ok(_) | Err(_) => Ok(()),
+            Ok((daemon, docker)) if daemon == former.daemon => Ok(Some(docker)),
+            Ok(_) | Err(_) => Ok(None),
         },
+    }?;
+    match answering.as_ref() {
+        None => Ok(()),
         Some(engine) => {
             let observed = engine.observe_project(project, bound).await?;
             let objects = observed.containers.iter().filter_map(name_of).chain(observed.volumes.iter().map(|volume| volume.name.as_str())).join(", ");

@@ -1,9 +1,9 @@
 use core::fmt::Display;
+use core::num::NonZero;
 use std::error::Report;
 
 use tokio::sync::OnceCell;
 use zirbana::environment::Environment;
-use zirbana::errors::Refusal;
 use zirbana::literal;
 use zirbana::machine::{Machine, Reach};
 use zirbana::names::Name;
@@ -16,7 +16,6 @@ use zirbana_registry::credentials::InvalidHost;
 use zirbana_ssh::ConnectionGroup;
 
 use crate::DeploymentError;
-use crate::accounts::requirements::{Scope, load_inputs, required};
 use crate::accounts::{Accounts, Secrets};
 use crate::development::guest;
 use crate::host::paths::EngineHome;
@@ -24,7 +23,7 @@ use crate::host::{Host, Run};
 use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
-use crate::ownership::{checkout, project};
+use crate::ownership::checkout;
 use crate::state::{Claim, ClaimStore, Snapshot};
 use crate::suppliers::Suppliers;
 
@@ -36,36 +35,57 @@ pub(crate) struct Operator<'project> {
     pub host: &'project Host,
     pub project: Project,
     pub held: Secrets,
-    pub missing: Vec<Refusal>,
     pub accounts: Accounts,
+    pub parallel: NonZero<usize>,
     store: OnceCell<ClaimStore>,
+    deferred_accounts: Option<OnceCell<Accounts>>,
     group: ConnectionGroup,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<'project> Operator<'project> {
-    pub(crate) async fn open(run: &Run, document: &'project Document, environment: Option<&'project Environment>, host: &'project Host, scope: Scope<'_>) -> Result<Self, DeploymentError> {
-        let is_planned = matches!(scope, Scope::Deploy(_));
-        run.bounded(async || {
-            let (project, (mut held, missing, native)) = match environment {
-                Some(named) => (project(&document.backend, named.id.name()), load_inputs(document, named, required(document, named, scope), host).await),
-                None => (checkout(&document.backend, &host.root), (Secrets::default(), Vec::new(), false)),
-            };
-            held.unread.take_if(|_| !is_planned).map_or(Ok(()), Err)?;
-            let accounts = Accounts::new(&held.names, native);
-            Ok(Self { document, environment, host, project, held, missing, accounts, store: OnceCell::new(), group: run.connections.clone() })
-        })
-        .await
+    pub(crate) fn connecting(run: &Run, document: &'project Document, environment: Option<&'project Environment>, host: &'project Host) -> Self {
+        let project = match environment {
+            None => checkout(&document.backend, &host.root),
+            Some(named) if named.preview => crate::ownership::preview_project(&document.backend, named.id.name()),
+            Some(named) => crate::observation::collection::project(document, named),
+        };
+        Self {
+            document,
+            environment,
+            host,
+            project,
+            held: Secrets::default(),
+            accounts: Accounts::default(),
+            parallel: run.parallel,
+            store: OnceCell::new(),
+            deferred_accounts: Some(OnceCell::new()),
+            group: run.connections.clone(),
+        }
+    }
+
+    pub(crate) fn supplied(&mut self, held: Secrets, accounts: Accounts) { (self.held, self.accounts, self.deferred_accounts) = (held, accounts, None); }
+
+    pub(crate) async fn supplier_accounts(&self) -> Result<&Accounts, DeploymentError> {
+        match &self.deferred_accounts {
+            None => Ok(&self.accounts),
+            Some(logins) => logins.get_or_try_init(async || Ok(Secrets::suppliers(self.document, self.environment, self.host).await?.accounts())).await,
+        }
     }
 
     pub(crate) fn name(&self) -> Name { self.environment.map_or_else(|| literal!(Name, LOCAL), |named| named.id.name().clone()) }
 
-    pub(crate) fn registry(&self) -> Result<Client, InvalidHost> { self.host.registry(self.document, self.held.docker_auth_config.as_ref()) }
+    pub(crate) async fn access(self, run: &Run) -> Result<Self, DeploymentError> {
+        let accounts = run.bounded(async || Ok::<_, DeploymentError>(Secrets::suppliers(self.document, self.environment, self.host).await?.accounts())).await?;
+        Ok(Self { accounts, deferred_accounts: None, ..self })
+    }
+
+    pub(crate) fn registry(&self) -> Result<Client, InvalidHost> { self.accounts.credentials.registry(self.document, self.host) }
 
     pub(crate) async fn store(&self) -> Result<&ClaimStore, DeploymentError> {
         let opened = self.store.get_or_try_init(async || match self.environment {
-            Some(_) => ClaimStore::declared(self.document, self.host, &self.held).await,
+            Some(named) => ClaimStore::declared(self.document, self.host, Some(named)).await.map(|store| if named.preview { store.previews().renaming(self.document) } else { store }),
             None => Ok(ClaimStore::local(self.document, self.host)),
         });
         opened.await
@@ -87,9 +107,17 @@ impl<'project> Operator<'project> {
         run.bounded(async || self.store().await).await?.claimed(run, &self.name(), scope, &self.host.claimant(command), work).await
     }
 
-    pub(crate) fn connections<'opened>(&'opened self, named: &'opened Environment) -> Connections<'opened> {
-        Connections::new(&self.host.home, &self.project, named, &self.accounts, &self.held.names, self.group.clone())
+    pub(crate) async fn reviewed<T>(
+        &self,
+        run: &Run,
+        scope: zirbana_state::Scope,
+        command: impl Display,
+        work: impl AsyncFnOnce(crate::state::Review<'_>) -> Result<T, DeploymentError>,
+    ) -> Result<T, DeploymentError> {
+        run.bounded(async || self.store().await).await?.reviewed(run, &self.name(), scope, &self.host.claimant(command), work).await
     }
+
+    pub(crate) fn connections<'opened>(&'opened self, named: &'opened Environment) -> Connections<'opened> { Connections::new(self, named, self.group.clone()) }
 
     pub(crate) const fn suppliers<'opened>(&'opened self, connections: &'opened Connections<'opened>, claim: &'opened Claim, state: &'opened Snapshot) -> Suppliers<'opened> {
         Suppliers { backend: &self.document.backend, connections, claim, state, .. }

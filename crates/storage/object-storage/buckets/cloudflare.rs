@@ -230,7 +230,8 @@ impl Supplier<Bucket> for Buckets {
 
     async fn recover(&self, (name, _): &<Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
 
-    async fn create(&self, (name, _): <Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(&self, (name, spec): <Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Submission, ProviderError> {
+        spec.versioned.is_none().ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("R2 keeps one version of each object")))?;
         self.api.write::<IgnoredAny>(self.request(Method::POST, [])?.json(&json!({ "name": name }))).await.map(|_| Submission::new(name, None))
     }
 

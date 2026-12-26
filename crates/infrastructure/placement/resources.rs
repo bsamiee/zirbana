@@ -1,15 +1,20 @@
 use core::num::NonZero;
+use std::collections::BTreeMap;
 
 use nonempty_collections::{NEBTreeMap, NEVec};
 use serde::Serialize;
 use validated::Validated;
 use zirbana::app::App;
-use zirbana::app::process::{Cpus, Lifecycle, Process, Trigger};
+use zirbana::app::process::{Lifecycle, Process, Trigger};
 use zirbana::daemon::{Daemon, Supervision};
 use zirbana::errors::{Refusal, Site, Subject, repeated};
 use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::volume::{self, MountPath, Volume};
 use zirbana::{app::source::Source, container::Container};
-use zirbana::{project::Document, quantities::Size};
+use zirbana::{
+    project::Document,
+    quantities::{Cpus, Duration, Size},
+};
 use zirbana_service_manager::supervision::{Restart, Scope, Start};
 
 use crate::PlanError;
@@ -31,33 +36,39 @@ pub struct Resources<M = (), P = ServiceEngine> {
     pub containers: Vec<Container<Lifecycle<NonZero<u16>>, M>>,
     pub daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, M>>,
     pub instances: Vec<Instance<P>>,
+    pub volumes: Vec<Volume<M>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Run<Assignment = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
     pub process: ProcessReference,
+    #[schemars(with = "Option<Vec<String>>")]
     pub entry: Option<NEVec<String>>,
     pub port: Option<NonZero<u16>>,
     pub published: Option<NonZero<u16>>,
     pub memory: Option<Size>,
     pub cpus: Option<Cpus>,
     pub gpus: Option<NonZero<u16>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mounts: BTreeMap<MountPath, Id<{ Kind::Volume }>>,
     #[serde(rename = "run")]
     pub trigger: Trigger,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Duration>,
     pub on: Assignment,
     pub keep: Lifecycle<NonZero<u16>>,
 }
 
 impl Resources {
     #[must_use]
-    pub fn dependencies(&self, document: &Document) -> Dependencies { Dependencies::new(&document.apps, self) }
+    pub fn dependencies(&self, document: &Document) -> Dependencies { Dependencies::new(&document.apps, self, true) }
 }
 
 impl<Assignment> Run<Assignment> {
     pub fn command(&self, source: &Source) -> Result<Option<NEVec<String>>, PlanError> {
         match (source, &self.entry) {
             (_, Some(entry)) => Ok(Some(entry.clone())),
-            (Source::Files(_) | Source::Image(_), None) => Ok(None),
+            (Source::Files(_) | Source::Dockerfile(_) | Source::Image(_), None) => Ok(None),
             (Source::Base(base), None) => base.default_entry().map(Some).ok_or_else(|| PlanError::unconnected(Subject::from(&self.process), "needs an `entry`")),
         }
     }
@@ -75,7 +86,9 @@ impl Run<()> {
             memory: process.memory,
             cpus: process.cpus,
             gpus: process.gpus,
+            mounts: process.mounts.clone(),
             trigger: process.run.clone(),
+            timeout: process.timeout,
             on: (),
             keep: process.keep.clone().at(port),
         }
@@ -96,7 +109,7 @@ pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result
     let (mut instances, unavailable) = local_instances(document, native);
     let fronted = instances.iter().any(|instance| instance.placed.is_runnable() && interface(instance.category).routing == Routing::Proxied);
     instances.extend(fronted.then(|| reverse_proxy(None, |engine| engine)));
-    let refused = unavailable.into_iter().chain(ports).chain(collisions(&instances, &Subject::Local));
+    let refused = unavailable.into_iter().chain(ports).chain(collisions(&instances, &Subject::Local)).chain(volume::processes(&document.apps, &local.volumes));
     let refused = refused.map(Err).collect::<Validated<(), _>>();
-    refused.map2(supervised.collect(), |(), daemons| Resources { containers: local.containers.iter().map(resolve_container).collect(), daemons, instances }).ok()
+    refused.map2(supervised.collect(), |(), daemons| Resources { containers: local.containers.iter().map(resolve_container).collect(), daemons, instances, volumes: local.volumes.clone() }).ok()
 }

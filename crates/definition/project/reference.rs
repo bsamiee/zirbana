@@ -59,9 +59,9 @@ segments! {
         Database(Key), Cache(Key), Kv(Key), Stream(Key), Identity(Key), Setting(Key), Bucket(Label), Queue(Label),
         Environment(Name), Machine(Name), Disk(Name), Snapshot(Name), Address(Name), Image(Name),
         Network(Name), Subnet(IpNet), Peering(Name),
-        Instance(Name), Container(Name), Daemon(Name), Zone(Domain), Route(Domain),
+        Instance(Name), Container(Name), Daemon(Name), Volume(Name), Zone(Domain), Route(Domain), Order(Uuid),
     }
-    single { Ingress, Forwarding, Gateway, RouteTable, Attachment, Tunnel, Runtime, Services, Daemons, Artifacts, Backup, Release }
+    single { Ingress, Forwarding, Gateway, RouteTable, Attachment, Filesystem, Tunnel, Runtime, Services, Daemons, Artifacts, Backup, Release }
 }
 
 impl fmt::Display for Segment {
@@ -88,6 +88,9 @@ impl Address {
 
     #[must_use]
     pub fn child(&self, segment: Segment) -> Self { self.join([segment]) }
+
+    #[must_use]
+    pub fn peering(local: &Name, peer: &Name) -> Self { Self::from(Segment::Network(local.min(peer).clone())).child(Segment::Peering(local.max(peer).clone())) }
 
     #[must_use]
     pub fn parent(&self) -> Option<Self> { self.segments().split_last().and_then(|(_, above)| NEVec::try_from_slice(above)).map(Self) }
@@ -206,7 +209,7 @@ macro_rules! identified {
     )+};
 }
 
-identified!(App, Environment, Machine, Disk, Snapshot, Address, Image, Network, Instance, Container, Daemon);
+identified!(App, Environment, Machine, Disk, Snapshot, Address, Image, Network, Instance, Container, Daemon, Volume);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = "Domain of the zone. The document writes it as `zone:<domain>`.")]
@@ -326,6 +329,9 @@ pub enum Origin {
 }
 
 impl Origin {
+    #[must_use]
+    pub fn observing(&self) -> Self { self.id().map_or(Self::Create, |id| Self::Existing(id.to_owned())) }
+
     #[must_use]
     pub const fn id(&self) -> Option<&str> {
         match self {

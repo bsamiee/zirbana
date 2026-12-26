@@ -1,3 +1,4 @@
+use core::net::{IpAddr, SocketAddr};
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
@@ -52,6 +53,19 @@ impl Machine {
     pub async fn home(&self) -> Result<PathBuf, MachineError> {
         let home = PathBuf::from(OsString::from_vec(self.exec(shell(r#"printf '%s' "$HOME""#, [""; 0]), &[], Privilege::User).await?));
         home.is_absolute().then_some(home).ok_or_else(|| self.malformed("absolute login home", None))
+    }
+
+    pub async fn ssh_connection(&self) -> Result<Option<(SocketAddr, SocketAddr)>, MachineError> {
+        let connection = self.exec(shell(r#"printf '%s' "$SSH_CONNECTION""#, [""; 0]), &[], Privilege::User).await?;
+        let read = || {
+            let [source, source_port, target, target_port] = str::from_utf8(&connection).ok()?.split_ascii_whitespace().next_chunk().ok()?;
+            let socket = |address: &str, port: &str| Some(SocketAddr::new(address.parse::<IpAddr>().ok()?.to_canonical(), port.parse().ok()?));
+            Some((socket(source, source_port)?, socket(target, target_port)?))
+        };
+        match connection.as_slice() {
+            [] if matches!(self, Self::Local) => Ok(None),
+            _ => read().map(Some).ok_or_else(|| self.malformed("SSH connection addresses", None)),
+        }
     }
 
     pub async fn reconnect(&self) -> Result<Self, MachineError> {

@@ -1,5 +1,6 @@
-use core::{future::ready, time::Duration};
+use core::{future::ready, num::NonZero, time::Duration};
 
+use jiff::Timestamp;
 use serde::Deserialize;
 use tokio::time::{self, timeout};
 use tokio::{task::yield_now, time::error::Elapsed};
@@ -15,7 +16,7 @@ pub struct Counts {
     pub leased: usize,
     pub suspended: usize,
     pub dead: usize,
-    pub position: usize,
+    pub finished_through: usize,
     pub lag: usize,
 }
 
@@ -30,7 +31,7 @@ pub trait Store {
 
     fn signal(&self, name: &str, payload: u32) -> impl Future<Output = Result<usize, JobsError>>;
 
-    fn replay(&self, id: Uuid) -> impl Future<Output = Result<Replay, JobsError>>;
+    fn replay(&self, id: Uuid, finished: Timestamp) -> impl Future<Output = Result<Replay, JobsError>>;
 
     fn dead_letters(&self) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>>;
 
@@ -58,9 +59,13 @@ impl Store for MemoryQueue {
 
     fn signal(&self, name: &str, payload: u32) -> impl Future<Output = Result<usize, JobsError>> { ready(self.signal(name.to_owned(), &payload)) }
 
-    fn replay(&self, id: Uuid) -> impl Future<Output = Result<Replay, JobsError>> { ready(Ok(self.replay(id))) }
+    fn replay(&self, id: Uuid, finished: Timestamp) -> impl Future<Output = Result<Replay, JobsError>> { ready(Ok(self.replay(id, finished))) }
 
-    fn dead_letters(&self) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>> { ready(Ok(self.dead_letters())) }
+    fn dead_letters(&self) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>> { ready(Ok(self.dead_letters(NonZero::<u16>::MAX))) }
+
+    fn cancel(&self, id: Uuid) -> impl Future<Output = Result<Option<bool>, JobsError>> { ready(Ok(Some(self.cancel(id)))) }
+
+    fn status(&self, id: Uuid) -> impl Future<Output = Result<Option<JobStatus>, JobsError>> { ready(Ok(self.status(id))) }
 
     async fn pass(&self, time: Duration) -> Result<(), JobsError> {
         time::advance(time).await;

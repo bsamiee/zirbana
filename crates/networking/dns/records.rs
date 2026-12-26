@@ -45,6 +45,12 @@ pub struct RecordKey {
 }
 
 impl RecordKey {
+    pub(crate) fn related(&self) -> impl Iterator<Item = Self> {
+        let kinds = [RecordType::A, RecordType::AAAA, RecordType::CNAME];
+        let names = kinds.contains(&self.kind).then_some(kinds).into_iter().flatten();
+        core::iter::once(self.kind).chain(names).map(|kind| Self { name: self.name.clone(), kind })
+    }
+
     #[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
     pub(crate) fn from_provider(apex: &Name, name: &str, kind: &str, form: PresentationFormat) -> Result<Self, DnsError> {
         let name = if name == "@" { apex.clone() } else { form.parse_name(name, apex)? };
@@ -70,8 +76,9 @@ impl FromStr for RecordKey {
 
 // --- [RECORD_SETS]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "RecordSetFields", into = "RecordSetFields")]
+#[schemars(with = "RecordSetFields")]
 pub struct RecordSet {
     key: RecordKey,
     ttl: Ttl,
@@ -129,7 +136,7 @@ impl RecordSet {
 
     pub(crate) fn with_values(&self, values: BTreeSet<RData>) -> Self { Self { key: self.key.clone(), ttl: self.ttl, proxied: self.proxied, values } }
 
-    pub(crate) fn is_part_of<'set>(&self, sets: impl IntoIterator<Item = &'set Self>) -> bool { sets.into_iter().any(|set| self.matches_properties(set) && self.values.is_subset(&set.values)) }
+    pub fn is_part_of<'set>(&self, sets: impl IntoIterator<Item = &'set Self>) -> bool { sets.into_iter().any(|set| self.matches_properties(set) && self.values.is_subset(&set.values)) }
 
     fn matches_properties(&self, other: &Self) -> bool { (&self.key, self.ttl, self.proxied) == (&other.key, other.ttl, other.proxied) }
 
@@ -143,7 +150,7 @@ impl RecordSet {
     pub const fn values(&self) -> &BTreeSet<RData> { &self.values }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
 struct RecordSetFields {
     name: String,
     #[serde(rename = "type")]

@@ -2,11 +2,12 @@ use core::{num::NonZero, time::Duration};
 use std::collections::BTreeSet;
 
 use itertools::{Either, Itertools};
-use zirbana::app::process::{Lifecycle, Ready};
+use zirbana::app::process::Lifecycle;
 use zirbana::app::source::RegistryConnection;
 use zirbana::container::{Container, Lifetime};
+use zirbana::daemon::{Readiness, Supervision};
+use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
-use zirbana::{daemon::Supervision, project::Document};
 use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_machine::docker::{GROUP, Installation, RELEASE, Registries, prepare};
 use zirbana_machine::{Machine, commands::Privilege};
@@ -39,7 +40,7 @@ impl Target {
         supervised: bool,
     ) -> BTreeSet<Scope> {
         let is_expiring = self.containers.iter().any(|unit| matches!(unit.lifetime, Lifetime::Expiring { .. }));
-        let probed = daemons.iter().filter(|daemon| daemon.on == *machine && matches!(daemon.keep.ready, Some(Ready::Probe { .. }))).map(|daemon| daemon.scope);
+        let probed = daemons.iter().filter(|daemon| daemon.on == *machine && matches!(daemon.keep.ready, Some(Readiness::Probe(_)))).map(|daemon| daemon.scope);
         probed.chain((is_expiring || supervised).then_some(Scope::System)).collect()
     }
 }

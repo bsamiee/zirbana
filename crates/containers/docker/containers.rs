@@ -4,7 +4,7 @@ use std::path::Path;
 
 use bollard::models::{
     ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType,
-    MountVolumeOptions, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
+    MountVolumeOptions, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum, Volume,
 };
 use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
 use bollard::{container::StartContainerResult, errors::Error};
@@ -52,6 +52,9 @@ pub struct ContainerSpec {
     pub uploads: Vec<Upload> = Vec::new(),
     pub drain: Duration = Duration::from_secs(10),
     pub retention: Retention = Retention::Remove,
+    pub fixed_ports: bool = false,
+    pub allow_extra_networks: bool = false,
+    pub existing_volumes: BTreeSet<String> = BTreeSet::new(),
     pub replaces: Option<String> = None,
     pub provenance: Provenance = Provenance { .. },
 }
@@ -64,7 +67,7 @@ pub struct Provenance {
 
 impl fmt::Debug for ContainerSpec {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { project, name, identity, image, body, started, probe, uploads, drain, retention, replaces, provenance } = self;
+        let Self { project, name, identity, image, body, started, probe, uploads, drain, retention, fixed_ports, allow_extra_networks, existing_volumes, replaces, provenance } = self;
         let env = body.env.as_ref().map(|env| env.iter().map(|pair| format!("{}=[REDACTED]", variable(pair))).collect());
         let body = ContainerCreateBody { env, ..body.clone() };
         out.debug_struct("ContainerSpec")
@@ -78,6 +81,9 @@ impl fmt::Debug for ContainerSpec {
             .field("uploads", uploads)
             .field("drain", drain)
             .field("retention", retention)
+            .field("fixed_ports", fixed_ports)
+            .field("allow_extra_networks", allow_extra_networks)
+            .field("existing_volumes", existing_volumes)
             .field("replaces", replaces)
             .field("provenance", provenance)
             .finish()
@@ -97,11 +103,15 @@ impl ContainerSpec {
         let bindings = host.port_bindings.unwrap_or_else(|| publish(ports.iter().map(on_loopback)));
         let restart = (host.auto_remove != Some(true)).then(|| RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..RestartPolicy::default() });
         let rotated = HostConfigLogConfig { typ: Some("local".to_owned()), config: None };
+        let journal = project.journal.as_ref().map(|labels| HostConfigLogConfig {
+            typ: Some("journald".to_owned()),
+            config: Some(HashMap::from([("tag".to_owned(), format!("{}.{project}", project.namespace)), ("labels".to_owned(), labels.join(","))])),
+        });
         let host = HostConfig {
             network_mode: host.network_mode.or(Some(network)),
             port_bindings: (!bindings.is_empty()).then_some(bindings),
             restart_policy: host.restart_policy.or(restart),
-            log_config: host.log_config.or(Some(rotated)),
+            log_config: journal.or(host.log_config).or(Some(rotated)),
             ..host
         };
         let body = ContainerCreateBody { networking_config: body.networking_config.or(joined), host_config: Some(host), ..body };
@@ -136,13 +146,16 @@ impl ContainerSpec {
     pub(crate) fn networks(&self) -> impl Iterator<Item = (&String, &EndpointSettings)> { self.body.networking_config.iter().flat_map(|config| config.endpoints_config.iter().flatten()) }
 
     pub fn volumes(&self) -> impl Iterator<Item = &str> {
-        let mounts = self.body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).filter(|mount| mount.typ == Some(MountType::VOLUME));
-        mounts.filter_map(|mount: &Mount| mount.source.as_deref()).unique()
+        let host = self.body.host_config.as_ref();
+        let mounts = host.into_iter().flat_map(|host| host.mounts.iter().flatten()).filter(|mount| mount.typ == Some(MountType::VOLUME));
+        let binds = host.into_iter().flat_map(|host| host.binds.iter().flatten()).filter_map(|bind| bind.split_once(':').map(|(source, _)| source)).filter(|source| !Path::new(source).is_absolute());
+        mounts.filter_map(|mount| mount.source.as_deref()).chain(binds).filter(|source| !source.is_empty()).unique()
     }
 
     pub(crate) fn is_temporary(&self) -> bool {
         let expires = self.project.namespace.value(self.body.labels.as_ref(), Label::Time).is_some();
-        self.project.owner.is_some() || expires || auto_removes(self.body.host_config.as_ref())
+        let invocation = self.project.namespace.value(self.body.labels.as_ref(), Label::Invocation).is_some();
+        self.project.owner.is_some() || expires || invocation || auto_removes(self.body.host_config.as_ref())
     }
 }
 
@@ -164,7 +177,10 @@ impl Docker {
 
     pub(crate) async fn container_body(&self, spec: &ContainerSpec) -> Result<(ContainerCreateBody, Vec<Mount>), DockerError> {
         let image = self.acquire(&spec.image, None).await?;
-        let (id, config, request) = (image.id.to_string(), image.config.unwrap_or_default(), spec.request());
+        let (id, config, mut request) = (image.id.to_string(), image.config.unwrap_or_default(), spec.request());
+        if spec.fixed_ports {
+            self.fix_ports(request.host_config.as_mut()).await?;
+        }
         let check = spec.probe.selected_check([&request.healthcheck, &config.healthcheck].into_iter().flatten(), config.shell.as_deref());
         self.acquire_probe(check.as_ref()).await?;
         let inherited = (spec.project.namespace.key(Label::Inherited), fingerprint(&inherited(config.env.as_deref(), request.env.as_deref()))?);
@@ -182,11 +198,19 @@ impl Docker {
     }
 
     pub(crate) async fn create_named(&self, spec: &ContainerSpec, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
-        let checking = spec.volumes().map(async |volume| match self.volume(volume).await? {
-            Some(held) => spec.project.conflict(Some(&held.labels), ConflictOwner::Volume).map_or(Ok(()), |owner| Err(DockerError::from(Conflict { name: volume.to_owned(), owner }))),
+        let inherited = body
+            .host_config
+            .iter()
+            .flat_map(|host| host.mounts.iter().flatten())
+            .filter(|mount| mount.typ == Some(MountType::VOLUME) && mount.volume_options.as_ref().and_then(|options| options.no_copy) == Some(true))
+            .filter_map(|mount| mount.source.as_deref())
+            .filter(|source| !source.is_empty());
+        let checking = spec.volumes().chain(inherited).unique().map(async |volume| match self.volume(volume).await? {
+            Some(held) if held.labels.contains_key(ANONYMOUS_VOLUME_LABEL) && !spec.volumes().any(|source| source == volume) => Ok(held),
+            Some(held) => spec.project.conflict(Some(&held.labels), ConflictOwner::Volume).map_or(Ok(held), |owner| Err(DockerError::from(Conflict { name: volume.to_owned(), owner }))),
             None => Err(DockerError::InputChanged { resource: Resource::Volume(volume.to_owned()) }),
         });
-        future::join_all(checking).await.into_iter().collect::<Result<(), _>>()?;
+        let volumes = future::join_all(checking).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         let stated = body.labels.clone().unwrap_or_default();
         let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
         let created = self.api().create_container(Some(options), body).await;
@@ -197,7 +221,11 @@ impl Docker {
         };
         let ContainerCreateResponse { id, warnings } = self.recover_request("create container", name, created, recovered).await?;
         warn(name, warnings);
-        Ok(id)
+        let standing = future::join_all(volumes.iter().map(|volume| self.require_volume(volume))).await.into_iter().collect::<Result<(), _>>();
+        match standing {
+            Ok(()) => Ok(id),
+            Err(failure) => DockerError::cleaned(Err(failure), self.remove_with(&id, true).await),
+        }
     }
 
     pub async fn rename(&self, id: &str, name: &str) -> Result<(), DockerError> {
@@ -222,6 +250,15 @@ impl Docker {
     }
 
     pub async fn stop(&self, container: &str) -> Result<(), DockerError> { allow_missing(self.api().stop_container(container, None).await).map(drop) }
+
+    pub async fn kill(&self, container: &str) -> Result<(), DockerError> {
+        match self.api().kill_container(container, None).await {
+            Err(Error::DockerResponseServerError { status_code: 404 | 409, .. }) => Ok(()),
+            killed => Ok(killed?),
+        }
+    }
+
+    pub async fn restart(&self, container: &str) -> Result<(), DockerError> { self.api().restart_container(container, None).await.map_err(DockerError::operation("restart", container)) }
 }
 
 // --- [REMOVAL]
@@ -230,10 +267,10 @@ impl Docker {
     pub async fn stop_and_remove(&self, container: &str) -> Result<(), DockerError> {
         let Some(held) = self.container(container).await? else { return Ok(()) };
         let (docker, id, volumes) = (self.clone(), id_of(&held)?.to_owned(), self.anonymous_volumes(&held).await?);
-        self.stop(&id).await?;
         let removing = async move {
-            docker.remove(&id).await?;
-            let removed = future::join_all(volumes.iter().map(async |volume| match docker.remove_volume(volume).await {
+            docker.stop(&id).await?;
+            docker.remove_with(&id, true).await?;
+            let removed = future::join_all(volumes.iter().map(async |volume| match docker.remove_observed_volume(volume).await {
                 Err(in_use) if in_use.status() == Some(409) => Ok(()),
                 removed => removed,
             }));
@@ -245,8 +282,9 @@ impl Docker {
     pub(crate) async fn stop_and_retire(&self, container: &str, carried: &BTreeSet<String>) -> Result<(), DockerError> {
         let Some(held) = self.container(container).await? else { return Ok(()) };
         let volumes = mounted_volumes(&held).filter(|volume| !carried.contains(*volume)).collect::<Vec<_>>();
-        self.stop(container).await?;
-        self.remove_with(container, false).await?;
+        let id = id_of(&held)?;
+        self.stop(id).await?;
+        self.remove_with(id, false).await?;
         let standing = future::join_all(volumes.iter().map(|volume| self.volume(volume))).await;
         let left = iter::zip(&volumes, standing).filter(|(_, found)| !matches!(found, Ok(None))).map(|(volume, _)| volume).join(" ");
         if !left.is_empty() {
@@ -255,27 +293,29 @@ impl Docker {
         Ok(())
     }
 
-    pub async fn remove(&self, container: &str) -> Result<(), DockerError> { self.remove_with(container, true).await }
+    pub async fn remove(&self, container: &str) -> Result<(), DockerError> {
+        match self.container(container).await? {
+            Some(held) => self.remove_with(id_of(&held)?, true).await,
+            None => Ok(()),
+        }
+    }
 
     async fn remove_with(&self, container: &str, volumes: bool) -> Result<(), DockerError> {
         let options = RemoveContainerOptions { force: true, v: volumes, ..RemoveContainerOptions::default() };
-        match self.api().remove_container(container, Some(options.clone())).await {
+        match self.api().remove_container(container, Some(options)).await {
             Err(Error::DockerResponseServerError { status_code: 409, message }) if message.ends_with(" is already in progress") => {
                 match self.wait_exit(container, Some(WaitContainerOptions { condition: "removed".to_owned() })).await {
                     Err(gone) if gone.status() == Some(404) => Ok(()),
-                    ended => {
-                        ended?;
-                        allow_missing(self.api().remove_container(container, Some(options)).await).map(drop)
-                    }
+                    ended => ended.map(drop),
                 }
             }
             removal => allow_missing(removal).map(drop),
         }
     }
 
-    async fn anonymous_volumes(&self, held: &ContainerInspectResponse) -> Result<Vec<String>, DockerError> {
+    async fn anonymous_volumes(&self, held: &ContainerInspectResponse) -> Result<Vec<Volume>, DockerError> {
         let volumes = future::join_all(mounted_volumes(held).map(|name| self.volume(name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(volumes.into_iter().flatten().filter(|volume| volume.labels.contains_key(ANONYMOUS_VOLUME_LABEL)).map(|volume| volume.name).collect())
+        Ok(volumes.into_iter().flatten().filter(|volume| volume.labels.contains_key(ANONYMOUS_VOLUME_LABEL)).collect())
     }
 }
 

@@ -59,9 +59,9 @@ impl Billing for Subscription {
             "timeframe": "Custom",
             "timePeriod": { "from": format!("{}T00:00:00Z", period.start), "to": format!("{last}T23:59:59Z") },
             "dataset": {
-                "aggregation": { "total": { "name": "PreTaxCost", "function": "Sum" }, "quantity": { "name": "UsageQuantity", "function": "Sum" } },
+                "aggregation": { "total": { "name": "PreTaxCost", "function": "Sum" } },
                 "granularity": "Daily",
-                "grouping": (["ResourceId", "ResourceLocation", "ServiceName", "PartNumber", "Meter", "ChargeType"].map(|name| json!({ "type": "Dimension", "name": name }))),
+                "grouping": (["ResourceId", "ChargeType"].map(|name| json!({ "type": "Dimension", "name": name }))),
             },
         });
         let read = async |link: String| {

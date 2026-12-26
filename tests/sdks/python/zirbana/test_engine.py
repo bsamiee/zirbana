@@ -20,7 +20,7 @@ from zirbana.testing import fixture, FixtureError
 
 ROOT = Path(__file__).resolve().parents[4]
 
-ENGINE = '#!/bin/sh\nexec /bin/sh "$@"\n'
+ENGINE = '#!/bin/sh\ncase "$1" in --progress) exec /bin/sh invoke "$@" ;; esac\nexec /bin/sh "$@"\n'
 
 PYTHON = """\
 import asyncio
@@ -38,6 +38,16 @@ async def start():
 
 
 match operation:
+    case "apply":
+        from zirbana.operations import APPLY
+        def change(event):
+            print(event["sequence"], event["phase"]["needs"][0])
+        result = asyncio.run(engine.invoke(APPLY, {"environment": "local"}, on_progress=change))
+        failure = result["failure"]
+        print(failure["class"], failure["partial"]["value"]["backend"])
+        position = failure["diagnostics"][0]["position"]
+        print(f"{position['file']}:{position['line']}")
+        sys.exit()
     case "start":
         sys.exit(engine.start(*arguments).wait())
     case "start_async":
@@ -57,7 +67,13 @@ import { Engine } from 'zirbana/engine';
 
 const [directory, operation, ...rest] = process.argv.slice(2);
 const engine = new Engine({ directory, environment: { MODE: 'production' } });
-if (operation === 'start') {
+if (operation === 'apply') {
+    const onProgress = event => console.log(String(event.sequence), event.phase.needs[0]);
+    const { failure } = await engine.invoke('apply', { environment: 'local' }, { onProgress });
+    console.log(failure.class, failure.partial.value.backend);
+    const { file, line } = failure.diagnostics[0].position;
+    console.log(`${file}:${line}`);
+} else if (operation === 'start') {
     [process.exitCode] = await once(engine.start(rest, { stdio: 'inherit' }), 'close');
 } else {
     try {
@@ -77,11 +93,22 @@ if (operation === 'start') {
 DOTNET = """\
 using System.Diagnostics;
 using Zirbana;
+using Zirbana.Operations;
 
 Engine engine = new() { Directory = args[0], Environment = new Dictionary<string, string> { ["MODE"] = "production" } };
+if (args[1] == "apply")
+{
+    var outcome = await engine.InvokeAsync(Requests.Apply, new() { Environment = "local" }, new Changes());
+    if (outcome is OperationResultFailed<ApplyReport> { Failure: { Class: var kind, Partial: ApplyReportPartialPlan { Value: PlanLocal plan }, Diagnostics: [{ Position: Position position }] } })
+    {
+        Console.WriteLine($"{kind.ToString().ToLowerInvariant()} {plan.Backend}");
+        Console.WriteLine($"{position.File}:{position.Line}");
+    }
+    return 0;
+}
 if (args[1] == "start")
 {
-    using Process process = Process.Start(engine.Command(args[2..]))!;
+    using System.Diagnostics.Process process = System.Diagnostics.Process.Start(engine.Command(args[2..]))!;
     await process.WaitForExitAsync();
     return process.ExitCode;
 }
@@ -99,12 +126,21 @@ catch (OperationCanceledException late)
     Console.Error.WriteLine($"cancelled {late.Message}");
     return 1;
 }
+
+sealed class Changes : IProgress<Progress>
+{
+    public void Report(Progress change)
+    {
+        if (change is ProgressRunEvent { Sequence: var sequence, Phase: PhaseWaiting wait })
+            Console.WriteLine($"{sequence} {wait.Needs[0]}");
+    }
+}
 """
 
 PROJECT = f"""\
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net11.0</TargetFramework><OutputType>Exe</OutputType><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
-  <ItemGroup><Compile Include="{ROOT}/sdks/dotnet/Zirbana.Engine/Engine.cs" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="{ROOT}/sdks/dotnet/Zirbana.Engine/Zirbana.Engine.csproj" /></ItemGroup>
 </Project>
 """
 
@@ -168,7 +204,7 @@ def call(tmp_path_factory: pytest.TempPathFactory) -> Callable[..., tuple[int, s
                 (folder / "node_modules/zirbana").symlink_to(folder / "sdk")
             case _:
                 subprocess.run(
-                    ("dotnet", "build", "--nologo", "--disable-build-servers", "-warnaserror", folder), check=True, stdout=subprocess.PIPE, env={**os.environ, "DOTNET_CLI_HOME": str(folder)}
+                    ("dotnet", "build", "--nologo", "--disable-build-servers", "-warnaserror", folder), check=True, env={**os.environ, "DOTNET_CLI_HOME": str(folder)}
                 )
         return folder
 
@@ -181,6 +217,29 @@ def call(tmp_path_factory: pytest.TempPathFactory) -> Callable[..., tuple[int, s
 
 
 # --- [TESTS] ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("language", PROGRAMS)
+def test_apply_preserves_progress_and_a_partial_plan(call: Callable[..., tuple[int, str, str]], tmp_path: Path, language: str) -> None:
+    """Receive live progress and retain the partial plan and source position in a typed failure."""
+    (tmp_path / "invoke").write_text('cat >request\nprintf "starting\\n\\036%s\\n" "$EVENT" >&2\necho "$ANSWER"\n', encoding="utf-8")
+    event = {
+        "kind": "runEvent",
+        "id": "bd29c09b-e029-4809-8da6-67044b012aba",
+        "environment": "local",
+        "attempt": 1,
+        "at": "2026-12-26T12:00:00Z",
+        "sequence": 2**64 - 1,
+        "address": "app:shop",
+        "phase": {"status": "waiting", "needs": ["machine:web"], "retryIn": None},
+    }
+    plan = {"scope": "local", "backend": "shop", "environment": "local", "changes": None, "applications": {}, "instances": {}, "containers": [], "daemons": [], "exec": {}, "observed": None}
+    diagnostic = {"message": "machine unavailable", "position": {"file": "project.ts", "line": 18}, "related": []}
+    failure = {"class": "retry", "message": "machine unavailable", "cancelled": False, "diagnostics": [diagnostic], "next": None, "partial": {"kind": "partialPlan", "value": plan}}
+    result = call(language, "apply", tmp_path, EVENT=json.dumps(event), ANSWER=json.dumps({"status": "failed", "failure": failure}))
+
+    assert result == (0, f"{event['sequence']} machine:web\nretry shop\nproject.ts:18\n", "")
+    assert json.loads((tmp_path / "request").read_bytes()) == {"environment": "local"}
 
 
 @pytest.mark.parametrize(("language", "operation"), [*product(PROGRAMS, ("run", "start")), ("python", "start_async")])

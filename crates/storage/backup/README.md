@@ -10,8 +10,8 @@ It makes no dump and starts nothing by itself. For PostgreSQL, [`Server::dump`](
 [dependencies]
 jiff = "1"
 uuid = "1"
-zirbana-backup = "0.0.0"
-zirbana-object-storage = "0.0.0"
+zirbana-backup = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+zirbana-object-storage = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
 Build with the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). This function archives a dump, reads it back, and then deletes scheduled archives older than 30 days.
@@ -36,7 +36,7 @@ async fn archive_orders(storage: ObjectStorage, id: Uuid, captured: Timestamp, d
 
     repository.discard_unfinished(&orders, |unfinished, _| unfinished == id, parallel).await?;
     let saved = repository.save(Capture { subject: &orders, id, captured, is_scheduled: true, description: "primary", file: dump, retain_until: None }).await?;
-    repository.open(&saved, File::options().read(true).write(true).create(true).truncate(true).open(copy)?).await?;
+    repository.open(&saved, File::options().write(true).create(true).truncate(false).open(copy)?).await?;
     repository.retain(&saved, Duration::from_hours(30 * 24), parallel).await?;
     Ok(())
 }
@@ -47,7 +47,7 @@ Choose a new `id` for each capture and store it with `captured` before the first
 - Do not change the file until `save` returns
 - State `is_scheduled: false` for an archive somebody asked for, and `retain` never deletes it
 - `description` takes any serializable value. Amazon S3 allows 2 KB for it
-- `save` never replaces an archive. If the ID holds another capture, it fails with `Conflict`
+- `save` reports `Conflict` when an existing ID holds a different capture. A matching retry downloads that version before extending a lock
 - Keep one `ArchiveFormat` for the life of a prefix. With another one, the package can no longer read the former archives
 
 ## [02]-[READING]
@@ -58,20 +58,28 @@ Choose a new `id` for each capture and store it with `captured` before the first
 
 `find` and `latest` fail with `Unread` for such an archive, `latest` while it can be the newest one. When the store gives no answer, fails itself or asks for fewer requests, `list` fails too, and each returns the store's error.
 
-`open` writes an archive into a file and compares its digest. Use the file only after `Ok`. After an error it can hold partial or wrong content.
+`download` returns a temporary file at offset zero after comparing its byte count and SHA-256 digest with the receipt. A held version remains readable below a replacement or delete marker. Leave room for one archive in temporary storage.
 
-`save` reads nothing back, so call `open` for each archive you count on, as the example does. It proves that the content is what you saved, and not that it restores. Test that yourself, for PostgreSQL with [`rehearse`](../../databases/postgres/README.md#02-recovery).
+`open` copies that file into an open destination. Interrupted transfers and digest failures leave the destination untouched. Once copying starts, cancellation lets the local copy finish. A local write error can leave a partial file.
+
+`list`, `find` and `latest` describe current objects. Use `versions` to include earlier versions, including those hidden by delete markers. Save the `Archive` receipt with the result of a capture. Its `version` selects that copy in `find_version` and `open`. PostgreSQL [`rehearse`](../../databases/postgres/README.md#02-recovery) also loads the dump into a server.
 
 ## [03]-[DELETION]
 
-`retain` takes the archive you just saved and deletes the scheduled archives of its subject that were captured more than `keep` before it. The saved one always stays, so nothing is deleted while saving fails, however old the last archive is. It does not read content, so if your dumps are broken for longer than you keep them, it deletes the last good one.
+`retain` counts back from a saved scheduled capture. A missing or changed capture stops retention, including on stores without version IDs. An on-demand capture stays and leaves the schedule unchanged. A separate deletion login can call `prune` with a subject, a retention period and a function that gives a deadline for a temporary copy. Pass `false` to preview deletions and `true` to apply them. Pruning counts back from the latest scheduled capture. Both operations consider current versions only and reread each candidate before deletion.
 
-- Archives saved with `is_scheduled: false` stay until you `remove` them
+Call `rehearsed` after a successful restore exercise to keep the latest proven copy. Call `reserve` with an archive and a fresh request UUID before starting a restore. Call `reserve_subject` with that same UUID when the restore also needs to keep temporary copies or unfinished uploads for a subject. Record the recovery request after reserving every subject and copy. If reservation fails or recovery finishes, `release` ends that request's reservations for the subject.
+
+Writer and deletion logins publish markers and read one another's markers before changing an archive. Unresolved deletions block reservations of those copies. Retry pruning to finish the deletion. Use `pending` to identify subject reservations. Use `discard_reservation` with the deletion login once no recovery can use the request.
+
+- On-demand copies stay until you `remove` them or supply a deadline to `prune`
 - Archives under a hold stay, and later runs delete them once the hold has ended
-- Age ends at the capture of the saved archive, or when the store received it if that is earlier, so a clock that runs ahead deletes nothing early
+- Age ends at capture or store receipt, whichever came first. A temporary copy's deadline takes precedence over age
 - Unreadable archives stay. `remove` deletes one by its ID. Pass the `version` you read, so that no newer object goes in its place
-- `Undescribed` archives have no `version`, so in a bucket with versions `remove` hides them and keeps their content
-- `retain` returns what it deleted and beside it the unreadable archives. After a failure, `Unremoved` holds both and what is left
+- When `Undescribed` gives no `version`, deleting by key in a versioned S3 bucket hides the archive and keeps its contents
+- `remove` returns `Ok(None)` after deletion and marker cleanup. `Ok(Some(error))` means deletion succeeded and the marker update failed
+- `retain` and `prune` return deleted archives and unreadable entries
+- `Unremoved` adds failed deletions in `left` and marker failures after deletion in `unsettled`
 
 Whoever has a login that deletes archives can delete them all, and one who can write can replace content and digest. Set `retain_until` or a retention policy on the bucket against that. Repeating `save` can extend `retain_until` and never shorten it.
 
@@ -79,19 +87,28 @@ Whoever has a login that deletes archives can delete them all, and one who can w
 
 ## [04]-[STORES]
 
-`S3` takes a bucket of [`zirbana-object-storage`](../object-storage/README.md), and `Objects` any `object_store` client.
+`S3` takes a bucket of [`zirbana-object-storage`](../object-storage/README.md). `Objects::new` takes any `object_store` client and supports deletion by key. Enable `azure` or `google` and use `Objects::azure` or `Objects::google` for conditional uploads of any size, reading holds and listing or deleting individual versions.
 
-| [INDEX] | [SUBJECT]                      | [S3]                                        | [OBJECTS]                                     |
-| :-----: | :----------------------------- | :------------------------------------------ | :-------------------------------------------- |
-|  [01]   | `retain_until`                 | Needs Object Lock, which R2 and Spaces lack | Refused, set a retention policy on the bucket |
-|  [02]   | Parts of a killed `save`       | Deleted by `discard_unfinished`             | Azure deletes them after a week, Google never |
-|  [03]   | Deletion in a versioned bucket | Final                                       | Old version stays by rules of the bucket      |
+| [INDEX] | [SUBJECT]                | [S3]                                        | [OBJECTS]                                     |
+| :-----: | :----------------------- | :------------------------------------------ | :-------------------------------------------- |
+|  [01]   | `retain_until`           | Needs Object Lock, which R2 and Spaces lack | Refused, set a retention policy on the bucket |
+|  [02]   | Parts of a killed `save` | Deleted by `discard_unfinished`             | Azure and Google expire unfinished uploads    |
+|  [03]   | Deletion by version      | Exact version                               | Azure version ID or Google generation         |
 
-- On B2, and over 16 MiB on Google, simultaneous calls of `save` with one ID all succeed, and the last archive hides or replaces the others
-- On Google, add a lifecycle rule with `AbortIncompleteMultipartUpload`, or the parts cost money for good
+- Give writers distinct IDs on B2 and for files over 16 MiB with `Objects::new` so concurrent writes preserve each copy
 - `object_store` ends a request after 30 seconds. For large archives on a slow line, raise `ClientOptions::with_timeout`
 
-Give a server a login that can only create objects, which is enough for `save`, and it cannot delete its own backups. B2, and files over 16 MiB on Google and Azure, need the right to read as well. The other calls need these rights on S3:
-- `list` and `open`: `s3:ListBucket` and `s3:GetObject`, and to see holds `s3:GetObjectRetention` and `s3:GetObjectLegalHold`
-- `retain` and `remove`: `s3:DeleteObject`, or `s3:DeleteObjectVersion` in a bucket with versions
-- `discard_unfinished`: `s3:ListBucketMultipartUploads`, `s3:ListMultipartUploadParts` and `s3:AbortMultipartUpload`
+Use separate archive writer and deletion logins. B2 and multipart uploads with `Objects::new` also need read access to save. Amazon S3 operations use these permissions.
+
+- `save` uses `s3:PutObject`. Locking uses `s3:PutObjectRetention`, and extending a hold uses `s3:GetObjectRetention` and read access
+- `has_object_lock` uses `s3:GetBucketObjectLockConfiguration`
+- `list` and `find` use `s3:ListBucket` and `s3:GetObject`. Hold metadata uses `s3:GetObjectRetention` and `s3:GetObjectLegalHold`
+- `find_version`, `download` and `open` use `s3:GetObjectVersion` with a version ID and `s3:GetObject` without one
+- `versions` uses `s3:ListBucketVersions` and `s3:GetObjectVersion`
+- `retain`, `prune` and `remove` use `s3:ListBucket` to find reservations
+- Deletion uses `s3:DeleteObjectVersion` with a version ID or `s3:DeleteObject` without one
+- `discard_unfinished` uses `s3:ListBucketMultipartUploads`, `s3:ListMultipartUploadParts` and `s3:AbortMultipartUpload`
+
+Retention also creates objects under `.retention/` within each subject's prefix. Grant the deletion login write access to those keys through `s3:PutObject` on Amazon S3 and compatible stores, `storage.objects.create` on Google Cloud Storage, or `Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write` on Azure Blob Storage. Scope object creation to the marker keys where the provider allows it. R2 and B2 can limit long-lived credentials to the archive bucket. B2 applies a key's optional prefix to all its capabilities. [Amazon S3 policies](https://docs.aws.amazon.com/AmazonS3/latest/userguide/security_iam_service-with-iam.html), [Google Cloud IAM](https://docs.cloud.google.com/storage/docs/access-control/iam), [Azure Blob conditions](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-auth-abac-examples), [R2 credentials](https://developers.cloudflare.com/r2/api/tokens/), [B2 application keys](https://www.backblaze.com/docs/en/cloud-storage-application-keys)
+
+Coordinated deletion needs an object store whose API lists newly written objects as soon as their writes succeed. Keep retention markers alongside reservations so interrupted operations can settle.

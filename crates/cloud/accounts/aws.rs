@@ -14,16 +14,17 @@ use aws_smithy_types_convert::stream::PaginationStreamExt;
 use aws_types::SdkConfig;
 use futures::{Stream, TryStreamExt};
 use reqwest::Url;
+#[cfg(feature = "aws-secrets")]
+use secrecy::SecretSlice;
 
 use crate::aws_sdk::{self, AccessKey};
+#[cfg(any(feature = "aws-dns", feature = "aws-secrets"))]
+use crate::errors::present;
 use crate::errors::{ProviderError, causes, is_unconnected};
 use crate::http::{reachability, record_reachable, record_unreachable};
-use crate::supplier::{Cache, Scope};
 #[cfg(feature = "aws-dns")]
-use crate::{
-    errors::present,
-    provider::{Operation, Progress},
-};
+use crate::provider::{Operation, Progress};
+use crate::supplier::{Cache, Scope};
 use crate::{provider::Provider, resource::Location};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -125,6 +126,21 @@ impl HttpConnector for ReachabilityConnector {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [ACCOUNTS]
+
+#[cfg(feature = "aws-secrets")]
+pub async fn secret(config: &SdkConfig, name: &str, stage: Option<&str>) -> Result<Option<crate::SecretVersion<SecretSlice<u8>>>, ProviderError> {
+    let request = aws_sdk_secretsmanager::Client::new(config).get_secret_value().secret_id(name).set_version_stage(stage.map(str::to_owned));
+    present(request.send().await.map_err(read_error("read a Secrets Manager secret")))?
+        .map(|value| {
+            value
+                .secret_string
+                .map(String::into_bytes)
+                .or_else(|| value.secret_binary.map(aws_smithy_types::Blob::into_inner))
+                .map(|bytes| crate::SecretVersion { value: SecretSlice::from(bytes), version: value.version_id })
+                .ok_or_else(|| ProviderError::Unusable { provider: Provider::Aws, defect: "no secret value", resource: name.to_owned() })
+        })
+        .transpose()
+}
 
 pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkConfig {
     let region = RegionProviderChain::first_try(region.map(|region| Region::new(region.to_owned()))).or_default_provider();

@@ -48,6 +48,15 @@ struct Release {
     moved: Vec<Name>,
 }
 
+impl Release {
+    fn holders(&self) -> BTreeSet<Address> {
+        match self.covered.as_slice() {
+            [] => BTreeSet::from([Segment::Release.into()]),
+            chosen => chosen.iter().map(|app| Segment::App(app.clone()).into()).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Recorded {
     pub state: Snapshot,
@@ -80,11 +89,17 @@ impl Past {
 }
 
 impl Recorded {
+    pub(crate) fn committed(&self) -> Option<(DeploymentIdentity, BTreeSet<Address>)> {
+        let last = self.last.as_ref()?;
+        let (identity, _) = self.releases.last()?;
+        (identity == &last.identity).then(|| (identity.clone(), last.holders()))
+    }
+
     pub(crate) fn after(self, backend: &Backend, step: &Step) -> Result<Self, StateFailure> {
         let identity = || {
             let number = self.last.as_ref().map_or(0, |last| last.identity.revision.id.as_u128());
             let revision = Revision { at: Timestamp::now(), id: Uuid::from_u128(number + 1) };
-            Ok::<_, StateFailure>(DeploymentIdentity { revision, fingerprint: Fingerprint::of(&revision)?, source: None, restores: None })
+            Ok::<_, StateFailure>(DeploymentIdentity { revision, fingerprint: Fingerprint::of(&revision)?, source: None, restores: None, .. })
         };
         match step {
             Step::Apply { chosen, changed, unfinished } => {
@@ -113,27 +128,27 @@ impl Recorded {
 
     fn released(mut self, backend: &Backend, release: Release, unfinished: &[Name]) -> Result<Self, StateFailure> {
         let Release { identity, covered, moved } = &release;
-        let (holders, declared) = match covered.as_slice() {
-            [] => (BTreeSet::from([Address::from(Segment::Release)]), Some(Box::new(backend.environment.clone()))),
-            chosen => (chosen.iter().map(|app| Segment::App(app.clone()).into()).collect(), self.state.declared.take()),
-        };
-        self.state.declared = declared;
+        let holders = release.holders();
+        self.state.declared = covered.is_empty().then(|| Box::new(backend.environment.clone())).or_else(|| self.state.declared.take());
         self.state.begin_release(identity, &holders)?;
         for app in backend.document.apps.iter().filter(|app| moved.contains(app.id.name())) {
             let (name, owner) = (app.id.name(), Address::from(&app.id));
             let (work, is_finished) = (json!({ "app": owner, "revision": identity.revision }), !unfinished.contains(name));
             let mut request = |address: Address, receipt: Value| {
-                let record = self.state.records.entry(address).or_default();
-                let id = record.intend(Action::Update, work.clone(), receipt, Some(identity.revision.id));
+                let record = self.state.records.entry(address.clone()).or_default();
+                if record.open().is_some_and(|request| request.work != work) {
+                    record.reject("superseded by the next generated release".to_owned());
+                }
+                let id = record.intend(&address, Action::Update, work.clone(), receipt, Some(identity.revision.id)).map_err(|error| StateFailure::conflict(&address, error.to_string()))?;
                 if is_finished {
                     record.complete(Outputs::default());
                 }
-                id
+                Ok::<_, StateFailure>(id)
             };
             let stored = app.resources.iter().filter(|(_, held)| !matches!(held, Request::Process(_))).map(|(key, held)| held.address(&app.id, key));
-            stored.chain([owner.child(Segment::Process(literal!(Name, "web")))]).for_each(|address| _ = request(address, json!({ "for": owner })));
+            stored.chain([owner.child(Segment::Process(literal!(Name, "web")))]).try_for_each(|address| request(address, json!({ "for": owner })).map(drop))?;
             if is_finished {
-                self.running.insert(name.clone(), request(owner.child(Segment::Release), running()));
+                self.running.insert(name.clone(), request(owner.child(Segment::Release), running())?);
             }
         }
         if moved.iter().all(|app| !unfinished.contains(app)) {
@@ -165,11 +180,11 @@ impl Checkout {
         let store = ClaimStore::new(Files::new(EngineHome::User(&folder).path(Location::Directory(Directory::Store))), &document.backend, None);
         let host = Host {
             root: folder.clone(),
+            secret_root: None,
+            sql: None,
             home: folder,
             path: env::var_os("PATH").unwrap_or_default(),
             engine: Engine::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))?,
-            auth_config: None,
-            doppler_token: None,
             started: Timestamp::now(),
         };
         Ok(Self { document, environment: literal!(Name, "production"), host, store, _home: home })

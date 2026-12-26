@@ -1,12 +1,18 @@
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
 use core::{convert::identity, iter};
-use std::{collections::BTreeSet, io, net::TcpListener};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io,
+    net::TcpListener,
+};
 
 use bollard::models::{ContainerInspectResponse, HostConfig, PortBinding, PortMap, PortSummaryTypeEnum};
 use itertools::Itertools;
 use rustix::io::Errno;
 use tokio::net::TcpSocket;
+
+use crate::{Docker, DockerError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -102,6 +108,48 @@ pub(crate) fn allocated(message: &str) -> Option<NonZero<u16>> {
 }
 
 // --- [RESERVATION]
+
+impl Docker {
+    pub(crate) async fn fix_ports(&self, host: Option<&mut HostConfig>) -> Result<(), DockerError> {
+        let mut occupied = requested(host.as_deref()).filter_map(|binding| binding.port).collect::<BTreeSet<_>>();
+        let ports = host.into_iter().flat_map(|host| host.port_bindings.iter_mut().flat_map(HashMap::values_mut)).flat_map(|bindings| {
+            let bindings = bindings.get_or_insert_default();
+            if bindings.is_empty() {
+                bindings.push(PortBinding::default());
+            }
+            bindings
+        });
+        let ports = ports.filter(|binding| matches!(binding.host_port.as_deref(), None | Some("" | "0"))).collect::<Vec<_>>();
+        if !ports.is_empty() {
+            let listed = self.containers(HashMap::new()).await?;
+            occupied.extend(listed.into_iter().flat_map(|held| held.ports.into_iter().flatten()).filter_map(|port| NonZero::new(port.public_port?)));
+            for binding in ports {
+                let port = self.free_port(&occupied).await?;
+                binding.host_port = Some(port.to_string());
+                _ = occupied.insert(port);
+            }
+        }
+        Ok(())
+    }
+
+    async fn free_port(&self, occupied: &BTreeSet<NonZero<u16>>) -> Result<NonZero<u16>, DockerError> {
+        #[cfg(feature = "ssh")]
+        if let crate::Host::Ssh(connection) = self.host() {
+            use crate::errors::ConnectionError;
+            let forward = |source| DockerError::from(ConnectionError::from(source));
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            loop {
+                let reservation = connection.forward_remote(address.into(), None).await.map_err(forward)?;
+                let port = reservation.address().port().ok_or_else(|| DockerError::missing("reserved TCP port"))?;
+                reservation.close().await.map_err(forward)?;
+                if !occupied.contains(&port) {
+                    return Ok(port);
+                }
+            }
+        }
+        unused(occupied).next().transpose()?.map(|(port, _)| port).ok_or_else(|| DockerError::missing("available TCP port"))
+    }
+}
 
 pub fn reserve(port: NonZero<u16>) -> io::Result<Option<TcpListener>> {
     match TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())) {

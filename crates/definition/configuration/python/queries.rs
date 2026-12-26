@@ -17,7 +17,6 @@ pub(crate) fn render(queries: &[Query<'_>]) -> Result<python::Tokens, QueryError
     let repeated = queries.iter().duplicates_by(|query| (query.resource, row(query))).next();
     repeated.map_or(Ok(()), |query| Err(query.refused(format!("another query has rows named `{}` in Python too. Rename one of the two files", row(query)))))?;
     let names = &queries.iter().map(|query| python_identifier(&query.description.name)).collect();
-    let databases = queries.iter().chunk_by(|query| query.resource);
     Ok(quote! {
         type Statement = tuple[$(python::import("typing", "LiteralString")), list[object]]
         $(docstring("SQL and its parameters, for `execute` of a Psycopg `RawCursor`."))
@@ -26,7 +25,7 @@ pub(crate) fn render(queries: &[Query<'_>]) -> Result<python::Tokens, QueryError
         $("\n\n")class queries:
             $(docstring("Named SQL queries of each database, and their rows for `class_row` from `psycopg.rows`."))
             $['\n']
-            $(for (resource, named) in &databases join ($['\n']) =>
+            $(for (resource, named) in Query::databases(queries) join ($['\n']) =>
                 class $(python_identifier(resource)):
                     $(for query in named join ($['\n']) => $(operation(query, names))))
     })

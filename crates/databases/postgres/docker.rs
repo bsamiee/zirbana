@@ -18,6 +18,7 @@ use crate::{pgbouncer::PoolerLimits, statistics::Sample};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod administration;
 mod backup;
 mod containers;
 mod fixtures;
@@ -127,7 +128,9 @@ impl<'server> Server<'server> {
     }
 
     pub fn containers(&self, configuration: &Configuration) -> Result<NEVec<ContainerSpec>, PostgresError> {
-        self.container()?.specs(self.endpoints.password, configuration, Some((self.endpoints.server, self.endpoints.pooler)), true)
+        let endpoints = self.endpoints;
+        let administrator = (endpoints.administrator, endpoints.password);
+        self.container()?.specs((administrator, endpoints.former_administrator), configuration, Some((endpoints.server, endpoints.pooler, self.owner)), true)
     }
 
     pub async fn run(&self, configuration: &Configuration) -> Result<(), PostgresError> {
@@ -216,6 +219,6 @@ pub async fn identity(docker: &Docker, container: &str, database: &str) -> Resul
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::backup::rehearse;
+pub use self::backup::{ArchiveReader, ArchivedDatabase, DatabaseCopy, archived_database, rehearse};
 pub use self::containers::readiness;
 pub use self::fixtures::{Fixture, FixtureDatabase, Isolation};

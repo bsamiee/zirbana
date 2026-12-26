@@ -21,16 +21,18 @@ pub mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Price {
     pub product: String,
     pub currency: String,
+    #[schemars(with = "String")]
     pub amount: Decimal,
     pub charge: Charge = Charge::Usage,
     pub measure: Measure = Measure::Item,
     pub period: Period,
     pub count: u32 = 1,
+    #[schemars(with = "Option<String>")]
     pub first_amount: Option<Decimal> = None,
 }
 
@@ -51,7 +53,11 @@ impl Price {
     pub fn of_bytes(self, bytes: NonZero<u64>) -> Option<Self> {
         let count = if self.measure == Measure::Item { 1 } else { bytes.get().div_ceil(self.measure.size()) };
         let total = |amount: Decimal| amount.checked_mul(count.into());
-        Some(Self { amount: total(self.amount)?, measure: Measure::Item, first_amount: self.first_amount.and_then(total), ..self })
+        let first_amount = match self.first_amount {
+            Some(amount) => Some(total(amount)?),
+            None => None,
+        };
+        Some(Self { amount: total(self.amount)?, measure: Measure::Item, first_amount, ..self })
     }
 
     #[cfg(any(feature = "aws-prices", feature = "azure", feature = "digitalocean", feature = "google"))]
@@ -91,7 +97,7 @@ impl fmt::Display for Price {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Measure {
     #[display("")]
@@ -113,7 +119,7 @@ impl Measure {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum Period {
@@ -128,7 +134,7 @@ pub enum Period {
     Once,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum Charge {

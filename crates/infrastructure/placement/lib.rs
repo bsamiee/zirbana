@@ -1,4 +1,4 @@
-#![feature(default_field_values, ip, type_changing_struct_update)]
+#![feature(default_field_values, ip, map_try_insert, type_changing_struct_update)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 

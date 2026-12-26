@@ -8,7 +8,9 @@ from typing import TypedDict
 from zirbana._values import Declaration, build
 import zirbana
 
-__all__ = ["Cron", "Delivery", "PreviewPolicy", "Repository", "delivery"]
+lazy from typing import NotRequired
+
+__all__ = ["Cron", "Delivery", "EngineRelease", "PreviewPolicy", "Repository", "delivery"]
 
 
 
@@ -16,7 +18,18 @@ type Cron = str
 """Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`."""
 
 
+class EngineRelease(TypedDict):
+    repository: Repository
+    """GitHub repository that publishes the engine release."""
+    run: NotRequired[int]
+    """GitHub Actions run ID with the private installation artifact. Omit to download the tagged release assets."""
+    version: str
+    """Exact engine version, without the release tag's `v` prefix."""
+
+
 class PreviewPolicy(TypedDict):
+    applicationSecrets: NotRequired[zirbana.SecretSource]
+    """Application secret source for previews. Keys are scoped to each preview's environment name."""
     environment: zirbana.Environment
     """Named environment to use as the preview template."""
     lifetime: zirbana.Duration
@@ -39,6 +52,7 @@ def delivery(
     *,
     branch: str | None = None,
     drift: Cron | None = None,
+    engine: EngineRelease | None = None,
     preview: PreviewPolicy | None = None,
     repository: Repository | None = None,
     runner: str | None = None,
@@ -49,6 +63,7 @@ def delivery(
         production: Environment deployed when a revision reaches the production branch.
         branch: Production branch, using the repository's default when omitted.
         drift: Cron schedule for GitHub Actions to inspect drift and expire previews.
+        engine: Engine release to install. By default, install the release of the engine that generated the workflow.
         preview: Preview deployments for open pull requests and their expiration policy.
         repository: Repository owned by the named GitHub user or organization.
         runner: GitHub Actions runner label for the workflow.
@@ -59,6 +74,7 @@ def delivery(
             "production": production,
             "branch": branch,
             "drift": drift,
+            "engine": engine,
             "preview": preview,
             "repository": repository,
             "runner": runner,

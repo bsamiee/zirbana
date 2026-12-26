@@ -1,0 +1,189 @@
+use core::cell::RefCell;
+use std::collections::BTreeMap;
+use std::env;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use futures::future::OptionFuture;
+use heck::AsShoutySnakeCase;
+use secrecy::{ExposeSecret, SecretString};
+use tokio::{sync::OnceCell, task, task_local};
+use zirbana::app::source::RegistryConnection;
+use zirbana::environment::Environment;
+use zirbana::literal;
+use zirbana::names::VariableName;
+use zirbana::project::Document;
+use zirbana::secrets::{Identity, Source};
+use zirbana_accounts::{ProviderError, SecretVersion, aws, doppler, openbao};
+use zirbana_registry::credentials::InvalidHost;
+use zirbana_registry::{AuthConfig, Client, Connection};
+use zirbana_state::StateKey;
+
+use super::credentials::{DOPPLER_TOKEN, Secret};
+use super::{AccountError, Accounts};
+use crate::host::Host;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Reads {
+    inherited: core::cell::OnceCell<Accounts>,
+    sources: RefCell<BTreeMap<(Source, Option<(PathBuf, PathBuf)>), Arc<OnceCell<Result<Secrets, Arc<AccountError>>>>>>,
+}
+
+task_local! {
+    static READS: Reads;
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Secrets {
+    pub names: Arc<BTreeMap<String, SecretString>>,
+    ambient: bool,
+}
+
+impl Secrets {
+    pub(crate) async fn fresh<T>(work: impl Future<Output = T>) -> T { READS.scope(Reads::default(), work).await }
+
+    pub(crate) async fn during<T>(work: impl Future<Output = T>) -> T {
+        match READS.try_with(|_| ()) {
+            Ok(()) => work.await,
+            Err(_) => Self::fresh(work).await,
+        }
+    }
+
+    #[must_use]
+    pub fn new(mut names: BTreeMap<String, SecretString>, ambient: bool) -> Self {
+        names.retain(|_, value| !value.expose_secret().trim().is_empty());
+        Self { names: Arc::new(names), ambient }
+    }
+
+    pub async fn application(document: &Document, environment: Option<&Environment>, host: &Host) -> Result<Self, AccountError> {
+        let held = Self::read(document.secret_sources(environment).application, host).await?;
+        Ok(match environment.filter(|named| named.preview) {
+            Some(preview) => {
+                let prefix = format!("{}__", AsShoutySnakeCase(preview.id.name().as_ref()));
+                let names = held.names.iter().filter_map(|(name, value)| Some((name.strip_prefix(&prefix)?.to_owned(), value.clone()))).collect();
+                Self { names: Arc::new(names), ambient: false }
+            }
+            None => held,
+        })
+    }
+
+    pub(crate) async fn application_if(document: &Document, environment: Option<&Environment>, host: &Host, needed: bool) -> Result<Self, AccountError> {
+        OptionFuture::from(needed.then(|| Self::application(document, environment, host))).await.transpose().map(Option::unwrap_or_default)
+    }
+
+    pub async fn suppliers(document: &Document, environment: Option<&Environment>, host: &Host) -> Result<Self, AccountError> { Self::read(document.secret_sources(environment).suppliers, host).await }
+
+    pub async fn state(document: &Document, environment: Option<&Environment>, host: &Host) -> Result<Self, AccountError> { Self::read(document.secret_sources(environment).state, host).await }
+
+    #[must_use]
+    pub fn accounts(&self) -> Accounts { Accounts { credentials: self.clone(), ..Accounts::default() } }
+
+    pub(crate) const fn is_ambient(&self) -> bool { self.ambient }
+
+    pub(crate) fn registry(&self, declared: &Document, host: &Host) -> Result<Client, InvalidHost> {
+        let connections = declared.registries.iter().map(|(server, connection)| {
+            let connection = match connection {
+                RegistryConnection::Http => Connection::Http,
+                RegistryConnection::Authority(certificate) => Connection::Authority(certificate.to_string()),
+            };
+            Ok((server.as_ref().parse()?, connection))
+        });
+        let file = self.ambient.then(|| AuthConfig::user(&host.home)).and_then(|inherited| inherited.file);
+        let credentials = AuthConfig { document: self.names.get(AuthConfig::VARIABLE).cloned(), file, ..AuthConfig::default() };
+        Ok(Client::new(credentials).with_connections(connections.collect::<Result<_, _>>()?))
+    }
+
+    pub(crate) async fn read(source: &Source, host: &Host) -> Result<Self, AccountError> {
+        let slot = READS.try_with(|reads| {
+            let roots = matches!(source, Source::Sealed { .. }).then(|| (host.secret_root.as_ref().unwrap_or(&host.root).clone(), host.home.clone()));
+            Arc::clone(reads.sources.borrow_mut().entry((source.clone(), roots)).or_default())
+        });
+        match slot {
+            Ok(slot) => slot.get_or_init(async || Box::pin(Self::fetch(source, host)).await.map_err(Arc::new)).await.clone().map_err(AccountError::Source),
+            Err(_) => Box::pin(Self::fetch(source, host)).await,
+        }
+    }
+
+    async fn fetch(source: &Source, host: &Host) -> Result<Self, AccountError> {
+        let bootstrap = || READS.try_with(|reads| reads.inherited.get_or_init(Self::inherited).clone()).unwrap_or_else(|_| Self::inherited());
+        let names = match source {
+            Source::Environment(_) => return Ok(bootstrap().credentials),
+            Source::Sealed { file, identity } => {
+                let path = host.secret_root.as_deref().unwrap_or(&host.root).join(&**file);
+                let target = format!("sealed file `{}`", path.display());
+                let unread = |cause| AccountError::Unusable { target: target.clone(), source: cause };
+                let identity = match identity {
+                    Identity::Variable(identity) => variable(identity, target.clone())?,
+                    Identity::File { file: key } => SecretString::from(fs_err::tokio::read_to_string(host.home.join(&**key)).await.map_err(|error| unread(error.into()))?),
+                };
+                let contents = task::spawn_blocking(move || {
+                    let key = identity.expose_secret().parse::<StateKey>()?;
+                    Ok::<_, Box<dyn core::error::Error + Send + Sync>>(key.open(&fs_err::read(path)?)?)
+                })
+                .await
+                .map_err(|error| unread(error.into()))?
+                .map_err(unread)?;
+                values(contents.expose_secret(), || target)?
+            }
+            Source::Doppler { project, config, token } => {
+                let target = || format!("Doppler config `{config}` of project `{project}`");
+                let identity = token.clone().unwrap_or_else(|| literal!(VariableName, DOPPLER_TOKEN));
+                doppler::Client::connect(variable(&identity, target())?.expose_secret())?
+                    .download(project, config)
+                    .await
+                    .map_err(ProviderError::unread(target()))?
+                    .ok_or_else(|| unavailable(target(), "config"))?
+            }
+            Source::AwsSecretsManager { secret, region, stage, credential } => {
+                let target = format!("AWS Secrets Manager secret `{secret}`");
+                let configured = bootstrap().scope(credential.as_ref()).aws(region.as_deref(), &target).await?;
+                payload(aws::secret(&configured, secret, stage.as_deref()).await, target)?
+            }
+            Source::GoogleSecretManager { secret, version, endpoint, credential } => {
+                let target = format!("Google Secret Manager secret `{secret}`");
+                let client = bootstrap().scope(credential.as_ref()).google(&target)?;
+                payload(client.secret(secret, version.as_deref(), endpoint.as_ref().map(AsRef::as_ref)).await, target)?
+            }
+            Source::AzureKeyVault { vault, secret, version, credential } => {
+                let target = format!("Azure Key Vault secret `{secret}` at {vault}");
+                let client = bootstrap().scope(credential.as_ref()).azure(&target)?;
+                payload(client.secret(vault.as_ref(), secret, version.as_deref()).await, target)?
+            }
+            Source::OpenBao { endpoint, mount, path, version, namespace, token } => {
+                let target = || format!("OpenBao entry `{mount}/{path}` at {endpoint}");
+                let identity = token.clone().unwrap_or_else(|| literal!(VariableName, "BAO_TOKEN"));
+                openbao::Client::connect(endpoint.as_ref().clone(), variable(&identity, target())?.expose_secret())?
+                    .secret(mount, path, *version, namespace.as_deref())
+                    .await
+                    .map_err(ProviderError::unread(target()))?
+                    .ok_or_else(|| unavailable(target(), "entry"))?
+                    .value
+            }
+        };
+        Ok(Self::new(names, false))
+    }
+
+    fn inherited() -> Accounts { Self::new(env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?.into()))).collect(), true).accounts() }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn variable(name: &VariableName, target: String) -> Result<SecretString, AccountError> {
+    env::var(name.as_ref()).ok().filter(|value| !value.trim().is_empty()).map(SecretString::from).ok_or_else(|| AccountError::MissingCredential { target, credential: Secret::Named(name.clone()) })
+}
+
+fn payload<T: AsRef<[u8]> + ?Sized>(reply: Result<Option<SecretVersion<impl ExposeSecret<T>>>, ProviderError>, target: String) -> Result<BTreeMap<String, SecretString>, AccountError> {
+    let SecretVersion { value, version } = reply.map_err(ProviderError::unread(&target))?.ok_or_else(|| unavailable(target.clone(), "secret value"))?;
+    values(value.expose_secret().as_ref(), || match version {
+        Some(version) => format!("{target}, version `{version}`"),
+        None => target,
+    })
+}
+
+fn values(bytes: &[u8], target: impl FnOnce() -> String) -> Result<BTreeMap<String, SecretString>, AccountError> {
+    zirbana::decoding::read(bytes).map_err(|error| AccountError::Unusable { target: target(), source: format!("expected a JSON object of string values at {}", error.path()).into() })
+}
+
+const fn unavailable(target: String, missing: &'static str) -> AccountError { AccountError::Unavailable { target, missing } }

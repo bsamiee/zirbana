@@ -209,7 +209,7 @@ pub async fn prepare(machine: &mut Machine, changes: &[Change], minimum: &Versio
                 Change::Install | Change::Update => {
                     OptionFuture::from((change == Change::Install).then(|| machine.write(receipt, b"", 0o644, Privilege::Root))).await.transpose()?;
                     let script = INSTALLER.read().await.map_err(|source| machine.failed("fetch the Docker installer", Some(source.into())))?;
-                    machine.change_packages(r#"exec sh -s -- --version "$1""#, &minimum.to_string(), &script, within).await?;
+                    machine.change_packages(r#"exec sh -s -- --version "$1""#, &[&minimum.to_string()], &script, within).await?;
                 }
                 Change::Start => drop(machine.exec(shell(START, [""; 0]), &[], Privilege::Root).await?),
                 Change::AddToGroup => drop(machine.exec(shell(JOIN, [group, &machine.user().await?]), &[], Privilege::Root).await?),
@@ -235,7 +235,7 @@ pub async fn remove(machine: &Machine, receipt: &Path, within: Duration) -> Resu
             test -z "$held" || "$manager" --setopt=exit_on_lock=True remove -y -q $held || exit
         fi
         exec rm -f -- /etc/apt/sources.list.d/docker.list /etc/apt/keyrings/docker.asc /etc/yum.repos.d/docker-ce.repo"#;
-    machine.change_packages(REMOVE, "", &[], within).await?;
+    machine.change_packages(REMOVE, &[], &[], within).await?;
     machine.remove(receipt, Privilege::Root).await
 }
 

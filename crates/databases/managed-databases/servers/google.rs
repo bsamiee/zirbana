@@ -10,7 +10,7 @@ use google_cloud_sql_v1::model::settings::{Edition, SqlActivationPolicy};
 use google_cloud_sql_v1::model::{
     AclEntry, BackupConfiguration, CloneContext, DatabaseInstance, InstancesCloneRequest, InstancesRestoreBackupRequest, IpConfiguration, LocationPreference, Settings, SqlAvailabilityType,
     SqlInstanceType, SqlInstancesCloneRequest, SqlInstancesDeleteRequest, SqlInstancesInsertRequest, SqlInstancesPatchRequest, SqlInstancesRestoreBackupRequest, SqlInstancesUpdateRequest,
-    SqlIpAddressType,
+    SqlIpAddressType, SqlUsersUpdateRequest, User,
 };
 use google_cloud_sql_v1::{model::backup::SqlBackupState, model::database_instance::SqlInstanceState, model::database_instance::sql_out_of_disk_report::SqlOutOfDiskState};
 use jiff::Timestamp;
@@ -86,6 +86,7 @@ impl Supplier<Server> for Project {
                 let body = DatabaseInstance::new().set_database_version(held.database_version).set_settings(settings.set_ip_configuration(access));
                 SqlInstancesUpdateRequest::new().set_instance(id).set_body(body).submit(self).await.map(Some)
             }
+            Change::ManageAdministrator => Err(Provider::Google.refuse(id, Refusal::Unsupported("managed administrator credentials"))),
         }
     }
 
@@ -99,6 +100,11 @@ impl Supplier<Server> for Project {
 
 #[async_trait]
 impl Access for Project {
+    async fn reset_administrator(&self, server: &Observation<Server>, login: &Login, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let user = User::new().set_password(login.password.expose_secret());
+        SqlUsersUpdateRequest::new().set_instance(&server.identity.id).set_name(&login.user).set_body(user).submit(self).await.map(Some)
+    }
+
     async fn sign_in(&self, server: &Observation<Server>, connection: Connection) -> Result<Connection, ProviderError> {
         let client = self.client.open(SqlConnectService::builder()).await?;
         let answer = client.get_connect_settings().set_project(&self.id).set_instance(&server.identity.id).send().await;
@@ -141,12 +147,13 @@ async fn restore(project: &Project, request: &Request<'_>, owner: Uuid, server: 
 
 async fn clone_at_time(project: &Project, request: &Request<'_>, owner: Uuid, server: &str, at: Timestamp) -> Result<Operation, ProviderError> {
     let source = Supplier::<Server>::find(project, Lookup::Id(server)).await?.ok_or_else(|| Provider::Google.refuse(server, Refusal::Absent))?;
-    let Server { engine, capacity, sources, .. } = &source.observed;
+    let Server { engine, capacity, sources, network, .. } = &source.observed;
     let matches_source = *engine == Software::Known(request.engine)
         && source.location.region.as_deref() == Some(project.region()?)
         && capacity.as_ref().is_some_and(|held| held.satisfies(request.capacity))
+        && request.network.is_none_or(|wanted| network.as_deref() == Some(wanted.id.as_str()))
         && request.sources.is_none_or(|stated| sources.as_ref() == Some(stated));
-    let differs = "a server restored to a time starts with the engine, region, size and sources of its source. Change size and sources once it is ready";
+    let differs = "a server restored to a time starts with the engine, region, network, size and sources of its source. Change size and sources once it is ready";
     matches_source.ok_or_else(|| Provider::Google.refuse(request.name, Refusal::Unsupported(differs)))?;
     let window = project.client.open(SqlInstancesService::builder()).await?.get_latest_recovery_time().set_project(&project.id).set_instance(server).send().await;
     let window = window.map_err(ProviderError::sdk(Provider::Google, "read the times the Cloud SQL instance can return to"))?;
@@ -157,8 +164,7 @@ async fn clone_at_time(project: &Project, request: &Request<'_>, owner: Uuid, se
     let copy = CloneContext::new()
         .set_destination_instance_name(request.name)
         .set_point_in_time(google_cloud_wkt::Timestamp::clamp(at.as_second(), at.subsec_nanosecond()))
-        .set_or_clear_preferred_zone(project.location.zone.clone())
-        .set_or_clear_destination_network(request.network.map(|network| network.id.clone()));
+        .set_or_clear_preferred_zone(project.location.zone.clone());
     let cloning = async {
         project.finish(&marking, "mark the Cloud SQL instance for its clone").await?;
         SqlInstancesCloneRequest::new().set_instance(server).set_body(InstancesCloneRequest::new().set_clone_context(copy)).submit(project).await
@@ -168,7 +174,7 @@ async fn clone_at_time(project: &Project, request: &Request<'_>, owner: Uuid, se
 
 fn create_settings(project: &Project, request: &Request<'_>, owner: Uuid, access: IpConfiguration) -> Result<Settings, ProviderError> {
     let access = match request.network {
-        Some(network) => access.set_ipv4_enabled(false).set_private_network(&network.id),
+        Some(network) => access.set_ipv4_enabled(network.public).set_private_network(&network.id),
         None => access,
     };
     let access = match request.sources {
@@ -244,6 +250,7 @@ fn observe_instance(native: DatabaseInstance) -> Result<Observation<Server>, Pro
         sources: Some(access.authorized_networks.into_iter().map(|entry| Source::parse_network(entry.value)).collect()),
         endpoints,
         connection_name: nonempty(native.connection_name),
+        ..
     };
     Ok(Observation {
         name: Some(native.name.clone()),

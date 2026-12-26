@@ -3,8 +3,9 @@ use core::future::pending;
 use core::time::Duration;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use futures::{StreamExt, future::join, stream};
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use tempfile::TempDir;
@@ -12,7 +13,10 @@ use tokio::io::stderr;
 use tokio::process::Command;
 use tokio_util::io::InspectWriter;
 use zirbana::diagnostics::{Diagnostic, SourceMap, SourcePosition};
+use zirbana::errors::Subject;
+use zirbana::names::Name;
 use zirbana::project::{Document, DocumentError, Project};
+use zirbana::reference::Segment;
 use zirbana_terminal::capture::Capture;
 use zirbana_terminal::process::{ExitStatus, Group};
 
@@ -47,29 +51,52 @@ impl Definition {
 
     pub fn value(&self) -> Result<serde_json::Value, DeploymentError> { Ok(zirbana::decoding::read(&self.bytes)?) }
 
+    pub(crate) const fn source(&self) -> &SourceMap { &self.source }
+
     #[must_use]
-    pub fn with_source(&self, error: DeploymentError) -> DeploymentError {
-        match error {
-            DeploymentError::Cleanup { failure, cleanup } => self.with_source(*failure).cleanup(self.with_source(*cleanup)),
-            DeploymentError::Failed(errors) => DeploymentError::Failed(errors.into_nonempty_iter().map(|failure| self.with_source(failure)).collect()),
-            DeploymentError::At { subject, source } => self.with_source(*source).at(subject),
-            DeploymentError::During { operation, source } => self.with_source(*source).during(operation),
-            DeploymentError::Refused { refusals, environment } => {
-                let scope = environment.as_ref().and_then(|name| self.document().environment(name));
-                DefinitionError::Refused(self.source.locate(self.document(), scope, refusals)).into()
-            }
-            other => other,
+    pub fn with_source(&self, error: DeploymentError) -> DeploymentError { self.with_source_in(error, None) }
+
+    pub(crate) fn with_source_in(&self, error: DeploymentError, environment: Option<&Name>) -> DeploymentError { locate_error(error, self.document(), &self.source, environment) }
+}
+
+pub(crate) fn locate_error(error: DeploymentError, document: &Document, positions: &SourceMap, within: Option<&Name>) -> DeploymentError {
+    let located = |failure| locate_error(failure, document, positions, within);
+    match error {
+        DeploymentError::Cleanup { failure, cleanup } => located(*failure).cleanup(located(*cleanup)),
+        DeploymentError::Failed(errors) => DeploymentError::Failed(errors.into_nonempty_iter().map(located).collect()),
+        DeploymentError::At { subject, source } => {
+            let scope = match &subject {
+                Subject::Declared(address) if let [Segment::Environment(name)] = address.segments() => Some(name),
+                _ => within,
+            };
+            locate_error(*source, document, positions, scope).at(subject)
         }
+        DeploymentError::During { operation, source } => located(*source).during(operation),
+        DeploymentError::QueryFiles { app, resource, directory, source } => DeploymentError::QueryFiles { app, resource, directory, source: Box::new(located(*source)) },
+        DeploymentError::PartialPlan(mut plan) => {
+            let environment = &plan.environment;
+            let failures = match &mut plan.scope {
+                crate::report::Scope::Local { failures, .. } => failures,
+                crate::report::Scope::Named { inventory, .. } => &mut inventory.failures,
+            };
+            *failures = core::mem::take(failures).into_iter().map(|failure| locate_error(failure, document, positions, Some(environment))).collect();
+            DeploymentError::PartialPlan(plan)
+        }
+        DeploymentError::Refused { refusals, environment } => {
+            let scope = environment.as_ref().or(within).and_then(|name| document.environment(name));
+            DefinitionError::Refused(positions.locate(document, scope, refusals)).into()
+        }
+        other => other,
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DefinitionError {
-    #[error("this directory holds no definition, `{}` or `{}`", Language::TypeScript.file(), Language::Python.file())]
+    #[error("no definition (`{}` or `{}`) was found for this directory", Language::TypeScript.file(), Language::Python.file())]
     Missing,
-    #[error("this directory holds both `{}` and `{}`, where a definition is one file", Language::TypeScript.file(), Language::Python.file())]
-    Ambiguous,
+    #[error("`{}` holds both `{}` and `{}`. Keep the definition in one file", .0.display(), Language::TypeScript.file(), Language::Python.file())]
+    Ambiguous(PathBuf),
     #[error("definition `{}` failed: `{}` {status}", language.file(), language.runtime().program)]
     Failed { language: Language, status: ExitStatus, stderr: String },
     #[error("definition `{}` ended before {output} was written", language.file())]
@@ -84,17 +111,18 @@ pub enum DefinitionError {
 
 impl DefinitionError {
     #[must_use]
-    pub fn positions(&self) -> Vec<(&SourcePosition, bool)> {
+    pub fn diagnostics(&self) -> Vec<crate::requests::Diagnostic> {
         match self {
-            Self::Malformed { position, .. } => position.iter().map(|position| (position, false)).collect(),
-            Self::Refused(diagnostics) =>
-                diagnostics.iter().flat_map(|located| located.position.iter().map(|position| (position, false)).chain(located.related.iter().map(|position| (position, true)))).collect(),
+            Self::Malformed { source, position } => vec![crate::requests::Diagnostic { message: source.to_string(), position: position.as_ref().map(Into::into), related: Vec::new() }],
+            Self::Refused(diagnostics) => diagnostics.iter().map(Into::into).collect(),
             _ => Vec::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[value(rename_all = "lower")]
 pub enum Language {
     TypeScript,
     Python,
@@ -123,16 +151,34 @@ impl Language {
     #[must_use]
     pub const fn file(self) -> &'static str { self.runtime().file }
 
-    pub(crate) async fn detect(folder: &Path) -> Result<Self, DeploymentError> {
-        let present = async |language: Self| fs_err::tokio::try_exists(folder.join(language.file())).await.map_err(unread);
-        let (typescript, python) = tokio::join!(present(Self::TypeScript), present(Self::Python));
+    pub async fn project_root(directory: &Path) -> Result<PathBuf, DeploymentError> {
+        let (root, language) = Self::project_at(directory).await?;
+        language.map(|_| root).ok_or_else(|| DefinitionError::Missing.into())
+    }
+
+    pub async fn project_at(directory: &Path) -> Result<(PathBuf, Option<Self>), DeploymentError> {
+        let directory = fs_err::tokio::canonicalize(directory).await.map_err(|source| DeploymentError::from(source).during("resolve the project directory"))?;
+        let projects =
+            stream::iter(directory.ancestors()).filter_map(async |folder| Self::in_directory(folder).await.map(|language| language.map(|language| (folder.to_owned(), Some(language)))).transpose());
+        let found = Box::pin(projects).next().await.transpose()?;
+        Ok(found.unwrap_or((directory, None)))
+    }
+
+    pub(super) async fn in_directory(folder: &Path) -> Result<Option<Self>, DeploymentError> {
+        let present = async |language: Self| {
+            let file = zirbana_filesystem::existing(fs_err::tokio::metadata(folder.join(language.file())).await).map_err(unread)?;
+            Ok::<_, DeploymentError>(file.is_some_and(|file| file.is_file()))
+        };
+        let (typescript, python) = join(present(Self::TypeScript), present(Self::Python)).await;
         match both(typescript, python)? {
-            (true, false) => Ok(Self::TypeScript),
-            (false, true) => Ok(Self::Python),
-            (false, false) => Err(DefinitionError::Missing.into()),
-            (true, true) => Err(DefinitionError::Ambiguous.into()),
+            (true, false) => Ok(Some(Self::TypeScript)),
+            (false, true) => Ok(Some(Self::Python)),
+            (false, false) => Ok(None),
+            (true, true) => Err(DefinitionError::Ambiguous(folder.to_owned()).into()),
         }
     }
+
+    pub(crate) async fn detect(folder: &Path) -> Result<Self, DeploymentError> { Self::in_directory(folder).await?.ok_or_else(|| DefinitionError::Missing.into()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

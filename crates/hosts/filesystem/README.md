@@ -53,16 +53,19 @@ Renames follow in the order of the batch, and they are not one step. After a kil
 
 ## [04]-[DOWNLOADS]
 
-`Download` names a URL and a SHA-256, and `install` puts it in place as an `Artifact`. It checks the digest before it changes the destination, so an earlier version keeps working until the new one has arrived whole. A current installation causes no request. After a kill, call `install` again, which uses a download that had finished.
+`Download` names a URL and a SHA-256. Call `is_installed` with an `Artifact` to inspect the local installation without a network request. It reads the digest and mode of a standalone program or the receipt and executable of an archive.
+
+`install` skips a current installation and verifies a new download before replacing the destination. After an interruption, call it again. It can publish a staged archive when its receipt matches the requested digest and it contains the executable.
 
 - `Artifact::Executable` is one file with mode 755
-- `Artifact::Archive` owns its folder. Another release deletes everything else in it, so keep settings and data elsewhere
+- `Artifact::Archive` owns its folder. Keep settings and data elsewhere, because a successful directory exchange replaces the entire folder
+- Filesystems without directory exchange leave the installed release in place and return a replacement error
 - Files you change inside such a folder are not noticed, and `install` leaves them
 
 ## [05]-[CACHE]
 
 `Cache::new` takes the folder of the entries and a folder that needs them, such as a checkout. `get_or_insert` returns the entry of a key or runs the function that produces it.
 
-Each folder keeps the entry it read last for each purpose. The cache grows until you call `Cache::prune`, which deletes the entries that no existing folder keeps.
+Each folder keeps the entry it read last for each purpose. `retain` releases that folder’s references for purposes you omit. `Cache::prune` deletes entries that no existing folder keeps.
 
 `Cache` needs a filesystem with hard links. Entries have mode 644, so keep no secrets in them.

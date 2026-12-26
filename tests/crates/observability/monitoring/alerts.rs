@@ -43,8 +43,14 @@ fn a_threshold_is_decided_once_nothing_before_its_samples_can_change_it(
     let rule = ThresholdRule { name: "depth".to_owned(), bound, held: Duration::from_secs(held) };
     let alert = rule.evaluate(BTreeMap::new(), samples.iter().rev().map(|(&second, &value)| (at(second), value)), at(now));
 
-    let known = samples.into_iter().filter(|(second, value)| *second <= now && !value.is_nan()).collect::<BTreeMap<_, _>>();
+    let mut known = samples.into_iter().filter(|(second, value)| *second <= now && !value.is_nan()).collect::<BTreeMap<_, _>>();
     let latest = known.last_key_value().map(|(&second, _)| second);
+    if let Bound::Above { fresh_for, .. } | Bound::Below { fresh_for, .. } = bound {
+        let gap = (0..=now)
+            .rev()
+            .find(|second| known.range(..=*second).next_back().zip(known.range(*second + 1..).next()).is_some_and(|((&before, _), (&after, _))| after.abs_diff(before) > fresh_for.as_secs()));
+        known.retain(|second, _| gap.is_none_or(|gap| *second > gap));
+    }
     let breaches = |second: i64, before: bool| match (known.range(..=second).next_back(), bound) {
         (Some((_, value)), Bound::Above { limit, .. }) => *value > limit,
         (Some((_, value)), Bound::Below { limit, .. }) => *value < limit,

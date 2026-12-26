@@ -169,8 +169,8 @@ pub(crate) enum Either<A, B> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn variables<'de, D: Deserializer<'de>, Name: FromStr<Err = InvalidValue> + Ord>(deserializer: D) -> Result<BTreeMap<Name, String>, D::Error> {
-    let stated = BTreeMap::<String, String>::deserialize(deserializer)?;
+pub(crate) fn variables<'de, D: Deserializer<'de>, Name: FromStr<Err = InvalidValue> + Ord, V: Deserialize<'de>>(deserializer: D) -> Result<BTreeMap<Name, V>, D::Error> {
+    let stated = BTreeMap::<String, V>::deserialize(deserializer)?;
     stated.into_iter().map(|(name, value)| Ok((name.parse().map_err(Error::custom)?, value))).collect()
 }
 

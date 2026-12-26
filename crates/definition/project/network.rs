@@ -37,7 +37,7 @@ pub struct Vpc {
     #[schemars(description = "Other networks in this environment to peer with. Declare each peering once.")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<Id<{ Kind::Network }>> = Vec::new(),
-    #[schemars(description = "Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH.")]
+    #[schemars(description = "SSH source CIDRs for this network, in place of the environment's operators. Required for public SSH on a new provider network when the environment has none.")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub operators: Vec<IpNet> = Vec::new(),
     #[schemars(description = "Provider, account and location of the network. Omit it for a private network that already connects the machines.")]
@@ -274,7 +274,8 @@ pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
     });
     let shared = repeated(members, |id| format!("`{id}` is in another subnet already, and a provider's machine joins one"));
     let refused = networks.flat_map(|(at, network)| check_network(scope, network, &at)).chain(subnets.flat_map(|(at, network, subnet)| check_subnet(scope, network, subnet, &at)));
-    refused.chain(overlapped).chain(shared).chain(check_peerings(scope)).collect()
+    let operators = scope.site.rows("operators", &scope.environment.operators).filter_map(|(at, range)| Some(at.refuse(host_bits(range)?)));
+    refused.chain(operators).chain(overlapped).chain(shared).chain(check_peerings(scope)).collect()
 }
 
 fn check_network(Scope { environment, routes, .. }: &Scope<'_>, network: &Vpc, root: &Site) -> Vec<Refusal> {
@@ -283,14 +284,17 @@ fn check_network(Scope { environment, routes, .. }: &Scope<'_>, network: &Vpc, r
     let is_native = iter::once(origin).chain(subnets.iter().map(|subnet| &subnet.origin)).any(|held| held.id().is_some());
     let unowned = (provider.is_none() && is_native).then(|| "a native ID needs the provider that issued it".to_owned());
     let unpicked = (*ipv6 && !matches!(provider, Some(Provider::Aws(_)))).then(|| "AWS alone picks an IPv6 range for a network. Leave it out".to_owned());
-    let unopened = match (provider.is_some() && is_new, operators.as_slice(), exposed.as_slice()) {
-        (false, [_, ..], _) => Some("the engine opens SSH only on a network it creates at a provider. Omit the ranges, and open SSH where the network is managed".to_owned()),
-        (true, [], [(machine, _), ..]) => Some(format!("`{}` takes SSH at a public address. State the source ranges that reach it, such as `203.0.113.0/24`", machine.id)),
+    let sources = environment.operator_ranges(Some(network));
+    let manages_ingress = provider.is_some() && is_new;
+    let unopened = match (manages_ingress, operators.as_slice(), sources, exposed.as_slice()) {
+        (false, [_, ..], ..) if !environment.members(network).any(|machine| machine.upkeep.firewall) =>
+            Some("no managed firewall uses these ranges. Enable `upkeep.firewall` on an attached machine or omit `operators`".to_owned()),
+        (true, _, [], [(machine, _), ..]) => Some(format!("`{}` takes SSH at a public address. State the source ranges that reach it, such as `203.0.113.0/24`", machine.id)),
         _ => None,
     };
-    let is_narrowed = unopened.is_none() && !operators.is_empty() && IpNet::aggregate(operators) != INTERNET;
-    let public = environment.public_ingress(routes.iter().map(|(_, route)| route));
-    let clashing = exposed.iter().filter(|(_, port)| is_narrowed && environment.ingress_ports(network, public).contains(&port.get())).map(|(machine, port)| {
+    let is_narrowed = manages_ingress && !sources.is_empty() && IpNet::aggregate(&sources.to_vec()) != INTERNET;
+    let public_ports = environment.ingress_ports(network, environment.public_ingress(routes.iter().map(|(_, route)| route)));
+    let clashing = exposed.iter().filter(|(_, port)| is_narrowed && public_ports.clone().any(|open| open == port.get())).map(|(machine, port)| {
         let reason = format!("public routes open TCP port {port} on `{id}` to every IPv4 and IPv6 address, and its `operators` name fewer. Use another port for SSH");
         Site::from(&machine.id).keys(&["connection", "port"]).refuse(reason)
     });

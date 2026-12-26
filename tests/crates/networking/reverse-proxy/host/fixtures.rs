@@ -121,7 +121,7 @@ pub(crate) async fn start_proxy_with_backends() -> Result<(Proxy<Container>, Str
 
 pub(crate) fn routes_to<'rule>(routes: impl IntoIterator<Item = (&'rule str, &'rule str, SocketAddr)>) -> Result<Routes, RouteError> {
     let routes = routes.into_iter().map(|(host, path, backend)| (host, path, NEBTreeSet::new(backend))).collect::<Vec<_>>();
-    Routes::new(routes.iter().map(|(host, path, backends)| Route { host, path: Some(*path), entry_point: HTTP_ENTRY_POINT, terminates_tls: false, backends, response_timeout: None }))
+    Routes::new(routes.iter().map(|(host, path, backends)| Route { host, path: Some(*path), entry_point: HTTP_ENTRY_POINT, terminates_tls: false, backends, response_timeout: None, health: None }))
 }
 
 pub(crate) fn get_backend(proxy: &str, host: &str, path: &str) -> io::Result<Option<SocketAddr>> {

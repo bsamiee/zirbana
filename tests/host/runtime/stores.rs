@@ -16,23 +16,23 @@ use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::{literal, names::Name, reference::Address};
-use zirbana_accounts::{Provider, aws_sdk::AccessKey};
+use zirbana_accounts::Provider;
 use zirbana_backup::{ArchiveFormat, Capture, Objects, Repository, S3, Subject};
 use zirbana_backup_tests::{a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, file};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
+use zirbana_deployment::requests::Progress;
+use zirbana_deployment::runs::{RunReport, RunState};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_docker::containers::health::Check;
-use zirbana_docker_tests::store;
 use zirbana_faults::Line;
-use zirbana_object_storage::{AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_provisioning::{execution::Outputs, graph::Action};
 use zirbana_registry::PinnedImage;
 use zirbana_state::{Environment, Files, Postgres, Scope, StateFailure, StateKey, Store};
 use zirbana_state_tests::{holder, keeps};
 
-use crate::support::shared::{PASSWORD, Shared, postgres};
-use crate::support::unique;
+use crate::support::shared::{PASSWORD, Shared, archive_store, postgres};
+use crate::support::{succeeded, unique};
 use crate::{support::checkout::Checkout, support::endpoint::local_docker};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -91,29 +91,28 @@ async fn an_object_store_keeps_state(#[case] opened: impl AsyncFn(&str) -> Resul
 
 #[tokio::test]
 async fn azure_keeps_archives() -> Result<(), Box<dyn Error>> {
-    let store = Arc::new(Objects { store: azure(&unique("archives")).await?, provider: Provider::Azure });
+    let store = Arc::new(Objects::new(azure(&unique("archives")).await?, Provider::Azure));
     an_archive_keeps_its_first_contents("first/", Arc::clone(&store) as Arc<dyn zirbana_backup::Store>).await?;
     Ok(a_cut_backup_keeps_what_it_reports(&Line::intact(), "kept/", Arc::clone(&store) as Arc<dyn zirbana_backup::Store>, store).await?)
 }
 
 #[tokio::test]
 async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_covers_it() -> Result<(), Box<dyn Error>> {
-    const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
-    let (checkout, endpoint) = (Checkout::new(&local_docker().await?, "archives")?, store(zirbana_docker_tests::Store::Seaweedfs, KEY.id, KEY.secret)?);
-    let bucket = S3 { storage: ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path), bucket: "archives".to_owned() };
+    let checkout = Checkout::new(&local_docker().await?, "archives")?;
+    let (storage, endpoint, [writer, deletion]) = archive_store("archives", true).await?;
+    let bucket = S3 { storage, bucket: "archives".to_owned() };
     let s3 = bucket.storage.s3();
-    s3.create_bucket().bucket(&bucket.bucket).object_lock_enabled_for_bucket(true).send().await?;
     let declare = |name: &str| {
         let store = json!({ "s3Compatible": { "bucket": name, "endpoint": endpoint, "region": "us-east-1" } });
-        checkout.define(&json!({ "environments": [{ "id": "environment:production", "backup": { "store": store } }] }))
+        checkout.define(&json!({ "environments": [{ "id": "environment:production", "backup": { "store": store, "deletion": { "credential": "ARCHIVE_DELETE" } } }] }))
     };
     declare(&bucket.bucket)?;
-    let run = async |arguments: &[&str]| -> Result<(Option<i32>, String), Box<dyn Error>> {
+    let run = async |credentials: [(&str, &str); 2], arguments: &[&str]| -> Result<(Option<i32>, String), Box<dyn Error>> {
         let mut command = checkout.engine(arguments)?;
-        let Output { status, stdout, stderr } = timeout(Duration::from_secs(30), command.env("S3_ACCESS_KEY_ID", KEY.id).env("S3_SECRET_ACCESS_KEY", KEY.secret).output()).await??;
+        let Output { status, stdout, stderr } = timeout(Duration::from_secs(30), command.envs(credentials).output()).await??;
         Ok((status.code(), String::from_utf8([stdout, stderr].concat())?))
     };
-    let remove = async |Subject { service, name }: &Subject, id: Uuid, form: &[&str]| run(&[&["backup", "remove", "production", service, name, &id.to_string()], form].concat()).await;
+    let remove = async |Subject { service, name }: &Subject, id: Uuid, form: &[&str]| run(deletion, &[&["backup", "remove", "production", service, name, &id.to_string()], form].concat()).await;
 
     let format = ArchiveFormat { content_type: "application/octet-stream", metadata_name: "snapshot" };
     let archives = Repository::new(Arc::new(bucket.clone()), format!("{}/production/backups/", checkout.backend), format);
@@ -142,8 +141,9 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
             "kv": held(ResourceKind::Kv, ServiceEngine::Valkey, None, json!({ "web_cart": "app:web/kv:cart" })),
         } }))?;
         for owner in ["app:web/database:db", "instance:rows", "app:web/kv:cart"] {
-            let object = draft.records.entry(owner.parse::<Address>()?).or_default();
-            object.intend(Action::Create, json!({}), Value::Null, None);
+            let address = owner.parse::<Address>()?;
+            let object = draft.records.entry(address.clone()).or_default();
+            object.intend(&address, Action::Create, json!({}), Value::Null, None)?;
             object.complete(Outputs::default());
             object.protect(true);
         }
@@ -153,7 +153,7 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
     claim.release().await?;
 
     for (arguments, expected) in [(&["backup", "list", "production"][..], 0), (&["backup", "test", "production", "main", "shop_db"], 69)] {
-        let (status, report) = run(arguments).await?;
+        let (status, report) = run(writer, arguments).await?;
         assert!(status == Some(expected) && report.contains(&unread.to_string()) && report.contains("`backup remove`"), "{arguments:?}: {status:?} {report}");
     }
     let refusals = [
@@ -173,15 +173,21 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
     let before = [(&shop, unread), (&shop, kept), (&shop, locked), (&web, kept), (&blog, kept), (&cart, kept)].map(|(subject, id)| archives.key(subject, id));
     assert_eq!(ids().await?, BTreeSet::from(before.clone()), "neither a refusal nor a plan deletes anything");
 
-    s3.put_object().bucket(&bucket.bucket).key(&before[1]).body(ByteStream::from_static(b"another")).send().await?;
-    for (plan, expected, stated) in [("kept.json", 65, "another one than its plan shows"), ("unread.json", 0, "is deleted"), ("unread.json", 0, "was already absent")] {
-        let (status, answer) = run(&["apply", "--plan", plan]).await?;
-        assert!(status == Some(expected) && answer.contains(stated), "{plan}: {status:?} {answer}");
+    let replacement = s3.put_object().bucket(&bucket.bucket).key(&before[1]).body(ByteStream::from_static(b"another")).send().await?;
+    let version = replacement.version_id().ok_or("the locked bucket did not issue a replacement version")?;
+    for (plan, stated) in [("kept.json", "is deleted"), ("unread.json", "is deleted"), ("unread.json", "was already absent")] {
+        let (status, answer) = run(deletion, &["apply", "--plan", plan]).await?;
+        assert!(status == Some(0) && answer.contains(stated), "{plan}: {status:?} {answer}");
     }
+    let versions = s3.list_object_versions().bucket(&bucket.bucket).prefix(&before[1]).send().await?;
+    assert_eq!(versions.versions().iter().map(aws_sdk_s3::types::ObjectVersion::version_id).collect::<Vec<_>>(), [Some(version)], "only the replacement survives");
     let [_, left @ ..] = before;
-    assert_eq!(ids().await?, BTreeSet::from(left), "the reviewed archive goes alone");
+    let (markers, remaining): (BTreeSet<_>, BTreeSet<_>) = ids().await?.into_iter().partition(|key| key.contains("/.retention/"));
+    let completed = markers.iter().filter(|key| key.contains("/.retention/finished/")).count();
+    assert_eq!((markers.len(), completed), (4, 2), "both attempts record a completion");
+    assert_eq!(remaining, BTreeSet::from(left), "the reviewed archive goes alone");
     declare("elsewhere")?;
-    let (status, answer) = run(&["apply", "--plan", "unread.json"]).await?;
+    let (status, answer) = run(deletion, &["apply", "--plan", "unread.json"]).await?;
     assert!(status == Some(65) && answer.contains("another backend or backup store"), "a plan of another store: {status:?} {answer}");
     Ok(())
 }
@@ -219,6 +225,10 @@ async fn moved(url: &str) -> Result<(), Box<dyn Error>> {
     let store = json!({ "postgresStore": { "url": url } });
     define(None)?;
     assert!(reads(&ann, "production").await?, "the files hold the state");
+    let rejected = timeout(Duration::from_secs(30), checkout.engine(&["apply", "production", "app:absent", "--progress", "json"])?.output()).await??;
+    assert!(!rejected.status.success(), "the missing application must fail before moving state");
+    let first = rejected.stderr.split(|&byte| byte == b'\n').next().ok_or("no run identity")?;
+    let Progress::Run { id, .. } = zirbana::decoding::read(first)? else { return Err(String::from_utf8(rejected.stderr)?.into()) };
     for attempt in ["first", "repeated"] {
         let (is_moved, report) = run(&ann, &["state", "move", "--to", &store.to_string()]).await?;
         assert!(is_moved, "{attempt} move: {report}");
@@ -231,6 +241,44 @@ async fn moved(url: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!((reads(&ann, "production").await?, reads(&bob, "production").await?), (true, false), "one key opens the store before it is shared");
     assert!(run(&ann, &["state", "share", "readers.txt"]).await?.0, "the readers change");
     assert_eq!((reads(&bob, "production").await?, reads(&bob, "staging").await?, reads(&eve, "staging").await?), (true, true, false), "a new reader opens every environment");
+    let operation = async |action: &str| -> Result<RunReport, Box<dyn Error>> {
+        let mut command = checkout.engine(&["run", action, &id.to_string(), "production", "--json"])?;
+        let output = timeout(Duration::from_secs(30), command.env("PGPASSWORD", PASSWORD).env("ZIRBANA_ROOT_KEY", bob.expose_secret()).output()).await??;
+        Ok(zirbana::decoding::read(succeeded(output)?.as_bytes())?)
+    };
+    let before = operation("follow").await?;
+    let resumed = operation("resume").await?;
+    let after = operation("follow").await?;
+    assert!(after.updated_at > before.updated_at && resumed.run.id == id, "resuming after a move advances the same run");
+    for report in [before, after] {
+        let RunState::Failed { failure } = report.status else { return Err(report.to_string().into()) };
+        assert_eq!(failure.run.as_ref().map(|handle| handle.id), Some(id), "the failure belongs to the moved run");
+        assert!(failure.message.contains("absent"), "{}", failure.message);
+    }
+
+    let inspect = ["state", "inspect", "production", "--json"];
+    let shared = succeeded(checkout.engine(&inspect)?.env("PGPASSWORD", PASSWORD).env("ZIRBANA_ROOT_KEY", ann.expose_secret()).output().await?)?;
+    let source = |name: &str| json!({ "sealedFile": { "file": format!("{name}.age"), "identity": { "file": format!("{name}.identity") } } });
+    let seal = |name: &str, values: Value| -> Result<(), Box<dyn Error>> {
+        let identity = age::pq::Identity::generate();
+        fs_err::write(checkout.home.path().join(format!("{name}.identity")), identity.to_string().expose_secret())?;
+        Ok(fs_err::write(checkout.root.path().join(format!("{name}.age")), age::encrypt(&identity.to_public(), &serde_json::to_vec(&values)?)?)?)
+    };
+    checkout.define(&json!({
+        "state": store,
+        "apps": [{ "id": "app:web", "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } }, "settings": { "message": { "secret": { "name": "APP_MESSAGE" } } } }],
+        "secrets": { "application": source("unavailable-app"), "suppliers": source("unavailable-suppliers"), "state": source("unavailable-state") },
+        "local": { "secrets": source("app") },
+        "environments": [{ "id": "environment:production", "secrets": { "state": source("state") } }]
+    }))?;
+    let sealed = async |arguments: &[&str]| succeeded(timeout(Duration::from_secs(30), checkout.engine(arguments)?.output()).await??);
+    for message in ["first", "rotated"] {
+        seal("app", json!({ "APP_MESSAGE": message }))?;
+        assert_eq!(sealed(&["exec", "app:web", "--", "printenv", "ZIRBANA_MESSAGE"]).await?, format!("{message}\n"), "the app reads the latest sealed value");
+    }
+    seal("state", json!({ "PGPASSWORD": PASSWORD, "ZIRBANA_ROOT_KEY": bob.expose_secret() }))?;
+    assert_eq!(sealed(&inspect).await?.parse::<Value>()?, shared.parse::<Value>()?, "the second reader sees the same PostgreSQL state without app or supplier access");
+    define(Some(&store))?;
 
     run(&ann, &["destroy", "production", "--out", "removal.json"]).await?;
     assert!(fs_err::exists(checkout.root.path().join("removal.json"))?, "a removal is saved");

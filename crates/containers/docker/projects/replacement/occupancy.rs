@@ -72,7 +72,7 @@ impl Occupancy<'_> {
             || self.shares_device(&current)
     }
 
-    pub(super) fn can_run_beside(&self, held: &ContainerInspectResponse) -> bool {
+    pub(in crate::projects) fn can_run_beside(&self, held: &ContainerInspectResponse) -> bool {
         let shares_namespace = |host: &HostConfig| host.network_mode.as_deref().is_some_and(|mode| mode == "host" || mode.starts_with("container:"));
         let borrows_mounts = self.host.and_then(|host| host.volumes_from.as_ref()).is_some_and(|sources| !sources.is_empty());
         let mut hosts = [self.host, held.host_config.as_ref()].into_iter().flatten();
@@ -91,7 +91,7 @@ impl Occupancy<'_> {
 
 #[must_use]
 pub fn stops_first(held: &ContainerInspectResponse, change: impl FnOnce(HostConfig) -> HostConfig) -> bool {
-    let next = ContainerInspectResponse { host_config: held.host_config.clone().map(change), network_settings: None, ..held.clone() };
+    let next = ContainerCreateBody { host_config: Some(change(held.host_config.clone().unwrap_or_default())), ..ContainerCreateBody::default() };
     is_running(held) && !Occupancy::from(&next).can_run_beside(held)
 }
 

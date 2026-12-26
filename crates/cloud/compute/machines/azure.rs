@@ -86,11 +86,13 @@ struct ImageSource {
 pub(crate) struct VirtualMachine {
     vm_id: Option<String>,
     #[serde(default)]
+    pub(crate) security_profile: Value,
+    #[serde(default)]
     hardware_profile: HardwareProfile,
     #[serde(default)]
     network_profile: NetworkProfile,
     storage_profile: StorageProfile,
-    instance_view: Option<InstanceView>,
+    pub(crate) instance_view: Option<InstanceView>,
     addresses: Option<(Vec<IpAddr>, Vec<IpAddr>)>,
 }
 
@@ -230,7 +232,8 @@ impl Kind<Subscription> for Machine {
         let hardware = sku.as_ref().map_or_else(Hardware::unknown, ResourceSku::hardware);
         let vcpus = hardware_profile.details.get("vCPUsAvailable").and_then(|count| u32::try_from(count.as_u64()?).ok()).filter(|&count| count > 0).or(hardware.vcpus);
         let label = native.tag("Name").filter(|name| !name.is_empty()).map(str::to_owned);
-        let observed = Self { state: view.power().to_owned(), power, size, hardware: Hardware { vcpus, ..hardware }, disks, interfaces, public, private, removal };
+        let ephemeral_data = removal == Removal::Running || !matches!(sku.as_ref().ok().and_then(ResourceSku::storage), Some(crate::offers::Storage::Local(0)));
+        let observed = Self { state: view.power().to_owned(), power, size, hardware: Hardware { vcpus, ..hardware }, disks, ephemeral_data, interfaces, public, private, removal };
         let found = native.observe(vm_id, observed)?;
         let mut reasons = view.statuses.into_iter().filter(|status| status.code.starts_with("ProvisioningState/failed")).filter_map(|status| status.message);
         let failure = found.failure.map(|ended| reasons.find(|reason| !reason.is_empty()).unwrap_or(ended));
@@ -316,7 +319,7 @@ impl Kind<Subscription> for Machine {
             }
             Change::Resize(size) => subscription.patch(found, request, json!({ "properties": { "hardwareProfile": { "vmSize": size.name(PROVIDER)? } } })).await,
             Change::Retain(disposition) => {
-                let (machine, exclusive) = join(find::<VirtualMachine>(subscription, VIRTUAL_MACHINES, id), check_exclusive(subscription, found, Some(*disposition))).await;
+                let (machine, exclusive) = join(with_disks(subscription, found), check_exclusive(subscription, found, Some(*disposition))).await;
                 exclusive?;
                 let mut storage = machine?.storage_profile;
                 let kept = |retention| Some(if retention == DiskRetention::Delete { DeleteOption::Delete } else { DeleteOption::Detach });
@@ -328,11 +331,10 @@ impl Kind<Subscription> for Machine {
     }
 
     async fn check_removal(subscription: &Subscription, found: &Observation<Self>) -> Result<(), ProviderError> {
-        let url = subscription.url(VIRTUAL_MACHINES, &found.identity.id)?;
-        let machine = subscription.client.find::<Resource<VirtualMachine>>(&url);
+        let machine = with_disks(subscription, found);
         let (exclusive, connected, machine) = join3(check_exclusive(subscription, found, None), marked_network_resources(subscription, found), machine).await;
-        let (connected, machine) = (exclusive.and(connected)?, machine?.and_then(|native| native.properties));
-        let NetworkProfile { network_interfaces } = machine.map_or_default(|machine| machine.network_profile);
+        let connected = exclusive.and(connected)?;
+        let NetworkProfile { network_interfaces } = machine?.network_profile;
         let is_deleted = |held: &Resource<InterfaceSettings>| held.properties.as_ref().is_some_and(|settings| settings.delete_option == Some(DeleteOption::Delete));
         let deleted = network_interfaces.iter().filter(|held| is_deleted(held)).filter_map(|held| held.id.as_deref()).collect::<Vec<_>>();
         let lost = connected.into_iter().find(|part| found.owner.as_ref() != Some(&part.mark) && deleted.iter().any(|id| is_same(PROVIDER, id, &part.card)));
@@ -341,6 +343,21 @@ impl Kind<Subscription> for Machine {
 }
 
 // --- [REQUESTS]
+
+async fn with_disks(subscription: &Subscription, machine: &Observation<Machine>) -> Result<VirtualMachine, ProviderError> {
+    let live = current(subscription, machine).await?;
+    live.disks().eq(machine.observed.disks.iter().cloned()).ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::State("the machine's disks changed")))?;
+    Ok(live)
+}
+
+pub(crate) async fn current(subscription: &Subscription, machine: &Observation<Machine>) -> Result<VirtualMachine, ProviderError> {
+    let id = &machine.identity.id;
+    let native = <Machine as Kind<Subscription>>::fetch(subscription, id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
+    let live = native.decode::<VirtualMachine>()?;
+    live.vm_id.as_deref().is_some_and(|held| is_same(PROVIDER, held, &machine.identity.immutable)).ok_or_else(|| PROVIDER.refuse(id, Refusal::Replaced))?;
+    (native.owner().filter(|mark| !mark.is_nobody()) == machine.owner).ok_or_else(|| PROVIDER.refuse(id, Refusal::Foreign))?;
+    Ok(live)
+}
 
 pub(crate) async fn command(subscription: &Subscription, machine: &str, step: &str, query: Option<(&str, &str)>, request: Uuid, body: Option<&Value>) -> Result<Option<Operation>, ProviderError> {
     let mut url = queried(subscription.url(VIRTUAL_MACHINES, machine)?, query);
@@ -378,19 +395,22 @@ pub(crate) fn enrich_listing<'scope, Parts: Send + 'scope>(
     fields: impl Fn(&Resource<Value>, &Parts) -> Result<Value, ProviderError> + Send + 'scope,
 ) -> BoxStream<'scope, Result<Resource<Value>, ProviderError>> {
     let read = async move {
-        let found = found.try_collect::<Vec<_>>().await?;
-        let parts = OptionFuture::from(found.iter().any(needs).then_some(parts)).await.transpose()?;
-        let whole = move |native: Resource<Value>| {
-            let added = parts.as_ref().map(|parts| fields(&native, parts)).transpose()?;
-            let settings = [native.properties, added].into_iter().flatten().filter_map(|part| match part {
-                Value::Object(properties) => Some(properties),
-                _ => None,
-            });
-            Ok::<_, ProviderError>(Resource { properties: Some(settings.flatten().collect()), ..native })
+        let found = found.collect::<Vec<_>>().await;
+        let parts = OptionFuture::from(found.iter().any(|row| row.as_ref().is_ok_and(needs)).then_some(parts)).await.transpose();
+        let (parts, failure) = match parts {
+            Ok(parts) => (parts, None),
+            Err(error) => (None, Some(Err(error))),
         };
-        Ok::<_, ProviderError>(stream::iter(found.into_iter().map(whole)))
+        let whole = move |mut native: Resource<Value>| {
+            let extra = parts.as_ref().filter(|_| needs(&native)).map(|parts| fields(&native, parts)).transpose()?;
+            if let (Some(Value::Object(properties)), Some(Value::Object(extra))) = (&mut native.properties, extra) {
+                properties.extend(extra);
+            }
+            Ok(native)
+        };
+        stream::iter(found.into_iter().map(move |row| row.and_then(&whole)).chain(failure))
     };
-    stream::once(read).try_flatten().boxed()
+    stream::once(read).flatten().boxed()
 }
 
 // --- [NETWORKS]

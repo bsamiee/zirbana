@@ -1,4 +1,4 @@
-use core::{cell::RefCell, num::NonZero, ops::Range, time::Duration};
+use core::{assert_matches, cell::RefCell, num::NonZero, ops::Range, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::nonpoison::Mutex;
 
@@ -8,11 +8,15 @@ use proptest::prelude::{prop_assert, prop_assert_eq};
 use proptest::{property_test, sample::select};
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
+use serde_json::Value;
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use zirbana_faults::paused;
 use zirbana_provisioning::execution::{ChangeError, Event, Execution, Fault, Outputs, Run};
-use zirbana_provisioning::graph::{Action, Change, Graph, Input, Output};
+use zirbana_provisioning::graph::{Action, Change, Graph, Input, Output, Reason};
+use zirbana_provisioning::record::Record;
+use zirbana_state::Scope;
+use zirbana_state_tests::{Memory, holder, over};
 
 use crate::{TestError, Work, account, change, changes};
 
@@ -84,8 +88,8 @@ fn scheduling_respects_dependencies_scope_limits_and_cancellation(
 #[tokio::test]
 async fn consumers_read_secrets_while_plans_events_and_results_hide_them() -> Result<(), TestError> {
     let secret = || SecretString::from("correct horse");
-    let password = Change { outputs: [("password".to_owned(), Output::secret())].into(), ..change("password".to_owned(), Action::Create, ()) };
-    let database = Change { inputs: [("password".to_owned(), Input::of::<SecretString>("password".to_owned(), "password"))].into(), ..change("database".to_owned(), Action::Create, ()) };
+    let password = Change { outputs: [("password".to_owned(), Output::Secret)].into(), ..change("password".to_owned(), Action::Create, ()) };
+    let database = Change { inputs: [("password".to_owned(), Input::secret("password".to_owned(), "password"))].into(), ..change("database".to_owned(), Action::Create, ()) };
     let graph = Graph::new([database, password], [])?;
     let (log, read) = (Mutex::new(vec![format!("{graph}{graph:?}")]), RefCell::new(None));
     let record = |address: &String, event: Event<'_, String, TestError>| log.lock().push(format!("{address} {event:?}"));
@@ -104,18 +108,89 @@ async fn consumers_read_secrets_while_plans_events_and_results_hide_them() -> Re
 }
 
 #[rstest]
-#[case::completed(false, &["ledger", "search", "server"], &["orders"], &[], &["search", "server"])]
-#[case::failed(true, &["ledger"], &["orders", "server"], &["search"], &["server"])]
+#[case::public_instead_of_secret(Output::Secret, Outputs::default().with("value", &"plain")?)]
+#[case::secret_instead_of_public(Output::of::<String>(), Outputs::default().with_secret("value", SecretString::from("secret")))]
+#[case::both_channels(Output::Secret, Outputs::default().with("value", &"plain")?.with_secret("value", SecretString::from("secret")))]
+#[case::missing(Output::of::<String>(), Outputs::default())]
+#[tokio::test]
+async fn invalid_outputs_prevent_dependent_effects(
+    #[case] output: Output,
+    #[case] supplied: Outputs,
+    #[values(None, Some(Action::Keep), Some(Action::Create))] recorded: Option<Action>,
+) -> Result<(), TestError> {
+    let (producer, consumer) = ("producer".to_owned(), "consumer".to_owned());
+    let input = Input { producer: producer.clone(), name: "value".to_owned(), output: output.clone() };
+    let claim = over(Memory::default()).claim::<String, Record<String>>(Scope::everything(), &holder("ann")).await?;
+    let basis = if let Some(action) = recorded {
+        let mut record = Record::default();
+        let id = record.intend(&producer, Action::Create, Value::Null, Value::Null, None)?;
+        record.complete(supplied.clone());
+        claim.set(producer.clone(), Some(record)).await?;
+        (action == Action::Keep).then_some(id)
+    } else {
+        None
+    };
+    let graph = Graph::new(
+        [Change { basis, outputs: [(input.name.clone(), output)].into(), ..change(producer.clone(), recorded.unwrap_or(Action::Create), ()) }, Change {
+            inputs: [("bound".to_owned(), input)].into(),
+            ..change(consumer.clone(), Action::Create, ())
+        }],
+        claim.state().iter(),
+    )?;
+    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. };
+    let result = graph.execute(&run, async |step, ()| (recorded.is_none() && step.change.address == producer).then(|| supplied.clone()).ok_or(TestError::Fixture)).await;
+    assert_matches!(
+        result.failed.get(&producer),
+        Some(TestError::Change(ChangeError { address, fault: Fault::Unusable { name, source: None }, .. })) if address == &producer && name == "value",
+        "{result:?}"
+    );
+    assert_eq!(result.withheld, BTreeMap::from([(consumer, BTreeSet::from([producer]))]), "{result:?}");
+    Ok(claim.release().await?)
+}
+
+#[tokio::test]
+async fn a_prerequisite_can_intend_a_downstream_run_during_the_release() -> Result<(), TestError> {
+    let (database, seed) = ("database".to_owned(), "seed".to_owned());
+    let claim = over(Memory::default()).claim::<String, Record<String>>(Scope::everything(), &holder("ann")).await?;
+    let release = Some(claim.id());
+    let graph = Graph::new(
+        [change(database.clone(), Action::Create, ()), Change { dependencies: [database.clone()].into(), reason: Reason::Required(database.clone()), ..change(seed.clone(), Action::Run, ()) }],
+        [],
+    )?;
+    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), release, .. };
+    let result = graph
+        .execute(&run, async |step, ()| {
+            if step.change.address == database {
+                let mut record = Record::default();
+                record.intend(&seed, Action::Run, Value::Null, Value::from(database.as_str()), release)?;
+                claim.set(seed.clone(), Some(record)).await?;
+            } else {
+                assert_eq!(step.receipt::<String>()?.as_deref(), Some(database.as_str()));
+            }
+            Ok::<_, TestError>(Outputs::default())
+        })
+        .await;
+    assert!(result.completed.contains_key(&seed), "{result:?}");
+    let state = claim.state();
+    assert!(state.get(&seed).and_then(|record| record.standing.as_ref()).is_some_and(|request| request.dependencies.contains(&database)));
+    Ok(claim.release().await?)
+}
+
+#[rstest]
+#[case::completed(false, &["index", "ledger", "search", "server"], &["orders"], &[("receipts", "orders")], &["search", "server"])]
+#[case::failed(true, &["ledger"], &["orders", "server"], &[("index", "search"), ("receipts", "orders"), ("search", "server")], &["server"])]
 #[tokio::test(start_paused = true)]
 async fn only_unsettled_parts_run_after_parent_success(
     #[case] fails: bool,
     #[case] successes: &[&str],
     #[case] failures: &[&str],
-    #[case] blocked: &[&str],
+    #[case] blocked: &[(&str, &str)],
     #[case] attempts: &[&str],
 ) -> Result<(), TestError> {
     let part = |name: &str| Change { part_of: Some("server".to_owned()), ..change(name.to_owned(), Action::Create, ()) };
-    let graph = Graph::new([part("ledger"), part("orders"), part("search"), change("server".to_owned(), Action::Create, ())], [])?;
+    let receipts = Change { dependencies: ["orders".to_owned()].into(), ..part("receipts") };
+    let index = Change { part_of: Some("search".to_owned()), ..part("index") };
+    let graph = Graph::new([part("ledger"), part("orders"), receipts, part("search"), index, change("server".to_owned(), Action::Create, ())], [])?;
     let started = RefCell::new(BTreeSet::new());
     let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), .. };
     let execution = graph.execute(&run, async |step, ()| {
@@ -124,11 +199,16 @@ async fn only_unsettled_parts_run_after_parent_success(
         if parent {
             step.settle_part(&"ledger".to_owned(), Ok(Outputs::default()));
             step.settle_part(&"orders".to_owned(), Err(TestError::Fixture));
+            step.settle_part(&"receipts".to_owned(), Ok(Outputs::default()));
+            step.settle_part(&"index".to_owned(), Err(TestError::Fixture));
+        } else if step.change.address == "search" {
+            step.settle_part(&"index".to_owned(), Ok(Outputs::default()));
         }
         (!parent || !fails).then(Outputs::default).ok_or(TestError::Fixture)
     });
     let Execution { completed, failed, withheld } = execution.await;
-    let actual = [completed.into_keys().collect::<Vec<_>>(), failed.into_keys().collect(), withheld.into_keys().collect(), started.into_inner().into_iter().collect()];
-    assert_eq!(actual, [successes, failures, blocked, attempts], "completed, failed, withheld and started parts");
+    let actual = [completed.into_keys().collect::<Vec<_>>(), failed.into_keys().collect(), started.into_inner().into_iter().collect()];
+    assert_eq!(actual, [successes, failures, attempts], "completed, failed and started parts");
+    assert_eq!(withheld, blocked.iter().map(|&(child, needs)| (child.to_owned(), BTreeSet::from([needs.to_owned()]))).collect());
     Ok(())
 }

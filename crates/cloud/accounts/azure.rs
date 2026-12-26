@@ -5,22 +5,25 @@ use async_trait::async_trait;
 use azure_core::credentials::{AccessToken, Secret, TokenCredential, TokenRequestOptions};
 use azure_core::error::{Error, ErrorKind};
 use azure_core::http::poller::PollerStatus;
-use azure_core::http::{ClientOptions, Method, StatusCode, Url};
+use azure_core::http::{ClientMethodOptions, ClientOptions, Method, Url};
 use azure_core::time::OffsetDateTime;
 use azure_core::{cloud::CloudConfiguration, cloud::resource_manager::CloudConfigurationExt};
 use azure_identity::{
-    ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions, DeveloperToolsCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions, UserAssignedId,
-    WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
+    ClientAssertion, ClientAssertionCredential, ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions, DeveloperToolsCredential, ManagedIdentityCredential,
+    ManagedIdentityCredentialOptions, UserAssignedId, WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
 };
 use backon::{ExponentialBuilder, Retryable};
 use futures::Stream;
 use reqwest::header::{ETAG, IF_MATCH, IF_NONE_MATCH};
 use resources::Page;
+#[cfg(feature = "azure-key-vault")]
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::errors::{Answer, ProviderError, causes, present};
+use crate::errors::{Answer, ProviderError, present};
+use crate::github::Identity;
 use crate::http::{self, Grant, Issuer, Response, parse};
 use crate::provider::{Operation, Provider};
 use crate::supplier::Cache;
@@ -40,6 +43,7 @@ pub enum Credential<'credential> {
     AccessToken(&'credential str),
     ClientSecret { tenant: &'credential str, client: &'credential str, secret: &'credential str },
     WorkloadIdentity { tenant: &'credential str, client: &'credential str, token_file: &'credential Path },
+    GitHub { tenant: &'credential str, client: &'credential str, audience: Option<&'credential str>, identity: &'credential Identity },
     ManagedIdentity { client: Option<&'credential str> },
     Environment,
 }
@@ -101,6 +105,11 @@ impl Client {
                 let options = WorkloadIdentityCredentialOptions { credential_options, tenant_id, client_id, token_file_path, ..Default::default() };
                 WorkloadIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use workload identity"))?
             }
+            Credential::GitHub { tenant, client, audience, identity } => {
+                let assertion = GitHubAssertion { identity: identity.clone(), audience: audience.filter(|value| !value.is_empty()).unwrap_or("api://AzureADTokenExchange").to_owned() };
+                let options = ClientAssertionCredentialOptions { client_options };
+                ClientAssertionCredential::new(tenant.to_owned(), client.to_owned(), assertion, Some(options)).map_err(ProviderError::sdk(PROVIDER, "use GitHub workload identity"))?
+            }
             Credential::ManagedIdentity { client } => {
                 let options = ManagedIdentityCredentialOptions { user_assigned_id: client.map(|client| UserAssignedId::ClientId(client.to_owned())), client_options };
                 ManagedIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use managed identity"))?
@@ -113,6 +122,30 @@ impl Client {
     }
 
     pub async fn token(&self, scope: &str) -> Result<String, ProviderError> { self.login.token(scope).await.map(|issued| issued.token.secret().to_owned()) }
+
+    #[must_use]
+    pub fn credential(&self) -> Arc<dyn TokenCredential> { Arc::clone(&self.login.credential) }
+
+    #[cfg(feature = "azure-key-vault")]
+    pub async fn secret(&self, vault: &Url, name: &str, version: Option<&str>) -> Result<Option<crate::SecretVersion<SecretString>>, ProviderError> {
+        let vault = vault.as_str();
+        let client = self
+            .cache
+            .get(vault, async || azure_security_keyvault_secrets::SecretClient::new(vault, self.credential(), None).map(Arc::new).map_err(ProviderError::sdk(PROVIDER, "open Key Vault")))
+            .await?;
+        let options = azure_security_keyvault_secrets::models::SecretClientGetSecretOptions { secret_version: version.map(str::to_owned), ..Default::default() };
+        let answer = client.get_secret(name, Some(options)).await.map_err(ProviderError::sdk(PROVIDER, "read a Key Vault secret"));
+        present(answer)?
+            .map(|response| {
+                let secret = response.into_model().map_err(ProviderError::sdk(PROVIDER, "decode the Key Vault secret"))?;
+                secret.value.map(|value| crate::SecretVersion { value: SecretString::from(value), version: secret.id }).ok_or_else(|| ProviderError::Unusable {
+                    provider: PROVIDER,
+                    defect: "no secret value",
+                    resource: name.to_owned(),
+                })
+            })
+            .transpose()
+    }
 
     #[must_use]
     pub fn blob_endpoint(&self, account: &str) -> String {
@@ -172,6 +205,17 @@ impl Client {
 
 #[derive(Debug)]
 struct IssuedToken(Secret);
+
+#[derive(Debug)]
+struct GitHubAssertion {
+    identity: Identity,
+    audience: String,
+}
+
+#[async_trait]
+impl ClientAssertion for GitHubAssertion {
+    async fn secret(&self, _: Option<ClientMethodOptions<'_>>) -> azure_core::Result<String> { self.identity.token(&self.audience).await.map_err(|source| Error::new(ErrorKind::Credential, source)) }
+}
 
 #[async_trait]
 impl TokenCredential for IssuedToken {
@@ -233,8 +277,13 @@ fn visible<T>(answer: Result<T, ProviderError>) -> Result<Option<T>, ProviderErr
 }
 
 pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
-    let origin = causes(cause).filter_map(<dyn error::Error>::downcast_ref::<Error>).last()?;
-    Some(Answer::unissued(matches!(origin.kind(), ErrorKind::Credential | ErrorKind::HttpResponse { status: StatusCode::BadRequest | StatusCode::Unauthorized | StatusCode::Forbidden, .. })))
+    match cause.downcast_ref::<Error>()?.kind() {
+        ErrorKind::HttpResponse { status, raw_response, .. } =>
+            Some(Answer { status: reqwest::StatusCode::from_u16(u16::from(*status)).ok(), after: http::retry_after(|name| raw_response.as_ref()?.headers().get_optional_str(&name.into())), .. }),
+        ErrorKind::Credential => Some(Answer::unissued(true)),
+        ErrorKind::Connection => Some(Answer::unissued(false)),
+        _ => None,
+    }
 }
 
 fn cloud(authority: &str) -> Result<CloudConfiguration, ProviderError> {

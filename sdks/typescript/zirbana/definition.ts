@@ -2,7 +2,37 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build, declaration, type Keyed, type Undeclared } from "#values";
+import { build, declaration, type Keyed, type Undeclared, type Declaration, type Fields, type Plain, type Scoped } from "#values";
+
+type ConnectionFields = {
+    readonly bucket: "accessKeyId" | "bucket" | "endpoint" | "forcePathStyle" | "region" | "requestChecksumCalculation" | "secretAccessKey" | "tls";
+    readonly cache: "host" | "password" | "port" | "prefix" | "tls" | "url" | "user";
+    readonly identity: "audience" | "discoveryUrl" | "issuer" | "jwksUrl" | "tls";
+    readonly identityConfidentialClient: "audience" | "callback" | "clientId" | "clientSecret" | "discoveryUrl" | "issuer" | "jwksUrl" | "scopes" | "tls";
+    readonly identityPublicClient: "audience" | "callback" | "clientId" | "discoveryUrl" | "issuer" | "jwksUrl" | "tls";
+    readonly kv: "host" | "password" | "port" | "prefix" | "tls" | "url" | "user";
+    readonly postgres: "database" | "host" | "password" | "poolUrl" | "port" | "readUrl" | "tls" | "url" | "user";
+    readonly process: "host" | "port" | "url";
+    readonly queue: "name" | "poolUrl" | "store" | "tls" | "url";
+    readonly receive: "name" | "poolUrl" | "store" | "tls" | "url";
+    readonly stream: "app" | "name" | "poolUrl" | "store" | "tls" | "url";
+};
+type SecretField =
+    | "clientSecret"
+    | "password"
+    | "poolUrl"
+    | "readUrl"
+    | "secretAccessKey"
+    | "url"
+;
+type Available<Input> = Input extends { readonly files: unknown } ? {
+    readonly [Kind in keyof ConnectionFields]: Kind extends "process" ? ConnectionFields[Kind] : Exclude<ConnectionFields[Kind], SecretField>
+} : ConnectionFields;
+type ProgramInput<Resources, Settings, Input> =
+    | Exclude<Scoped<ProgramValue, App, ConnectionFields, Record<never, never>, Settings, Input>, { readonly join: unknown }>
+    | { readonly connectionField: { [Key in keyof Resources]: { readonly app?: never; readonly key: Key; readonly field: Fields<Available<Input>, Resources[Key], Input> } }[keyof Resources] }
+    | { readonly join: { readonly parts: ReadonlyArray<ProgramInput<Resources, Settings, Input>> } };
+type ProgramEnvironment<Resources = Record<never, never>, Settings = Record<never, never>, Input = never> = Readonly<Record<string, ProgramInput<NoInfer<Resources>, NoInfer<Settings>, NoInfer<Input>>>>;
 
 /** What one of these builders returned. */
 declare class Declared<Builder extends string> {
@@ -45,13 +75,56 @@ declare class Alert extends Declared<"alert"> {
     readonly rule: string;
     /** Service whose series the rule judges. Defaults to every service of the environment. */
     readonly service?: string;
+    /** Severity for receiver routing. Defaults to warning. */
+    readonly severity?: Severity;
 }
 export type { Alert };
+
+/** Named destination for firing alerts and their recoveries. */
+declare class AlertReceiver extends Declared<"alertReceiver"> {
+    /** Lowest severity to send to this receiver. Defaults to info. */
+    readonly minimum?: Severity;
+    readonly name: string;
+    /** Time allowed for one delivery attempt. Defaults to the monitoring timeout. */
+    readonly timeout?: Duration;
+    readonly transport: AlertTransport;
+}
+export type { AlertReceiver };
+
+/** Transport used to send alert notifications. */
+export type AlertTransport = {
+    readonly alertWebhook: {
+        readonly endpoint: string;
+        /** Request headers and the variable names that supply their values. */
+        readonly headers?: { readonly [key: string]: string };
+    };
+} | {
+    readonly alertSlack: {
+        /** Variable holding the complete Slack incoming webhook URL. */
+        readonly url: string;
+    };
+} | {
+    readonly alertPagerDuty: {
+        /** Override the PagerDuty Events API v2 enqueue URL. */
+        readonly endpoint?: string;
+        /** Variable holding the Events API v2 integration key. */
+        readonly routingKey: string;
+    };
+} | {
+    readonly alertMail: {
+        readonly from: string;
+        /** Variable holding the SMTP relay URL, including credentials when required. */
+        readonly relay: string;
+        readonly to: string;
+    };
+};
 
 /** Deployable application with a source, processes, resource requests, and settings. */
 declare class App extends Declared<"app"> {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
+    /** Environment variables for every process of this app. */
+    readonly env?: { readonly [key: string]: ProgramValue };
     /** Unique app name within the backend. The document writes it as `app:<name>`. */
     readonly id: `app:${string}`;
     /** Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process. */
@@ -68,12 +141,19 @@ declare class App extends Declared<"app"> {
 export type { App };
 
 /** Deployable application with a source, processes, resource requests, and settings. */
-declare class AppWith<Processes extends string, Resources extends string, Settings extends { readonly [key: string]: Setting }> extends App {
+declare class AppWith<Processes extends string, Resources extends { readonly [key: string]: Request | App | ProcessHandle }, Settings extends { readonly [key: string]: Setting }> extends App {
     readonly processes: { readonly [Key in Processes]: ProcessHandle };
-    readonly resources: { readonly [Key in Resources]: Request | App | ProcessHandle };
+    readonly resources: Resources;
     readonly settings: Settings;
 }
 export type { AppWith };
+
+export type ArchiveDeletion = {
+    /** Credential variable prefix for deletion. The writer uses a different credential. */
+    readonly credential: string;
+    /** Machine that runs retention. It must not write archives. Omit to run retention through the operator. */
+    readonly on?: Machine;
+};
 
 /** Maximum start attempts. Accepts a positive count or `unlimited`. */
 export type Attempts = "unlimited" | number;
@@ -98,8 +178,10 @@ export type Backend = {
     readonly registries?: { readonly [key: string]: RegistryConnection };
     /** Repository that receives images built from this definition and the source of each, such as `ghcr.io/acme/shop`. An environment can name its own. */
     readonly registry?: ImageRepository;
-    /** Definition schema version emitted by the SDK. */
+    /** Version of the SDK that emitted the definition. */
     readonly schema: string;
+    /** Default sources for application values, supplier credentials and state credentials. Each unspecified scope uses the process environment. */
+    readonly secrets?: SecretSources;
     /** Existing dedicated store for remote state. A bucket must support conditional object writes and be separate from the backup bucket. */
     readonly state?: Store;
     /** Default OpenTelemetry export destination for application processes. */
@@ -118,8 +200,12 @@ export type BackupSchedule = {
     readonly within?: Duration;
 };
 
-/** Bucket and schedule for recovery copies of databases and key-value stores. */
+/** Store and policy for recovery copies of durable data. */
 declare class Backups extends Declared<"backups"> {
+    /** Distinct credential used to remove expired archives and unfinished uploads. */
+    readonly deletion?: ArchiveDeletion;
+    /** Duration of the object lock placed on every completed archive, starting at upload. */
+    readonly lock?: Duration;
     /** Copies to take while the engine keeps running. Omit to take copies on request. */
     readonly schedule?: BackupSchedule;
     /** Existing bucket, separate from the backend's state. */
@@ -143,6 +229,13 @@ export type Binary = "present" | {
     readonly file: string;
 };
 
+/** Capacity and optional provider disk type for the boot disk of a new machine. */
+export type BootDisk = {
+    /** Provider disk type. Incus uses the type of its storage pool. Azure boot disks take no provisioned IOPS or throughput. */
+    readonly kind?: DiskKind;
+    readonly size: Size;
+};
+
 /** Object storage bucket with optional sharing, public reads, expiration, and object locks. */
 export type Bucket = {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -159,6 +252,20 @@ export type Bucket = {
     readonly protect?: boolean;
     /** Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `false`. */
     readonly public?: boolean;
+};
+
+export type BuildImages = {
+    readonly builder: string;
+    readonly runtime: string;
+};
+
+export type BurnRate = {
+    /** Fraction of the objective's error budget that can be used in both windows. */
+    readonly budget: number;
+    readonly long: Duration;
+    readonly name: string;
+    readonly severity?: Severity;
+    readonly short: Duration;
 };
 
 /** Server at a provider, or an existing machine reached over SSH. */
@@ -178,7 +285,18 @@ export type Capacity = {
     readonly "incus.machine": import("#providers/incus").Machine;
 };
 
-/** Standalone Docker container with its own lifetime. Docker restarts it after every exit and at boot. */
+/** Continuous collection on the machines of an environment. */
+declare class Collection extends Declared<"collection"> {
+    /** Time between samples on each machine. */
+    readonly every?: Duration;
+    /** Retention for observations on each collecting machine and at the team's store. */
+    readonly retention?: SignalRetention;
+    /** Receiver and query store on a machine of the environment. Omit when an external telemetry receiver stores the team's history. */
+    readonly store?: ObservationStore;
+}
+export type { Collection };
+
+/** Standalone Docker container. Docker restarts continuous containers after exit and at boot. Manual containers run once per request. */
 declare class Container extends Declared<"container"> {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
@@ -186,8 +304,10 @@ declare class Container extends Declared<"container"> {
     readonly aliases?: ReadonlyArray<Address>;
     /** Command arguments replacing the image's default command. The image entry point still runs. */
     readonly command?: readonly [string, ...ReadonlyArray<string>];
+    /** CPUs requested and limited for this container. Omit for no limit. */
+    readonly cpus?: Cpus;
     /** Environment variables passed to the container. */
-    readonly env?: { readonly [key: string]: string };
+    readonly env?: { readonly [key: string]: ProgramValue };
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
     /** Unique container name within its environment. The document writes it as `container:<name>`. */
@@ -196,16 +316,26 @@ declare class Container extends Declared<"container"> {
     readonly image: string;
     /** Readiness and shutdown settings. */
     readonly keep?: Lifecycle;
+    /** Refuse a routed replacement that would have to stop the running container before its successor is ready. */
+    readonly keepRunning?: boolean;
     /** Container removal policy. Defaults to `stable`. */
     readonly lifetime?: Lifetime;
     /** Rotation policy for Docker's `json-file` logging driver. */
     readonly logs?: Logs;
     /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
     readonly mark?: string;
+    /** Memory requested and limited for this container. Omit for no limit. */
+    readonly memory?: Size;
+    /** Named volumes by absolute path in the container. */
+    readonly mounts?: { readonly [key: string]: Volume };
     /** Listening port used by routes and readiness. */
     readonly port?: number;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
+    /** Run continuously or create a fresh container on request. */
+    readonly run?: Run;
+    /** Time an on-demand container may run before it is stopped. */
+    readonly timeout?: Duration;
 }
 export type { Container };
 
@@ -222,6 +352,10 @@ export type Crate = {
     readonly cache?: ReadonlyArray<string>;
     /** Build environment. Every environment deploys the same build, so state values that differ between them as app settings. */
     readonly env?: { readonly [key: string]: string };
+    /** Builder and runtime base images pinned by digest. The builder provides the project's tools. */
+    readonly images?: BuildImages;
+    /** Debian packages installed in the builder or runtime image. */
+    readonly packages?: SystemPackages;
     /** Path of the project relative to the repository root. */
     readonly path: string;
     /** Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets. */
@@ -243,7 +377,7 @@ declare class Daemon extends Declared<"daemon"> {
     /** Working directory. Defaults to the engine directory for the service's scope. */
     readonly cwd?: string;
     /** Process environment. The default `PATH` is used unless overridden here. */
-    readonly env?: { readonly [key: string]: string };
+    readonly env?: { readonly [key: string]: ProgramValue };
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
     /** Unique daemon name within its environment. The document writes it as `daemon:<name>`. */
@@ -258,8 +392,12 @@ declare class Daemon extends Declared<"daemon"> {
     readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
+    /** Run the command to completion on a calendar instead of running as a continuous service. */
+    readonly schedule?: Schedule;
     /** Service manager scope. Defaults to the user scope locally and system scope in named environments. */
     readonly scope?: Scope;
+    /** Time a scheduled command may run before it is stopped. */
+    readonly timeout?: Duration;
     /** Username for a system service. Defaults to `root`. */
     readonly user?: string;
 }
@@ -270,6 +408,8 @@ export type DatabaseUrl = string;
 
 /** Whole days from 1 to 65535, such as `30d`. A day is 24 hours, so `720h` and `P30D` state the same. */
 export type Days = string;
+
+export type DefaultAlert = "route-unreachable" | "backup-late" | "certificate-expiring" | "disk-full" | "dead-job" | "relay-stuck" | "restart-loop" | "database-unreachable" | "rehearsal-late" | "drift";
 
 export type Delivery = {
     readonly "github.delivery": import("#providers/github").Delivery;
@@ -287,6 +427,8 @@ declare class Disk extends Declared<"disk"> {
     readonly detached?: boolean;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
+    /** Filesystem to mount at boot and grow on the attached Linux machine. A blank new disk gets this filesystem. An existing filesystem keeps its data and must have this type. */
+    readonly filesystem?: DiskFilesystem;
     /** Unique disk name within its environment. The document writes it as `disk:<name>`. */
     readonly id: `disk:${string}`;
     /** Type of a new disk. Omit for `gp3` at AWS, `Standard_LRS` at Azure and `pd-standard` at Google Cloud. */
@@ -305,6 +447,8 @@ declare class Disk extends Declared<"disk"> {
     readonly snapshot?: DiskSnapshot;
 }
 export type { Disk };
+
+export type DiskFilesystem = "ext4" | "xfs";
 
 /** Type and speed of a disk at AWS, Azure or Google Cloud. */
 declare class DiskKind extends Declared<"diskKind"> {
@@ -364,6 +508,20 @@ export type Docker = {
 /** Automatic Docker startup policy for the development computer. */
 export type DockerStart = "login";
 
+/** A Dockerfile and its build arguments, context and secret names. */
+export type Dockerfile = {
+    /** Build context relative to the repository root. Defaults to the Dockerfile's folder. */
+    readonly context?: string;
+    /** Build arguments read by `ARG` instructions. */
+    readonly env?: { readonly [key: string]: string };
+    /** Path of the Dockerfile relative to the repository root. */
+    readonly path: string;
+    /** BuildKit secret IDs read by `RUN --mount=type=secret`. Values come from the app secret source. */
+    readonly secrets?: ReadonlyArray<string>;
+    /** Dockerfile stage to export. Defaults to the final stage. */
+    readonly target?: string;
+};
+
 /** Time above zero, such as `30s`, `1h 30m` or `2d`, or in ISO 8601 such as `PT30S`. Units run from weeks to microseconds. A day is 24 hours. */
 export type Duration = string;
 
@@ -379,10 +537,12 @@ declare class Environment extends Declared<"environment"> {
     readonly alerts?: ReadonlyArray<Alert>;
     /** Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons. */
     readonly apps?: ReadonlyArray<App>;
-    /** Destination and schedule of recovery copies of databases and key-value stores. */
+    /** Destination and schedule of recovery copies of databases, key-value stores, buckets, and volumes. */
     readonly backup?: Backups;
     /** BigQuery table that receives the Cloud Billing export of each Google Cloud project, by project ID. `cost` reads the charges of the project there. */
     readonly billingExports?: { readonly [key: string]: string };
+    /** Collect metrics, container output and service journals on each machine continuously. */
+    readonly collection?: Collection;
     /** Containers deployed in this environment. */
     readonly containers?: ReadonlyArray<Container>;
     /** Programs to run under the host service manager. */
@@ -403,8 +563,16 @@ declare class Environment extends Declared<"environment"> {
     readonly label?: string;
     /** Machines available to this environment. Each machine belongs to one environment. */
     readonly machines?: ReadonlyArray<Machine>;
+    /** Recurring window for security and Docker updates and the reboots they require. */
+    readonly maintenance?: Maintenance;
+    /** Placement, lifetime, and default rules of unattended monitoring. */
+    readonly monitoring?: Monitoring;
     /** Private address spaces, subnet membership and static routes. Each network has its own routing table. */
     readonly networks?: ReadonlyArray<Vpc>;
+    /** Availability objectives and their burn rate rules. */
+    readonly objectives?: ReadonlyArray<Objective>;
+    /** SSH source CIDRs for host and provider firewalls. A network with its own operators uses those instead. */
+    readonly operators?: ReadonlyArray<IpNet>;
     /** Settings and native resources of one app that differ in this environment. */
     readonly overrides?: ReadonlyArray<Override>;
     /** Explicit workload and service placement rules. Omit a rule to let the engine choose placement. */
@@ -413,20 +581,24 @@ declare class Environment extends Declared<"environment"> {
     readonly postgres?: { readonly [key: string]: SettingValue };
     /** Prometheus endpoints to scrape while observing the environment. */
     readonly prometheus?: ReadonlyArray<Scrape>;
+    /** Destinations for environment alerts, routed by severity. The last declaration of a receiver name takes effect. */
+    readonly receivers?: ReadonlyArray<AlertReceiver>;
     /** Repository that receives images built for this environment and the source of each. Defaults to the backend's `registry`. */
     readonly registry?: ImageRepository;
     /** Recorded machines to retire explicitly. Removing a machine from `machines` leaves it in place. */
     readonly retireMachines?: ReadonlyArray<RetireMachine>;
     /** Explicit hostname and path mappings for app processes, containers, and identity endpoints. */
     readonly routes?: ReadonlyArray<Route>;
-    /** Secrets configuration name. Defaults to the environment name. */
-    readonly secretConfig?: string;
+    /** Secret source overrides for this environment, inheriting other scopes from the backend. */
+    readonly secrets?: SecretSources;
     /** Overrides for default self-hosted service implementations. */
     readonly selfHosted?: ReadonlyArray<SelfHostedService>;
     /** Copies of disks. */
     readonly snapshots?: ReadonlyArray<DiskSnapshot>;
     /** Override the telemetry collector for this environment. */
     readonly telemetry?: Telemetry;
+    /** Named storage mounted by processes, containers and service instances. */
+    readonly volumes?: ReadonlyArray<Volume>;
     /** Default DNS zone for routes that omit their own zone. The only process that listens in this environment answers at the zone itself until a route names it. */
     readonly zone?: Zone;
 }
@@ -444,6 +616,20 @@ export type Files = {
     readonly folder: string;
     /** Source project that builds the files to serve. */
     readonly from?: Base;
+};
+
+export type Heartbeat = {
+    /** External endpoint that accepts an HTTP POST and reports missed pings. */
+    readonly endpoint: string;
+    /** Minimum time between successful pings. */
+    readonly every: Duration;
+};
+
+/** Contents and POSIX mode of a host file. Keep secrets in secret sources. */
+export type HostFile = {
+    readonly content: string;
+    /** POSIX permission bits as a whole number. Defaults to 420 (0644). */
+    readonly mode?: number;
 };
 
 /** OpenSSH host verification by pinned key or certificate authority. */
@@ -468,8 +654,6 @@ export type HostedService = {
     readonly "digitalocean.spaces": ObjectStorage;
 } | {
     readonly "cloudflare.objectStorage": Record<string, never>;
-} | {
-    readonly "doppler.project": Record<string, never>;
 };
 
 /** HTTP probe path with an optional port prefix, such as `/health` or `:9100/metrics`. */
@@ -509,6 +693,8 @@ declare class Instance extends Declared<"instance"> {
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
+    /** CPUs requested and limited for the self-hosted server. Omit for no limit. */
+    readonly cpus?: Cpus;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
     /** Hosted service that runs this instance. Omit to use the hosted service of the environment or backend for the category, or a machine. */
@@ -519,6 +705,8 @@ declare class Instance extends Declared<"instance"> {
     readonly major?: number;
     /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
     readonly mark?: string;
+    /** Memory requested and limited for the self-hosted server. Omit for its default allocation. */
+    readonly memory?: Size;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     /** Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. A PostgreSQL instance takes a named queue whose receiving app has no database. */
@@ -529,6 +717,10 @@ declare class Instance extends Declared<"instance"> {
     }>];
     /** Resource category this instance serves, such as `postgres` or `bucket`. */
     readonly service: ResourceKind;
+    /** Startup settings of the selected self-hosted engine. PostgreSQL settings replace environment values of the same name. */
+    readonly settings?: { readonly [key: string]: SettingValue };
+    /** Named volume for the self-hosted server's data directory. */
+    readonly volume?: Volume;
 }
 export type { Instance };
 
@@ -587,8 +779,12 @@ declare class Local extends Declared<"local"> {
     readonly instances?: ReadonlyArray<Instance>;
     /** Startup settings for local PostgreSQL servers. Idle transactions time out after one minute by default. */
     readonly postgres?: { readonly [key: string]: SettingValue };
+    /** Source of application values on this computer. Omit to inherit the backend's application source. */
+    readonly secrets?: SecretSource;
     /** Overrides for default self-hosted service implementations on the development computer. */
     readonly selfHosted?: ReadonlyArray<SelfHostedService>;
+    /** Named volumes held by the development computer's Docker engine. */
+    readonly volumes?: ReadonlyArray<Volume>;
 }
 export type { Local };
 
@@ -606,6 +802,8 @@ declare class Machine extends Declared<"machine"> {
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
+    /** Boot disk for a new AWS, Azure, Google Cloud or Incus machine. */
+    readonly boot?: BootDisk;
     /** Server at a provider, or an existing machine reached over SSH. */
     readonly capacity: Capacity;
     /** SSH login, authentication, host verification, routing, and connection settings. */
@@ -618,6 +816,7 @@ declare class Machine extends Declared<"machine"> {
     readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
+    readonly upkeep?: Upkeep;
 }
 export type { Machine };
 
@@ -666,6 +865,14 @@ declare class MachineImage extends Declared<"machineImage"> {
 }
 export type { MachineImage };
 
+/** Repeating window in which one enrolled machine at a time receives security updates, Docker updates and any reboot they require. */
+export type Maintenance = {
+    /** Five-field cron expression in UTC, or with an IANA zone appended in brackets, such as `0 2 * * SUN [Europe/Vienna]`. */
+    readonly opens: string;
+    /** How long the window stays open. Work already dispatched finishes before another host starts. */
+    readonly within: Duration;
+};
+
 /** Private connectivity over an existing overlay network. */
 export type Mesh = {
     readonly "tailscale.tailnet": {
@@ -700,6 +907,25 @@ export type Message = {
     readonly required?: ReadonlyArray<string>;
     readonly type?: JsonType;
 };
+
+export type MissedTimes = "newest" | "all" | "skip";
+
+/** Unattended alert policy and placement. */
+declare class Monitoring extends Declared<"monitoring"> {
+    /** Default rules to disable. A metric alert can also replace a default rule by name. */
+    readonly disabled?: ReadonlyArray<DefaultAlert>;
+    /** Ping an external uptime receiver after a successful evaluation. */
+    readonly heartbeat?: Heartbeat;
+    /** Machine that keeps environment-wide alerts. Omit to use the shared observation store or the first reachable machine in name order. */
+    readonly on?: Machine;
+    /** Machine that probes routes from outside their ingress. Omit to use a different reachable machine in name order. */
+    readonly probeFrom?: Machine;
+    /** Restore scheduled copies into disposable instances and report stale rehearsals. */
+    readonly rehearsals?: Rehearsals;
+    /** Time to retain recovered alerts and their evidence. Omit to keep alert history for 90 days. */
+    readonly retain?: Duration;
+}
+export type { Monitoring };
 
 /** Gateway through which machines without a public address reach the internet. */
 declare class Nat extends Declared<"nat"> {
@@ -755,8 +981,12 @@ export type NodePackage = {
     readonly cache?: ReadonlyArray<string>;
     /** Build environment. Every environment deploys the same build, so state values that differ between them as app settings. */
     readonly env?: { readonly [key: string]: string };
+    /** Builder and runtime base images pinned by digest. The builder provides the project's tools. */
+    readonly images?: BuildImages;
     /** Install the dependencies of a pnpm workspace's root too, for a build that runs tools declared there. npm, Yarn and Bun always install them. */
     readonly includeWorkspaceRoot?: boolean;
+    /** Debian packages installed in the builder or runtime image. */
+    readonly packages?: SystemPackages;
     /** Path of the project relative to the repository root. */
     readonly path: string;
     /** Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets. */
@@ -770,6 +1000,34 @@ export type ObjectStorage = {
     /** Provider region for the bucket. */
     readonly region: string;
 };
+
+/** Availability objective for a probe, with error budget thresholds. */
+declare class Objective extends Declared<"objective"> {
+    readonly alerts?: ReadonlyArray<BurnRate>;
+    /** An HTTP, HTTPS, TCP, or TLS endpoint. TCP endpoints include the port. */
+    readonly endpoint: string;
+    readonly every: Duration;
+    readonly name: string;
+    /** Machine that runs this probe. Defaults to the public route probe machine, then the monitoring machine. */
+    readonly on?: Machine;
+    /** Expected available fraction over the window, such as 0.999. */
+    readonly target: number;
+    /** Maximum time to wait for an answer. Defaults to the check interval. */
+    readonly timeout?: Duration;
+    readonly window: Duration;
+}
+export type { Objective };
+
+/** An OTLP receiver and observation history that the team can query. */
+declare class ObservationStore extends Declared<"observationStore"> {
+    /** Receiver base URL reachable from the collecting machines, app containers and team clients. */
+    readonly endpoint: string;
+    /** IP address and port the receiver listens on, such as `10.20.0.4:4318` or `[::]:4318`. */
+    readonly listen: string;
+    /** Machine that serves the shared observation history. */
+    readonly on: Machine;
+}
+export type { ObservationStore };
 
 export type Origin = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
@@ -790,6 +1048,8 @@ export type Otlp = {
 
 export type OtlpProtocol = "grpc" | "http/protobuf" | "http/json";
 
+export type Overlap = "skip" | "queue" | "allow";
+
 /** Values of one app that differ in an environment. */
 declare class Override extends Declared<"override"> {
     /** App receiving the overrides. */
@@ -809,6 +1069,10 @@ export type Package = {
     readonly cache?: ReadonlyArray<string>;
     /** Build environment. Every environment deploys the same build, so state values that differ between them as app settings. */
     readonly env?: { readonly [key: string]: string };
+    /** Builder and runtime base images pinned by digest. The builder provides the project's tools. */
+    readonly images?: BuildImages;
+    /** Debian packages installed in the builder or runtime image. */
+    readonly packages?: SystemPackages;
     /** Path of the project relative to the repository root. */
     readonly path: string;
     /** Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets. */
@@ -827,8 +1091,8 @@ declare class Place extends Declared<"place"> {
     readonly on?: Machine | ReadonlyArray<Machine>;
     /** Copies of a continuous process. Defaults to 1. Other workloads support one copy. Hosted services manage their own replicas. */
     readonly replicas?: Replicas;
-    /** Process, container, daemon, named instance, or resource category to place. */
-    readonly workload: ResourceKind | App | ProcessHandle | Container | Daemon | Instance;
+    /** Process, container, daemon, volume, named instance, or resource category to place. */
+    readonly workload: ResourceKind | App | ProcessHandle | Container | Daemon | Instance | Volume;
 }
 export type { Place };
 
@@ -870,19 +1134,25 @@ export type Process = {
     readonly cpus?: Cpus;
     /** Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command. */
     readonly entry?: readonly [string, ...ReadonlyArray<string>];
+    /** Environment values for this process. These replace app environment values under the same variable names. */
+    readonly env?: { readonly [key: string]: ProgramValue };
     /** Number of GPUs required per replica. Omit to request none. */
     readonly gpus?: number;
     /** Readiness criteria and shutdown behavior. */
     readonly keep?: Lifecycle;
     /** Memory requested and limited per replica. Omit for no limit. */
     readonly memory?: Size;
+    /** Named volumes by absolute path in the container. */
+    readonly mounts?: { readonly [key: string]: Volume };
     /** Listening port used by routes and readiness. Static file servers default to 8787. Tasks cannot listen on a port. */
     readonly port?: number;
-    /** What runs the command: `continuous`, `release` for once before each release starts, or `seed` for once on a new database of this app. */
-    readonly run?: "continuous" | "release" | {
+    /** Run continuously, once per release, as a seed for a new database, on a schedule, or on request. */
+    readonly run?: "continuous" | "release" | "manual" | {
         readonly seed: string | {
             readonly postgres: Postgres;
         };
+    } | {
+        readonly schedule: Schedule;
     };
     /** Time one run of a task may take before it is stopped and counts as failed. Omit for no limit. Continuous processes take none. */
     readonly timeout?: Duration;
@@ -890,6 +1160,40 @@ export type Process = {
 
 /** Address of an app's process, such as `app:shop/process:web`. */
 export type ProcessReference = App | ProcessHandle;
+
+/** Environment value supplied to a program as text, a reference, or a join of values. */
+export type ProgramValue = {
+    readonly connectionField: {
+        readonly app?: App;
+        readonly field: Property;
+        readonly key: string;
+    };
+} | {
+    readonly appSetting: {
+        readonly app?: App;
+        readonly key: string;
+    };
+} | {
+    readonly namedSecret: {
+        readonly name: string;
+    };
+} | {
+    readonly publicUrl: {
+        readonly domain: string;
+        readonly local?: string;
+    };
+} | {
+    readonly machineAddress: {
+        readonly local?: string;
+        readonly machine: Machine;
+    };
+} | {
+    readonly join: {
+        readonly parts: ReadonlyArray<ProgramValue>;
+    };
+} | string;
+
+export type Property = "host" | "port" | "user" | "password" | "database" | "url" | "poolUrl" | "endpoint" | "region" | "bucket" | "accessKeyId" | "secretAccessKey" | "forcePathStyle" | "requestChecksumCalculation" | "prefix" | "store" | "name" | "app" | "readUrl" | "tls" | "issuer" | "discoveryUrl" | "jwksUrl" | "audience" | "clientId" | "clientSecret" | "callback" | "scopes";
 
 /** Job queue. A name lets another app receive its jobs. A queue without a name belongs to its app. */
 export type Queue = {
@@ -905,12 +1209,14 @@ export type Queue = {
     readonly name?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
-    /** Retention of completed and dead-letter jobs. Defaults to 7 days. */
+    /** Retention from completion or failure. Defaults to 7 days. Dead letters also wait for alert delivery or manual release. */
     readonly retention?: Duration;
 };
 
-/** When a started workload counts as ready: on the word of systemd's notify protocol, or once a probe answers. */
-export type Ready = "notify" | {
+export type Readiness = "notify" | Ready;
+
+/** The workload is ready once the probe answers. */
+export type Ready = {
     readonly http: HttpProbe;
     readonly within?: Duration;
 } | {
@@ -941,13 +1247,24 @@ export type ReceivedQueue = {
     readonly name: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
-    /** Retention of completed and dead-letter jobs. Defaults to 7 days. */
+    /** Retention from completion or failure. Defaults to 7 days. Dead letters also wait for alert delivery or manual release. */
     readonly retention?: Duration;
 };
 
 /** How the engine and the Docker of each machine connect to an image registry. */
 export type RegistryConnection = "http" | {
     readonly authority: string;
+};
+
+export type Rehearsals = {
+    /** Time between rehearsal attempts for each archive subject. */
+    readonly every: Interval;
+    /** Time since the last successful rehearsal before the alert fires. */
+    readonly freshFor: Duration;
+    /** Machine that runs disposable restorations. Defaults to the monitoring machine. */
+    readonly on?: Machine;
+    /** Maximum time for one rehearsal. Defaults to the interval between attempts. */
+    readonly within?: Duration;
 };
 
 /** Number of copies, or `each` for one on every eligible machine. */
@@ -1051,6 +1368,8 @@ declare class Route extends Declared<"route"> {
 }
 export type { Route };
 
+export type Run = "continuous" | "manual";
+
 export type S3Compatible = {
     readonly bucket: string;
     /** Credential variable prefix for the S3-compatible store. */
@@ -1059,6 +1378,16 @@ export type S3Compatible = {
     readonly endpoint: string;
     /** Region that signs the requests, as the store documents it. */
     readonly region: string;
+};
+
+/** A calendar command, with rules for runs missed during downtime and runs due while another is still active. */
+export type Schedule = {
+    /** Five-field cron expression with an optional time zone, such as `0 2 * * * [Europe/Vienna]`. The default zone is UTC. */
+    readonly cron: string;
+    /** Run the newest missed time, all missed times, or skip missed times. */
+    readonly missed?: MissedTimes;
+    /** Skip a run when another is active, wait for the earlier one, or allow both to run. */
+    readonly overlap?: Overlap;
 };
 
 export type SchemaRisk = "drop-schema" | "drop-table" | "drop-column" | "drop-sequence" | "drop-type" | "alter-column-type" | "restart-sequence" | "expose-rows";
@@ -1070,6 +1399,8 @@ export type Scope = "user" | "system";
 declare class Scrape extends Declared<"scrape"> {
     /** Exact HTTP or HTTPS metrics endpoint, including its path. */
     readonly endpoint: string;
+    /** Stable name for this endpoint within the service. Defaults to its host, port and path. */
+    readonly instance?: string;
     /** Maximum response size to ingest from this endpoint. Defaults to 16 MiB. */
     readonly maximum?: Size;
     /** Service name in the captured metrics, and any name for a service outside this environment. Use an app's own name to read its metrics beside its containers. */
@@ -1079,19 +1410,119 @@ declare class Scrape extends Declared<"scrape"> {
 }
 export type { Scrape };
 
+/** Location of the age post-quantum identity that opens the sealed file. */
+export type SealedFileIdentity = string | {
+    /** Identity file relative to the engine user's home directory. */
+    readonly file: string;
+};
+
+/** Existing source of named secret values. The definition holds locations and credential variable names. */
+export type SecretSource = {
+    readonly environmentSecrets: Record<string, never>;
+} | {
+    readonly sealedFile: {
+        readonly file: string;
+        readonly identity: SealedFileIdentity;
+    };
+} | {
+    readonly "doppler.project": {
+        readonly config: string;
+        readonly project: string;
+        /** Variable holding the Doppler token. Omit to read DOPPLER_TOKEN. */
+        readonly token?: string;
+    };
+} | {
+    readonly "aws.secretsManager": {
+        /** Credential variable prefix. Omit to allow the machine's AWS identity. */
+        readonly credential?: string;
+        /** AWS region. Omit to use the region of the active AWS configuration. */
+        readonly region?: string;
+        /** Secret name or ARN. */
+        readonly secret: string;
+        /** Version stage. Omit to read AWSCURRENT. */
+        readonly stage?: string;
+    };
+} | {
+    readonly "google.secretManager": {
+        /** Credential variable prefix. Omit to allow Google Application Default Credentials. */
+        readonly credential?: string;
+        /** API endpoint for a regional secret. Omit to use the global endpoint. */
+        readonly endpoint?: string;
+        /** Full secret resource name, such as projects/my-project/secrets/application. */
+        readonly secret: string;
+        /** Version number or alias. Omit to read latest. */
+        readonly version?: string;
+    };
+} | {
+    readonly "azure.keyVault": {
+        /** Credential variable prefix. Omit to allow the machine's Azure identity. */
+        readonly credential?: string;
+        readonly secret: string;
+        readonly vault: string;
+        /** Version identifier. Omit to read the current version. */
+        readonly version?: string;
+    };
+} | {
+    readonly openBao: {
+        readonly endpoint: string;
+        readonly mount: string;
+        /** Namespace containing the mount. */
+        readonly namespace?: string;
+        readonly path: string;
+        /** Variable holding the OpenBao token. Omit to read BAO_TOKEN. */
+        readonly token?: string;
+        /** Version number. Omit to read the current entry. */
+        readonly version?: number;
+    };
+};
+
+/** Independent sources for application values, supplier credentials and state credentials. Omitted environment fields inherit the backend's choice. */
+export type SecretSources = {
+    /** Program settings, build inputs, telemetry headers and alert destinations. */
+    readonly application?: SecretSource;
+    /** State store credentials and the ZIRBANA_ROOT_KEY identity. */
+    readonly state?: SecretSource;
+    /** Machine keys, cloud and registry logins, archive and deletion credentials. */
+    readonly suppliers?: SecretSource;
+};
+
 /** Self-hosted service implementation that replaces the default for its category. */
 export type SelfHostedService = "redis" | "rustfs";
 
 /** Application setting supplied as a plain value or retrieved from the secret store. */
 export type Setting = {
-    readonly secret: Record<string, never>;
+    readonly secret: {
+        readonly name?: string;
+    };
+} | {
+    readonly localSetting: {
+        readonly local: SettingValue;
+        readonly value: SettingValue;
+    };
 } | SettingValue;
 
 /** Text, a whole number or a boolean. */
 export type SettingValue = string | number | boolean;
 
+export type Severity = "info" | "warning" | "error" | "critical";
+
 /** Shutdown signal name without the `SIG` prefix. */
 export type Signal = "HUP" | "INT" | "QUIT" | "KILL" | "USR1" | "USR2" | "TERM" | "WINCH";
+
+export type SignalLimit = {
+    /** Maximum age from receipt. */
+    readonly age?: Duration;
+    /** Maximum compressed bytes awaiting export per destination. Oldest deliveries drop first. */
+    readonly backlog?: Size;
+    /** Maximum total compressed payload bytes. Omit to limit by age alone. */
+    readonly size?: Size;
+};
+
+export type SignalRetention = {
+    readonly logs?: SignalLimit;
+    readonly metrics?: SignalLimit;
+    readonly traces?: SignalLimit;
+};
 
 /** Bytes above zero and below 8 EiB, as a plain count or with an SI or IEC unit such as `50 MB` or `8GiB`. */
 export type Size = string;
@@ -1102,6 +1533,8 @@ export type SnapshotSource = Disk | Machine;
 /** Application source to build, static files to serve, or an existing container image. */
 export type Source = {
     readonly files: Files;
+} | {
+    readonly dockerfile: Dockerfile;
 } | {
     readonly image: Image;
 } | Base;
@@ -1239,13 +1672,18 @@ export type Supervision = {
     /** Maximum number of start attempts. Unlimited by default. */
     readonly attempts?: Attempts;
     /** Readiness probe. A daemon is ready at startup by default. */
-    readonly ready?: Ready;
+    readonly ready?: Readiness;
     /** Restart policy after exit. Daemons restart after failure by default. */
     readonly restart?: Restart;
     /** Start automatically at login for user daemons and at boot for system daemons. */
     readonly start?: Start;
     /** Shutdown signal and grace period. */
     readonly stop?: Stop;
+};
+
+export type SystemPackages = {
+    readonly builder?: ReadonlyArray<string>;
+    readonly runtime?: ReadonlyArray<string>;
 };
 
 /** OpenTelemetry collector that receives the metrics, logs and traces of every app. */
@@ -1269,7 +1707,38 @@ declare class Telemetry extends Declared<"telemetry"> {
 }
 export type { Telemetry };
 
+/** Packages, files, kernel settings and inbound traffic the engine maintains on this Linux host. */
+export type Upkeep = {
+    /** Plain text files, keyed by absolute host path. Removing a path leaves its file in place. */
+    readonly files?: { readonly [key: string]: HostFile };
+    /** Use a host firewall with the same SSH operators and public routes as the provider. Requires nftables and systemd. */
+    readonly firewall?: boolean;
+    /** Native package names to keep installed. Removing a name leaves its package installed. */
+    readonly packages?: ReadonlyArray<string>;
+    /** Kernel settings written to the running kernel and kept at boot. Removing a setting clears its boot declaration. */
+    readonly sysctls?: { readonly [key: string]: string };
+};
+
 export type Visibility = "public" | "private";
+
+/** Named storage that outlives the workloads mounting it. */
+declare class Volume extends Declared<"volume"> {
+    /** Native ID of an existing object to take over. The engine then manages it as one it created. */
+    readonly adopt?: string;
+    /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
+    readonly aliases?: ReadonlyArray<Address>;
+    /** Disk holding this volume. It must be attached with a filesystem. Omit for storage on the chosen machine's Docker engine. */
+    readonly disk?: Disk;
+    /** Native ID of an object to read. The engine uses it and never changes or removes it. */
+    readonly existing?: string;
+    /** Unique volume name within its environment. The document writes it as `volume:<name>`. */
+    readonly id: `volume:${string}`;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
+    /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
+    readonly protect?: boolean;
+}
+export type { Volume };
 
 /** Private address space with its subnets and routes. */
 declare class Vpc extends Declared<"vpc"> {
@@ -1287,7 +1756,7 @@ declare class Vpc extends Declared<"vpc"> {
     readonly ipv6?: boolean;
     /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
     readonly mark?: string;
-    /** Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH. */
+    /** SSH source CIDRs for this network, in place of the environment's operators. Required for public SSH on a new provider network when the environment has none. */
     readonly operators?: ReadonlyArray<IpNet>;
     /** Other networks in this environment to peer with. Declare each peering once. */
     readonly peers?: ReadonlyArray<Vpc>;
@@ -1323,19 +1792,25 @@ declare class ProcessHandle extends Declared<"process"> {
     readonly cpus?: Cpus;
     /** Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command. */
     readonly entry?: readonly [string, ...ReadonlyArray<string>];
+    /** Environment values for this process. These replace app environment values under the same variable names. */
+    readonly env?: { readonly [key: string]: ProgramValue };
     /** Number of GPUs required per replica. Omit to request none. */
     readonly gpus?: number;
     /** Readiness criteria and shutdown behavior. */
     readonly keep?: Lifecycle;
     /** Memory requested and limited per replica. Omit for no limit. */
     readonly memory?: Size;
+    /** Named volumes by absolute path in the container. */
+    readonly mounts?: { readonly [key: string]: Volume };
     /** Listening port used by routes and readiness. Static file servers default to 8787. Tasks cannot listen on a port. */
     readonly port?: number;
-    /** What runs the command: `continuous`, `release` for once before each release starts, or `seed` for once on a new database of this app. */
-    readonly run?: "continuous" | "release" | {
+    /** Run continuously, once per release, as a seed for a new database, on a schedule, or on request. */
+    readonly run?: "continuous" | "release" | "manual" | {
         readonly seed: string | {
             readonly postgres: Postgres;
         };
+    } | {
+        readonly schedule: Schedule;
     };
     /** Time one run of a task may take before it is stopped and counts as failed. Omit for no limit. Continuous processes take none. */
     readonly timeout?: Duration;
@@ -1358,9 +1833,82 @@ export function acme(...stated: unknown[]): unknown {
  * @param rule Rule as name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held. The name tells its alerts from those of the other rules.
  * @param metric Name of the metric whose series the rule judges.
  */
-export function alert(rule: string, metric: string, options?: Pick<Alert, "rate" | "service">): Alert;
+export function alert(rule: string, metric: string, options?: Pick<Alert, "rate" | "service" | "severity">): Alert;
 export function alert(...stated: unknown[]): unknown {
     return build({"arguments":["rule","metric"],"builder":"alert","kind":"alert"}, stated);
+}
+
+/** Named destination for firing alerts and their recoveries. */
+export function alertReceiver(name: string, transport: AlertTransport, options?: Pick<AlertReceiver, "minimum" | "timeout">): AlertReceiver;
+export function alertReceiver(...stated: unknown[]): unknown {
+    return build({"arguments":["name","transport"],"builder":"alertReceiver","kind":"alertReceiver"}, stated);
+}
+
+/** POST a JSON notification to an HTTP or HTTPS receiver. */
+export function alertWebhook(endpoint: string, options?: {
+    /** Request headers and the variable names that supply their values. */
+    readonly headers?: { readonly [key: string]: string };
+}): {
+    readonly alertWebhook: {
+        readonly endpoint: string;
+        /** Request headers and the variable names that supply their values. */
+        readonly headers?: { readonly [key: string]: string };
+    };
+};
+export function alertWebhook(...stated: unknown[]): unknown {
+    return build({"arguments":["endpoint"],"builder":"alertWebhook","kind":"AlertTransport","tag":"alertWebhook"}, stated);
+}
+
+/**
+ * Post firing and recovery messages through a Slack incoming webhook.
+ *
+ * @param url Variable holding the complete Slack incoming webhook URL.
+ */
+export function alertSlack(url: string): {
+    readonly alertSlack: {
+        /** Variable holding the complete Slack incoming webhook URL. */
+        readonly url: string;
+    };
+};
+export function alertSlack(...stated: unknown[]): unknown {
+    return build({"arguments":["url"],"builder":"alertSlack","kind":"AlertTransport","tag":"alertSlack"}, stated);
+}
+
+/**
+ * Trigger and resolve through the PagerDuty Events API v2 integration.
+ *
+ * @param routingKey Variable holding the Events API v2 integration key.
+ */
+export function alertPagerDuty(routingKey: string, options?: {
+    /** Override the PagerDuty Events API v2 enqueue URL. */
+    readonly endpoint?: string;
+}): {
+    readonly alertPagerDuty: {
+        /** Override the PagerDuty Events API v2 enqueue URL. */
+        readonly endpoint?: string;
+        /** Variable holding the Events API v2 integration key. */
+        readonly routingKey: string;
+    };
+};
+export function alertPagerDuty(...stated: unknown[]): unknown {
+    return build({"arguments":["routingKey"],"builder":"alertPagerDuty","kind":"AlertTransport","tag":"alertPagerDuty"}, stated);
+}
+
+/**
+ * Send a message through an SMTP relay for each firing alert and its recovery.
+ *
+ * @param relay Variable holding the SMTP relay URL, including credentials when required.
+ */
+export function alertMail(relay: string, from: string, to: string): {
+    readonly alertMail: {
+        readonly from: string;
+        /** Variable holding the SMTP relay URL, including credentials when required. */
+        readonly relay: string;
+        readonly to: string;
+    };
+};
+export function alertMail(...stated: unknown[]): unknown {
+    return build({"arguments":["relay","from","to"],"builder":"alertMail","kind":"AlertTransport","tag":"alertMail"}, stated);
 }
 
 /**
@@ -1369,14 +1917,16 @@ export function alert(...stated: unknown[]): unknown {
  * @param name Unique app name within the backend. The document writes it as `app:<name>`.
  * @param source Application build input, static files, or prebuilt image.
  */
-export function app<Processes extends string = never, Resources extends string = never, Settings extends { readonly [key: string]: Setting } = never>(name: string, source: Source, options?: Pick<App, "aliases" | "protect"> & {
+export function app<Input extends Source, Processes extends string = never, Resources extends { readonly [key: string]: Request | App | ProcessHandle } = Record<never, never>, Settings extends { readonly [key: string]: Setting } = Record<never, never>>(name: string, source: Input, options?: Pick<App, "aliases" | "protect"> & {
+    /** Environment variables for every process of this app. */
+    readonly env?: ProgramEnvironment<Resources, Settings, Input>;
     /** Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process. */
-    readonly processes?: { readonly [Key in Processes]: Process };
+    readonly processes?: { readonly [Key in Processes]: Omit<Process, "env"> & { readonly env?: ProgramEnvironment<Resources, Settings, Input> } };
     /** Resource and process requests keyed by the names the app uses to access them. */
-    readonly resources?: { readonly [Key in Resources]: Request | App | ProcessHandle };
+    readonly resources?: Resources;
     /** Application settings keyed by name. Plain values can be overridden per environment. */
     readonly settings?: Settings;
-}): AppWith<Processes, Resources, Settings>;
+}): AppWith<Processes, Resources, Settings> & { readonly source: Input };
 export function app(...stated: unknown[]): unknown {
     return build({"arguments":["id","source"],"builder":"app","converted":{"processes":{"children":{"builder":"app","field":"processes","implied":"web","kind":"process","row":"Process"}},"resources":{"linked":{"child":{"builder":"app","field":"processes","implied":"web","kind":"process","row":"Process"},"shape":"Request","tag":"process"}}},"identity":["id","app"],"kind":"app"}, stated);
 }
@@ -1387,6 +1937,7 @@ export type BackendOptions = Pick<Backend,
     | "network"
     | "registries"
     | "registry"
+    | "secrets"
     | "state"
     | "timeout"
 > & Undeclared;
@@ -1408,11 +1959,11 @@ export function backend(...stated: unknown[]): unknown {
 }
 
 /**
- * Bucket and schedule for recovery copies of databases and key-value stores.
+ * Store and policy for recovery copies of durable data.
  *
  * @param store Existing bucket, separate from the backend's state.
  */
-export function backups(store: Store, options?: Pick<Backups, "schedule">): Backups;
+export function backups(store: Store, options?: Pick<Backups, "deletion" | "lock" | "schedule">): Backups;
 export function backups(...stated: unknown[]): unknown {
     return build({"arguments":["store"],"builder":"backups","kind":"backups"}, stated);
 }
@@ -1426,7 +1977,9 @@ export function node(path: string, options?: Pick<NodePackage,
     | "build"
     | "cache"
     | "env"
+    | "images"
     | "includeWorkspaceRoot"
+    | "packages"
     | "secrets"
 >): {
     readonly node: NodePackage;
@@ -1436,7 +1989,7 @@ export function node(...stated: unknown[]): unknown {
 }
 
 /**
- * A project folder of a uv workspace. Each process states its `entry`.
+ * A Python project folder locked by uv, Poetry or pip. Each process states its `entry`.
  *
  * @param path Path of the project relative to the repository root.
  */
@@ -1444,6 +1997,8 @@ export function python(path: string, options?: Pick<Package,
     | "build"
     | "cache"
     | "env"
+    | "images"
+    | "packages"
     | "secrets"
 >): {
     readonly python: Package;
@@ -1461,6 +2016,8 @@ export function dotnet(path: string, options?: Pick<Package,
     | "build"
     | "cache"
     | "env"
+    | "images"
+    | "packages"
     | "secrets"
 >): {
     readonly dotnet: Package;
@@ -1479,6 +2036,8 @@ export function rust(path: string, options?: Pick<Crate,
     | "build"
     | "cache"
     | "env"
+    | "images"
+    | "packages"
     | "secrets"
 >): {
     readonly rust: Crate;
@@ -1503,8 +2062,20 @@ export function ssh(...stated: unknown[]): unknown {
     return build({"builder":"ssh","kind":"Capacity","tag":"ssh"}, stated);
 }
 
+export type CollectionOptions = Pick<Collection, "every" | "retention"> & Undeclared;
+
 /**
- * Standalone Docker container with its own lifetime. Docker restarts it after every exit and at boot.
+ * Continuous collection on the machines of an environment.
+ *
+ * @param declarations What it holds, as the builders return it, and one object with its options.
+ */
+export function collection(...declarations: (Declared<"observationStore"> | CollectionOptions)[]): Collection;
+export function collection(...stated: unknown[]): unknown {
+    return build({"builder":"collection","declarations":{"observationStore":"store"},"kind":"collection"}, stated);
+}
+
+/**
+ * Standalone Docker container. Docker restarts continuous containers after exit and at boot. Manual containers run once per request.
  *
  * @param name Unique container name within its environment. The document writes it as `container:<name>`.
  */
@@ -1512,16 +2083,24 @@ export function container(name: string, options: Pick<Container,
     | "adopt"
     | "aliases"
     | "command"
-    | "env"
+    | "cpus"
     | "existing"
     | "image"
     | "keep"
+    | "keepRunning"
     | "lifetime"
     | "logs"
     | "mark"
+    | "memory"
+    | "mounts"
     | "port"
     | "protect"
->): Container;
+    | "run"
+    | "timeout"
+> & {
+    /** Environment variables passed to the container. */
+    readonly env?: ProgramEnvironment;
+}): Container;
 export function container(...stated: unknown[]): unknown {
     return build({"arguments":["id"],"builder":"container","identity":["id","container"],"kind":"container"}, stated);
 }
@@ -1538,16 +2117,20 @@ export function daemon(name: string, options: Pick<Daemon,
     | "binary"
     | "command"
     | "cwd"
-    | "env"
     | "existing"
     | "keep"
     | "limits"
     | "logs"
     | "mark"
     | "protect"
+    | "schedule"
     | "scope"
+    | "timeout"
     | "user"
->): Daemon;
+> & {
+    /** Process environment. The default `PATH` is used unless overridden here. */
+    readonly env?: ProgramEnvironment;
+}): Daemon;
 export function daemon(...stated: unknown[]): unknown {
     return build({"arguments":["id"],"builder":"daemon","identity":["id","daemon"],"kind":"daemon"}, stated);
 }
@@ -1558,6 +2141,7 @@ export type DiskOptions = Pick<Disk,
     | "credential"
     | "detached"
     | "existing"
+    | "filesystem"
     | "mark"
     | "on"
     | "placement"
@@ -1610,9 +2194,11 @@ export type EnvironmentOptions = Pick<Environment,
     | "billingExports"
     | "hosted"
     | "label"
+    | "maintenance"
+    | "operators"
     | "postgres"
     | "registry"
-    | "secretConfig"
+    | "secrets"
     | "selfHosted"
     | "zone"
 > & Undeclared;
@@ -1625,7 +2211,9 @@ export type EnvironmentOptions = Pick<Environment,
  */
 export function environment(name: string, ...declarations: (Declared<
     | "alert"
+    | "alertReceiver"
     | "backups"
+    | "collection"
     | "container"
     | "daemon"
     | "disk"
@@ -1634,6 +2222,8 @@ export function environment(name: string, ...declarations: (Declared<
     | "instance"
     | "machine"
     | "machineImage"
+    | "monitoring"
+    | "objective"
     | "override"
     | "place"
     | "reservedAddress"
@@ -1641,10 +2231,11 @@ export function environment(name: string, ...declarations: (Declared<
     | "route"
     | "scrape"
     | "telemetry"
+    | "volume"
     | "vpc"
 > | EnvironmentOptions)[]): Environment;
 export function environment(...stated: unknown[]): unknown {
-    return build({"arguments":["id"],"builder":"environment","declarations":{"alert":["alerts"],"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","vpc":["networks"]},"identity":["id","environment"],"kind":"environment"}, stated);
+    return build({"arguments":["id"],"builder":"environment","declarations":{"alert":["alerts"],"alertReceiver":["receivers"],"backups":"backup","collection":"collection","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"monitoring":"monitoring","objective":["objectives"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","volume":["volumes"],"vpc":["networks"]},"identity":["id","environment"],"kind":"environment"}, stated);
 }
 
 export type IngressOptions = Pick<Ingress, "addresses" | "ttl"> & Undeclared;
@@ -1669,12 +2260,16 @@ export function ingress(...stated: unknown[]): unknown {
 export function instance(service: ResourceKind, name: string, options?: Pick<Instance,
     | "adopt"
     | "aliases"
+    | "cpus"
     | "existing"
     | "hosted"
     | "major"
     | "mark"
+    | "memory"
     | "protect"
     | "serves"
+    | "settings"
+    | "volume"
 >): Instance;
 export function instance(...stated: unknown[]): unknown {
     return build({"arguments":["service","id"],"builder":"instance","identity":["id","instance"],"kind":"instance"}, stated);
@@ -1700,16 +2295,26 @@ export function expiring(...stated: unknown[]): unknown {
     return build({"arguments":["time"],"builder":"expiring","kind":"Lifetime","tag":"expiring"}, stated);
 }
 
-export type LocalOptions = Pick<Local, "docker" | "postgres" | "selfHosted"> & Undeclared;
+export type LocalOptions = Pick<Local,
+    | "docker"
+    | "postgres"
+    | "secrets"
+    | "selfHosted"
+> & Undeclared;
 
 /**
  * Development configuration for the computer running the engine.
  *
  * @param declarations What it holds, as the builders return it, and one object with its options.
  */
-export function local(...declarations: (Declared<"container" | "daemon" | "instance"> | LocalOptions)[]): Local;
+export function local(...declarations: (Declared<
+    | "container"
+    | "daemon"
+    | "instance"
+    | "volume"
+> | LocalOptions)[]): Local;
 export function local(...stated: unknown[]): unknown {
-    return build({"builder":"local","declarations":{"container":["containers"],"daemon":["daemons"],"instance":["instances"]},"kind":"local"}, stated);
+    return build({"builder":"local","declarations":{"container":["containers"],"daemon":["daemons"],"instance":["instances"],"volume":["volumes"]},"kind":"local"}, stated);
 }
 
 /**
@@ -1721,10 +2326,12 @@ export function local(...stated: unknown[]): unknown {
 export function machine(name: string, capacity: Capacity, options?: Pick<Machine,
     | "adopt"
     | "aliases"
+    | "boot"
     | "connection"
     | "existing"
     | "mark"
     | "protect"
+    | "upkeep"
 >): Machine;
 export function machine(...stated: unknown[]): unknown {
     return build({"arguments":["id","capacity"],"builder":"machine","identity":["id","machine"],"kind":"machine"}, stated);
@@ -1747,6 +2354,19 @@ export function machineImage(...stated: unknown[]): unknown {
     return build({"arguments":["id","machine"],"builder":"machineImage","identity":["id","image"],"kind":"machineImage"}, stated);
 }
 
+/** Unattended alert policy and placement. */
+export function monitoring(options?: Pick<Monitoring,
+    | "disabled"
+    | "heartbeat"
+    | "on"
+    | "probeFrom"
+    | "rehearsals"
+    | "retain"
+>): Monitoring;
+export function monitoring(...stated: unknown[]): unknown {
+    return build({"builder":"monitoring","kind":"monitoring"}, stated);
+}
+
 /** Gateway through which machines without a public address reach the internet. */
 export function nat(options?: Pick<Nat,
     | "addresses"
@@ -1760,6 +2380,29 @@ export function nat(options?: Pick<Nat,
 >): Nat;
 export function nat(...stated: unknown[]): unknown {
     return build({"builder":"nat","kind":"nat"}, stated);
+}
+
+/**
+ * Availability objective for a probe, with error budget thresholds.
+ *
+ * @param endpoint An HTTP, HTTPS, TCP, or TLS endpoint. TCP endpoints include the port.
+ * @param target Expected available fraction over the window, such as 0.999.
+ */
+export function objective(name: string, endpoint: string, target: number, window: Duration, every: Duration, options?: Pick<Objective, "alerts" | "on" | "timeout">): Objective;
+export function objective(...stated: unknown[]): unknown {
+    return build({"arguments":["name","endpoint","target","window","every"],"builder":"objective","kind":"objective"}, stated);
+}
+
+/**
+ * An OTLP receiver and observation history that the team can query.
+ *
+ * @param on Machine that serves the shared observation history.
+ * @param listen IP address and port the receiver listens on, such as `10.20.0.4:4318` or `[::]:4318`.
+ * @param endpoint Receiver base URL reachable from the collecting machines, app containers and team clients.
+ */
+export function observationStore(on: Machine, listen: string, endpoint: string): ObservationStore;
+export function observationStore(...stated: unknown[]): unknown {
+    return build({"arguments":["on","listen","endpoint"],"builder":"observationStore","kind":"observationStore"}, stated);
 }
 
 /**
@@ -1790,9 +2433,9 @@ export function override(...stated: unknown[]): unknown {
 /**
  * Placement rule for a workload or service instance, including its eligible machines, replica count and process size.
  *
- * @param workload Process, container, daemon, named instance, or resource category to place.
+ * @param workload Process, container, daemon, volume, named instance, or resource category to place.
  */
-export function place(workload: ResourceKind | App | ProcessHandle | Container | Daemon | Instance, options?: Pick<Place,
+export function place(workload: ResourceKind | App | ProcessHandle | Container | Daemon | Instance | Volume, options?: Pick<Place,
     | "cpus"
     | "gpus"
     | "memory"
@@ -1801,6 +2444,66 @@ export function place(workload: ResourceKind | App | ProcessHandle | Container |
 >): Place;
 export function place(...stated: unknown[]): unknown {
     return build({"arguments":["workload"],"builder":"place","converted":{"workload":{"sole":{"builder":"app","field":"processes","implied":"web","kind":"process","row":"Process"}}},"kind":"place"}, stated);
+}
+
+export function connectionField<Key extends string, Field extends Property>(key: Key, field: Field): {
+    readonly connectionField: { readonly key: Key; readonly field: Field; };
+};
+export function connectionField<Given extends App, Key extends keyof NonNullable<NoInfer<Given>["resources"]> & string, Field extends Fields<Available<NoInfer<Given>["source"]>, NonNullable<NoInfer<Given>["resources"]>[NoInfer<Key>], NoInfer<Given>["source"]>>(key: Key, field: Field, options: { readonly app: Given }): {
+    readonly [declaration]: Declaration;
+    readonly connectionField: { readonly app: Given; readonly key: Key; readonly field: Field; };
+};
+export function connectionField(...stated: unknown[]): unknown {
+    return build({"arguments":["key","field"],"builder":"connectionField","kind":"ProgramValue","tag":"connectionField"}, stated);
+}
+
+export function appSetting<Key extends string>(key: Key): {
+    readonly appSetting: { readonly key: Key; };
+};
+export function appSetting<Given extends App, Key extends keyof NonNullable<NoInfer<Given>["settings"]> & string>(key: Key, options: { readonly app: Given }): {
+    readonly [declaration]: Declaration;
+    readonly appSetting: { readonly app: Given; readonly key: Key; };
+};
+export function appSetting(...stated: unknown[]): unknown {
+    return build({"arguments":["key"],"builder":"appSetting","kind":"ProgramValue","tag":"appSetting"}, stated);
+}
+
+export function namedSecret(name: string): {
+    readonly namedSecret: {
+        readonly name: string;
+    };
+};
+export function namedSecret(...stated: unknown[]): unknown {
+    return build({"arguments":["name"],"builder":"namedSecret","kind":"ProgramValue","tag":"namedSecret"}, stated);
+}
+
+export function publicUrl(domain: string, options?: {
+    readonly local?: string;
+}): {
+    readonly publicUrl: {
+        readonly domain: string;
+        readonly local?: string;
+    };
+};
+export function publicUrl(...stated: unknown[]): unknown {
+    return build({"arguments":["domain"],"builder":"publicUrl","kind":"ProgramValue","tag":"publicUrl"}, stated);
+}
+
+export function machineAddress(machine: Machine, options?: {
+    readonly local?: string;
+}): {
+    readonly machineAddress: {
+        readonly local?: string;
+        readonly machine: Machine;
+    };
+};
+export function machineAddress(...stated: unknown[]): unknown {
+    return build({"arguments":["machine"],"builder":"machineAddress","kind":"ProgramValue","tag":"machineAddress"}, stated);
+}
+
+export function join<const Parts extends ReadonlyArray<ProgramValue>>(parts: Parts): { readonly join: { readonly parts: Parts; } };
+export function join(...stated: unknown[]): unknown {
+    return build({"arguments":["parts"],"builder":"join","kind":"ProgramValue","tag":"join"}, stated);
 }
 
 /** A PostgreSQL database. */
@@ -1902,6 +2605,9 @@ export function receive(...stated: unknown[]): unknown {
 }
 
 /** Request sign-in for an app. Identity provider deployment is unavailable. */
+export function identity(options: Identity & Required<Pick<Identity, "callback">>): {
+    readonly identity: Identity;
+} & { readonly identity: Identity & Required<Pick<Identity, "callback">> };
 export function identity(options?: Identity): {
     readonly identity: Identity;
 };
@@ -1967,17 +2673,78 @@ export function route(...stated: unknown[]): unknown {
  * @param endpoint Exact HTTP or HTTPS metrics endpoint, including its path.
  * @param service Service name in the captured metrics, and any name for a service outside this environment. Use an app's own name to read its metrics beside its containers.
  */
-export function scrape(endpoint: string, service: string, options?: Pick<Scrape, "maximum" | "timeout">): Scrape;
+export function scrape(endpoint: string, service: string, options?: Pick<Scrape, "instance" | "maximum" | "timeout">): Scrape;
 export function scrape(...stated: unknown[]): unknown {
     return build({"arguments":["endpoint","service"],"builder":"scrape","kind":"scrape"}, stated);
 }
 
-/** Value resolved from the environment's secret store. */
+/** Read from the engine's process environment. Supplier and state clients can also use the machine's cloud identity. */
+export function environmentSecrets(): {
+    readonly environmentSecrets: Record<string, never>;
+};
+export function environmentSecrets(...stated: unknown[]): unknown {
+    return build({"builder":"environmentSecrets","kind":"SecretSource","tag":"environmentSecrets"}, stated);
+}
+
+/** An age file relative to the project folder, holding a JSON object of string values. */
+export function sealedFile(file: string, identity: SealedFileIdentity): {
+    readonly sealedFile: {
+        readonly file: string;
+        readonly identity: SealedFileIdentity;
+    };
+};
+export function sealedFile(...stated: unknown[]): unknown {
+    return build({"arguments":["file","identity"],"builder":"sealedFile","kind":"SecretSource","tag":"sealedFile"}, stated);
+}
+
+/** An OpenBao KV v2 entry holding string values. */
+export function openBao(endpoint: string, mount: string, path: string, options?: {
+    /** Namespace containing the mount. */
+    readonly namespace?: string;
+    /** Variable holding the OpenBao token. Omit to read BAO_TOKEN. */
+    readonly token?: string;
+    /** Version number. Omit to read the current entry. */
+    readonly version?: number;
+}): {
+    readonly openBao: {
+        readonly endpoint: string;
+        readonly mount: string;
+        /** Namespace containing the mount. */
+        readonly namespace?: string;
+        readonly path: string;
+        /** Variable holding the OpenBao token. Omit to read BAO_TOKEN. */
+        readonly token?: string;
+        /** Version number. Omit to read the current entry. */
+        readonly version?: number;
+    };
+};
+export function openBao(...stated: unknown[]): unknown {
+    return build({"arguments":["endpoint","mount","path"],"builder":"openBao","kind":"SecretSource","tag":"openBao"}, stated);
+}
+
+/** Value resolved from the environment's secret store, under its stated name or the scoped app variable. */
+export function secret(name: string): { readonly secret: {
+    readonly name?: string;
+} & { readonly name: string } };
+/** Value resolved from the environment's secret store, under its stated name or the scoped app variable. */
 export function secret(): {
-    readonly secret: Record<string, never>;
+    readonly secret: {
+        readonly name?: string;
+    };
 };
 export function secret(...stated: unknown[]): unknown {
-    return build({"builder":"secret","kind":"Setting","tag":"secret"}, stated);
+    return build({"builder":"secret","kind":"Setting","leading":"name","tag":"secret"}, stated);
+}
+
+/** Plain value with a different value of the same type on the development computer. */
+export function localSetting<const Value extends SettingValue>(value: Value, local: Plain<NoInfer<Value>>): {
+    readonly localSetting: {
+        readonly local: SettingValue;
+        readonly value: SettingValue;
+    };
+} & { readonly localSetting: { readonly value: Value; } };
+export function localSetting(...stated: unknown[]): unknown {
+    return build({"arguments":["value","local"],"builder":"localSetting","kind":"Setting","tag":"localSetting"}, stated);
 }
 
 /**
@@ -1991,6 +2758,23 @@ export function files(folder: string, from?: Base): {
 };
 export function files(...stated: unknown[]): unknown {
     return build({"arguments":["folder","from"],"builder":"files","kind":"Source","tag":"files"}, stated);
+}
+
+/**
+ * Build an existing Dockerfile. A process without an `entry` runs the image command.
+ *
+ * @param path Path of the Dockerfile relative to the repository root.
+ */
+export function dockerfile(path: string, options?: Pick<Dockerfile,
+    | "context"
+    | "env"
+    | "secrets"
+    | "target"
+>): {
+    readonly dockerfile: Dockerfile;
+};
+export function dockerfile(...stated: unknown[]): unknown {
+    return build({"arguments":["path"],"builder":"dockerfile","kind":"Source","tag":"dockerfile"}, stated);
 }
 
 /**
@@ -2102,6 +2886,23 @@ export function telemetry(endpoint: string, options?: Pick<Telemetry,
 >): Telemetry;
 export function telemetry(...stated: unknown[]): unknown {
     return build({"arguments":["endpoint"],"builder":"telemetry","kind":"telemetry"}, stated);
+}
+
+/**
+ * Named storage that outlives the workloads mounting it.
+ *
+ * @param name Unique volume name within its environment. The document writes it as `volume:<name>`.
+ */
+export function volume(name: string, options?: Pick<Volume,
+    | "adopt"
+    | "aliases"
+    | "disk"
+    | "existing"
+    | "mark"
+    | "protect"
+>): Volume;
+export function volume(...stated: unknown[]): unknown {
+    return build({"arguments":["id"],"builder":"volume","identity":["id","volume"],"kind":"volume"}, stated);
 }
 
 export type VpcOptions = Pick<Vpc,

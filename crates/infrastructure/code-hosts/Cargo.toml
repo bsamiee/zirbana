@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Read branches and pull requests of a code host and check out an exact commit"
-keywords = ["github", "git", "checkout", "pull-request"]
+description = "Read GitHub revisions, check out commits with submodules and Git LFS, and report deployments"
+keywords = ["github", "git", "checkout", "pull-request", "deployment"]
 categories = ["api-bindings", "development-tools"]
 
 [lib]
@@ -25,6 +25,7 @@ http.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
 secrecy.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 serde_with.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

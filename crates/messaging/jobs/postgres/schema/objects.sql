@@ -15,6 +15,7 @@ create table jobs.installation (
 
 create table jobs.queue (
     name                    text primary key,
+    address                 text,
     stream                  boolean not null default false,
     remote_app              text,
     remote_database         text,
@@ -23,6 +24,7 @@ create table jobs.queue (
     senders                 text[] not null default '{}',
     pruned_through          bigint not null default 0,
     receipts_pruned_through bigint not null default 0,
+    pruned_accepted_position bigint,
     paused                  boolean not null default false,
     retired                 boolean not null default false,
     check (remote_app is not null or retention is not null)
@@ -41,11 +43,13 @@ create table jobs.job (
     message         json not null,
     headers         jobs.headers not null default '{}',
     key             text,
+    key_retention   interval,
     attempt         int not null default 0 check (attempt >= 0),
     delivery        uuid,
     settled         uuid,
     lease_version   text,
     run_version     text,
+    routed          boolean not null default false,
     visible_at      timestamptz not null,
     enqueued_at     timestamptz not null,
     finished_at     timestamptz,
@@ -54,29 +58,55 @@ create table jobs.job (
     stream_position bigint,
     ordering_key    text,
     failure         text,
+    dead_letter_released_at timestamptz,
     check ((stream_group = '') = (stream_position is null)),
     check (finished_at is null or delivery is null),
     check ((finished_at is null) = (outcome is null))
 );
 
+create table jobs.key_claim (
+    queue      text not null references jobs.queue(name),
+    key        text not null,
+    job        uuid not null,
+    expires_at timestamptz,
+    primary key (queue, key)
+);
+
 create table jobs.worker_version (
     queue           text not null,
+    stream_group    text not null default '',
     version         text not null,
     first_leased_at timestamptz not null,
     present_until   timestamptz not null default '-infinity',
-    primary key (queue, version)
+    primary key (queue, stream_group, version)
+);
+
+create table jobs.draining_worker (
+    id               uuid primary key,
+    process          bigint not null,
+    queue            text not null,
+    stream_group     text,
+    version          text,
+    handling        uuid[] not null,
+    settling        uuid[] not null,
+    leasing         boolean not null,
+    cancellations    bigint not null,
+    handling_until   timestamptz not null,
+    shutdown_until   timestamptz not null
 );
 
 create table jobs.workflow_step (
     job           uuid not null references jobs.job on delete cascade,
+    step          uuid not null,
+    parent        uuid,
     kind          jobs.operation_kind not null,
     name          text not null,
-    number        bigint not null,
     delivery      uuid not null,
-    within        text,
     deadline      timestamptz,
     result        jsonb,
-    primary key (job, kind, name, number),
+    external      boolean not null default false,
+    receipt       text,
+    primary key (job, step),
     check (kind = 'step' or deadline is not null)
 );
 
@@ -96,6 +126,7 @@ create table jobs.outbox (
     message           json not null,
     headers           jobs.headers not null default '{}',
     key               text,
+    key_retention     interval,
     signal            text,
     delay             interval,
     sent_at           timestamptz not null default clock_timestamp(),
@@ -110,7 +141,8 @@ create table jobs.outbox (
 
 create table jobs.inbox_position (
     origin   uuid primary key,
-    position bigint not null default 0
+    position bigint not null default 0,
+    pruned   jsonb not null default '{}'
 );
 
 create table jobs.inbox (
@@ -160,7 +192,7 @@ create table jobs.stream_partition (
 
 create table jobs.consumer_group (
     stream          text not null,
-    name            text not null,
+    name            text not null check (name <> ''),
     position        bigint not null,
     unfinished_from bigint not null default 0,
     dropped_records bigint not null default 0,
@@ -170,13 +202,18 @@ create table jobs.consumer_group (
 create index job_ready on jobs.job (queue, stream_group, visible_at, id) where finished_at is null;
 create index job_ordered on jobs.job (queue, stream_group, ordering_key, stream_position) where finished_at is null and ordering_key is not null;
 create index job_position on jobs.job (queue, stream_group, stream_position) where finished_at is null and stream_group <> '';
-create unique index job_key on jobs.job (queue, key) where finished_at is null and key is not null;
+create index key_claim_expiry on jobs.key_claim (expires_at) where expires_at is not null;
 create index job_finished on jobs.job (queue, finished_at) where outcome < 'failed';
-create index job_dead on jobs.job (queue, finished_at, id) include (stream_group) where outcome >= 'failed';
+create index job_dead on jobs.job (queue, finished_at, id) include (stream_group) where outcome >= 'cancelled';
+create index job_dead_key on jobs.job (queue, (coalesce(key, ordering_key)), finished_at, id) where outcome >= 'cancelled' and coalesce(key, ordering_key) is not null;
+create index job_dead_released on jobs.job (queue, finished_at, id) where outcome >= 'failed' and dead_letter_released_at is not null;
 create index workflow_step_waiting on jobs.workflow_step (name) where kind = 'wait' and result is null;
+create index workflow_step_pending on jobs.workflow_step (job) where external and result is null;
+create index workflow_step_parent on jobs.workflow_step (job, (coalesce(parent, job)));
 create index signal_expiry on jobs.signal (expires_at);
 create index outbox_open on jobs.outbox (queue, position) where acknowledged_at is null and conflicted_at is null;
 create index outbox_position on jobs.outbox (queue, position);
+create index outbox_expiry on jobs.outbox (((acknowledged_at at time zone 'UTC') + coalesce(retention, interval '0'))) where acknowledged_at is not null;
 create index outbox_accepted on jobs.outbox (queue, accepted_position) where accepted_position is not null;
 create index outbox_conflicts on jobs.outbox (queue, conflicted_at, id) where conflicted_at is not null;
 create index inbox_origin on jobs.inbox (origin, queue, outbox_position);

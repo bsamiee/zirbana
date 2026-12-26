@@ -14,7 +14,7 @@ use crate::errors::PlacementConflict;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Choice {
     pub on: BTreeMap<Id<{ Kind::Machine }>, usize>,
     pub passed: BTreeMap<Id<{ Kind::Machine }>, Passed>,
@@ -27,11 +27,15 @@ impl fmt::Display for Choice {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Passed {
     #[display("{_0}")]
-    Refused(#[serde(serialize_with = "serialize_conflict")] PlacementConflict),
+    Refused(
+        #[schemars(with = "String")]
+        #[serde(serialize_with = "serialize_conflict")]
+        PlacementConflict,
+    ),
     #[display("it would keep {kept} of {held} {goal}")]
     Fewer { goal: Goal, held: usize, kept: usize },
     #[display("it would cost {_0} more")]
@@ -47,7 +51,7 @@ pub enum Passed {
     Better,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, strum::VariantArray)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, strum::VariantArray, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Goal {
     #[display("running copies")]
@@ -98,7 +102,7 @@ impl<'model> Comparison<'model> {
         let rate = |price: Option<&Price>| price.map_or(Decimal::ZERO, |price| price.per_second);
         match incomparable(&self.prices) {
             Some(_) => opened.or(closed).is_none().then_some(Decimal::ZERO),
-            None => Some(rate(opened.flatten()) - rate(closed.flatten())),
+            None => rate(opened.flatten()).checked_sub(rate(closed.flatten())),
         }
     }
 

@@ -3,6 +3,7 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::thread;
 
+use jiff::Timestamp;
 use rmcp::{model::TASKS_EXTENSION_ID, transport::async_rw::DEFAULT_MAX_LINE_LENGTH};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -52,14 +53,14 @@ impl Client {
 }
 
 fn failure(answer: &Value) -> Option<(&str, &str)> {
-    let failure = answer.pointer("/result/structuredContent")?;
+    let failure = answer.pointer("/result/structuredContent/failure")?;
     Some((failure.get("class")?.as_str()?, failure.get("message")?.as_str()?))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::evaluation(&["config"], "config", json!({}))]
+#[case::evaluation(&["config", "--json"], "config", json!({ "directory": "web" }))]
 #[case::local_plan(&["plan", "--json"], "plan", json!({}))]
 #[case::partial_plan(&["plan", "production", "--json"], "plan", json!({ "environment": "production" }))]
 #[case::former_engine(&["rebind", "former"], "rebind", json!({ "engine": "former" }))]
@@ -85,8 +86,16 @@ fn a_tool_answers_what_the_command_prints(#[case] arguments: &[&str], #[case] to
     });
     let told = failure(&answer).map_or_else(String::new, |(_, message)| format!("error: {message}\n"));
     assert_eq!((printed.status, printed.stderr), (Some(status), told), "{answer}");
-    let value = answer.pointer(if status == 0 { "/result/structuredContent" } else { "/result/structuredContent/partial" }).cloned().unwrap_or_default();
-    let stdout = if printed.stdout.is_empty() { Value::Null } else { parse_json(&printed.stdout)? };
+    let (outcome, path) = if status == 0 { ("completed", "result") } else { ("failed", "failure/partial") };
+    assert_eq!(answer.pointer("/result/structuredContent/status").and_then(Value::as_str), Some(outcome));
+    let mut value = answer.pointer(&format!("/result/structuredContent/{path}")).cloned().unwrap_or_default();
+    let mut stdout = if printed.stdout.is_empty() { Value::Null } else { parse_json(&printed.stdout)? };
+    if tool == "plan" && status == 69 {
+        for plan in [&mut value, &mut stdout] {
+            let observed = plan.pointer_mut("/drift/observedAt").ok_or_else(|| io::Error::other("expected the drift observation time"))?;
+            serde_path_to_error::deserialize::<_, Timestamp>(observed.take()).map_err(io::Error::other)?;
+        }
+    }
     assert_eq!(value, stdout);
     Ok(())
 }
@@ -120,8 +129,8 @@ fn a_tool_that_only_plans_cannot_be_told_to_apply(#[case] tool: &str, #[case] mu
     let planned = client.call(tool, &arguments)?;
     arguments.as_object_mut().into_iter().for_each(|fields| drop(fields.insert("apply".to_owned(), json!(true))));
     let answer = client.call(tool, &arguments)?;
-    let is_answered = [&planned, &answer].map(|told| told.pointer("/result/structuredContent").is_some());
-    assert_eq!((is_answered, answer.pointer("/result/isError")), ([true, false], Some(&json!(true))), "{planned}\n{answer}");
+    let refused = failure(&answer).is_some_and(|(class, message)| class == "refused" && message.contains("apply"));
+    assert_eq!((planned.pointer("/result/structuredContent").is_some(), refused, answer.pointer("/result/isError")), (true, true, Some(&json!(true))), "{planned}\n{answer}");
     Ok(())
 }
 
@@ -172,7 +181,7 @@ fn output_of_any_bytes_and_length_fits_the_frame_a_client_reads() -> io::Result<
     let mut line = String::new();
     client.output.read_line(&mut line)?;
     let answer = parse_json(&line)?;
-    let part = |name: &str| answer.pointer(&format!("/result/structuredContent/{name}"));
+    let part = |name: &str| answer.pointer(&format!("/result/structuredContent/result/{name}"));
     let (first, last) = (part("stdout/value/first").and_then(Value::as_str).unwrap_or_default(), part("stdout/value/last").and_then(Value::as_str).unwrap_or_default());
     let omitted = part("stdout/omittedBytes").and_then(Value::as_u64).and_then(|omitted| usize::try_from(omitted).ok()).unwrap_or_default();
     assert_eq!(
@@ -217,7 +226,7 @@ fn a_cancelled_task_stops_its_work_and_keeps_what_it_printed() -> io::Result<()>
     client.request("tasks/cancel", &task)?;
     wait_for_eof(holders)?;
     let ended = until_ended(&mut client, &task)?;
-    let part = |name: &str| ended.pointer(&format!("/result/result/structuredContent/{name}"));
+    let part = |name: &str| ended.pointer(&format!("/result/result/structuredContent/result/{name}"));
     assert_eq!((part("interruption"), part("stdout/value")), (Some(&json!("cancelled")), Some(&json!("begun\n"))), "{ended}");
     Ok(())
 }

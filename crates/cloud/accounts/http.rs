@@ -48,19 +48,22 @@ pub trait Issuer: Debug + Send + Sync {
     async fn issue(&self) -> Result<Grant, ProviderError>;
 }
 
-#[derive(Debug, Default)]
-struct Login {
-    issuer: Option<(String, Arc<dyn Issuer>)>,
-    cached_grant: Mutex<Option<Grant>>,
+#[derive(Debug)]
+enum Login {
+    Fixed(Option<Grant>),
+    Issued { credential_key: String, issuer: Arc<dyn Issuer>, cached_grant: Mutex<Option<Grant>> },
 }
 
 impl Login {
     async fn authorization(&self, provider: Provider, refused: Option<&HeaderValue>) -> Result<Option<HeaderValue>, ProviderError> {
-        let mut cached_grant = self.cached_grant.lock().await;
+        let (credential_key, issuer, cached_grant) = match self {
+            Self::Fixed(grant) => return Ok(grant.as_ref().map(|grant| grant.authorization.clone())),
+            Self::Issued { credential_key, issuer, cached_grant } => (credential_key, issuer, cached_grant),
+        };
+        let mut cached_grant = cached_grant.lock().await;
         let needs_refresh = |grant: &Grant| grant.until.is_some_and(|until| until <= Instant::now()) || refused == Some(&grant.authorization);
-        if let Some((credential_key, issuer)) = &self.issuer
-            && cached_grant.as_ref().is_none_or(needs_refresh)
-        {
+        if cached_grant.as_ref().is_none_or(needs_refresh) {
+            *cached_grant = None;
             reachability(credential_key).transpose()?;
             let unissued = |error| match ProviderError::Unissued(Box::new(error)) {
                 error if causes(&error).any(is_unconnected) => record_unreachable(provider, credential_key, error),
@@ -84,20 +87,20 @@ pub struct Client {
 impl Client {
     pub fn new(provider: Provider, http: reqwest::Client, endpoint: Url) -> Result<Self, ProviderError> {
         (!endpoint.cannot_be_a_base() && endpoint.has_host()).ok_or_else(|| provider.refuse(&endpoint, "the API needs a hierarchical URL"))?;
-        Ok(Self { provider, http, host: endpoint.authority().to_owned(), endpoint, login: Arc::default() })
+        Ok(Self { provider, http, host: endpoint.authority().to_owned(), endpoint, login: Arc::new(Login::Fixed(None)) })
     }
 
     pub fn hosted(provider: Provider, endpoint: &str) -> Result<Self, ProviderError> { Self::new(provider, client()?, Url::parse(endpoint).map_err(ProviderError::sdk(provider, "address the API"))?) }
 
-    pub fn authorized(self, scheme: &str, token: &str) -> Result<Self, ProviderError> {
-        let cached_grant = Mutex::new(Some(Grant::new(self.provider, scheme, token, None)?));
-        Ok(Self { login: Arc::new(Login { issuer: None, cached_grant }), ..self })
-    }
+    pub fn authorized(self, scheme: &str, token: &str) -> Result<Self, ProviderError> { Ok(Self { login: Arc::new(Login::Fixed(Some(Grant::new(self.provider, scheme, token, None)?))), ..self }) }
 
     #[must_use]
     pub fn issued(self, issuer: Arc<dyn Issuer>) -> Self {
-        let cached_grant = Arc::into_inner(self.login).map_or_default(|login| login.cached_grant);
-        Self { login: Arc::new(Login { issuer: Some((Uuid::new_v4().to_string(), issuer)), cached_grant }), ..self }
+        let cached_grant = match &*self.login {
+            Login::Fixed(grant) => Mutex::new(grant.clone()),
+            Login::Issued { .. } => Mutex::default(),
+        };
+        Self { login: Arc::new(Login::Issued { credential_key: Uuid::new_v4().to_string(), issuer, cached_grant }), ..self }
     }
 
     pub fn url<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Url, ProviderError> {

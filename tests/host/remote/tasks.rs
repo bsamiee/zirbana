@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use hyper::Method;
 use rstest::rstest;
+use rustix::process::Signal;
 use serde_json::{Value, json};
 use zirbana_faults::{Fault, Line};
 use zirbana_placement::catalog::ServiceEngine;
 
 use crate::support::machine::{Machine, answering, app, internet};
-use crate::support::{Report, succeeded};
+use crate::support::{Report, interrupt_worker, succeeded};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -48,8 +49,7 @@ async fn a_migration_runs_once_for_its_release_and_a_seed_once_for_its_database_
     for (killed, next, expected) in [("second", "second", &["die"][..]), ("third", "fourth", &["die", "start", "die"][..])] {
         sqlx::query("select pg_advisory_lock(1)").execute(&mut gate).await?;
         release(killed)?;
-        let ended = until_awaited(&machine)?.until_killed(machine.engine(&["apply", "production"]).output()).await;
-        assert!(ended.is_none(), "the controller is killed while the migration of {killed} runs: {ended:?}");
+        assert!(interrupt_worker(until_awaited(&machine)?.as_ref(), &mut machine.engine(&["apply", "production"]), Signal::KILL).await?, "the worker is killed during migration of {killed}");
 
         release(next)?;
         let line = until_awaited(&machine)?;
@@ -95,8 +95,7 @@ async fn a_migration_that_failed_or_is_lost_is_not_run_again_and_the_released_ve
     assert!(overdue.iter().any(|failure| failure.contains("it passed its `timeout`")), "{overdue:?}");
 
     release("lost", "mkfifo /gate && read _ < /gate", "5m")?;
-    let ended = until_awaited(&machine)?.until_killed(machine.engine(&["apply", "production"]).output()).await;
-    assert!(ended.is_none(), "the controller is killed while the migration runs: {ended:?}");
+    assert!(interrupt_worker(until_awaited(&machine)?.as_ref(), &mut machine.engine(&["apply", "production"]), Signal::KILL).await?, "the worker is killed during migration");
     let migration = machine.running().await?.into_values().find(|id| released.values().all(|held| held != id)).ok_or("no migration runs")?;
     machine.docker.remove(&migration).await?;
     repeats("a migration whose container was removed before its exit was read").await?;
@@ -157,7 +156,7 @@ async fn a_task_of_an_app_that_moved_ends_where_it_started_before_the_next_relea
         command
     };
     define(script, "machine:web")?;
-    drop(until_awaited(&web)?.until_killed(applying().output()).await);
+    assert!(interrupt_worker(until_awaited(&web)?.as_ref(), &mut applying(), Signal::KILL).await?, "the worker is killed during the task");
     web.reconnect()?;
 
     let entered = Arc::new(Line::intact());

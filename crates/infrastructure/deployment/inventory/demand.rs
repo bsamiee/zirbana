@@ -10,7 +10,12 @@ use serde::Deserialize;
 use tokio::time::Instant;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::route::Visibility;
-use zirbana::{app::process::Cpus, errors::grouped, machine::Reach, names::Name, quantities::Size};
+use zirbana::{
+    errors::grouped,
+    machine::Reach,
+    names::Name,
+    quantities::{Cpus, Size},
+};
 use zirbana_accounts::Observation;
 use zirbana_compute::offers::{self, Availability, LocationKind, Storage};
 use zirbana_compute::quotas::{Charge, charges};
@@ -72,16 +77,21 @@ fn recorded<'run>(state: &Snapshot, serving: impl IntoIterator<Item = &'run Proc
     let others = state.records.iter().filter(|(address, _)| address.kind() != Kind::Process).filter_map(|(address, record)| Some((address, &record.standing.as_ref()?.work)));
     let (placed, present): (Vec<_>, _) = others.partition_map(|(address, work)| {
         let workload = if let [Segment::Instance(_), Segment::Runtime] = address.segments() { address.parent() } else { None }.unwrap_or_else(|| address.clone());
-        let on = work.get("on").filter(|_| matches!(workload.kind(), Kind::Instance | Kind::Container | Kind::Daemon));
+        let on = work.get("on").filter(|_| matches!(workload.kind(), Kind::Instance | Kind::Container | Kind::Daemon | Kind::Volume));
         match on.and_then(|on| Id::<{ Kind::Machine }>::deserialize(on).ok()) {
             Some(on) => Either::Left((workload, BTreeMap::from([(on.name().clone(), 1)]))),
             None => Either::Right(workload),
         }
     });
+    let servers = state.stored().filter(|(name, _)| state.service_volume(name).is_none_or(|(_, held)| held.backing.is_none())).map(|(name, on)| (state.services.address(name), on.clone()));
+    let named = state.volumes.0.iter().filter_map(|(point, held)| {
+        let replica = &point.replica;
+        (replica.owner.kind() == Kind::Volume && held.backing.is_none()).then(|| Some((replica.owner.clone(), replica.machine.clone()?))).flatten()
+    });
     Evidence {
         running: placed.into_iter().chain(serving).collect(),
         present,
-        retained: state.stored().map(|(name, on)| (state.services.address(name), on.clone())).collect(),
+        retained: servers.chain(named).collect(),
         messages: grouped(state.records.iter().flat_map(|(address, record)| record.live().filter_map(messages).map(|held| (address.clone(), held)))),
         servers: state.services.instances.iter().filter_map(|(name, held)| held.ownership.as_deref().map(|owned| (held.address(name), (owned.category, owned.engine)))).collect(),
         installed: state.services.instances.iter().filter_map(|(name, held)| Some((name.clone(), held.postgres.as_deref()?.clone()))).collect(),
@@ -94,10 +104,20 @@ fn messages(Request { work, .. }: &Request<Address>) -> Option<BTreeSet<String>>
     work.get("queues").map(|_| held.filter_map(|message| message.get("native")?.as_str().map(str::to_owned)).collect())
 }
 
-fn compute(reached: &BTreeMap<Name, Reached>) -> BTreeMap<Address, Compute> {
+fn compute(reached: &BTreeMap<Name, Reached>, state: Option<&Snapshot>) -> BTreeMap<Address, Compute> {
     let containers = reached.values().filter_map(|reached| reached.engine.as_ref()).flat_map(|(_, _, observed)| &observed.containers).filter(|held| is_running(held));
     let held = containers.filter_map(|held| {
-        let process = ProcessReference::from_hostname(labelled(labels(held), WorkloadLabel::Application)?).ok()?;
+        let owner = match labelled(labels(held), WorkloadLabel::Application) {
+            Some(process) => Address::from(&ProcessReference::from_hostname(process).ok()?),
+            None => match labelled(labels(held), WorkloadLabel::ServiceEngine) {
+                Some(_) => {
+                    let server = labelled(labels(held), zirbana_docker::Label::Name)?.parse::<Id<{ Kind::Container }>>().ok()?;
+                    state.map_or_else(|| Segment::Instance(server.name().clone()).into(), |state| state.services.address(server.name()))
+                }
+                None => labelled(labels(held), zirbana_docker::Label::Name)?.parse().ok()?,
+            },
+        };
+        matches!(owner.kind(), Kind::Process | Kind::Container | Kind::Instance).then_some(())?;
         let limits = held.host_config.as_ref()?;
         let devices = limits.device_requests.iter().flatten().flat_map(|request| request.device_ids.iter().flatten()).count();
         let positive = |value: Option<i64>| value.and_then(|value| NonZero::new(u64::try_from(value).ok()?));
@@ -107,7 +127,7 @@ fn compute(reached: &BTreeMap<Name, Reached>) -> BTreeMap<Address, Compute> {
             gpus: u16::try_from(devices).ok().and_then(NonZero::new),
             ..
         };
-        Some((Address::from(&process), compute))
+        Some((owner, compute))
     });
     let largest = held.into_grouping_map().reduce(|most, _, next| Compute { cpus: most.cpus.max(next.cpus), memory: most.memory.max(next.memory), gpus: most.gpus.max(next.gpus), .. });
     largest.into_iter().collect()
@@ -132,8 +152,9 @@ impl Machine {
                     cpus: known().find_map(|held| held.vcpus),
                     memory_bytes: known().find_map(|held| held.memory_bytes),
                     gpus: known().find_map(|held| held.gpus),
-                    disk_bytes: match (self.provision, offer.and_then(|offer| offer.storage)) {
-                        (Some(Provision::Allocate | Provision::Initialize), Some(Storage::Included(bytes))) => Some(bytes),
+                    disk_bytes: match (self.provision, declared.boot.as_ref(), offer.and_then(|offer| offer.storage)) {
+                        (Some(Provision::Allocate | Provision::Initialize), Some(boot), _) => Some(boot.size.0.get()),
+                        (Some(Provision::Allocate | Provision::Initialize), None, Some(Storage::Included(bytes))) => Some(bytes),
                         _ => reached.as_ref().and_then(|reached| reached.disk_bytes),
                     },
                     ..reached.unwrap_or_default()
@@ -190,7 +211,7 @@ impl Inventory {
         let evidence = Evidence {
             machines: machines.collect(),
             running: grouped(observed.running.into_iter().chain(standing)),
-            compute: compute(reached),
+            compute: compute(reached, state),
             addresses: private.filter(|(_, held)| !held.is_empty()).chain(observed.addresses).collect(),
             overlay_addresses: observed.overlay_addresses,
             allocating: starting,
@@ -216,6 +237,7 @@ impl Inventory {
         let uncertified = edge::uncertified(&operator.accounts, &self.zones, &placement).await;
         self.failures.extend(crate::ingress::unreachable(named, &placement).into_iter().chain(uncertified).map(|(subject, error)| error.at(subject)));
         self.failures.extend(state.into_iter().flat_map(|state| resources::placement_conflicts(&placement, state, &operator.topology(named))));
+        self.failures.extend(state.into_iter().flat_map(|state| departing_storage(planner, state, &placement)));
         self.notes.extend(unrouted_buckets(&placement));
         let engines = reached.iter().filter_map(|(name, reached)| Some((name, &reached.engine.as_ref()?.2))).collect::<BTreeMap<_, _>>();
         let (volumes, placed) = (state.map(|state| &state.volumes), resources::replicas(&placement));
@@ -223,16 +245,17 @@ impl Inventory {
         let lost = lost.filter(|(replica, _)| placed.contains(*replica));
         self.failures.extend(lost.map(|(replica, reason)| DeploymentError::from(RecordError::Retained(NEVec::new(reason))).at(replica.owner.clone())));
         let left = volumes.filter(|_| placement.refused.is_empty()).into_iter().flat_map(|volumes| volumes.unplaced(&placed)).filter(|(point, held)| {
+            let moves = point.replica.owner.kind() == Kind::Volume && placed.iter().any(|replica| replica.owner == point.replica.owner);
             let seen = point.replica.machine.as_ref().and_then(|on| engines.get(on));
-            seen.is_none_or(|seen| !seen.lacks_volume(&held.volume))
+            !moves && (held.backing.is_some() || seen.is_none_or(|seen| !seen.lacks_volume(&held.volume)))
         });
         self.notes.extend(left.map(|(point, held)| format!("volume {} holds {point}, which no declaration uses", held.volume)));
-        self.enter(planner, &placement, state, reached);
+        self.enter(planner, &placement, state, reached).await;
         (!planner.is_whole()).then(|| self.narrow(|subject| resources::includes_subject(&placement.selection, true, named, subject)));
         Some(placement)
     }
 
-    fn enter(&mut self, Planner { operator, named, .. }: &Planner<'_>, placement: &Placement, state: Option<&Snapshot>, reached: &BTreeMap<Name, Reached>) {
+    async fn enter(&mut self, Planner { operator, named, bound, .. }: &Planner<'_>, placement: &Placement, state: Option<&Snapshot>, reached: &BTreeMap<Name, Reached>) {
         let Some(entrance) = placement.ingress.as_ref().filter(|_| !placement.routes.is_empty()) else { return };
         let ip = |address: Address| self.assets.iter().find(|(held, _)| *held == address)?.1.as_ref()?.observed.ip();
         let seen = self.machines.get(entrance.name()).zip(reached.get(entrance.name())).and_then(|(machine, reached)| {
@@ -244,7 +267,7 @@ impl Inventory {
         self.failures.extend(exposure.refusals(placement).map(|(subject, error)| error.at(subject)));
         let entered = Address::from(entrance).child(Segment::Ingress);
         if let Some((docker, _, observed)) = engine {
-            let planned = Gateway::new(docker, &operator.project, entrance).planned(&launching(observed.clone(), BTreeSet::new()), &exposure, named.public_ingress(&placement.routes));
+            let planned = Gateway::new(docker, &operator.project, entrance).planned(&launching(observed.clone(), BTreeSet::new()), &exposure, named.public_ingress(&placement.routes), *bound).await;
             let planned = self.settle(entered.clone(), planned);
             self.live.extend(planned.map(|planned| (entered, planned)));
         }
@@ -275,6 +298,32 @@ impl Inventory {
     }
 }
 
+fn departing_storage(planner: &Planner<'_>, state: &Snapshot, placement: &Placement) -> Vec<DeploymentError> {
+    let included = |owner: &Address| planner.is_whole() || crate::changes::ancestors(owner).any(|part| placement.selection.role(&part) == Some(Role::Included));
+    let moving = planner
+        .named
+        .assets()
+        .filter_map(|asset| match crate::storage::departure(asset, state) {
+            Ok(Some(change)) => Some((asset.address(), change.address)),
+            Ok(None) | Err(_) => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    state
+        .volumes
+        .0
+        .iter()
+        .filter_map(|(point, held)| {
+            let disk = Address::from(&held.backing.as_ref()?.disk);
+            let departure = moving.get(&disk)?;
+            let owner = &point.replica.owner;
+            let is_kept = |address: &Address| state.protection(address).is_some() || !included(address);
+            let mounted = state.records.iter().filter(|(address, _)| is_kept(address)).find(|(_, record)| record.live().any(|request| request.dependencies.contains(owner)));
+            let remaining = mounted.map(|(address, _)| address).or_else(|| (!included(owner) && placement.dependencies.declares(owner)).then_some(owner))?;
+            Some(unread(departure.clone(), format!("{remaining} holds {owner} on {disk}. Include the workload in this apply before moving the disk")))
+        })
+        .collect()
+}
+
 fn unrouted_buckets(placement: &Placement) -> impl Iterator<Item = String> {
     let stored = placement.resources.instances.iter().filter_map(|instance| Some((instance.placed.machine()?, &instance.shares)));
     let public = stored.flat_map(|(on, shares)| {
@@ -298,7 +347,7 @@ fn demand(Allocation { workload, copies, compute, .. }: &Allocation<'_>) -> Dema
         cpus: cpus.map_or(Decimal::ZERO, |count| zirbana_placement::errors::cpus(u128::from(count.thousandths().get()) * copies)),
         memory_bytes: memory.map_or(0, |Size(bytes)| u128::from(bytes.get()) * copies),
         gpus: gpus.map_or(0, |count| u128::from(count.get()) * copies),
-        unspecified_cpu: counted(cpus.is_none()),
-        unspecified_memory: counted(memory.is_none()),
+        unspecified_cpu: counted(kind != Kind::Volume && cpus.is_none()),
+        unspecified_memory: counted(kind != Kind::Volume && memory.is_none()),
     }
 }

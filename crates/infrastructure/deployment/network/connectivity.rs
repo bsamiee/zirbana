@@ -5,14 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::Itertools;
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use secrecy::SecretString;
+use url::Host;
+use zirbana::app::App;
 use zirbana::app::process::Ready;
-use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
-use zirbana::errors::grouped;
+use zirbana::errors::{Site, grouped};
 use zirbana::hosting::ServiceKind;
-use zirbana::names::{Name, VariableName};
+use zirbana::names::{Key, Name, VariableName};
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::resource::connection::Property;
 use zirbana_docker::containers::name_of;
 use zirbana_docker::containers::ports::{PublishedPort, publish, requested};
 use zirbana_docker::projects::Observation;
@@ -25,7 +27,6 @@ use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement};
 
 use crate::DeploymentError;
-use crate::accounts::credentials::app_variable;
 use crate::application::container::hostnames;
 use crate::record::Record;
 use crate::services::serving;
@@ -35,6 +36,28 @@ use crate::services::serving;
 pub(crate) struct Connectivity {
     links: BTreeMap<(Id<{ Kind::Machine }>, Id<{ Kind::Machine }>), NEVec<IpAddr>>,
     pub publications: BTreeMap<Id<{ Kind::Machine }>, Publications>,
+}
+
+pub(crate) struct Connections<'definition, 'record> {
+    document: &'definition Document,
+    bindings: Bindings<'definition, InstancePlacement>,
+    stored: BTreeMap<Name, Serving<'record>>,
+    hosts: BTreeMap<Name, IpAddr>,
+    processes: BTreeMap<ProcessReference, Host<String>>,
+    proxy: Option<&'definition Name>,
+    native_project: Option<String>,
+}
+
+impl Connections<'_, '_> {
+    fn access(&self) -> Access<'_> { self.native_project.as_deref().map_or(Access::Private { proxy: self.proxy, hosts: &self.hosts }, |project| Access::Host { hosts: &self.hosts, project }) }
+
+    pub(crate) fn app(&self, app: &App) -> Result<Vec<(VariableName, SecretString)>, DeploymentError> { Ok(self.bindings.connect(self.document, app, &self.stored, self.access(), &self.processes)?) }
+
+    pub(crate) fn field(&self, app: &App, key: &Key, field: Property) -> Result<SecretString, DeploymentError> {
+        Ok(self.bindings.field(self.document, app, (key, field), &self.stored, self.access(), &self.processes)?)
+    }
+
+    pub(crate) fn authorities(&self) -> BTreeMap<String, String> { self.access().authorities(&self.stored) }
 }
 
 pub(crate) struct Paths<'deployment> {
@@ -72,8 +95,8 @@ impl Paths<'_> {
 // --- [CONNECTIONS]
 
 impl Connectivity {
-    pub(crate) fn observe(document: &Document, paths: &Paths<'_>) -> Self {
-        let connections = paths.placement.connections(&document.apps);
+    pub(crate) fn observe(paths: &Paths<'_>) -> Self {
+        let connections = paths.placement.connections();
         let reached = connections.iter().filter_map(|(&[source, destination], instances)| Some((source, destination, instances, paths.between(source, destination).ok()?))).collect::<Vec<_>>();
         let bindings = reached.iter().flat_map(|(_, destination, instances, addresses)| instances.iter().map(move |&instance| (*destination, [(instance.clone(), addresses.iter().copied())])));
         let mut bindings = grouped::<_, _, Vec<_>>(bindings);
@@ -85,28 +108,36 @@ impl Connectivity {
         Self { links: reached.into_iter().map(|(source, destination, _, addresses)| ((source.clone(), destination.clone()), addresses)).collect(), publications }
     }
 
-    pub(crate) async fn values(
+    pub(crate) async fn values<'definition, 'record>(
         &self,
         (machine, docker, project): (&Id<{ Kind::Machine }>, &Docker, &Project),
-        (document, placement, app): (&Document, &Placement, &App),
-        (record, hosted): (&Record, &BTreeMap<&Name, &HostedEndpoint>),
-        secrets: &BTreeMap<String, SecretString>,
-    ) -> Result<(Vec<(VariableName, SecretString)>, BTreeMap<String, String>), DeploymentError> {
+        (document, placement): (&'definition Document, &'definition Placement),
+        (record, hosted): (&'record Record, &BTreeMap<&Name, &'record HostedEndpoint>),
+        requests: impl IntoIterator<Item = (&'definition App, &'definition Key)>,
+        runs_on_host: bool,
+    ) -> Result<Connections<'definition, 'record>, DeploymentError> {
         let instances = &placement.resources.instances;
         let proxy = instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy && instance.placed.machine() == Some(machine)).map(Instance::name);
-        let mut stored = serving(record);
-        for (name, endpoint) in hosted {
-            stored.get_mut(*name).into_iter().for_each(|service| service.endpoint = ServiceEndpoint::Hosted(endpoint));
-        }
-        let resolver = Bindings::new(instances);
-        let services = resolver.resolve(app).filter_map(|(_, _, binding)| match binding {
-            Ok(Binding::Process(_)) => None,
-            Ok(Binding::Service(binding)) => self.candidates(machine, binding.instance, &stored).transpose(),
+        let bindings = Bindings::new(instances);
+        let requested = requests.into_iter().filter_map(|(app, key)| match bindings.get(app, key) {
+            Ok(Some(Binding::Process(_))) => None,
+            Ok(Some(Binding::Service(binding))) => Some(Ok((binding.instance.name(), binding.instance))),
+            Ok(None) => Some(Err(Site::from(&app.id).refuse(format!("has no resource `{key}`")).into())),
             Err(error) => Some(Err(error.into())),
         });
+        let requested = requested.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
+        let stored = serving(record)
+            .into_iter()
+            .filter(|(name, _)| requested.contains_key(name))
+            .map(|(name, service)| {
+                let endpoint = hosted.get(&name).copied().map_or(service.endpoint, ServiceEndpoint::Hosted);
+                (name, Serving { endpoint, ..service })
+            })
+            .collect();
+        let services = requested.into_values().filter_map(|instance| self.candidates(machine, instance, &stored).transpose());
         let services = services.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
         let endpoints = services.values().flat_map(|(link, ports)| link.iter().cartesian_product(ports)).map(|(&address, port)| SocketAddr::new(address, port.get())).collect::<BTreeSet<_>>();
-        let probing = docker.unreachable(project, &endpoints, Ready::within().into()).await;
+        let probing = if runs_on_host || endpoints.is_empty() { Ok(BTreeMap::new()) } else { docker.unreachable(project, &endpoints, Ready::within().into()).await };
         let unreached = probing.map_err(|source| PathError::Unreported(machine.clone(), Box::new(source)))?;
         let hosts = services.into_iter().map(|(service, (link, ports))| {
             let dialed = link.nonempty_iter().map(|&address| {
@@ -117,11 +148,8 @@ impl Connectivity {
         });
         let hosts = hosts.collect::<Result<_, _>>()?;
         let single = placement.runs_on(machine).filter(|(_, copies)| *copies == NonZero::<usize>::MIN);
-        let names = hostnames(project, single.map(|(run, copies)| (&run.process, Some(copies))));
-        let bindings = resolver.connect(document, app, &stored, Access::Private { proxy, hosts: &hosts }, &names)?;
-        let secret = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {}));
-        let settings = secret.filter_map(|(key, _)| Some((VariableName::from(key), secrets.get(app_variable(&app.id, key).as_ref())?.clone())));
-        Ok((bindings.into_iter().chain(settings).collect(), resolver.authorities(app, &stored)))
+        let processes = hostnames(project, single.filter(|_| !runs_on_host).map(|(run, copies)| (&run.process, Some(copies))));
+        Ok(Connections { document, bindings, stored, hosts, processes, proxy, native_project: runs_on_host.then(|| project.to_string()) })
     }
 
     fn candidates<'held>(

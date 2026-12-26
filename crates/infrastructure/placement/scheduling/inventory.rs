@@ -6,7 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana::{app::process::Cpus, errors::grouped, hosting::ServiceKind, names::Name, quantities::Size};
+use zirbana::{
+    errors::grouped,
+    hosting::ServiceKind,
+    names::Name,
+    quantities::{Cpus, Size},
+};
 use zirbana_postgres::installation::Installation;
 
 use crate::{catalog::ServiceEngine, errors::PlacementConflict};
@@ -95,10 +100,11 @@ impl Limits {
     pub(super) fn is_taken(&self, port: NonZero<u16>, blocks: impl Fn(IpAddr) -> bool) -> bool { self.listeners.iter().any(|held| held.port() == port.get() && blocks(held.ip())) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Price {
     pub currency: String,
+    #[schemars(with = "String")]
     pub per_second: Decimal,
 }
 
@@ -154,6 +160,6 @@ impl Compute {
 
 pub(super) fn incomparable<'prices, Machine>(prices: &'prices BTreeMap<Machine, Option<&'prices Price>>) -> Option<(&'prices Machine, Option<&'prices Price>)> {
     let first = prices.values().find_map(|price| *price);
-    let differs = |price: &Price| price.per_second < Decimal::ZERO || first.is_some_and(|first| !first.currency.eq_ignore_ascii_case(&price.currency));
+    let differs = |price: &Price| price.per_second < Decimal::ZERO || price.currency.trim().is_empty() || first.is_some_and(|first| !first.currency.eq_ignore_ascii_case(&price.currency));
     prices.iter().map(|(machine, price)| (machine, *price)).find(|(_, price)| price.is_none_or(differs))
 }

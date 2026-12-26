@@ -2,6 +2,7 @@ use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
 use std::{env, io};
 
+use bollard::models::ContainerUpdateBody;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -9,7 +10,7 @@ use zirbana_accounts::digitalocean::{Client, network_tag};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, connected, reply};
 use zirbana_docker_tests::docker;
 
-use crate::support::machine::{Machine, app, unrouted, with};
+use crate::support::machine::{Machine, app, handover, unrouted, with};
 use crate::support::{Report, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -106,11 +107,6 @@ pub(super) fn interruptions(plan: &Value) -> BTreeMap<&str, &str> {
     let changes = plan.get("changes").and_then(Value::as_array).into_iter().flatten();
     let changes = changes.filter(|change| !matches!(change.get("action").and_then(Value::as_str), Some("check" | "keep")));
     changes.filter_map(|change| Some((change.get("address")?.as_str()?, change.get("interruption")?.as_str()?))).collect()
-}
-
-fn stopped_first(events: &[String], former: &str, next: &str) -> bool {
-    let at = |action: &str, id: &str| events.iter().position(|event| event.starts_with(&format!("{action} {id}")));
-    at("die", former).zip(at("start", next)).is_some_and(|(ended, started)| ended < started)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -257,24 +253,56 @@ async fn a_plan_announces_an_interruption_exactly_where_the_old_copy_stops_first
     machine.define(&apps("first", "64MiB"), &environment)?;
     machine.converge().await?;
     let before = machine.running().await?;
+    assert_eq!(machine.served("example.org").await?, "first");
 
-    let everybody = json!({ "ingress": { "machine": "machine:web", "addresses": ["203.0.113.7"] },
+    let everybody = json!({ "ingress": { "machine": "machine:web", "addresses": [machine.private] },
         "routes": [{ "target": "app:web/process:serve", "visibility": "private" }, { "target": "app:web/process:serve" }] });
     machine.define(&apps("first", "64MiB"), &with(environment.clone(), &everybody))?;
     let opening = machine.plan().await?;
     assert_eq!(interruptions(&opening).get("machine:web/ingress"), Some(&"service"), "the proxy stops before it opens another port: {opening}");
 
+    let unit = |name: &str| format!("app.{name}.serve.1");
+    let limited = before.get(&unit("limited")).ok_or("the process with a memory limit")?;
+    let memory = async || -> Result<_, Box<dyn Error>> {
+        let held = machine.docker.api().inspect_container(limited, None).await?;
+        Ok((held.host_config.and_then(|host| host.memory), held.state.and_then(|state| state.started_at).ok_or("the limited process never started")?))
+    };
+    let (recorded, started) = memory().await?;
+    assert_eq!(recorded, Some(64 << 20));
+    machine.docker.api().update_container(limited, ContainerUpdateBody { memory: Some(96 << 20), ..ContainerUpdateBody::default() }).await?;
     machine.define(&apps("second", "128MiB"), &environment)?;
     let plan = machine.plan().await?;
+    let differences = plan.pointer("/drift/differences").and_then(Value::as_array).ok_or("the plan omits drift")?;
+    let limits = differences
+        .iter()
+        .filter(|difference| difference["address"] == "app:limited/process:serve")
+        .flat_map(|difference| difference["fields"].as_array().into_iter().flatten().map(move |field| (&difference["subject"], field)))
+        .filter(|(_, field)| field["field"] == "HostConfig.Memory")
+        .collect::<Vec<_>>();
+    let reading = |mib: i64| json!({ "state": "value", "value": mib << 20 });
+    let subject = format!("machine:web/{}", machine.project.container_name(unit("limited")));
+    assert_eq!(
+        limits,
+        [(&json!(subject), &json!({ "field": "HostConfig.Memory", "declared": reading(128), "recorded": reading(64), "observed": reading(96) }))],
+        "the plan distinguishes the edit from the live change on this replica: {differences:?}"
+    );
+    assert_eq!(memory().await?, (Some(96 << 20), started.clone()), "review leaves the operator's limit in place");
     let announced = interruptions(&plan);
     let ((), events) = machine.changes(machine.converge()).await?;
     let after = machine.running().await?;
-    let unit = |name: &str| format!("app.{name}.serve.1");
-    for (name, interruption) in [("web", "connections"), ("fixed", "service"), ("stored", "service"), ("limited", "none")] {
-        let (former, next) = before.get(&unit(name)).zip(after.get(&unit(name))).ok_or("a process lost its container")?;
-        assert_eq!(announced.get(format!("app:{name}/process:serve").as_str()), Some(&interruption), "{name}: {plan}");
-        assert_eq!((former == next, stopped_first(&events, former, next)), (interruption == "none", interruption == "service"), "{name}: {events:?}");
-    }
+    assert_eq!(memory().await?, (Some(128 << 20), started), "apply sets the declared limit without restarting the process");
+    let observed = |name: &str| {
+        let unit = unit(name);
+        let (former, next) = before.get(&unit).zip(after.get(&unit))?;
+        let interruption = announced.get(format!("app:{name}/process:serve").as_str())?;
+        Some((*interruption, former == next, handover(&events, former, next)))
+    };
+    assert_eq!(
+        ["web", "fixed", "stored", "limited"].map(observed),
+        [Some(("connections", false, vec!["start", "die"])), Some(("service", false, vec!["die", "start"])), Some(("service", false, vec!["die", "start"])), Some(("none", true, vec![]))],
+        "the reviewed interruption, container reuse and Docker handover must agree: {events:?} {announced:?}"
+    );
     assert_eq!((announced.get("machine:web/ingress"), after.get("ingress.proxy")), (None, before.get("ingress.proxy")), "the proxy runs on");
+    assert_eq!(machine.served("example.org").await?, "second");
     Ok(())
 }

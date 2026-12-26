@@ -73,7 +73,7 @@ impl Inventory {
     fn insert(&mut self, server: Server, owner: Option<Owner>) -> Recorded {
         let id = format!("object-{}", self.objects.len() + 1);
         let found = Observation::new(id.clone(), format!("{id}-first"), owner, true, server);
-        let recorded = Recorded { identity: found.identity.clone(), owner: found.owning_request(), account: None };
+        let recorded = Recorded { identity: found.identity.clone(), owner: found.owning_request(), account: None, scope: None };
         self.objects.insert(id, (found, Instant::now()));
         recorded
     }
@@ -83,6 +83,7 @@ impl Inventory {
 #[debug("Servers")]
 pub(super) struct Servers {
     pub(super) replay: Replay,
+    pub(super) account: Option<&'static str>,
     reply_delay: Duration,
     completion_delay: Duration,
     update: fn(Server, Update) -> Result<Server, Refusal>,
@@ -92,7 +93,15 @@ pub(super) struct Servers {
 
 impl Servers {
     pub(super) fn new(replay: Replay) -> Self {
-        Self { replay, reply_delay: Duration::ZERO, completion_delay: Duration::ZERO, update: |server, update| Ok(server.updated(update)), inventory: Arc::default(), line: Arc::new(Line::intact()) }
+        Self {
+            replay,
+            account: None,
+            reply_delay: Duration::ZERO,
+            completion_delay: Duration::ZERO,
+            update: |server, update| Ok(server.updated(update)),
+            inventory: Arc::default(),
+            line: Arc::new(Line::intact()),
+        }
     }
 
     pub(super) fn behind(&self, line: &Arc<Line>) -> Self { Self { line: Arc::clone(line), ..self.clone() } }
@@ -139,7 +148,7 @@ impl Servers {
 impl Scope for Servers {
     fn provider(&self) -> Provider { Provider::Digitalocean }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(self.account.map(str::to_owned)) }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let poll = async {

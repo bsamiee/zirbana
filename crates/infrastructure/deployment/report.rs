@@ -1,5 +1,8 @@
 use core::{error::Error, num::NonZero};
-use std::{collections::BTreeMap, error::Report};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Report,
+};
 
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
@@ -37,7 +40,7 @@ use self::local::observed;
 use crate::application::image::{Builds, Planned};
 use crate::continuity::Coverage;
 use crate::disclosure::{Kept, Withheld};
-use crate::{DeploymentError, accounts::credentials::app_variable};
+use crate::{DeploymentError, accounts::credentials::app_secret, values::descriptions};
 use crate::{inventory::Inventory, services::postgres::queues, services::postgres::schemas::SchemaInputs, services::readiness};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -59,7 +62,7 @@ impl<T: Serialize, E: Error> SerializeAs<Result<T, E>> for Outcome {
     fn serialize_as<S: Serializer>(outcome: &Result<T, E>, serializer: S) -> Result<S::Ok, S::Error> { zirbana_machine::facts::outcome(outcome, serializer) }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Plan {
     pub backend: Name,
     #[serde(skip)]
@@ -68,16 +71,31 @@ pub struct Plan {
     #[serde(skip)]
     pub graph: Option<Kept<Graph<Address, Value>>>,
     pub changes: Option<Withheld<Graph<Address, Value>>>,
+    #[serde(rename = "awaitingRestore", skip_serializing_if = "BTreeMap::is_empty")]
+    pub awaiting_restore: BTreeMap<Address, BTreeSet<Address>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift: Option<crate::drift::Report>,
     pub applications: BTreeMap<Name, Application>,
     pub instances: BTreeMap<Name, Service>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<Volume>,
     pub containers: Vec<Withheld<Container<Lifecycle<NonZero<u16>>, Option<Id<{ Kind::Machine }>>>>>,
     pub daemons: Vec<Withheld<Daemon<Supervision<Start, Restart, NonZero<u16>>, zirbana_service_manager::supervision::Scope, Option<Id<{ Kind::Machine }>>>>>,
     #[serde(flatten)]
     pub scope: Scope,
 }
 
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct Volume {
+    pub id: Id<{ Kind::Volume }>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<Id<{ Kind::Machine }>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<Id<{ Kind::Disk }>>,
+}
+
 #[serde_as]
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(tag = "scope", rename_all = "lowercase")]
 pub enum Scope {
     Local {
@@ -85,6 +103,7 @@ pub enum Scope {
         observed: Option<BTreeMap<String, ObservedContainer>>,
         #[serde_as(as = "Vec<ErrorReport>")]
         #[serde(skip_serializing_if = "Vec::is_empty")]
+        #[schemars(with = "Vec<String>")]
         failures: Vec<DeploymentError>,
     },
     Named {
@@ -102,20 +121,21 @@ pub enum Scope {
         archiving: Option<Box<Archiving>>,
         routes: Vec<Addressed>,
         #[serde_as(as = "Vec<DisplayFromStr>")]
+        #[schemars(with = "Vec<String>")]
         images: Vec<Withheld<PinnedImage>>,
         #[serde(flatten)]
         inventory: Box<Inventory>,
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Archiving {
     pub backup: Withheld<Backups>,
     #[serde(rename = "backupCoverage")]
     pub coverage: Coverage,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Schema {
     pub instance: Name,
@@ -124,13 +144,15 @@ pub struct Schema {
 }
 
 #[serde_as]
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Application {
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
     pub capture: Option<Digest>,
     #[serde_as(as = "Option<DisplayFromStr>")]
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
     pub image: Option<Withheld<PinnedImage>>,
     pub access: Option<&'static str>,
     pub resources: BTreeMap<String, Resource>,
@@ -138,7 +160,7 @@ pub struct Application {
     pub processes: BTreeMap<Name, Process>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Resource {
     pub category: ServiceKind,
     pub role: Option<String>,
@@ -148,7 +170,7 @@ pub struct Resource {
 }
 
 #[serde_as]
-#[derive(Debug, Serialize, derive_more::Display)]
+#[derive(Debug, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Supplier {
     #[display("on {instance}")]
@@ -158,39 +180,47 @@ pub enum Supplier {
     #[display("unresolved ({unresolved})")]
     Unresolved {
         #[serde_as(as = "ErrorReport")]
+        #[schemars(with = "String")]
         unresolved: PlanError,
     },
 }
 
-#[derive(Debug, Serialize, derive_more::Display)]
+#[derive(Debug, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SettingSource {
     Input(VariableName),
     #[display("environment")]
     Environment,
+    #[display("local declaration")]
+    Local,
     #[display("declaration")]
     Declaration,
 }
 
 #[serde_as]
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Process {
     #[serde(flatten)]
     pub run: Run<BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>>,
     #[serde_as(as = "Option<ErrorReport>")]
+    #[schemars(with = "Option<String>")]
     pub unavailable: Option<PlanError>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ObservedContainer {
+    #[schemars(with = "Option<String>")]
     pub status: Option<ContainerStateStatusEnum>,
+    #[schemars(with = "Option<String>")]
     pub health: Option<HealthStatusEnum>,
     pub exit_code: Option<i64>,
     pub ports: BTreeMap<String, Vec<core::net::SocketAddr>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Service {
     #[serde(flatten)]
     pub instance: Instance<InstancePlacement<Option<Id<{ Kind::Machine }>>>>,
@@ -220,9 +250,7 @@ impl Plan {
         withheld || self.backup_unavailable() || self.unconnected().next().is_some()
     }
 
-    pub(crate) fn backup_unavailable(&self) -> bool {
-        matches!(&self.scope, Scope::Named { archiving: Some(archiving), .. } if archiving.backup.schedule.is_some() && archiving.coverage.databases.is_empty())
-    }
+    pub(crate) fn backup_unavailable(&self) -> bool { matches!(&self.scope, Scope::Named { archiving: Some(archiving), .. } if archiving.backup.schedule.is_some() && archiving.coverage.is_empty()) }
 
     fn unconnected(&self) -> impl Iterator<Item = &PlanError> {
         self.applications.values().flat_map(|app| {
@@ -262,7 +290,7 @@ impl Plan {
         let runs = runs(&document.apps).map(|run| Run { on: BTreeMap::new(), ..run });
         let dependencies = resources.dependencies(document);
         let needed = |app: &App| {
-            let needed = dependencies.needed(&app.id);
+            let needed = dependencies.command_resources(app, &document.apps);
             resources.instances.iter().filter(|instance| needed.contains(&instance.address())).map(Instance::name).cloned().collect()
         };
         let exec = document.apps.iter().map(|app| (app.id.name().clone(), needed(app))).collect();
@@ -294,6 +322,19 @@ impl Plan {
     ) -> Self {
         let closed = "SSH is closed to the declared `operators`, so machines behind it were not read. `apply` opens it first and plans the rest then";
         inventory.notes.extend(inventory.excludes_operators().then(|| closed.to_owned()));
+        let coverage = inventory.coverage.take().unwrap_or_else(|| Coverage::of(&resources.instances, environment, None));
+        let missing = match &environment.backup {
+            None => Some("has no archive destination"),
+            Some(policy) if policy.schedule.is_none() => Some("has no automatic archive schedule"),
+            Some(_) => None,
+        };
+        let durable = coverage.databases.iter().map(ToString::to_string).chain(coverage.resources.iter().map(ToString::to_string));
+        inventory.notes.extend(missing.into_iter().flat_map(|reason| durable.clone().map(move |subject| format!("{subject} holds durable data and {reason}"))));
+        inventory.notes.extend(coverage.excluded.iter().map(|subject| format!("{subject} holds durable data outside this environment's archive coverage")));
+        let no_retention = environment.backup.as_ref().is_some_and(|backup| backup.schedule.is_some() && backup.deletion.is_none());
+        inventory.notes.extend(
+            no_retention.then(|| "Archive retention needs a distinct deletion credential. Scheduled writes keep earlier archives and unfinished uploads until that credential is supplied".to_owned()),
+        );
         let scope = Scope::Named {
             selection: Selection::default(),
             choices,
@@ -304,7 +345,7 @@ impl Plan {
             private_paths: paths,
             basis: None,
             schemas: Vec::new(),
-            archiving: environment.backup.clone().map(|backups| Box::new(Archiving { backup: backups.into(), coverage: Coverage::of(&resources.instances) })),
+            archiving: environment.backup.clone().map(|backups| Box::new(Archiving { backup: backups.into(), coverage })),
         };
         let placed = |InstancePlacement { hosting, major }: &_| {
             let hosting = match hosting {
@@ -332,14 +373,18 @@ impl Plan {
         let instances = resources.instances.iter().map(|instance| (instance.name().clone(), service(instance, placed(&instance.placed), environment.is_none(), proxy)));
         let containers = resources.containers.iter().map(|container| Container { on: machine(&container.on), ..container.clone() }.into());
         let daemons = resources.daemons.iter().map(|daemon| Daemon { on: machine(&daemon.on), ..daemon.clone() }.into());
+        let volumes = resources.volumes.iter().map(|volume| Volume { id: volume.id.clone(), on: machine(&volume.on), disk: volume.disk.clone() }).collect();
         Self {
             backend: document.backend.clone(),
             executable: None,
             environment: environment.map_or_else(|| zirbana::literal!(Name, zirbana::reference::LOCAL), |environment| environment.id.name().clone()),
             graph: None,
             changes: None,
+            awaiting_restore: BTreeMap::new(),
+            drift: None,
             applications,
             instances: instances.collect(),
+            volumes,
             containers: containers.collect(),
             daemons: daemons.collect(),
             scope,
@@ -351,39 +396,33 @@ fn application<P>(app: &App, runs: Vec<Run<BTreeMap<Id<{ Kind::Machine }>, NonZe
     let (source, access) = match &app.source {
         Source::Files(files) => (format!("files at {}", files.folder.display()), "loopback"),
         Source::Base(base) => (format!("build at {}", base.folder().display()), "bridge"),
+        Source::Dockerfile(source) => (format!("Dockerfile at {}", source.path.display()), "bridge"),
         Source::Image(image) => (image.reference.to_string(), "bridge"),
     };
-    let resources = app.connections().map(|(key, need)| {
-        let supplier = match bindings.get(app, key) {
-            Ok(Some(Binding::Service(binding))) => Supplier::Service { instance: binding.instance.name().clone(), owner: binding.share.owner.clone() },
-            Ok(Some(Binding::Process(process))) => Supplier::Process { process: process.clone() },
-            Ok(None) => return None,
+    let resources = bindings.resolve(app).map(|(key, need, binding)| {
+        let supplier = match binding {
+            Ok(Binding::Service(binding)) => Supplier::Service { instance: binding.instance.name().clone(), owner: binding.share.owner.clone() },
+            Ok(Binding::Process(process)) => Supplier::Process { process: process.clone() },
             Err(unresolved) => Supplier::Unresolved { unresolved },
         };
-        Some((key.to_string(), Resource { category: need.kind, role: need.interface.role().map(str::to_owned), variables: need.fields.into_iter().map(|field| field.variable).collect(), supplier }))
+        (key.to_string(), Resource { category: need.kind, role: need.interface.role().map(str::to_owned), variables: need.fields.into_iter().map(|field| field.variable).collect(), supplier })
     });
     let overrides = environment.and_then(|environment| environment.overrides.iter().find(|stated| stated.app == app.id));
     let settings = app.settings.iter().map(|(key, setting)| {
         let origin = match setting {
-            zirbana::app::Setting::Secret {} => SettingSource::Input(app_variable(&app.id, key)),
-            zirbana::app::Setting::Plain(_) if overrides.is_some_and(|stated| stated.settings.contains_key(key)) => SettingSource::Environment,
-            zirbana::app::Setting::Plain(_) => SettingSource::Declaration,
+            zirbana::app::Setting::Secret { name } => SettingSource::Input(app_secret(&app.id, key, name.as_ref())),
+            zirbana::app::Setting::Local { .. } if environment.is_none() => SettingSource::Local,
+            zirbana::app::Setting::Plain(_) | zirbana::app::Setting::Local { .. } if overrides.is_some_and(|stated| stated.settings.contains_key(key)) => SettingSource::Environment,
+            zirbana::app::Setting::Plain(_) | zirbana::app::Setting::Local { .. } => SettingSource::Declaration,
         };
         (VariableName::from(key), origin)
     });
     let processes = runs.into_iter().map(|run| {
         let (entry, unavailable) = run.command(&app.source).map_or_else(|error| (None, Some(error)), |entry| (entry, None));
-        (run.process.process.clone(), Process { run: Run { entry, ..run }, unavailable })
+        let variables = descriptions(app.environment(app.process(&run.process.process)));
+        (run.process.process.clone(), Process { run: Run { entry, ..run }, unavailable, environment: variables })
     });
-    Application {
-        source,
-        capture: None,
-        image: None,
-        access: environment.is_none().then_some(access),
-        resources: resources.flatten().collect(),
-        settings: settings.collect(),
-        processes: processes.collect(),
-    }
+    Application { source, capture: None, image: None, access: environment.is_none().then_some(access), resources: resources.collect(), settings: settings.collect(), processes: processes.collect() }
 }
 
 fn service<P: Clone>(instance: &Instance<P>, placed: InstancePlacement<Option<Id<{ Kind::Machine }>>>, local: bool, proxy: Option<&Name>) -> Service {

@@ -43,13 +43,13 @@ async fn a_recorded_host_key_holds_until_known_hosts_revokes_it_and_states_the_n
 
 #[tokio::test]
 async fn an_interrupted_run_ends_its_remote_commands_before_it_exits() -> Result<(), Box<dyn Error>> {
-    const SLOW: &str = "cat > /usr/local/bin/printenv <<'END'
+    const SLOW: &str = "cat > /usr/local/bin/ip <<'END'
 #!/bin/sh
 trap 'sleep 1; touch /run/ended; exit' TERM
 touch /run/started
 while :; do sleep 0.1; done
 END
-chmod +x /usr/local/bin/printenv";
+chmod +x /usr/local/bin/ip";
     let machine = Machine::start("goodbye").await?;
     machine.define(&json!([app("web", &json!({}), &json!({ "serve": answering("first") }))]), &json!({}))?;
     machine.exec(&["sh", "-c", SLOW])?;

@@ -19,11 +19,12 @@ state = ["dep:zirbana-state"]
 suppliers = ["dep:zirbana-accounts"]
 
 [dependencies]
-derive_more = { workspace = true, features = ["debug", "deref", "display", "into_iterator"] }
+schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
+derive_more = { workspace = true, features = ["deref", "display", "into_iterator"] }
 futures = { workspace = true, features = ["alloc"] }
 itertools = { workspace = true, features = ["use_alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-petgraph = { workspace = true, features = ["stable_graph", "std"] }
+petgraph = { workspace = true, features = ["std"] }
 rust_decimal.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true

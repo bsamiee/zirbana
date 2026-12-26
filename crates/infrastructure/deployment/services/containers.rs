@@ -1,7 +1,7 @@
 use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
 use itertools::Itertools;
@@ -26,13 +26,14 @@ use super::traefik::listeners;
 use crate::DeploymentError;
 use crate::containers::spec;
 use crate::ownership::{NAMESPACE, WorkloadLabel};
+use crate::record::InstanceRecord;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub(crate) struct ServiceContainer {
     pub(super) command: NEVec<String>,
-    pub(super) env: Vec<(&'static str, SecretString)> = Vec::new(),
+    pub(super) env: Vec<(String, SecretString)> = Vec::new(),
     pub(super) uploads: Vec<Upload> = Vec::new(),
     pub(super) volume: Option<&'static str> = None,
     pub(super) port: NonZero<u16>,
@@ -47,12 +48,11 @@ pub(crate) enum Definition {
 
 #[derive(Debug)]
 pub(crate) struct ServiceInstance<'record> {
-    pub(super) name: Name,
+    pub(super) stored: InstanceRecord<'record>,
     pub(super) image: PinnedImage,
     pub(super) category: ServiceKind,
     pub(super) engine: ServiceEngine,
     pub(super) containers: Definition,
-    pub(super) ports: &'record BTreeMap<NonZero<u16>, NonZero<u16>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -68,14 +68,14 @@ impl ServiceInstance<'_> {
 
     fn published(&self) -> Result<Vec<(String, Option<NonZero<u16>>)>, PlanError> {
         match &self.containers {
-            Definition::Described(_) if self.category == ServiceKind::ReverseProxy => Ok(vec![(self.name.to_string(), None)]),
+            Definition::Described(_) if self.category == ServiceKind::ReverseProxy => Ok(vec![(self.stored.name.to_string(), None)]),
             Definition::Described(container) => {
-                let listen = self.ports.get(&container.port).ok_or_else(|| PlanError::unpublished(&self.name, &[container.port]))?;
-                Ok(vec![(self.name.to_string(), Some(*listen))])
+                let listen = self.stored.instance.ports.get(&container.port).ok_or_else(|| PlanError::unpublished(self.stored.name, &[container.port]))?;
+                Ok(vec![(self.stored.name.to_string(), Some(*listen))])
             }
             Definition::Specified(specs) => {
                 let listening = |spec: &ContainerSpec| requested(spec.body.host_config.as_ref()).find_map(|published| published.port);
-                specs.iter().map(|spec| Ok((spec.identity.clone(), Some(listening(spec).ok_or_else(|| PlanError::unpublished(&self.name, &[]))?)))).collect()
+                specs.iter().map(|spec| Ok((spec.identity.clone(), Some(listening(spec).ok_or_else(|| PlanError::unpublished(self.stored.name, &[]))?)))).collect()
             }
         }
     }
@@ -83,7 +83,7 @@ impl ServiceInstance<'_> {
     fn front(&self) -> Result<Option<(Name, NonZero<u16>, NonZero<u16>)>, PlanError> {
         let Definition::Described(container) = &self.containers else { return Ok(None) };
         let listening = self.is_proxied().then(|| self.published()).transpose()?.into_iter().flatten().find_map(|(_, listen)| listen);
-        Ok(listening.map(|listen| (self.name.clone(), listen, container.port)))
+        Ok(listening.map(|listen| (self.stored.name.clone(), listen, container.port)))
     }
 }
 
@@ -94,7 +94,7 @@ pub(super) fn specs(
     gateway: Gateway,
     lifetime: ServiceLifetime<'_>,
 ) -> Result<Vec<NEVec<ContainerSpec>>, DeploymentError> {
-    let published = instances.iter().map(|instance| Ok((Site::from(Segment::Instance(instance.name.clone())), instance.published()?))).collect::<Result<Vec<_>, PlanError>>()?;
+    let published = instances.iter().map(|instance| Ok((Site::from(Segment::Instance(instance.stored.name.clone())), instance.published()?))).collect::<Result<Vec<_>, PlanError>>()?;
     let units = published.iter().flat_map(|(site, units)| units.iter().map(move |unit| (site, unit)));
     let named = declared.iter().map(|container| (container.id.name().to_string(), Site::from(&container.id))).chain(units.clone().map(|(site, (alias, _))| (alias.clone(), site.clone())));
     let listening = units.filter_map(|(site, (_, port))| Some(((*port)?, site.clone())));
@@ -106,17 +106,40 @@ pub(super) fn specs(
     let shared = project.network().name;
     let assembled = instances.into_iter().map(|instance| {
         let is_proxied = instance.is_proxied();
-        let ServiceInstance { name, image, category, engine, containers, ports } = instance;
-        let unit = project.container_name(&name);
+        let ServiceInstance { stored: InstanceRecord { name, instance }, image, category, engine, containers } = instance;
+        let unit = project.container_name(name);
         let (auto_remove, owned) = match lifetime {
             ServiceLifetime::Session { owner, durable } if !durable.contains(&unit) => (Some(true), project.clone().owned_by(owner.clone())),
             ServiceLifetime::Session { .. } | ServiceLifetime::Durable => (None, project.clone()),
         };
         let label = (NAMESPACE.key(WorkloadLabel::ServiceEngine), engine.to_string());
         let made = |alias: Name, ready, command, body: ContainerCreateBody, networks: &NEVec<String>| {
-            let row = Container { id: Id::try_from(alias)?, image: (), command, keep: Lifecycle { ready, stop: Stop::default() }, logs: Logs::default(), on: (), .. };
-            let host_config = Some(HostConfig { auto_remove, restart_policy: None, ..body.host_config.unwrap_or_default() });
-            spec(&owned, &row, ContainerCreateBody { host_config, ..body }, gateway, &image, networks)
+            let primary = alias == *name;
+            let row = Container {
+                id: Id::try_from(alias)?,
+                image: (),
+                command,
+                keep: Lifecycle { ready, stop: Stop::default() },
+                logs: Logs::default(),
+                on: (),
+                memory: instance.memory.filter(|_| primary),
+                cpus: instance.cpus.filter(|_| primary),
+                ..
+            };
+            let host = body.host_config.unwrap_or_default();
+            let placed = instance.volume.as_ref().filter(|_| primary);
+            let mounts = host.mounts.map(|mounts| {
+                mounts
+                    .into_iter()
+                    .map(|mount| match placed {
+                        Some(source) if mount.typ == Some(MountType::VOLUME) => Mount { source: Some(source.clone()), ..mount },
+                        _ => mount,
+                    })
+                    .collect()
+            });
+            let host_config = Some(HostConfig { auto_remove, restart_policy: None, mounts, ..host });
+            let made = spec(&owned, &row, ContainerCreateBody { host_config, ..body }, gateway, &image, networks)?;
+            Ok::<_, DeploymentError>(ContainerSpec { existing_volumes: placed.into_iter().cloned().collect(), ..made })
         };
         let container = match containers {
             Definition::Described(container) => *container,
@@ -135,7 +158,7 @@ pub(super) fn specs(
             (false, true) => nev![unit.clone()],
             (false, false) => nev![shared.clone()],
         };
-        let direct = ports.get(&port).filter(|_| !is_proxy && !is_proxied).map(|&listen| (port, listen));
+        let direct = instance.ports.get(&port).filter(|_| !is_proxy && !is_proxied).map(|&listen| (port, listen));
         let bound = direct.into_iter().chain(fronts.iter().filter(|_| is_proxy).map(|&(_, listen, _)| (listen, listen)));
         let bindings = publish(bound.map(|(inside, listen)| PublishedPort::tcp(inside, Ipv4Addr::LOCALHOST.into(), Some(listen))));
         let mount = volume.map(|target| vec![Mount { target: Some(target.to_owned()), typ: Some(MountType::VOLUME), source: interface(category).keeps_data.then_some(unit), ..Mount::default() }]);
@@ -148,7 +171,7 @@ pub(super) fn specs(
         };
         let command = command.into_iter().chain(flags.iter().filter(|_| is_proxy).cloned()).collect::<Vec<_>>();
         let uploads = uploads.into_iter().chain(is_proxy.then(|| upload.clone())).collect();
-        Ok(vec![ContainerSpec { uploads, ..made(name, Some(ready), NEVec::try_from_vec(command), body, &networks)? }])
+        Ok(vec![ContainerSpec { uploads, ..made(name.clone(), Some(ready), NEVec::try_from_vec(command), body, &networks)? }])
     });
     assembled.filter_map_ok(NEVec::try_from_vec).collect()
 }

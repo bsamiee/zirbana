@@ -11,9 +11,9 @@ You install and run `cloudflared` yourself. The package needs the nightly Rust o
 secrecy = "0.10"
 url = "2"
 uuid = "1"
-zirbana-accounts = { version = "0.0.0", features = ["cloudflare"] }
-zirbana-dns = { version = "0.0.0", features = ["cloudflare"] }
-zirbana-edge = "0.0.0"
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["cloudflare"] }
+zirbana-dns = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["cloudflare"] }
+zirbana-edge = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
 This function publishes a local server, for example `http://localhost:3000`, at `www.example.com`.
@@ -44,7 +44,7 @@ pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<Publicatio
             tunnels.read(Lookup::Owner(owner)).await?.ok_or_else(|| tunnels.provider().refuse(owner, Refusal::Absent))?
         }
     };
-    let held = tunnels.record(tunnel.identity, Some(owner)).await?;
+    let held = tunnels.record(&tunnel, Some(owner)).await?;
     let routes = BTreeMap::from([("www.example.com".to_owned(), Some(origin))]);
     let run = async |connector: Connector| -> Result<(), Box<dyn Error>> {
         let environment = connector.environment.iter().map(|(name, value)| (name, value.expose_secret()));
@@ -77,13 +77,15 @@ Cloudflare holds the certificate for visitors. Its free one covers the zone and 
 - While no connector runs, visitors get an error page. Start it under a service manager that restarts it
 - Run a second one on another machine if the hostname must survive the loss of the first
 
-If the time of `serve` ends, the error names the connector that does not run the routes yet. The routes stay written, so call `serve` again.
+`serve` limits the time for the route update, connector startup and confirmation by every connected replica. On timeout, the error includes the last pending connector or read failure when available. Cloudflare can finish a submitted update after a timeout, and a started connector can keep running. Call `serve` with the same owner to reuse the connector.
 
 ## [03]-[ROUTES]
 
 Routes lead from a hostname to a scheme, host and port. `*.example.com` is possible, and a route with the full hostname wins over it.
 
-`serve` and `change` touch the hostnames you state alone. `None` withdraws one. Delete its DNS record first, or visitors get 404. Other rules of the tunnel stay.
+`serve` and `change` accept one change per hostname. Case and a final dot make no difference. `None` withdraws all rules for that hostname that cover every path, including those hidden behind a wildcard. Path-specific rules stay. Withdraw DNS first because the next matching rule can send visitors elsewhere.
+
+`Tunnel.routes` lists the effective origins for all paths. `Tunnel.shadowed` names hostnames whose rule follows a broader match. A locally configured tunnel reports `None` for `routes`.
 
 If processes change one tunnel at the same moment, the later one can remove what the earlier one wrote. It then fails and says so, although its own change is in place. Send the other change again.
 

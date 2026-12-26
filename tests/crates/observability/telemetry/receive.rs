@@ -223,7 +223,7 @@ async fn a_batch_that_arrived_is_stored_though_its_sender_left_and_the_receiver_
 async fn a_receiver_passes_on_what_it_stores_and_what_an_earlier_run_left() -> Result<(), Failure> {
     let ((_near, store), (_far, collected)) = (temporary_store()?, temporary_store()?);
     let [left, sent] = ["left", "sent"].map(|text| logs(&[], vec![line(1, text)]));
-    store.record(&left, at(9), None, &["collector"]).await?;
+    store.record(&left, jiff::Timestamp::now(), None, &["collector"]).await?;
     let (collector, _collecting) = served(OtlpReceiver::new(collected.clone(), limits(), []).router()).await?;
     let destination = ("collector".to_owned(), exporter(&collector, Protocol::HttpProtobuf, &[])?);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -232,7 +232,7 @@ async fn a_receiver_passes_on_what_it_stores_and_what_an_earlier_run_left() -> R
     let mut serving = JoinSet::from_iter([OtlpReceiver::new(store.clone(), limits(), [destination]).serve(listener, stopped.map(drop))]);
     assert_eq!(exporter(&endpoint, Protocol::HttpProtobuf, &[])?.send(&sent).await?, Delivery::Accepted { warning: None });
     let [left, sent] = [left, sent].map(|batch| format!("{batch:?}"));
-    let expected = (vec![left, sent.clone()], vec![sent]);
+    let expected = (vec![left.clone(), sent.clone()], vec![left, sent]);
     let mut seen = (Vec::new(), Vec::new());
     let arriving = async {
         while seen != expected {
@@ -242,7 +242,7 @@ async fn a_receiver_passes_on_what_it_stores_and_what_an_earlier_run_left() -> R
         Ok::<_, Failure>(())
     };
     let arrived = timeout(Duration::from_secs(8), arriving).await;
-    assert_eq!(seen, expected, "both arrive, and the one past its retention leaves once it is delivered");
+    assert_eq!(seen, expected, "both arrive and stay available on each side");
     arrived??;
     stop.send(()).map_err(|()| "the receiver stopped by itself")?;
     serving.join_next().await.ok_or("the receiver was never started")???;

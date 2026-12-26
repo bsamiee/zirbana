@@ -28,7 +28,7 @@ fn local_resources(stated: &str, system: Os) -> Result<Result<Resources, NEVec<R
     Ok(document.and_then(|document| resolved(&document, system, &NativeNames::default())))
 }
 
-fn lifecycle(probe: Option<Probe<NonZero<u16>>>) -> Lifecycle<NonZero<u16>> { Lifecycle { ready: probe.map(|probe| Ready::Probe { probe, within: Ready::within() }), stop: Stop::default(), .. } }
+fn lifecycle(probe: Option<Probe<NonZero<u16>>>) -> Lifecycle<NonZero<u16>> { Lifecycle { ready: probe.map(|probe| Ready { probe, .. }), ..Lifecycle::default() } }
 
 const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { port, path: PathAndQuery::from_static("/health") }) }
 

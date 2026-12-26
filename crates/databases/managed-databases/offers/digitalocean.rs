@@ -59,7 +59,7 @@ impl Catalog for Team {
             let count = |unit: &str| size.split('-').find_map(|part| part.strip_suffix(unit)).unwrap_or_default();
             let class = if size.starts_with("db-") { "Shared" } else { "Dedicated" };
             let shape = [("cpu_type", class), ("vcpu", count("vcpu")), ("memory_gb", count("gb"))];
-            let (prices, unpriced) = listing.quote(size, |product| shape.iter().all(|(name, value)| product.has(name, value)));
+            let (prices, price_warnings) = listing.quote(size, |product| shape.iter().all(|(name, value)| product.has(name, value)));
             Some(Offer {
                 engine: terms.engine,
                 versions: Some(&offered.versions - &ended.map(|release| release.version.clone()).collect::<BTreeSet<_>>()),
@@ -67,7 +67,7 @@ impl Catalog for Team {
                 memory_bytes: count("gb").parse::<u64>().ok().and_then(|memory| memory.checked_mul(GIB)),
                 vcpus: count("vcpu").parse().ok(),
                 prices: prices.into_iter().unique_by(|price| (price.amount, price.unit_rate())).collect(),
-                notes: unpriced,
+                price_warnings,
                 ..
             })
         }))

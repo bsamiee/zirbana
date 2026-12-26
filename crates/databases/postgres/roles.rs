@@ -4,11 +4,12 @@ use std::io;
 use itertools::Itertools;
 use postgres_protocol::password::scram_sha_256;
 use secrecy::{ExposeSecret, SecretString};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use tokio::task::spawn_blocking;
 
-use crate::connection::{Server, execute, execute_formatted, identifier, literal};
-use crate::ownership::{RoleEntry, Verifier, role_comment, unowned};
+use crate::connection::{Server, execute, execute_formatted, identifier, literal, pauses};
+use crate::installation::ADMINISTRATOR;
+use crate::ownership::{ClusterCatalog, RoleEntry, Verifier, role_comment, unowned};
 use crate::{databases::Claim, errors::PostgresError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -123,8 +124,10 @@ pub(crate) fn changes(required: &BTreeMap<&str, i32>, observed: &BTreeMap<String
 
 // --- [EXECUTION]
 
+fn password_literal(password: &SecretString) -> String { literal(&scram_sha_256(password.expose_secret().as_bytes())) }
+
 pub(crate) fn login(verb: &str, role: &str, password: &SecretString, owner: &str) -> String {
-    let (role, password, mark) = (identifier(role), literal(&scram_sha_256(password.expose_secret().as_bytes())), literal(&role_comment(owner)));
+    let (role, password, mark) = (identifier(role), password_literal(password), literal(&role_comment(owner)));
     format!("{verb} ROLE {role} LOGIN PASSWORD {password} VALID UNTIL 'infinity'; COMMENT ON ROLE {role} IS {mark}")
 }
 
@@ -137,6 +140,136 @@ pub(crate) async fn assume(connection: &mut PgConnection, roles: &[&str]) -> Res
 }
 
 impl Server<'_> {
+    pub async fn issue_login(&self, database: &str, principal: &str, role: &str, password: &SecretString) -> Result<(), PostgresError> {
+        self.configure_login(principal, role, password).await?;
+        self.endpoints.verify_login(role, password, database).await
+    }
+
+    pub async fn configure_login(&self, principal: &str, role: &str, password: &SecretString) -> Result<(), PostgresError> {
+        (!role.is_empty() && role != principal && role.len() <= crate::installation::MAX_IDENTIFIER_LENGTH)
+            .ok_or_else(|| PostgresError::refused(format_args!("role `{role}`"), "must be a different PostgreSQL login name"))?;
+        self.endpoints
+            .with_session(self.endpoints.database, async |connection| {
+                self.recorded_cluster(connection).await?;
+                let mut transaction = connection.begin().await?;
+                let cluster = ClusterCatalog::read(&mut transaction, self.endpoints.superuser, (&[], &[principal, role])).await?;
+                let stable = cluster.roles.get(principal).filter(|held| held.claim(self.owner) == Claim::Own).ok_or_else(|| unowned("role", principal))?;
+                let prior = cluster.roles.get(role);
+                let change = match prior {
+                    None => Some(login("CREATE", role, password, self.owner)),
+                    Some(held) if held.claim(self.owner) != Claim::Own => return Err(unowned("role", role)),
+                    Some(held) if !held.is_enabled || held.needs_password || !self.accepts(role, password, held.verifier.as_ref()).await? => Some(login("ALTER", role, password, self.owner)),
+                    Some(_) => None,
+                };
+                futures::future::OptionFuture::from(change.map(|change| execute(&mut transaction, change))).await.transpose()?;
+                let settings = sqlx::query_scalar::<_, String>(include_str!("roles/login.sql")).bind(principal).bind(role).bind(stable.connection_limit.unwrap_or(-1));
+                let statement = settings.fetch_optional(&mut *transaction).await?;
+                let refresh = self.endpoints.pooler.is_some() && prior.is_some_and(|held| statement.is_some() || held.settings_pending(self.owner));
+                let mark = |comment: String| format!("COMMENT ON ROLE {} IS {}", identifier(role), literal(&comment));
+                let pending = refresh.then(|| mark(serde_json::json!({ "owner": self.owner, "settings_pending": true }).to_string()));
+                if statement.is_some() || pending.is_some() {
+                    execute(&mut transaction, statement.into_iter().chain(pending).join("; ")).await?;
+                }
+                transaction.commit().await?;
+                if refresh {
+                    let affected = sqlx::query_scalar::<_, String>("SELECT DISTINCT datname::text FROM pg_catalog.pg_stat_activity WHERE usename = $1 AND datname IS NOT NULL");
+                    for database in affected.bind(role).fetch_all(&mut *connection).await? {
+                        self.endpoints
+                            .reconnect_pooler(Some(&database), self.drain)
+                            .await?
+                            .ok_or_else(|| PostgresError::refused(role, format_args!("still has pooled sessions on database `{database}` with former settings")))?;
+                    }
+                    execute(connection, mark(role_comment(self.owner))).await?;
+                }
+                Ok(())
+            })
+            .await?;
+        self.endpoints.login_limits(role, Some(principal)).await
+    }
+
+    pub async fn retire_login(&self, role: &str, replacement: Option<&SecretString>) -> Result<(), PostgresError> {
+        self.endpoints
+            .with_session(self.endpoints.database, async |connection| {
+                self.recorded_cluster(connection).await?;
+                let cluster = ClusterCatalog::read(connection, self.endpoints.superuser, (&[], &[role])).await?;
+                match cluster.roles.get(role) {
+                    None if replacement.is_none() => Ok(()),
+                    Some(held) if held.claim(self.owner) == Claim::Own => {
+                        let change = replacement.map_or_else(|| "NOLOGIN PASSWORD NULL".to_owned(), |password| format!("PASSWORD {}", password_literal(password)));
+                        execute(connection, format!("ALTER ROLE {} {change}", identifier(role))).await?;
+                        self.disconnect_role(connection, role).await
+                    }
+                    None | Some(_) => Err(unowned("role", role)),
+                }
+            })
+            .await
+    }
+
+    pub async fn change_password(&self, next: &SecretString) -> Result<(), PostgresError> {
+        let current = self.endpoints;
+        current.pooler.is_none().then_some(()).ok_or_else(|| PostgresError::refused(current.administrator, "needs a second login while the pooler uses its password"))?;
+        let changed = current
+            .with_session(current.database, async |connection| {
+                self.recorded_cluster(connection).await?;
+                let password = password_literal(next);
+                Ok(execute(connection, format!("ALTER ROLE SESSION_USER PASSWORD {password}")).await?)
+            })
+            .await;
+        match changed {
+            Err(failure) if failure.code() != Some("28P01") => Err(failure),
+            _ => (crate::connection::Endpoints { password: next, ..current }).with_session(current.database, async |connection| self.disconnect_role(connection, current.administrator).await).await,
+        }
+    }
+
+    pub(crate) async fn disconnect_role(&self, connection: &mut PgConnection, role: &str) -> Result<(), PostgresError> {
+        let mut waits = pauses(self.drain);
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT coalesce(bool_and(CASE WHEN xact_start IS NULL THEN pg_terminate_backend(pid) ELSE false END), true)
+             FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid() AND ($2 OR client_addr IS NOT NULL)",
+        )
+        .bind(role)
+        .bind(role != ADMINISTRATOR)
+        .fetch_one(&mut *connection)
+        .await?
+        {
+            tokio::time::sleep(waits.next().ok_or_else(|| PostgresError::refused(role, "still has active transactions"))?).await;
+        }
+        self.endpoints.disconnect_clients(role, self.drain).await
+    }
+
+    pub async fn retire_login_pair(&self, principal: &str, former: &str, standby: Option<&SecretString>) -> Result<(), PostgresError> {
+        self.retire_login(principal, standby).await?;
+        if principal != former {
+            self.remove_login(former).await?;
+            self.endpoints.login_limits(former, None).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn remove_login(&self, role: &str) -> Result<(), PostgresError> {
+        self.retire_login(role, None).await?;
+        self.endpoints
+            .with_session(self.endpoints.database, async |connection| {
+                self.recorded_cluster(connection).await?;
+                let cluster = ClusterCatalog::read(connection, self.endpoints.superuser, (&[], &[role])).await?;
+                match cluster.roles.get(role) {
+                    None => Ok(()),
+                    Some(held) if held.claim(self.owner) == Claim::Own && !held.is_enabled => match execute(connection, format!("DROP ROLE IF EXISTS {}", identifier(role))).await {
+                        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("2BP01") => Ok(()),
+                        result => result.map_err(PostgresError::from),
+                    },
+                    Some(_) => Err(unowned("role", role)),
+                }
+            })
+            .await
+    }
+
+    pub(crate) async fn recorded_cluster(&self, connection: &mut PgConnection) -> Result<(), PostgresError> {
+        let Some(expected) = self.system else { return Ok(()) };
+        let found = sqlx::query_scalar::<_, i64>("SELECT (pg_control_system()).system_identifier").fetch_one(connection).await?.cast_unsigned();
+        (found == expected).ok_or(PostgresError::ClusterMismatch { expected, found })
+    }
+
     pub(crate) async fn change_role<'credentials>(
         &self,
         connection: &mut PgConnection,
@@ -153,10 +286,7 @@ impl Server<'_> {
                 assume(connection, &[role]).await?;
                 let (named, mark) = (identifier(role), literal(&role_comment(self.owner)));
                 execute(connection, format!("ALTER ROLE {named} NOLOGIN PASSWORD NULL; COMMENT ON ROLE {named} IS {mark}")).await?;
-                let direct = sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection);
-                let (direct, pooled) = tokio::join!(direct, self.endpoints.disconnect_clients(role, self.drain));
-                direct?;
-                pooled?;
+                self.disconnect_role(connection, role).await?;
             }
             RoleChange::LimitConnections(connections) => execute(connection, format!("ALTER ROLE {} CONNECTION LIMIT {connections}", identifier(role))).await?,
             RoleChange::Restrict(statements) => execute(connection, statements.join("; ")).await?,

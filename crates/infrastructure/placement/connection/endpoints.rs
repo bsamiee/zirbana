@@ -23,9 +23,17 @@ pub enum Access<'network> {
     Loopback,
     Bridge { proxy: Option<&'network Name> },
     Private { proxy: Option<&'network Name>, hosts: &'network BTreeMap<Name, IpAddr> },
+    Host { hosts: &'network BTreeMap<Name, IpAddr>, project: &'network str },
 }
 
 impl Access<'_> {
+    pub(super) fn authority(self, instance: &Name) -> String {
+        match self {
+            Self::Host { project, .. } => format!("/etc/ssl/{project}.{instance}.pem"),
+            _ => format!("/etc/ssl/{instance}.pem"),
+        }
+    }
+
     pub(super) fn process(self, document: &Document, reference: &ProcessReference, hosts: &BTreeMap<ProcessReference, Host<String>>) -> Result<(Host<String>, NonZero<u16>), PlanError> {
         let refused = |reason: &str| PlanError::unconnected(Subject::from(reference), reason);
         let app = document.apps.iter().find(|app| app.id == reference.app);
@@ -33,7 +41,7 @@ impl Access<'_> {
         let (serving, published) = listening.ok_or_else(|| refused("is no declared process that listens on a port"))?;
         match (hosts.get(reference), self) {
             (Some(host), _) => Ok((host.clone(), serving)),
-            (None, Self::Loopback) => published.map(|port| (Host::Ipv4(Ipv4Addr::LOCALHOST), port)).ok_or_else(|| refused("has no fixed port on this computer. State its `port`")),
+            (None, Self::Loopback | Self::Host { .. }) => published.map(|port| (Host::Ipv4(Ipv4Addr::LOCALHOST), port)).ok_or_else(|| refused("has no fixed port on this computer. State its `port`")),
             (None, Self::Bridge { .. } | Self::Private { .. }) => Ok((Host::Domain(reference.hostname().to_string()), serving)),
         }
     }
@@ -44,6 +52,7 @@ impl Access<'_> {
             Self::Loopback => (Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), None),
             Self::Bridge { proxy } => (None, proxy),
             Self::Private { proxy, hosts } => (hosts.get(instance).copied(), proxy),
+            Self::Host { hosts, .. } => (Some(hosts.get(instance).copied().unwrap_or_else(|| Ipv4Addr::LOCALHOST.into())), None),
         };
         let outward = match (address, interface(category).routing) {
             (Some(IpAddr::V4(address)), _) => Some(Host::Ipv4(address)),

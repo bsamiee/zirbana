@@ -1,10 +1,26 @@
 # [PROVIDERS]
 
-Zirbana works in your own accounts, with your credentials.
+Environments can order servers from one account, manage DNS in another and keep backups with a third supplier. Apps keep their resource requests when these choices change.
 
 ## [01]-[ACCOUNTS]
 
-Credentials are environment variables of the process that runs `zirbana`. The engine takes the first complete row of a supplier, from top to bottom.
+`secrets.suppliers` selects where `zirbana` reads supplier credentials and machine SSH keys. Environments inherit the backend's source, which defaults to process environment variables. `secrets.state` selects credentials for the [state store](definition.md#05-stores) separately. A remote or sealed [source](security.md#011-sources) supplies a whole set of credentials. The caller supplies the login to that source.
+
+Use `credential` to select a second login for a machine, network, zone, store or service. This machine uses a Droplet already running in the client's account.
+
+```ts
+import { machine } from 'zirbana';
+import { digitalocean } from 'zirbana/digitalocean';
+
+const size = digitalocean.droplet({ region: 'fra1', size: 's-1vcpu-1gb', credential: 'CLIENT_A' });
+export const web = machine('web', size, { existing: '481516234', connection: { user: 'deploy' } });
+```
+
+`CLIENT_A` prefixes each variable in the supplier's rows below. The first complete row wins, so this login takes `CLIENT_A_DIGITALOCEAN_TOKEN` or `CLIENT_A_DIGITALOCEAN_ACCESS_TOKEN`. Replace supplier credentials at their source under the same prefix. Changing the prefix of an ordered machine changes its declared scope and requires a replacement. [SSH key rotation](machines.md#012-shared_hosts) changes the machine login separately.
+
+Attached disks and addresses share the machine's account. A [detached asset](machines.md#052-attachments) can select another login. A snapshot of a declared disk inherits that disk's account.
+
+### [01.1]-[CREDENTIALS]
 
 | [INDEX] | [SUPPLIER]    | [VARIABLES]                                                        | [OPTIONAL]             |
 | :-----: | :------------ | :----------------------------------------------------------------- | :--------------------- |
@@ -13,51 +29,42 @@ Credentials are environment variables of the process that runs `zirbana`. The en
 |  [03]   | Azure         | `AZURE_ACCESS_TOKEN`                                               | `AZURE_AUTHORITY_HOST` |
 |  [04]   | Azure         | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`        | `AZURE_AUTHORITY_HOST` |
 |  [05]   | Azure         | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_FEDERATED_TOKEN_FILE` | `AZURE_AUTHORITY_HOST` |
-|  [06]   | Azure         | `AZURE_CLIENT_ID`                                                  | `AZURE_AUTHORITY_HOST` |
-|  [07]   | Google Cloud  | `GOOGLE_SERVICE_ACCOUNT_JSON`                                      |                        |
-|  [08]   | Google Cloud  | `GOOGLE_EXTERNAL_ACCOUNT_JSON`                                     |                        |
-|  [09]   | DigitalOcean  | `DIGITALOCEAN_TOKEN`                                               |                        |
-|  [10]   | DigitalOcean  | `DIGITALOCEAN_ACCESS_TOKEN`                                        |                        |
-|  [11]   | Hostinger     | `HOSTINGER_API_TOKEN`                                              |                        |
-|  [12]   | Incus         | `INCUS_CLIENT_IDENTITY`                                            | `INCUS_SERVER_CA`      |
-|  [13]   | Cloudflare    | `CLOUDFLARE_API_TOKEN`                                             |                        |
-|  [14]   | Cloudflare R2 | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT`          | `R2_SESSION_TOKEN`     |
-|  [15]   | Backblaze B2  | `B2_APPLICATION_KEY_ID`, `B2_APPLICATION_KEY`                      |                        |
-|  [16]   | S3-compatible | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`                         | `S3_SESSION_TOKEN`     |
-|  [17]   | Tailscale     | `TAILSCALE_API_KEY`                                                |                        |
-|  [18]   | Tailscale     | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET`       |                        |
-|  [19]   | NetBird       | `NETBIRD_TOKEN`                                                    |                        |
+|  [06]   | Azure         | `AZURE_GITHUB_TENANT_ID`, `AZURE_GITHUB_CLIENT_ID`                 | `AZURE_AUTHORITY_HOST` |
+|  [07]   | Azure         | `AZURE_CLIENT_ID`                                                  | `AZURE_AUTHORITY_HOST` |
+|  [08]   | Google Cloud  | `GOOGLE_SERVICE_ACCOUNT_JSON`                                      |                        |
+|  [09]   | Google Cloud  | `GOOGLE_EXTERNAL_ACCOUNT_JSON`                                     |                        |
+|  [10]   | DigitalOcean  | `DIGITALOCEAN_TOKEN`                                               |                        |
+|  [11]   | DigitalOcean  | `DIGITALOCEAN_ACCESS_TOKEN`                                        |                        |
+|  [12]   | Spaces        | `SPACES_KEY`, `SPACES_SECRET`                                      |                        |
+|  [13]   | Hostinger     | `HOSTINGER_API_TOKEN`                                              |                        |
+|  [14]   | Incus         | `INCUS_CLIENT_IDENTITY`                                            | `INCUS_SERVER_CA`      |
+|  [15]   | Cloudflare    | `CLOUDFLARE_API_TOKEN`                                             |                        |
+|  [16]   | Cloudflare R2 | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT`          | `R2_SESSION_TOKEN`     |
+|  [17]   | Backblaze B2  | `B2_APPLICATION_KEY_ID`, `B2_APPLICATION_KEY`                      |                        |
+|  [18]   | S3-compatible | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`                         | `S3_SESSION_TOKEN`     |
+|  [19]   | Tailscale     | `TAILSCALE_API_KEY`                                                |                        |
+|  [20]   | Tailscale     | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET`       |                        |
+|  [21]   | NetBird       | `NETBIRD_TOKEN`                                                    |                        |
 
 - `GOOGLE_*_JSON` and both Incus variables hold the text itself. `INCUS_CLIENT_IDENTITY` is a certificate with its key, in PEM
+- Incus over a Unix socket uses access to that socket
 - `R2_ENDPOINT` is `https://<account>.r2.cloudflarestorage.com`
-- `hosted` with R2 also needs `CLOUDFLARE_API_TOKEN`, as Cloudflare's own API alone tells who reads a bucket
-- `AZURE_CLIENT_ID` alone is a user-assigned identity of the Azure host that runs `zirbana`. It also works from Doppler and under a `credential`
-- When you forget `AZURE_CLIENT_SECRET`, the client ID counts as such an identity, and the sign-in fails
+- `hosted` with R2 also needs `CLOUDFLARE_API_TOKEN` to read bucket access through Cloudflare's API
+- `AZURE_GITHUB_*` uses GitHub Actions OIDC with audience `api://AzureADTokenExchange` unless `AZURE_OIDC_AUDIENCE` overrides it
+- `AZURE_CLIENT_ID` alone selects a user-assigned identity of the Azure host that runs `zirbana`
 - `AZURE_AUTHORITY_HOST` selects the Azure cloud of the US government or of China
 
-When none of its variables is set, these suppliers use the login of the computer. One variable of a pair alone turns that off.
+With the environment as source, an unprefixed supplier can use the computer's login when none of its required variables is set.
+
 - AWS uses the default chain of its SDK, such as a profile or an instance role
-- Azure uses the system-assigned identity of the host, or else the login of its command line tools
+- Azure uses managed identity with `IDENTITY_ENDPOINT` or `AZURE_TOKEN_CREDENTIALS=prod`, otherwise the developer tools' login
 - Google Cloud uses Application Default Credentials
 
-[Compute](../../crates/cloud/compute/README.md#02-providers) lists the rights each credential needs. Grant those for quotas too, as an order waits until the engine has read them.
-
-With `doppler.project()` as the secret store, credentials come from the Doppler config alone, and no login is used. Only the credential of the [state store](definition.md#05-stores) can still come from the environment or a login.
-
-To use a second account, state a prefix as `credential` on a machine, disk, snapshot, address, network, zone, store or service:
-
-```ts
-import { machine } from 'zirbana';
-import { digitalocean } from 'zirbana/digitalocean';
-
-export const web = machine('web', digitalocean.droplet({ region: 'fra1', size: 's-1vcpu-1gb', credential: 'CLIENT_A' }));
-```
-
-This machine reads `CLIENT_A_DIGITALOCEAN_TOKEN` or `CLIENT_A_DIGITALOCEAN_ACCESS_TOKEN`. Names without the prefix and logins are never used for it. Another prefix on an ordered machine counts as another account and is refused, so keep the first one.
+[Compute](../../crates/cloud/compute/README.md#02-providers) lists the rights needed for orders and quota reads.
 
 ## [02]-[SUPPORT]
 
-Deployments use this much of each supplier:
+Definitions select a supplier for each operation.
 
 | [INDEX] | [SUPPLIER]   | [MACHINES] | [DISKS] | [ADDRESSES] | [NETWORKS] | [DNS] | [STATE_AND_BACKUPS] | [HOSTED]   |
 | :-----: | :----------- | :--------: | :-----: | :---------: | :--------: | :---: | :------------------ | :--------- |
@@ -69,54 +76,80 @@ Deployments use this much of each supplier:
 |  [06]   | Incus        |    Yes     |   Yes   |     No      |     No     |  No   | No                  | No         |
 |  [07]   | Cloudflare   |     No     |   No    |     No      |  Tunnels   |  Yes  | R2                  | No         |
 
-Definitions also accept hosted buckets, which a deployment [does not create](../SHAPE.md#02-unsupported_choices). The package for [object storage](../../crates/storage/object-storage/README.md) does so from Rust code. [Hosted servers](postgresql.md#06-hosted_servers) says what PostgreSQL gets from each supplier.
+Other supported stores include S3-compatible endpoints and PostgreSQL for state, and Backblaze B2 for backups. Tailscale and hosted or self-managed NetBird supply mesh observations. `plan` reads hosted buckets at AWS, Cloudflare and DigitalOcean. The [object storage package](../../crates/storage/object-storage/README.md) manages them in Rust, and deployment withholds apps that require them. See [PostgreSQL](postgresql.md#06-hosted_servers) for hosted database guarantees.
 
-Definitions name the suppliers of this table alone. Rust code orders machines, disks and addresses at any other company through [its own account type](../../crates/cloud/accounts/README.md#06-add_a_supplier), with the same marks, records and refusals. Unless that code states otherwise, IDs that differ in case name different objects, and an address moves only after you unassign it. If that is wrong for a company, changes are refused, and none reaches the object of somebody else.
+Definitions choose from registered suppliers. In Rust, implement [`Scope` and `Supplier<T>`](../../crates/cloud/accounts/README.md#06-add_a_supplier) for an account, or derive supplier behavior from `Natives` and `Kind`. Each supplier defines native identity, comparisons and when it can repeat an order. Custom suppliers compare IDs case-sensitively and detach addresses before reassignment by default.
 
 ## [03]-[OWNERSHIP]
 
-Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. A clone at Cloud SQL copies every label of its source, so the mark that counts there is `owning-request-<hash of the server's name>`. Hostinger has no tags, and the server gets the host name `vm-<id>.internal`. DNS records hold it in their comment at Cloudflare, and in their metadata at Azure. When an environment lets go of an object, the ID in its mark becomes all zeros, which names nobody. When its state is lost, the marks stay, and [`mark`](definition.md#032-lost_state) takes the objects back.
+State relates a [declaration address](definition.md#02-identity) to the provider, native ID, immutable identity and known account, region and zone. `existing` records a reference. `adopt` also records an owning request and allows the engine to change the object on the same apply. Another owner or a replacement at the same native ID blocks a change.
 
-Records also name the account an object was made in. When a credential opens another account, `destroy` does not find the object, fails and keeps the record. It forgets an object only when its own account no longer has it. `plan` refuses a network whose record names another account, as `apply` would order a second one there. Hostinger names no account to its callers, so with a token of another Hostinger account a server looks deleted.
+Recorded lookups and retries require the same provider and access to the recorded account. Region and zone must agree wherever both sides supply them. This keeps a lookup in another location from counting as proof of deletion. For networks, `plan` also refuses a different account because a new order could duplicate the network there. Hostinger exposes no account ID. Switching tokens can make a running server appear absent while its subscription continues to renew.
 
-Leave the mark in place, and the host name at Hostinger too. The engine changes and removes only an object that still has the recorded ID and mark, as anything else can belong to somebody else.
+Suppliers store the owning request as an `owning-request` tag or label where supported. Incus uses `user.owning-request`, DigitalOcean uses `owning-request:<id>`, and Cloud SQL uses a label qualified by a hash of the server name so a clone cannot claim its source's mark. Cloudflare DNS records use their comment and Azure DNS records their metadata. Releasing a mark sets its UUID to zero. [`mark`](definition.md#032-lost_state) reclaims an object after state loss when its mark still proves the former request.
 
-These objects take no mark, and their recorded ID alone identifies them:
-- Servers at Hostinger, apart from their host name, and zones at Cloudflare
-- Networks at Google Cloud
-- Networks, zones and reserved addresses at DigitalOcean
+DigitalOcean reserved addresses, Cloudflare and DigitalOcean zones, and Google Cloud and DigitalOcean networks have no writable ownership mark. A generated name or description can still identify some orders. Different projects can independently adopt the same unmarked object, so account for other users before deleting it.
 
-Nothing stops another project from adopting the same object there. Make sure that no other project uses it before you name it with `destroy --delete`.
+### [03.1]-[INVENTORY]
+
+`zirbana inventory production` lists objects visible in the accounts and locations selected by the definition. It reads machines and supported disks, snapshots, images and addresses, networks and subnets, hosted database servers, managed DNS zones and records, hosted buckets, tunnels and mesh peers. A failed read leaves the other results visible. The command reports the unread scope and exits with an error.
+
+`--undeclared` selects objects without a matching declaration. A reused native ID can appear here when the identity, provider, account or location conflicts with the record. The JSON report includes the survey time, matched `address`, observed identity, account, location and holder where known.
+
+DNS records and mesh peers can share a declaration's name and still appear under `--undeclared`. In that case `related` names the possible connection.
+
+DNS observations include the parent zone and native record, even for unsupported types. A public route must have published the same name and type in that zone. A marked record must carry the publication's owner. An unmarked record must match the TTL and proxy setting and contain only published values. A zone can appear even when its records are unreadable.
+
+Mesh observations include the peer ID, addresses, groups and readiness. Inventory connects over SSH to read the machine's interfaces. Exactly one ready peer must match its name and share a routable address. [Placement](networks.md#04-private_paths) also requires a unique name among ready peers.
+
+Use the native ID in [`existing` or `adopt`](definition.md#03-existing_objects). On the first plan, compare the identity and holder in the account survey with the changes proposed for that address. A size difference on an adopted machine can stop the server during resize. To [mount a disk](machines.md#05-disks_and_addresses) from inventory, declare its current filesystem.
 
 ## [04]-[LOST_REPLIES]
 
-Suppliers can accept an order and lose the reply. The engine saves the ID of an order before it sends it, and the next `apply` looks for the object by that ID. When the object is there, `apply` continues with it. When it is not, the supplier decides:
+Orders get a request UUID before dispatch. On retry, `apply` looks for the native ID if one came back, otherwise for evidence of the request. It continues with the object it finds. It can repeat an unanswered order only while the supplier recognizes the request token or refuses a duplicate name.
 
-| [INDEX] | [SUPPLIER]          | [OBJECT]                               | [FOUND_BY]   | [NOT_FOUND]                                 |
-| :-----: | :------------------ | :------------------------------------- | :----------- | :------------------------------------------ |
-|  [01]   | AWS                 | Server, disk                           | Tag          | Sent again for 12 hours, then waits for you |
-|  [02]   | AWS                 | Image                                  | Tag          | Sent again                                  |
-|  [03]   | AWS                 | Snapshot, address                      | Tag          | Waits for you                               |
-|  [04]   | Azure, Google Cloud | Server, disk, snapshot, image, address | Name         | Sent again                                  |
-|  [05]   | Incus               | Server, disk, snapshot                 | Name         | Sent again                                  |
-|  [06]   | Incus               | Image                                  | Mark         | Waits for you                               |
-|  [07]   | DigitalOcean        | Disk, PostgreSQL server                | Tag          | Sent again                                  |
-|  [08]   | DigitalOcean        | Server, snapshot, image                | Tag          | Waits for you                               |
-|  [09]   | DigitalOcean        | Reserved address                       | Nothing      | Waits for you                               |
-|  [10]   | Hostinger           | Server                                 | Host name    | Waits for you                               |
-|  [11]   | Cloudflare          | Tunnel                                 | Name         | Sent again                                  |
-|  [12]   | All                 | Network, subnet, peering, NAT gateway  | Mark or name | Waits for you                               |
+| [INDEX] | [SUPPLIER]               | [OBJECT]                               | [FOUND_BY]   | [NOT_FOUND]                   |
+| :-----: | :----------------------- | :------------------------------------- | :----------- | :---------------------------- |
+|  [01]   | AWS                      | Server, disk                           | Tag          | Retry for 12 hours, then wait |
+|  [02]   | AWS                      | Image, PostgreSQL server               | Tag          | Retry                         |
+|  [03]   | AWS                      | Snapshot, address                      | Tag          | Wait                          |
+|  [04]   | Azure, Google Cloud      | Server, disk, snapshot, image, address | Name         | Retry                         |
+|  [05]   | Incus                    | Server, disk, snapshot                 | Name         | Retry                         |
+|  [06]   | Incus                    | Image                                  | Mark         | Wait                          |
+|  [07]   | DigitalOcean             | Disk, PostgreSQL server                | Name or tag  | Retry                         |
+|  [08]   | DigitalOcean             | Server, snapshot, image                | Name or tag  | Wait                          |
+|  [09]   | DigitalOcean             | Reserved address                       | No mark      | Wait                          |
+|  [10]   | Hostinger                | Server                                 | Host name    | Wait                          |
+|  [11]   | Cloudflare               | Tunnel                                 | Name         | Retry                         |
+|  [12]   | All                      | Network, subnet, peering, NAT gateway  | Mark or name | Wait                          |
+|  [13]   | Azure, Google Cloud      | PostgreSQL server                      | Name or mark | Retry                         |
+|  [14]   | AWS, Azure, Google Cloud | DNS zone                               | Mark or name | Retry                         |
+|  [15]   | Cloudflare, DigitalOcean | DNS zone                               | No mark      | Wait                          |
 
-Orders are sent again only where that cannot make a second object, as the supplier returns the first one or refuses its name.
+If `apply` waits, take the request UUID from its message or `zirbana state inspect production`. Look for it in the supplier's console. Generated names omit the UUID's dashes. For a reserved address, compare creation times. Record the native ID and run `apply` again.
 
-Where `apply` waits, it prints the ID of the order. Look for that ID in the supplier's console, where names spell it without dashes. For a reserved address, compare creation times. Then record the result with [`state settle`](../../cli/README.md#043-order_without_answer).
+```sh
+zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --id i-0123456789abcdef0
+zirbana apply production
+```
 
-At Hostinger, a server whose order lost its reply can wait for setup in hPanel. Set it up there with the host name `vm-<id>.internal`, and the next `apply` continues with it.
+At Hostinger, an ordered server may still await setup in hPanel. Set it up there with the host name `vm-<uuid-without-dashes>.internal` so the next `apply` can find it.
 
-Suppliers can also accept an order and fail it later, and the object it left can cost money. `state inspect` prints its ID. The next `apply` never uses what the supplier declared failed, such as a disk whose copy is incomplete. It names the object and the reason until you delete it, or take it as it is with `adopt` and its ID. When the order succeeded and only a later change was refused, `apply` goes on with the object. `destroy` deletes either. A server goes once `retireMachines` names it with that ID.
+Use [`--absent`](../../cli/README.md#043-order_without_answer) in place of `--id` only after confirming the supplier has no object for that request. The next `apply` orders again, and any overlooked object stays billable.
 
-`--absent` is the one way to pay twice. If the first order did succeed, you own both objects, and the engine knows only the second.
+### [04.1]-[FAILED_ORDERS]
+
+Accepted orders can fail later and leave a billable object. `state inspect` shows the native ID when available. Remove the object or use `adopt` with its ID to take it over where supported. When creation succeeds but a later change fails, `apply` can continue with the object.
+
+When `destroy` lists a separate failed order, pass its full address to [`--delete`](releases.md#07-removal). The `/order:<uuid>` suffix selects the request whose receipt identifies the object. This works for machines, disks, snapshots, images, reserved addresses, hosted PostgreSQL servers, DNS zones and tunnels. Removing a [failed machine order](machines.md#08-retirement) deletes its boot disk and leaves the current server in place.
 
 ## [05]-[COSTS]
 
-`zirbana cost` reads prices and charges with the same credentials. [Cost](observability.md#05-cost) states what each supplier returns, and the [costs package](../../crates/cloud/costs/README.md) how far it breaks its charges down.
+`zirbana cost production` reads prices and charges with the same credentials. [Cost](observability.md#05-cost) describes each supplier's figures and the [costs package](../../crates/cloud/costs/README.md) explains their breakdown.
+
+## [06]-[NOT_BUILT]
+
+- Bind a reusable login to its supplier account so a change of credentials cannot silently select another account
+- Let inventory start from an account and location so a team can explore a running system before writing a definition
+- Draft declarations from native identities and dependencies, leaving unread inputs for the operator to supply before adoption
+- Report unsupported fields across an adoption draft before taking over any object, so partial management is an explicit choice

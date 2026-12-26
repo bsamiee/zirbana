@@ -14,6 +14,7 @@ use super::workloads::{Demand, Prerequisite, Workloads};
 use crate::PlanError;
 use crate::errors::{PlacementConflict, require_empty};
 use crate::network::Routes;
+use crate::services::reverse_proxy;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -57,7 +58,7 @@ pub(super) struct Model<'model> {
 }
 
 impl<'model> Model<'model> {
-    pub(super) fn neighbors(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'model Demand, usize)> {
+    pub(super) fn neighbors(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'model Demand, usize)> + Clone {
         self.workloads.held.values().filter_map(move |demand| Some((demand, *demand.machines.get(machine)?.end())))
     }
 
@@ -66,10 +67,11 @@ impl<'model> Model<'model> {
         vacant.filter_map(|machine| Some((machine, self.evidence.machines.get(machine.name())?.cost.as_ref()))).collect()
     }
 
-    pub(super) fn room(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'model Limits, Resource, u64)> {
+    pub(super) fn room(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'model Limits, Resource, u64, bool)> {
         self.evidence.machines.get(machine.name()).into_iter().cartesian_product(Resource::VARIANTS).map(move |(limits, &resource)| {
             let held = u64::try_from(required(limits, self.neighbors(machine), resource)).unwrap_or(u64::MAX);
-            (limits, resource, limits.capacity(resource).unwrap_or_default().saturating_sub(held))
+            let proxy = (resource == Resource::Memory && limits.memory_bytes.is_some()).then(|| self.neighbors(machine).map(|(demand, _)| demand.proxy_bytes).max().unwrap_or_default());
+            (limits, resource, limits.capacity(resource).unwrap_or_default().saturating_sub(held).saturating_sub(proxy.unwrap_or_default()), proxy == Some(0))
         })
     }
 
@@ -84,12 +86,15 @@ impl<'model> Model<'model> {
     }
 
     pub(super) fn crowded(&self, machine: &Id<{ Kind::Machine }>, demands: &[(&Demand, usize)]) -> impl Iterator<Item = PlacementConflict> {
-        let short = self.room(machine).filter(move |&(limits, resource, room)| required(limits, demands.iter().copied(), resource) > room.into());
-        let resources = short.map(move |(limits, resource, _)| PlacementConflict::Capacity {
+        let short = self.room(machine).filter(move |&(limits, resource, room, proxy)| {
+            let added = demands.iter().filter(|_| proxy).map(|(demand, _)| demand.proxy_bytes).max().unwrap_or_default();
+            required(limits, demands.iter().copied(), resource) + u128::from(added) > room.into()
+        });
+        let resources = short.map(move |(limits, resource, _, proxy)| PlacementConflict::Capacity {
             machine: machine.name().clone(),
             resource,
-            needed: amounts(limits, demands.iter().copied(), resource),
-            held: amounts(limits, self.neighbors(machine), resource),
+            needed: amounts(limits, demands.iter().copied(), resource, proxy.then_some(machine)),
+            held: amounts(limits, self.neighbors(machine), resource, (resource == Resource::Memory && limits.memory_bytes.is_some()).then_some(machine)),
             observed: limits.capacity(resource),
             others: Some(limits.reserved_bytes).filter(|bytes| resource == Resource::Memory && *bytes > 0),
         });
@@ -123,7 +128,9 @@ impl<'model> Model<'model> {
             (None, _) => "its availability is unobserved".to_owned(),
             (Some(limits), _) if !limits.available => "the machine is unavailable".to_owned(),
             (Some(_), Some(stored)) if stored != name => format!("its retained data is on {stored}"),
-            (Some(limits), _) if limits.incompatible.contains(workload) => "its runtime is incompatible".to_owned(),
+            (Some(limits), _) if limits.incompatible.contains(workload) || workload.parent().is_some_and(|parent| limits.incompatible.contains(&parent)) =>
+                "the machine cannot meet its runtime requirements".to_owned(),
+            (Some(limits), _) if let Some(source) = limits.incompatible.intersection(&demand.requirements).next() => format!("the machine cannot meet the requirements of {source}"),
             (Some(_), _) => return Ok(()),
         };
         Err(PlacementConflict::Unsuitable { workload: workload.clone(), machine: name.clone(), reason })
@@ -166,7 +173,7 @@ impl<'model> Model<'model> {
 
     fn eligible(&self, demand: &'model Demand, machine: &'model Id<{ Kind::Machine }>, copies: &RangeInclusive<usize>) -> Result<RangeInclusive<usize>, PlacementConflict> {
         self.suitable(demand, machine)?;
-        let fits = self.room(machine).filter_map(|(limits, resource, room)| room.checked_div(demand.amount(limits, resource)));
+        let fits = self.room(machine).filter_map(|(limits, resource, room, proxy)| room.saturating_sub(u64::from(proxy) * demand.proxy_bytes).checked_div(demand.amount(limits, resource)));
         let most = fits.min().map_or(*copies.end(), |fits| usize::try_from(fits).unwrap_or(usize::MAX).min(*copies.end()));
         let conflict = self.unreachable(demand, machine).next().or_else(|| self.crowded(machine, &[(demand, (*copies.start()).max(1))]).next()).or_else(|| self.charged(iter::once(machine)).next());
         conflict.map_or_else(|| Ok(*copies.start()..=most), Err)
@@ -216,9 +223,13 @@ fn required<'demand>(limits: &Limits, placed: impl IntoIterator<Item = (&'demand
     placed.into_iter().map(|(demand, copies)| u128::from(demand.amount(limits, resource)) * copies as u128).sum()
 }
 
-fn amounts<'demand>(limits: &Limits, placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> BTreeMap<Address, u128> {
-    let amounts = placed.into_iter().map(|(demand, copies)| (demand.workload.clone(), required(limits, [(demand, copies)], resource)));
-    amounts.filter(|(_, amount)| *amount > 0).collect()
+fn amounts<'demand>(limits: &Limits, placed: impl Iterator<Item = (&'demand Demand, usize)> + Clone, resource: Resource, proxy: Option<&Id<{ Kind::Machine }>>) -> BTreeMap<Address, u128> {
+    let shared = proxy.and_then(|machine| {
+        let bytes = placed.clone().map(|(demand, _)| demand.proxy_bytes).find(|&bytes| bytes > 0)?;
+        Some((reverse_proxy(Some(machine.name()), |engine| engine).address(), u128::from(bytes)))
+    });
+    let amounts = placed.map(|(demand, copies)| (demand.workload.clone(), required(limits, [(demand, copies)], resource)));
+    amounts.filter(|(_, amount)| *amount > 0).chain(shared).collect()
 }
 
 pub(super) fn by_machine<'model>(placed: impl IntoIterator<Item = (&'model Demand, &'model Id<{ Kind::Machine }>, usize)>) -> BTreeMap<&'model Id<{ Kind::Machine }>, Vec<(&'model Demand, usize)>> {

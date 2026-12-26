@@ -11,7 +11,7 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{Reference, ResourceType, Subscription, failure, is_pending};
 use zirbana_accounts::{Kind, Natives, Observation, Operation, Owner, ProviderError, Refusal, azure};
 
-use super::{NETWORKS, NativeSubnet, PROVIDER, VirtualNetwork, attached, observed, owner_of, rewrite, sibling_resource_id, update_subnet_attachment};
+use super::{NETWORKS, NativeSubnet, PROVIDER, VirtualNetwork, attached, observed, owned, owner_of, rewrite, sibling_resource_id, update_subnet_attachment};
 use crate::networks::part_name;
 use crate::resources::{Firewall, FirewallRequest, IngressRule, NativeRule, Protocol};
 
@@ -33,11 +33,10 @@ struct SecurityGroup {
 
 impl SecurityGroup {
     fn read(&self, owner: Option<Uuid>, wanted: &BTreeSet<IngressRule>) -> Firewall {
-        let rules = self.security_rules.iter().filter_map(|native| native.name.as_deref().zip(native.properties.as_ref()));
-        let held = rules.clone().map(|(name, rule)| (name, rule.priority)).collect::<BTreeMap<_, _>>();
+        let rules = self.security_rules.iter().filter_map(|native| native.name.as_deref().zip(native.properties.as_ref())).filter(|(_, rule)| rule.inbound());
+        let held = rules.clone().map(|(name, rule)| (name.to_ascii_lowercase(), rule.priority)).collect::<BTreeMap<_, _>>();
         let planned = owner.into_iter().flat_map(|owner| rule_priorities(owner, wanted, &held)).filter_map(|(_, rule, priority)| Some((*rule, priority?.into())));
-        let inbound = rules.filter(|(_, rule)| rule.direction.eq_ignore_ascii_case("Inbound"));
-        Firewall::new(owner, None, inbound.map(|(name, rule)| rule.read(name)), planned)
+        Firewall::new(owner, None, rules.map(|(name, rule)| rule.read(name)), planned)
     }
 }
 
@@ -64,6 +63,8 @@ struct SecurityRule {
 }
 
 impl SecurityRule {
+    fn inbound(&self) -> bool { self.direction.eq_ignore_ascii_case("Inbound") }
+
     fn mark(&self) -> Option<Uuid> { self.description.as_deref()?.parse().ok() }
 
     fn read(&self, name: &str) -> NativeRule {
@@ -74,12 +75,13 @@ impl SecurityRule {
             (&self.destination_port_range, &self.destination_port_ranges),
         ];
         let [sources, origins, destinations, ports] = ranges.map(|(one, many)| one.iter().chain(many).map(String::as_str).filter(|held| !held.is_empty()).collect_vec());
-        let is_whole = matches!(*origins, ["*" | "0-65535"]) && matches!(*destinations, ["*" | "VirtualNetwork"]);
+        let denies = !self.access.eq_ignore_ascii_case("Allow");
+        let is_whole = matches!(*origins, ["*" | "0-65535"]) && matches!(*destinations, ["*" | "VirtualNetwork"]) && (denies || !sources.contains(&"Internet"));
         let named = |held: &[&str]| if held.is_empty() { "application security groups".to_owned() } else { held.join(",") };
         NativeRule {
             mark: self.mark(),
             precedence: self.priority.into(),
-            denies: !self.access.eq_ignore_ascii_case("Allow"),
+            denies,
             traffic: IngressRule::read(&self.protocol, ports.iter().copied(), sources.iter().copied()).filter(|rules| is_whole && !rules.is_empty()),
             text: format!("{name}: {} {} {} from {} to {}", self.access, self.protocol, ports.join(","), named(&sources), named(&destinations)),
             ..
@@ -106,20 +108,30 @@ impl Kind<Subscription> for Firewall {
     async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &FirewallRequest<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
         let owner = PROVIDER.owner(found)?;
         let (held, group) = (&found.observed, sibling_resource_id(account, GROUPS, owner)?);
-        if account.fetch(GROUPS, &group).await?.is_none() {
+        if let Some(native) = account.fetch(GROUPS, &group).await? {
+            owned(&native, owner)?;
+        } else {
             let body = account.tracked(owner, json!({ "properties": { "securityRules": security_rules(wanted, owner, Vec::new())? } }))?;
             return account.place(GROUPS, &group, attempt, body).await.map(|placed| placed.operation);
         }
         let is_ruled = held.opens(wanted).is_empty() && held.closes(wanted).is_empty();
         match wanted.subnets.iter().find(|(range, _)| is_ruled && !held.covers([*range])) {
             Some((_, subnet)) => update_subnet_attachment(account, GROUPS, subnet, (None, Some(&group)), attempt).await,
-            None => account.edit(GROUPS, &group, attempt, |native| rewrite(native, "securityRules", |rows| security_rules(wanted, owner, rows))).await,
+            None =>
+                account
+                    .edit(GROUPS, &group, attempt, |native| {
+                        owned(native, owner)?;
+                        rewrite(native, "securityRules", |rows| security_rules(wanted, owner, rows))
+                    })
+                    .await,
         }
     }
 
     async fn delete(account: &Subscription, found: &Observation<Self>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let id = sibling_resource_id(account, GROUPS, PROVIDER.owner(found)?)?;
+        let owner = PROVIDER.owner(found)?;
+        let id = sibling_resource_id(account, GROUPS, owner)?;
         let Some(group) = account.client.resource::<SecurityGroup>(&account.url(GROUPS, &id)?).await? else { return Ok(None) };
+        owned(&group, owner)?;
         match group.properties.and_then(|held| attached(held.subnets.first())) {
             Some(subnet) => update_subnet_attachment(account, GROUPS, &subnet, (Some(&id), None), attempt).await,
             None => account.discard(GROUPS, &id, group.etag.as_deref(), attempt).await,
@@ -136,8 +148,11 @@ async fn firewall(account: &Subscription, native: azure::Resource<Value>, asked:
     let own = asked.or_else(|| guards().find(|guard| owner_of(guard).is_some()).cloned());
     let owner = own.as_deref().and_then(owner_of).and_then(|owner| owner.request());
     let groups = join_all(guards().chain(&own).unique().map(async |id| {
-        let found = account.client.resource::<SecurityGroup>(&account.url(GROUPS, id)?).await?;
-        Ok(found.and_then(|found| found.properties).map(|group| (id.clone(), (group.read(owner, stated), group.provisioning_state))))
+        let Some(found) = account.client.resource::<SecurityGroup>(&account.url(GROUPS, id)?).await? else { return Ok(None) };
+        let selected = owner.filter(|_| Some(id) == own.as_ref());
+        selected.map(|request| owned(&found, request)).transpose()?;
+        let group = found.properties.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
+        Ok(Some((id.clone(), (group.read(selected, stated), group.provisioning_state))))
     }));
     let groups = groups.await.into_iter().filter_map(Result::transpose).collect::<Result<BTreeMap<_, _>, ProviderError>>()?;
     let group = own.as_ref().and_then(|id| groups.get(id));
@@ -160,8 +175,9 @@ async fn firewall(account: &Subscription, native: azure::Resource<Value>, asked:
     Ok(Observation { owner: owner.filter(|_| group.is_some()).map(Owner::Request), ready, failure, ..observed(native, firewall)? })
 }
 
-fn rule_priorities<'rule>(owner: Uuid, wanted: &'rule BTreeSet<IngressRule>, held: &BTreeMap<&str, u16>) -> impl Iterator<Item = (String, &'rule IngressRule, Option<u16>)> {
-    let mut free = (100..=4096).filter(move |priority| held.values().all(|taken| taken != priority));
+fn rule_priorities<'rule>(owner: Uuid, wanted: &'rule BTreeSet<IngressRule>, held: &BTreeMap<String, u16>) -> impl Iterator<Item = (String, &'rule IngressRule, Option<u16>)> {
+    let taken = held.values().copied().collect::<BTreeSet<_>>();
+    let mut free = (100..=4096).filter(move |priority| !taken.contains(priority));
     wanted.iter().map(move |rule| {
         let name = part_name(owner, rule);
         let priority = held.get(name.as_str()).copied().or_else(|| free.next());
@@ -171,11 +187,16 @@ fn rule_priorities<'rule>(owner: Uuid, wanted: &'rule BTreeSet<IngressRule>, hel
 
 fn security_rules(wanted: &FirewallRequest<'_>, owner: Uuid, held: Vec<azure::Resource<Value>>) -> Result<Vec<Value>, ProviderError> {
     let held = held.into_iter().map(|native| Ok((native.decode::<SecurityRule>()?, native))).collect::<Result<Vec<_>, ProviderError>>()?;
-    let taken = held.iter().filter_map(|(rule, native)| Some((native.name.as_deref()?, rule.priority))).collect::<BTreeMap<_, _>>();
-    let stated = rule_priorities(owner, &wanted.ingress, &taken).collect_vec();
-    let is_kept = |(rule, native): &&(SecurityRule, azure::Resource<Value>)| (!wanted.closes || rule.mark() != Some(owner)) && stated.iter().all(|(name, ..)| native.name.as_ref() != Some(name));
-    let kept = held.iter().filter(is_kept).map(|(_, native)| Ok(json!(native)));
-    let written = stated.iter().map(|(name, rule, priority)| {
+    let taken = held.iter().filter(|(rule, _)| rule.inbound()).filter_map(|(rule, native)| Some((native.name.as_ref()?.to_ascii_lowercase(), rule.priority))).collect::<BTreeMap<_, _>>();
+    let stated = rule_priorities(owner, &wanted.ingress, &taken).map(|(name, rule, priority)| (name, (rule, priority))).collect::<BTreeMap<_, _>>();
+    let kept = held.iter().filter_map(|(rule, native)| {
+        let managed = rule.inbound() && rule.mark() == Some(owner);
+        match native.name.as_ref() {
+            Some(name) if stated.contains_key(&name.to_ascii_lowercase()) => (!managed).then(|| Err(PROVIDER.refuse(name, Refusal::Foreign))),
+            _ => (!wanted.closes || !managed).then(|| Ok(json!(native))),
+        }
+    });
+    let written = stated.iter().map(|(name, (rule, priority))| {
         let priority = priority.ok_or_else(|| PROVIDER.refuse(name, Refusal::State("the network security group has no free priority")))?;
         let (protocol, ports) = match rule.protocol {
             Protocol::Tcp(ports) => ("Tcp", ports.to_string()),

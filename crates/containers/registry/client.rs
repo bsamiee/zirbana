@@ -1,10 +1,11 @@
 use core::{fmt, slice, time::Duration};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::{sync::Arc, sync::nonpoison::Mutex};
 
 use futures::future;
 use http::header::WWW_AUTHENTICATE;
 use http_auth::parse_challenges;
+use itertools::Itertools;
 use oci_client::client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol};
 use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
@@ -88,7 +89,7 @@ enum Access {
 #[derive(derive_more::Debug, Default)]
 struct Registry {
     #[debug(skip)]
-    credential: Arc<OnceCell<Result<Option<Credential>, CredentialError>>>,
+    credential: Arc<OnceCell<Option<Credential>>>,
     token_service: Option<Url>,
     #[debug(skip)]
     transports: Vec<((Access, Option<Credential>, Option<Url>), oci_client::Client)>,
@@ -117,22 +118,24 @@ impl Client {
     // --- [READING]
 
     pub async fn resolve_all<'read>(&self, references: impl IntoIterator<Item = &'read Reference>) -> HashMap<&'read Reference, Result<(PinnedImage, Vec<Platform>), RegistryError>> {
-        let distinct = references.into_iter().collect::<HashSet<_>>();
-        future::join_all(distinct.into_iter().map(async |reference| (reference, self.resolve(reference).await))).await.into_iter().collect()
+        future::join_all(references.into_iter().unique().map(async |reference| (reference, self.resolve(reference).await))).await.into_iter().collect()
     }
 
     pub async fn resolve(&self, reference: &Reference) -> Result<(PinnedImage, Vec<Platform>), RegistryError> {
-        let (source, root) = self.open(reference, None).await?;
-        let platforms = root.variants(&source).await?.into_iter().map(|variant| variant.platform).collect();
-        Ok((source.pin(root.digest), platforms))
+        self.read(reference, None, async |source| {
+            let root = source.read_manifest(&source.reference).await?;
+            let platforms = root.variants(&source).await?.into_iter().map(|variant| variant.platform).collect();
+            Ok((source.pin(root.digest), platforms))
+        })
+        .await
     }
 
     pub async fn find(&self, reference: &Reference) -> Result<Option<PinnedImage>, RegistryError> {
-        self.read(reference, None, async |source| Ok(source.manifest_digest(&source.reference).await?.map(|digest| source.pin(digest)))).await
+        self.signed_in(Access::Reading, reference, None, async |source| Ok(source.manifest_digest(&source.reference).await?.map(|digest| source.pin(digest)))).await
     }
 
     pub async fn referrers(&self, image: &PinnedImage, artifact_type: Option<&str>) -> Result<Vec<Descriptor>, RegistryError> {
-        self.read(&parse_reference(&image.reference)?, image.credential.as_ref(), async |source| source.referrers(&image.digest, artifact_type).await).await
+        self.signed_in(Access::Reading, &parse_reference(&image.reference)?, image.credential.clone(), async |source| source.referrers(&image.digest, artifact_type).await).await
     }
 
     #[cfg(feature = "layout")]
@@ -141,32 +144,38 @@ impl Client {
         image: &PinnedImage,
         visit: impl FnOnce(&C, &mut layout::Files) -> io::Result<T> + Send + 'static,
     ) -> Result<(C, T), RegistryError> {
-        let (source, root) = self.open(&parse_reference(&image.reference)?, image.credential.as_ref()).await?;
-        let (config, layer) = match &root.manifest {
-            Manifest::Image(manifest) if let [layer] = manifest.layers().as_slice() => (manifest.config().digest(), layer),
-            Manifest::Image(_) | Manifest::Index(_) => return Err(RegistryError::Artifact { image: image.reference.clone() }),
-        };
-        let (configuration, content) = future::join(source.bytes(config), source.download_blob(layer)).await;
-        let (configuration, content) = (decode_document::<C>(config.as_ref(), &configuration?)?, content?);
-        let media_type = layer.media_type().clone();
+        let (configuration, media_type, content) = self
+            .read(&parse_reference(&image.reference)?, image.credential.as_ref(), async |source| {
+                let root = source.read_manifest(&source.reference).await?;
+                match &root.manifest {
+                    Manifest::Image(manifest) if let [layer] = manifest.layers().as_slice() => {
+                        let config = manifest.config().digest();
+                        let (configuration, content) = future::join(source.bytes(config), source.download_blob(layer)).await;
+                        Ok((decode_document::<C>(config.as_ref(), &configuration?)?, layer.media_type().clone(), content?))
+                    }
+                    Manifest::Image(_) | Manifest::Index(_) => Err(RegistryError::Artifact { image: image.reference.clone() }),
+                }
+            })
+            .await?;
         let visiting = task::spawn_blocking(move || visit(&configuration, &mut layout::files(&media_type, content)?).map(|visited| (configuration, visited)));
         Ok(visiting.await.map_err(io::Error::from)??)
     }
 
     async fn open(&self, reference: &Reference, held: Option<&Credential>) -> Result<(Repository<'_>, ManifestDocument), RegistryError> {
-        let opened = self.read(reference, held, async |source| {
+        self.signed_in(Access::Reading, reference, held.cloned(), async |source| {
             let root = source.read_manifest(&source.reference).await?;
-            Ok((source, root))
-        });
-        let (mut source, root) = opened.await?;
-        source.waits = true;
-        Ok((source, root))
+            Ok((Repository { waits: true, ..source }, root))
+        })
+        .await
     }
 
     async fn read<'client, T>(&'client self, reference: &Reference, held: Option<&Credential>, operation: impl AsyncFn(Repository<'client>) -> Result<T, RegistryError>) -> Result<T, RegistryError> {
-        match (self.signed_in(Access::Reading, reference, held.cloned(), &operation).await, mirrored(reference)) {
-            (Err(failed), Some(mirror)) if failed.is_transient() => operation(self.repository(Access::Reading, &mirror, None, true).await?).await.map_err(|_| failed),
-            (answered, _) => answered,
+        match self.signed_in(Access::Reading, reference, held.cloned(), &operation).await {
+            Err(failed)
+                if failed.is_transient()
+                    && let Some(mirror) = mirrored(reference) =>
+                operation(self.repository(Access::Reading, &mirror, None, true).await?).await.map_err(|_| failed),
+            answered => answered,
         }
     }
 
@@ -209,7 +218,7 @@ impl Client {
                 let found = document.variants(&target).await?;
                 Ok::<_, RegistryError>((document, found))
             }));
-            let index = ManifestDocument::join(parts.await?.iter().map(|(document, variants)| (document, variants.as_slice())))?;
+            let (index, _) = ManifestDocument::join(parts.await?.iter().map(|(document, variants)| (document, variants.as_slice())))?;
             target.write_manifest(None, &index).await?;
             Ok(PinnedImage::new(&target.at_digest(&index.digest), index.digest, target.credential.clone()))
         })
@@ -235,8 +244,8 @@ impl Client {
     }
 
     async fn write<'client, T>(&'client self, reference: &Reference, operation: impl AsyncFn(Repository<'client>) -> Result<T, RegistryError>) -> Result<T, RegistryError> {
-        let held = self.credential(&Host::from(reference), None).await.unwrap_or_default();
-        self.signed_in(Access::Writing, reference, held, &operation).await
+        let held = self.credential(&Host::from(reference), None).await?;
+        self.signed_in(Access::Writing, reference, held, operation).await
     }
 
     // --- [ACCESS]
@@ -246,7 +255,7 @@ impl Client {
         access: Access,
         reference: &Reference,
         held: Option<Credential>,
-        operation: &impl AsyncFn(Repository<'client>) -> Result<T, RegistryError>,
+        operation: impl AsyncFn(Repository<'client>) -> Result<T, RegistryError>,
     ) -> Result<T, RegistryError> {
         let host = Host::from(reference);
         let (mut waits, mut credential, mut discoveries, mut sign_ins) = (held.is_some(), held, 0..1, 0..2);
@@ -260,7 +269,7 @@ impl Client {
                 Err(refused) if (refused.is_unauthorized() || (refused.is_rate_limited() && !waits)) && sign_ins.next().is_some() => match self.credential(&host, credential.as_ref()).await {
                     Ok(Some(other)) if credential.as_ref() != Some(&other) => (credential, waits) = (Some(other), true),
                     Err(unread) if refused.is_unauthorized() => return Err(unread.into()),
-                    _ if refused.is_rate_limited() && mirrored(reference).is_none() => waits = true,
+                    _ if refused.is_rate_limited() => waits = true,
                     _ => return Err(refused),
                 },
                 settled => return settled,
@@ -272,12 +281,13 @@ impl Client {
         let cached = {
             let mut registries = self.registries.lock();
             let registry = registries.entry(host.clone()).or_default();
-            if refused.is_some_and(|refused| matches!(registry.credential.get(), Some(Ok(Some(known))) if known == refused)) {
+            if registry.credential.get().is_some_and(|known| known.as_ref() == refused) {
+                registry.transports.retain(|((_, credential, _), _)| credential.is_none() || credential.as_ref() != refused);
                 registry.credential = Arc::default();
             }
             Arc::clone(&registry.credential)
         };
-        cached.get_or_init(|| self.credentials.find(host)).await.clone()
+        cached.get_or_try_init(|| self.credentials.find(host)).await.cloned()
     }
 
     async fn repository(&self, access: Access, reference: &Reference, credential: Option<Credential>, waits: bool) -> Result<Repository<'_>, RegistryError> {
@@ -332,7 +342,9 @@ impl Client {
 fn parse_reference(image: &str) -> Result<Reference, RegistryError> { image.parse().map_err(|source| RegistryError::Reference { image: image.to_owned(), source }) }
 
 fn mirrored(reference: &Reference) -> Option<Reference> {
-    let mut mirror = reference.clone();
-    mirror.set_mirror_registry("mirror.gcr.io".to_owned());
-    (reference.digest().is_some() && Host::from(reference) == Host::DOCKER_HUB).then_some(mirror)
+    (reference.digest().is_some() && Host::from(reference) == Host::DOCKER_HUB).then(|| {
+        let mut mirror = reference.clone();
+        mirror.set_mirror_registry("mirror.gcr.io".to_owned());
+        mirror
+    })
 }

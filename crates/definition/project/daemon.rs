@@ -5,23 +5,33 @@ use std::path::PathBuf;
 use itertools::Either;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_untagged::UntaggedEnumVisitor;
 use serde_with::SetPreventDuplicates;
 use zirbana_service_manager::supervision::{Attempts, Limits, Logs, Restart, Scope, Start, Stop};
 
-use crate::app::process::{Http, Probe, Ready};
+use crate::app::process::Ready;
 use crate::decoding::variables;
 use crate::errors::{InvalidValue, Refusal, Site, Subject, prefixed};
-use crate::names::{UserName, VariableName, text};
+use crate::names::{UserName, text};
 use crate::quantities::{Duration, Size};
 use crate::reference::{Id, Kind, Origin, ResourceOptions};
+use crate::schedule::Schedule;
 use crate::schema::{builder, record};
+use crate::values::ProgramEnvironment;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const BACKUP: &str = "backup";
+pub const BACKUP_PRUNE: &str = "backup-prune";
 
 pub const OUTBOX_RELAY: &str = "outbox-relay";
+pub const WORKLOADS: &str = "workloads";
+pub const LIVENESS: &str = "liveness";
+
+pub const COLLECTOR: &str = "collector";
+pub const MONITOR: &str = "monitor";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,7 +39,7 @@ pub const OUTBOX_RELAY: &str = "outbox-relay";
 
 #[record]
 #[schemars(description = "Native service managed by launchd on macOS or systemd on Linux.")]
-#[schemars(rename = "Daemon", bound = "K: JsonSchema + Default, S: JsonSchema + Default", transform = builder(&["id"]))]
+#[schemars(rename = "Daemon", bound = "K: JsonSchema, S: JsonSchema", transform = builder(&["id"]))]
 #[serde(bound(deserialize = "K: Deserialize<'de> + Default, S: Deserialize<'de> + Default, O: Default"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
@@ -40,12 +50,12 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     #[schemars(description = "Executable source. Defaults to a program already installed on the host.")]
     #[serde(default)]
     pub binary: Binary = Binary::Present,
-    #[schemars(description = "Service manager scope. Defaults to the user scope locally and system scope in named environments.")]
+    #[schemars(!default, description = "Service manager scope. Defaults to the user scope locally and system scope in named environments.")]
     #[serde(default)]
     pub scope: S,
     #[schemars(description = "Process environment. The default `PATH` is used unless overridden here.")]
     #[serde(default, deserialize_with = "variables")]
-    pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
+    pub env: ProgramEnvironment = BTreeMap::new(),
     #[schemars(description = "Working directory. Defaults to the engine directory for the service's scope.")]
     pub cwd: Option<WorkingDirectory> = None,
     #[schemars(description = "Username for a system service. Defaults to `root`.")]
@@ -59,9 +69,13 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     pub after: BTreeSet<Id<{ Kind::Daemon }>> = BTreeSet::new(),
     #[schemars(description = "File limits for launchd on macOS. Omit on Linux, where the journal controls retention.")]
     pub logs: Option<Logs<Size>> = None,
-    #[schemars(description = "Startup, restart, readiness, and shutdown settings.")]
+    #[schemars(default = "<Supervision>::default", description = "Startup, restart, readiness, and shutdown settings.")]
     #[serde(default)]
     pub keep: K,
+    #[schemars(description = "Run the command to completion on a calendar instead of running as a continuous service.")]
+    pub schedule: Option<Schedule> = None,
+    #[schemars(description = "Time a scheduled command may run before it is stopped.")]
+    pub timeout: Option<Duration> = None,
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
     #[serde(flatten)]
@@ -78,11 +92,17 @@ impl Daemon {
 
     #[must_use]
     pub fn supervision(&self, scope: Scope) -> Supervision<Start, Restart> {
-        let start = match scope {
-            Scope::User => Start::Login,
-            Scope::System => Start::Boot,
+        let (start, restart) = match self.schedule {
+            Some(_) => (Start::Manual, Restart::Never),
+            None => (
+                self.keep.start.unwrap_or(match scope {
+                    Scope::User => Start::Login,
+                    Scope::System => Start::Boot,
+                }),
+                self.keep.restart.unwrap_or(Restart::OnFailure),
+            ),
         };
-        Supervision { start: self.keep.start.unwrap_or(start), restart: self.keep.restart.unwrap_or(Restart::OnFailure), ..self.keep.clone() }
+        Supervision { start, restart, ..self.keep.clone() }
     }
 
     pub(crate) fn scope_at(&self, at: &Site) -> Scope {
@@ -95,13 +115,19 @@ impl Daemon {
     pub(crate) fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
         let refuse = |field: Site, reason: &str| field.refuse(format!("`{}` {reason}", self.id));
         let scope = self.scope_at(at);
-        let started = match (scope, self.keep.start) {
-            (Scope::User, Some(Start::Boot)) => Some("starts at `boot`, where the `user` scope starts at `login`. State `scope` as `system`, or omit `start`"),
-            (Scope::System, Some(Start::Login)) => Some("starts at `login`, where the `system` scope starts at `boot`. State `scope` as `user`, or omit `start`"),
-            (Scope::User, None | Some(Start::Login | Start::Manual)) | (Scope::System, None | Some(Start::Boot | Start::Manual)) => None,
+        let scheduled = self.schedule.is_some();
+        let started = match (self.keep.start, scheduled, scope) {
+            (Some(Start::Boot | Start::Login), true, _) => Some("starts at each scheduled time"),
+            (Some(Start::Boot), false, Scope::User) => Some("needs system scope to start at boot"),
+            (Some(Start::Login), false, Scope::System) => Some("needs user scope to start at login"),
+            _ => None,
         };
         let owned = scope == Scope::User && self.user.is_some();
-        let unported = matches!(self.keep.ready, Some(Ready::Probe { probe: Probe::Http(Http { port: None, .. }), .. }));
+        let readiness = match (&self.schedule, &self.keep.ready) {
+            (Some(_), Some(_)) => Some("runs on a schedule and takes no readiness probe"),
+            (None, Some(Readiness::Probe(ready))) => ready.unanswered(None),
+            (_, None) | (None, Some(Readiness::Notify)) => None,
+        };
         let (rooted, nameless) = match &self.binary {
             Binary::Present => (false, false),
             Binary::File(file) => (self.command.program.bare().is_none(), file.file_name().is_none()),
@@ -111,7 +137,11 @@ impl Daemon {
             nameless.then(|| refuse(at.keys(&["binary", "file"]), "uploads its `binary` from a path that names no file")),
             owned.then(|| refuse(at.key("user"), "runs as the user who signs in. State `scope` as `system`, or omit `user`")),
             started.map(|reason| refuse(at.keys(&["keep", "start"]), reason)),
-            unported.then(|| refuse(at.keys(&["keep", "ready"]), "has no `port` for its HTTP probe to ask. State one before the path, as in `:9100/metrics`")),
+            readiness.map(|reason| refuse(at.keys(&["keep", "ready"]), reason)),
+            (!scheduled && self.timeout.is_some()).then(|| refuse(at.key("timeout"), "needs a schedule to limit the length of one run")),
+            (scheduled && self.keep.restart.is_some_and(|restart| restart != Restart::Never))
+                .then(|| refuse(at.keys(&["keep", "restart"]), "starts at each scheduled time and cannot restart on exit")),
+            (scheduled && self.keep.attempts != Attempts::Unlimited).then(|| refuse(at.keys(&["keep", "attempts"]), "runs once per scheduled time")),
         ];
         faults.into_iter().flatten()
     }
@@ -119,9 +149,32 @@ impl Daemon {
 
 // --- [SUPERVISION]
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, derive_more::Display)]
+#[serde(rename_all = "lowercase", bound(serialize = "Ready<P>: Serialize"))]
+#[schemars(rename = "Readiness", bound = "Ready<P>: JsonSchema")]
+pub enum Readiness<P = Option<NonZero<u16>>> {
+    #[schemars(description = "The daemon notifies systemd when it is ready.")]
+    #[display("ready after notification")]
+    Notify,
+    #[serde(untagged)]
+    Probe(Ready<P>),
+}
+
+impl<'de, P> Deserialize<'de> for Readiness<P>
+where Ready<P>: Deserialize<'de>
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        UntaggedEnumVisitor::new()
+            .expecting("`notify` or one readiness probe")
+            .string(|word| (word == "notify").then_some(Self::Notify).ok_or_else(|| Error::unknown_variant(word, &["notify"])))
+            .map(|probe| probe.deserialize().map(Self::Probe))
+            .deserialize(deserializer)
+    }
+}
+
 #[record(Default)]
 #[schemars(description = "Startup, restart, readiness, and shutdown settings for a daemon.", rename = "Supervision")]
-#[schemars(bound = "S: JsonSchema + Default, R: JsonSchema + Default, P: Default, Ready<P>: JsonSchema")]
+#[schemars(!default, bound = "S: JsonSchema, R: JsonSchema, Ready<P>: JsonSchema")]
 #[serde(bound(deserialize = "S: Deserialize<'de>, R: Deserialize<'de>, Supervision<S, R, P>: Default, Ready<P>: Deserialize<'de>", serialize = "S: Serialize, R: Serialize, Ready<P>: Serialize"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZero<u16>>> {
@@ -129,16 +182,16 @@ pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZer
     pub start: S,
     #[schemars(description = "Restart policy after exit. Daemons restart after failure by default.")]
     pub restart: R,
-    #[schemars(description = "Maximum number of start attempts. Unlimited by default.")]
+    #[schemars(default, description = "Maximum number of start attempts. Unlimited by default.")]
     pub attempts: Attempts = Attempts::Unlimited,
     #[schemars(description = "Readiness probe. A daemon is ready at startup by default.")]
-    pub ready: Option<Ready<P>> = None,
-    #[schemars(description = "Shutdown signal and grace period.")]
+    pub ready: Option<Readiness<P>> = None,
+    #[schemars(default, description = "Shutdown signal and grace period.")]
     pub stop: Stop<Duration>,
 }
 
 impl<P> fmt::Display for Supervision<Start, Restart, P>
-where Ready<P>: fmt::Display
+where Readiness<P>: fmt::Display
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { start, restart, attempts, ready, stop: Stop { signal, within } } = self;

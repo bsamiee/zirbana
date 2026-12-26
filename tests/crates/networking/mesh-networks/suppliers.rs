@@ -51,7 +51,7 @@ fn answer(request: &Request<Bytes>) -> Option<Value> {
 async fn interrupt_requests(internet: &Internet, peers: &dyn Peers, id: &str) -> Outcome {
     let supplier: &dyn Supplier<Peer> = peers;
     let found = supplier.read(Lookup::Id(id)).await?.ok_or("the control plane lost its peer")?;
-    let held = supplier.record(found.identity, Some(Uuid::new_v4())).await?;
+    let held = supplier.record(&found, Some(Uuid::new_v4())).await?;
     let groups = BTreeSet::from(["tag:server".to_owned()]);
     let change = BTreeMap::from([("10.1.0.0/16".parse()?, true)]);
     let key = EnrollmentKeySpec { request: Uuid::new_v4(), description: "web", groups: &groups, lifetime: Duration::from_hours(24), ephemeral: false };
@@ -95,7 +95,7 @@ async fn set_routes(supplier: &dyn Supplier<Peer>, held: &Recorded, ranges: &[&s
 async fn preserves_unrelated_routes(internet: &Internet, supplier: &dyn Supplier<Peer>) -> Outcome<Recorded> {
     let found = supplier.read(Lookup::Id("n1")).await?.ok_or("the control plane lost its peer")?;
     assert_eq!((found.ready, found.observed.connected), (false, Some(true)), "a peer that nobody approved is connected and not ready");
-    let held = supplier.record(found.identity, Some(Uuid::new_v4())).await?;
+    let held = supplier.record(&found, Some(Uuid::new_v4())).await?;
     let ranges = ["10.0.3.7/16", "10.1.0.0/16"];
     let all = ["0.0.0.0/0", "10.0.0.0/16", "10.1.0.0/16"];
     let enabled = async |(): &()| -> Outcome<Vec<String>> {

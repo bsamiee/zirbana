@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bollard::models::ContainerSummaryStateEnum::RUNNING;
 use hyper::Method;
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::Signal;
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -14,9 +14,9 @@ use zirbana_deployment::ownership::labelled;
 use zirbana_docker::{Docker, Host, Label};
 use zirbana_faults::{Broken, Fault, Line, sweep, wire};
 
-use crate::support::BUSYBOX;
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
+use crate::support::{BUSYBOX, interrupt_worker};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -70,7 +70,7 @@ async fn cut(line: &Arc<Line>, run: impl AsyncFn(&mut Command) -> Result<(), Box
 async fn an_apply_killed_after_any_docker_write_leaves_what_served_and_the_next_one_finishes_it() -> Result<(), Broken<Box<dyn Error>>> {
     sweep(Fault::KilledAfter, 4, async |line| {
         cut(line, async |command| {
-            drop(line.until_killed(command.output()).await);
+            interrupt_worker(line, command, Signal::KILL).await?;
             Ok(())
         })
         .await
@@ -83,12 +83,7 @@ async fn an_apply_killed_after_any_docker_write_leaves_what_served_and_the_next_
 async fn an_apply_interrupted_at_any_docker_write_ends_soon_and_leaves_what_served() -> Result<(), Broken<Box<dyn Error>>> {
     sweep(Fault::Dropped, 4, async |line| {
         cut(line, async |command| {
-            let mut apply = command.spawn()?;
-            let pid = apply.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or("the engine has no process ID")?;
-            if line.until_killed(apply.wait()).await.is_none() {
-                kill_process(pid, Signal::INT)?;
-                timeout(Duration::from_secs(20), apply.wait()).await??;
-            }
+            timeout(Duration::from_secs(20), interrupt_worker(line, command, Signal::INT)).await??;
             Ok(())
         })
         .await

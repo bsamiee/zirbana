@@ -33,7 +33,7 @@ flate2 = { workspace = true, optional = true }
 fs-err.workspace = true
 hex = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_alloc"], optional = true }
-reqwest = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["rustls"], optional = true }
 rustix = { workspace = true, features = ["fs"] }
 sha2 = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }

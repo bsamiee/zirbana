@@ -1,21 +1,20 @@
 use core::pin::{Pin, pin};
 use core::time::Duration;
 use core::{future::ready, num::NonZero};
-use std::collections::HashMap;
 
 use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerState, ExecConfig, ExecInspectResponse, HostConfig};
-use bollard::query_parameters::{EventsOptions, LogsOptions, WaitContainerOptions};
+use bollard::query_parameters::{LogsOptions, WaitContainerOptions};
 use bollard::{container::LogOutput, errors::Error};
 use futures::future::{self, Either, OptionFuture};
-use futures::{Stream, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 use zirbana_terminal::capture::Capture;
 use zirbana_terminal::process::{CommandOutput, ExitStatus, is_closed, line};
 
 use crate::client::{Docker, within};
-use crate::{containers::is_active, errors::DockerError, projects::Namespace};
+use crate::{containers::health::pauses, containers::is_active, errors::DockerError, projects::Namespace};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -109,16 +108,13 @@ impl Docker {
     }
 
     pub async fn exit_status(&self, id: &str) -> Result<u32, DockerError> {
-        match self.api().inspect_exec(id).await? {
-            ExecInspectResponse { running: Some(false), exit_code: Some(status), .. } => Ok(exit_code(status)),
-            ExecInspectResponse { running: Some(true), .. } => {
-                let filters = HashMap::from([("event".to_owned(), vec!["exec_die".to_owned()]), ("label".to_owned(), vec![format!("execID={id}")])]);
-                let options = EventsOptions { since: Some("0".to_owned()), filters: Some(filters), ..EventsOptions::default() };
-                let ended = pin!(self.api().events(Some(options))).try_next().await?;
-                let status = ended.and_then(|event| event.actor?.attributes?.get("exitCode")?.parse().ok());
-                status.ok_or_else(|| DockerError::missing(format!("exit status of command {id}")))
+        let mut retry = pin!(pauses(Duration::from_secs(1)));
+        loop {
+            match self.api().inspect_exec(id).await? {
+                ExecInspectResponse { running: Some(false), exit_code: Some(status), .. } => break Ok(exit_code(status)),
+                ExecInspectResponse { running: Some(true), .. } => retry.next().await.unwrap_or_default(),
+                _ => break Err(DockerError::missing(format!("exit status of command {id}"))),
             }
-            _ => Err(DockerError::missing(format!("exit status of command {id}"))),
         }
     }
 

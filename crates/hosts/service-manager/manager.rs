@@ -79,16 +79,25 @@ impl ServiceManager {
 
     // --- [CONNECTION]
 
-    pub(crate) async fn connect(&self, scope: Scope, privilege: Privilege) -> Result<Option<Box<dyn Supervisor + '_>>, ServiceError> {
+    pub(crate) async fn connect(&self, scope: Scope, privilege: Privilege, login: Option<&str>) -> Result<Option<Box<dyn Supervisor + '_>>, ServiceError> {
         match self.manager {
             Manager::Launchd => Ok(Some(Box::new(Domain::connect(self, scope).await?))),
-            Manager::Systemd => Bus::connect(&self.machine, scope, privilege, &self.unit_folder(scope)).await.map(|connection| connection.map::<Box<dyn Supervisor>, _>(|bus| Box::new(bus))),
+            Manager::Systemd => Bus::connect(&self.machine, scope, privilege, &self.unit_folder(scope), login).await.map(|connection| connection.map::<Box<dyn Supervisor>, _>(|bus| Box::new(bus))),
         }
     }
 
-    pub async fn control(&self, ServiceId { name, scope }: &ServiceId, action: Control) -> Result<(), ServiceError> {
-        let supervisor = self.connect(*scope, (*scope).into()).await?;
-        supervisor.ok_or_else(|| self.offline(*scope))?.control(name, action).await
+    pub async fn control(&self, id: &ServiceId, action: Control) -> Result<(), ServiceError> { self.control_with(id, action, async || Ok(())).await }
+
+    pub async fn control_with<E: From<ServiceError>>(&self, ServiceId { name, scope }: &ServiceId, action: Control, before: impl AsyncFnOnce() -> Result<(), E>) -> Result<(), E> {
+        let supervisor = self.connect(*scope, (*scope).into(), None).await?;
+        let supervisor = supervisor.ok_or_else(|| self.offline(*scope))?;
+        before().await?;
+        Ok(supervisor.control(name, action).await?)
+    }
+
+    pub async fn resume(&self, ServiceId { name, scope }: &ServiceId) -> Result<(), ServiceError> {
+        let supervisor = self.connect(*scope, (*scope).into(), None).await?;
+        supervisor.ok_or_else(|| self.offline(*scope))?.start(name, false).await
     }
 
     pub(crate) fn offline(&self, scope: Scope) -> ServiceError { ServiceError::Offline { manager: self.manager, scope, folder: self.unit_folder(scope) } }
@@ -175,10 +184,14 @@ impl ServiceManager {
     }
 
     pub(crate) fn execution(&self, service: &Service) -> Result<(String, Option<String>), ServiceError> {
-        let Service { id, program, working_directory, schedule, .. } = service;
-        let program = self.upload_paths(service).map_or_else(|| Ok(program.clone()), |(copy, _)| self.text(&id.name, &copy))?;
+        let Service { id, working_directory, schedule, .. } = service;
+        let program = self.program_path(service)?;
         let folder = working_directory.as_ref().or_else(|| schedule.is_none().then(|| &self.folders(id.scope).working));
         Ok((program, folder.map(|folder| self.text(&id.name, folder)).transpose()?))
+    }
+
+    pub fn program_path(&self, service: &Service) -> Result<String, ServiceError> {
+        self.upload_paths(service).map_or_else(|| Ok(service.program.clone()), |(copy, _)| self.text(&service.id.name, &copy))
     }
 
     pub(crate) async fn read_units(&self, scope: Scope, prefix: &str) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {

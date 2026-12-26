@@ -158,5 +158,7 @@ impl Scope for Account {
         }
     }
 
-    async fn reaches(&self, account: &str) -> Result<bool, ProviderError> { Ok(self.accounts().await?.iter().any(|listed| listed.id == account)) }
+    async fn reaches(&self, account: &str) -> Result<bool, ProviderError> {
+        Ok(self.id.as_deref().is_none_or(|selected| selected == account) && self.accounts().await?.iter().any(|listed| listed.id == account))
+    }
 }

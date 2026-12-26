@@ -6,7 +6,7 @@ use std::process::{Output, Stdio};
 
 use futures::future::join;
 use jiff::Timestamp;
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::Signal;
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
@@ -16,9 +16,9 @@ use zirbana_accounts_tests::{Outcome, Shelf};
 use zirbana_state::{Holder, Scope, StateFailure};
 
 use super::reach::{interruptions, supplied, texts};
-use crate::support::Report;
 use crate::support::machine::{Machine, WITHIN, answering, app, internet, with};
 use crate::support::names::{Names, is_proxied, text};
+use crate::support::{Report, signal_worker};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -118,7 +118,7 @@ async fn switched(entrances: &Entrances<'_>, edge: &Value, is_tunnelled: bool) -
         }
     };
     timeout(WITHIN, answered_anew).await?;
-    kill_process(stopped.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or("the apply ended before the record changed")?, Signal::INT)?;
+    signal_worker(&stopped, Signal::INT)?;
     timeout(WITHIN, stopped.wait()).await??;
     assert_eq!(entrances.serving().await, [page(), page()], "the apply stopped once the record had changed, and it leads to a tunnel: {is_tunnelled}");
 
@@ -136,7 +136,8 @@ async fn switched(entrances: &Entrances<'_>, edge: &Value, is_tunnelled: bool) -
         Ok::<_, Box<dyn Error>>(())
     };
     timeout(WITHIN, recorded).await??;
-    cut.kill().await?;
+    signal_worker(&cut, Signal::KILL)?;
+    cut.wait().await?;
 
     let until = Timestamp::now() + Duration::from_secs(20);
     expire(entrances.machine, until).await?;

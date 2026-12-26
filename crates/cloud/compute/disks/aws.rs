@@ -32,9 +32,11 @@ impl Kind<Account> for Disk {
         let held = native.attachments().iter().filter(|held| held.state() != Some(&VolumeAttachmentState::Detached));
         let is_settled = held.clone().all(|held| held.state() == Some(&VolumeAttachmentState::Attached));
         let attached = held
-            .filter(|held| matches!(held.state(), Some(VolumeAttachmentState::Attached | VolumeAttachmentState::Attaching)))
-            .filter_map(|held| Some(Attachment { machine: held.instance_id().or_else(|| held.associated_resource())?.to_owned(), interface: held.device().map(str::to_owned) }))
-            .collect();
+            .map(|held| {
+                let machine = held.instance_id().or_else(|| held.associated_resource()).ok_or_else(|| ProviderError::incomplete(PROVIDER, native.volume_id().unwrap_or("an EBS attachment")))?;
+                Ok(Attachment { machine: machine.to_owned(), interface: held.device().map(str::to_owned) })
+            })
+            .collect::<Result<_, ProviderError>>()?;
         let count = |value: Option<i32>| value?.try_into().ok().and_then(NonZero::new);
         let kind = native.volume_type().map(|kind| DiskKind { name: kind.as_str().to_owned(), iops: count(native.iops()), throughput: count(native.throughput()) });
         let ready = is_settled && matches!(native.state(), Some(VolumeState::Available | VolumeState::InUse));
@@ -47,6 +49,7 @@ impl Kind<Account> for Disk {
     }
 
     async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let snapshot = request.source(account).await?;
         let ((kind, iops, throughput), (zone, zone_id)) = (performance(request.kind), zone(account));
         let call = account
             .writer(account.location())
@@ -57,7 +60,7 @@ impl Kind<Account> for Disk {
             .volume_type(kind)
             .set_iops(iops)
             .set_throughput(throughput)
-            .set_snapshot_id(request.snapshot.map(|source| source.id.clone()))
+            .set_snapshot_id(snapshot.map(|source| source.id))
             .encrypted(true)
             .client_token(owner)
             .tag_specifications(owner_tags(ResourceType::Volume, owner));

@@ -1,4 +1,4 @@
-use core::{iter, num::NonZero, task::Poll, time::Duration};
+use core::{iter, mem::DropGuard, num::NonZero, task::Poll, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{FutureExt, SinkExt, StreamExt, stream};
@@ -34,7 +34,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     pub fn with_frame_limit(self, limit: NonZero<usize>) -> Self { Self { stream: self.stream.map_codec(|_| Frame::new(limit)), ..self } }
 
     pub async fn hold(&mut self, key: &LeaseKey, ttl: Option<Duration>) -> Result<(), LeaseError> {
-        self.call::<IgnoredAny>(Method::Hold, Some(&Hold { key: key.clone(), ttl_ms: ttl.map(ttl_millis).transpose()? })).await.map(drop)
+        let held = self.call::<LeaseKey>(Method::Hold, Some(&Hold { key: key.clone(), ttl_ms: ttl.map(ttl_millis).transpose()? })).await?;
+        (held == *key).ok_or_else(|| LeaseError::protocol(format!("a hold for `{held}` instead of `{key}`")))
     }
 
     pub async fn renew(&mut self, key: &LeaseKey, ttl: Duration) -> Result<(), LeaseError> { self.call(Method::Renew, Some(&Hold { key: key.clone(), ttl_ms: Some(ttl_millis(ttl)?) })).await }
@@ -48,11 +49,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     pub async fn closed(&mut self) -> LeaseError { Exchange { client: self, pending: BTreeSet::new() }.answer::<IgnoredAny>().await.err().unwrap_or(LeaseError::Closed) }
 
     pub async fn acquire<R: Serialize, V: DeserializeOwned>(&mut self, requests: impl IntoIterator<Item = LeaseRequest<R>>) -> Result<Vec<Result<Lease<V>, LeaseError>>, LeaseError> {
-        let mut exchange = self.send(Method::Acquire, requests.into_iter().map(Some))?;
+        let first = self.next;
+        let exchange = self.send(Method::Acquire, requests.into_iter().map(Some))?;
+        let mut exchange = DropGuard::new(exchange, |mut abandoned| abandoned.pending.extend(first..abandoned.client.next));
         let mut leases = BTreeMap::new();
         while !exchange.pending.is_empty() {
             leases.extend([exchange.answer().await?]);
         }
+        let mut exchange = DropGuard::dismiss(exchange);
+        exchange.pending.extend(leases.iter().filter_map(|(&id, answer)| matches!(answer, Err(LeaseError::Protocol { .. })).then_some(id)));
         Ok(leases.into_values().collect())
     }
 

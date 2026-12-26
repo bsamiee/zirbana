@@ -76,6 +76,7 @@ impl Kind<Account> for Machine {
             Some(NetworkInterface { id: interface.network_interface_id()?.to_owned(), primary })
         });
         let specification = offers::aws::instance_type(account, &native.region, &size).await;
+        let ephemeral_data = specification.as_ref().ok().and_then(Option::as_ref).and_then(types::InstanceTypeInfo::instance_storage_supported) != Some(false);
         let specification = specification.as_ref().map_or_else(Hardware::unknown, |found| found.as_ref().map_or_else(Hardware::default, offers::aws::hardware));
         let vcpus = instance.cpu_options().and_then(|options| u32::try_from(options.core_count()?.checked_mul(options.threads_per_core()?)?).ok()).filter(|&cpus| cpus > 0);
         let architectures = instance.architecture().map_or(specification.architectures, |arch| vec![architecture(arch.as_str())]);
@@ -87,6 +88,7 @@ impl Kind<Account> for Machine {
             size,
             hardware: Hardware { vcpus: vcpus.or(specification.vcpus), architectures, ..specification },
             disks: ephemeral.into_iter().chain(disks).collect(),
+            ephemeral_data,
             interfaces: interfaces.collect(),
             public,
             private,

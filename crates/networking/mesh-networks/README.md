@@ -10,8 +10,8 @@ You install and start the client of the mesh on each machine yourself. The libra
 [dependencies]
 futures = "0.3"
 uuid = "1"
-zirbana-accounts = "0.0.0"
-zirbana-mesh-networks = { version = "0.0.0", features = ["tailscale"] }
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+zirbana-mesh-networks = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["tailscale"] }
 ```
 
 Features are `tailscale`, and `netbird` for the hosted service or your own server. Neither is on by default. The package needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
@@ -40,7 +40,7 @@ pub async fn enroll(token: &str, request: Uuid, join: impl AsyncFnOnce(IssuedKey
     let found = peers.discover().try_filter(|peer| ready(peer.observed.addresses.contains(&address))).try_next().await?;
     tailnet.delete_enrollment_keys(request).await?;
     Ok(match found {
-        Some(peer) => Some(peers.record(peer.identity, Some(request)).await?),
+        Some(peer) => Some(peers.record(&peer, Some(request)).await?),
         None => None,
     })
 }
@@ -69,6 +69,8 @@ At Tailscale, state a tag. Without one, the machine belongs to the user of the t
 
 `discover`, `read`, `change` and `remove` are operations of [`zirbana-accounts`](../../cloud/accounts/README.md).
 
+Peers are ready for private paths when the control plane reports a connection, an address and approval without failures. Expired NetBird logins, expired Tailscale device keys, tailnet lock errors and blocked incoming connections rule out those paths. Discovery includes these peers and external Tailscale devices. Private paths exclude external devices because shared machines can lack outbound access. [Tailscale sharing](https://tailscale.com/docs/features/sharing)
+
 `remove` ends the connections of a machine in the mesh, and it needs a new key to come back. Control planes record no owner, so `remove` deletes any peer you name, also one that somebody else added. If you reach the machine through the mesh alone, you lose access to it.
 
 ## [04]-[ROUTES]
@@ -78,12 +80,15 @@ At Tailscale, state a tag. Without one, the machine belongs to the user of the t
 - At Tailscale, a range carries traffic once the machine advertises it too, for example with `tailscale set --advertise-routes`
 - At NetBird, a peer routes the resources of each network it is a router of, and its older routes. Domains among them are left out
 - `change` switches a NetBird resource or route that this peer alone serves
-- For any other range, it adds a resource to a network whose name is the peer's ID, and creates that network first
+- For other ranges, `change` adds a resource to the network named for the peer ID with description `Routes for peer <id>`
+- Networks with the same name and another description block creation
+- NetBird changes enable new ranges before withdrawing old ones. A partial change can leave both enabled. Repeat the change to finish
 - Added resources are in no group, so nobody reaches them until your policies admit them
 - `change` refuses to withdraw a NetBird range that other peers route too
-- `remove` deletes the network of the peer with it. NetBird refuses while another network names the peer as its router
+- `remove` deletes the marked network before the peer. Move other routers, policies and unrelated resources out first
+- Remove the peer as a router from any other network before deleting it
 
-`Peer::routes` is `None` when a NetBird token does not read networks and routes, or the server is too old to have networks. `change` is refused then.
+`Peer::routes` is `None` for external Tailscale devices, when a NetBird token cannot read networks and routes, or when the server is too old to have networks. `change` is refused then.
 
 If programs change the routes of one machine at the same moment, the later one can undo the other. Call `change` again.
 

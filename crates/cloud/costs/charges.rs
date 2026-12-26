@@ -34,11 +34,12 @@ pub trait Billing: Debug + Send + Sync {
     async fn statement(&self, period: Range<Date>, at: Timestamp) -> Result<Statement, ProviderError>;
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Statement {
     pub provider: Provider,
     pub billing_account_id: Option<String>,
+    #[schemars(with = "Range<String>")]
     pub billing_period: Range<Date>,
     pub charges: Vec<Charge>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -81,7 +82,7 @@ impl fmt::Display for Statement {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 pub enum ChargeCategory {
     Usage,
     Purchase,
@@ -90,16 +91,19 @@ pub enum ChargeCategory {
     Adjustment,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Charge {
     #[serde(rename = "chargePeriodStart")]
+    #[schemars(with = "String")]
     pub period_start: Date,
     #[serde(rename = "chargeCategory")]
     pub category: ChargeCategory = ChargeCategory::Usage,
+    #[schemars(with = "String")]
     pub billed_cost: Decimal,
     pub billing_currency: String,
     #[serde(rename = "consumedQuantity")]
+    #[schemars(with = "Option<String>")]
     pub quantity: Option<Decimal> = None,
     #[serde(rename = "consumedUnit")]
     pub unit: Option<String> = None,
@@ -118,25 +122,27 @@ pub struct Charge {
 
 impl fmt::Display for Charge {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let owner = self.owner.as_ref().map(ToString::to_string);
         write!(out, "{} · {} {} · {}", self.period_start, self.billed_cost, self.billing_currency, self.category)?;
-        let named = [&self.region_id, &self.service_name, &self.sku_id, &self.resource_id, &self.resource_group, &self.sub_account_id, &self.description, &owner];
+        let named = [&self.region_id, &self.service_name, &self.sku_id, &self.resource_id, &self.resource_group, &self.sub_account_id, &self.description];
         named.into_iter().flatten().try_for_each(|part| write!(out, " · {part}"))?;
-        if self.estimated { out.write_str(" · estimated") } else { Ok(()) }
+        self.owner.iter().try_for_each(|owner| write!(out, " · {owner}"))?;
+        out.write_str(if self.estimated { " · estimated" } else { "" })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[display("balance · {name} {amount} {billing_currency} · reported {reported}")]
 pub struct Balance {
     pub name: &'static str,
+    #[schemars(with = "String")]
     pub amount: Decimal,
     pub billing_currency: &'static str,
+    #[schemars(with = "String")]
     pub reported: Timestamp,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[display("project {project_id} · billing {}", if *billing_enabled { "enabled" } else { "disabled" })]
 pub struct ProjectBilling {

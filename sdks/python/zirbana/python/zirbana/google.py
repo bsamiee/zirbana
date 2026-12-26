@@ -11,7 +11,21 @@ import zirbana
 lazy from typing import NotRequired
 lazy from zirbana._lists import ListOf
 
-__all__ = ["CloudSql", "Compute", "Dns", "Launch", "Storage", "Vpc", "cloud_sql", "compute", "dns", "storage", "vpc"]
+__all__ = [
+    "CloudSql",
+    "Compute",
+    "Dns",
+    "Launch",
+    "SecretManager",
+    "Storage",
+    "Vpc",
+    "cloud_sql",
+    "compute",
+    "dns",
+    "secret_manager",
+    "storage",
+    "vpc",
+]
 
 
 
@@ -96,6 +110,35 @@ class Vpc(Declaration):
 def vpc(project: str, /, *, credential: str | None = None) -> Vpc:
     """Google Cloud VPC network of a project. Each of its subnets states a region."""
     return build(Vpc, {"project": project, "credential": credential}, tag="google.vpc")
+
+
+class SecretManager(Declaration):
+    """A Google Secret Manager version holding a JSON object of string values."""
+
+    __slots__ = ()
+
+
+def secret_manager(
+    secret: str,
+    /,
+    *,
+    credential: str | None = None,
+    endpoint: str | None = None,
+    version: str | None = None,
+) -> SecretManager:
+    """A Google Secret Manager version holding a JSON object of string values.
+
+    Args:
+        secret: Full secret resource name, such as projects/my-project/secrets/application.
+        credential: Credential variable prefix. Omit to allow Google Application Default Credentials.
+        endpoint: API endpoint for a regional secret. Omit to use the global endpoint.
+        version: Version number or alias. Omit to read latest.
+    """
+    return build(
+        SecretManager,
+        {"secret": secret, "credential": credential, "endpoint": endpoint, "version": version},
+        tag="google.secretManager",
+    )
 
 
 class Storage(Declaration):

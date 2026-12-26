@@ -23,8 +23,9 @@ pub fn origin(root: &Path) -> Result<(String, String), GitHubError> {
     };
     let url = remote.url(Direction::Fetch).filter(is_github).ok_or(GitHubError::Origin)?;
     let path = url.path_query_fragment().path.to_str().map_err(|_| GitHubError::Origin)?.trim_matches('/');
-    let (owner, name) = path.split_once('/').filter(|(_, name)| !name.contains('/')).ok_or(GitHubError::Origin)?;
-    Ok((owner.to_owned(), name.strip_suffix(".git").unwrap_or(name).to_owned()))
+    let (owner, name) = path.split_once('/').ok_or(GitHubError::Origin)?;
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    (!name.is_empty() && !name.contains('/')).then(|| (owner.to_owned(), name.to_owned())).ok_or(GitHubError::Origin)
 }
 
 pub(crate) async fn create(url: &Url, commit: ObjectId, credential: Option<&SecretString>, scratch: &Path) -> Result<TempDir, GitHubError> {
@@ -37,8 +38,12 @@ pub(crate) async fn create(url: &Url, commit: ObjectId, credential: Option<&Secr
         let header = format!("Authorization: Basic {}", Base64Display::new(login.as_bytes(), &STANDARD));
         [("extraHeader", header), ("followRedirects", "false".to_owned())].map(|(key, value)| (format!("http.{origin}/.{key}"), value))
     });
-    let rewrites = [format!("git@{host}:"), format!("ssh://git@{host}/"), format!("git://{host}/")].map(|address| (format!("url.{origin}/.insteadOf"), address));
-    let lfs = [("process", "git-lfs filter-process"), ("required", "true")].map(|(key, value)| (format!("filter.lfs.{key}"), value.to_owned()));
+    let rewrites = [format!("git@{host}:"), format!("ssh://git@{host}/"), format!("ssh://git@{host}:22/"), format!("git://{host}/")]
+        .into_iter()
+        .chain(host.eq_ignore_ascii_case("github.com").then(|| "ssh://git@ssh.github.com:443/".to_owned()))
+        .map(|address| (format!("url.{origin}/.insteadOf"), address));
+    let lfs = [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true"), ("lfs.fetchinclude", ""), ("lfs.fetchexclude", ""), ("lfs.skipdownloaderrors", "false")]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()));
     let config = Zeroizing::new(
         auth.chain(rewrites).chain(lfs).enumerate().map(|(index, (key, value))| [(format!("GIT_CONFIG_KEY_{index}"), key), (format!("GIT_CONFIG_VALUE_{index}"), value)]).collect::<Vec<_>>(),
     );
@@ -55,11 +60,7 @@ pub(crate) async fn create(url: &Url, commit: ObjectId, credential: Option<&Secr
         let output = Process::spawn(&mut git)?.output(empty()).await?;
         output.success(|| line(iter::once("git").chain(arguments.iter().copied()))).map(drop).map_err(|source| GitHubError::Clone { commit, source })
     };
-    let id = commit.to_string();
-    run(&["init", "--quiet", &format!("--object-format={}", commit.kind())]).await?;
-    run(&["remote", "add", "origin", url.as_str()]).await?;
-    run(&["fetch", "--quiet", "--no-tags", "--depth=1", "origin", &id]).await?;
-    run(&["checkout", "--quiet", "--detach", &id]).await?;
-    run(&["submodule", "update", "--init", "--recursive", "--depth=1", "--quiet"]).await?;
+    run(&["clone", "--quiet", "--no-tags", "--depth=1", &format!("--revision={commit}"), "--", url.as_str(), "."]).await?;
+    run(&["submodule", "update", "--init", "--recursive", "--checkout", "--depth=1", "--quiet"]).await?;
     Ok(checkout)
 }

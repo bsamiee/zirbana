@@ -18,12 +18,14 @@ __all__ = [
     "Rds",
     "Route53",
     "S3",
+    "SecretsManager",
     "Vpc",
     "ec2",
     "object_storage",
     "rds",
     "route53",
     "s3",
+    "secrets_manager",
     "vpc",
 ]
 
@@ -120,6 +122,35 @@ class Vpc(Declaration):
 def vpc(region: str, /, *, credential: str | None = None) -> Vpc:
     """Amazon VPC in one region."""
     return build(Vpc, {"region": region, "credential": credential}, tag="aws.vpc")
+
+
+class SecretsManager(Declaration):
+    """An AWS Secrets Manager secret holding a JSON object of string values."""
+
+    __slots__ = ()
+
+
+def secrets_manager(
+    secret: str,
+    /,
+    *,
+    credential: str | None = None,
+    region: str | None = None,
+    stage: str | None = None,
+) -> SecretsManager:
+    """An AWS Secrets Manager secret holding a JSON object of string values.
+
+    Args:
+        secret: Secret name or ARN.
+        credential: Credential variable prefix. Omit to allow the machine's AWS identity.
+        region: AWS region. Omit to use the region of the active AWS configuration.
+        stage: Version stage. Omit to read AWSCURRENT.
+    """
+    return build(
+        SecretsManager,
+        {"secret": secret, "credential": credential, "region": region, "stage": stage},
+        tag="aws.secretsManager",
+    )
 
 
 class S3(Declaration):

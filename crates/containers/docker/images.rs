@@ -13,7 +13,7 @@ use oci_spec::image::{Digest, Platform};
 use secrecy::ExposeSecret;
 use tempfile::NamedTempFile;
 use tokio::fs::File;
-use tokio::io::{BufWriter, copy_buf};
+use tokio::io::{AsyncWriteExt, BufWriter, copy_buf};
 use tokio_util::io::StreamReader;
 use zirbana_registry::{Credential, Layout, PinnedImage, platforms};
 #[cfg(feature = "ssh")]
@@ -151,6 +151,7 @@ impl Docker {
         let file = NamedTempFile::new()?;
         let mut output = BufWriter::with_capacity(TRANSFER_BUFFER, File::from_std(file.reopen()?));
         copy_buf(&mut archive, &mut output).await?;
+        output.flush().await?;
         let layout = Layout::read(file).await?;
         platforms.iter().try_for_each(|platform| layout.variant(platform).map(drop))?;
         Ok(layout)

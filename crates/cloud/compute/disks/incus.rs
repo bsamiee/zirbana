@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytesize::ByteSize;
 use futures::{StreamExt, TryFutureExt, TryStreamExt, stream, stream::BoxStream};
 use itertools::Itertools;
@@ -10,11 +11,12 @@ use jiff::Timestamp;
 use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zirbana_accounts::incus::{Endpoint, Project, Row, snapshots};
 use zirbana_accounts::{Discovery, Identity, Kind, Lookup, Observation, Operation, Owner, ProviderError, Recorded, Refusal, Replay, Submission, Supplier};
 
-use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, require_stopped_machine};
+use super::{Attachment, Change, Disk, DiskKind, GuestDevice, Image, Request, Snapshot, require_stopped_machine};
 use crate::machines::incus::{InstanceSnapshot, PROVIDER, Properties, VIRTUAL_MACHINE, edit, is_volume, mark_key, marked, member, tasks, volume};
 use crate::{hardware::architecture, machines::Machine};
 
@@ -95,10 +97,14 @@ impl Kind<Project> for Disk {
         let listed = async move {
             let decode = |row: Result<Row, ProviderError>| row.and_then(|Row { id, native }| Ok((id, PROVIDER.decode::<Volume>(native)?)));
             let volumes = volumes(project, "1").map(decode).collect::<Vec<_>>().await;
-            let holders = holders(project, &volumes.iter().flatten().map(|(_, volume)| volume).collect::<Vec<_>>()).await?;
-            Ok(stream::iter(volumes.into_iter().map(move |held| held.and_then(|(id, volume)| observed(project, id, volume, &holders)))))
+            let (holders, failure) = match holders(project, &volumes.iter().flatten().map(|(_, volume)| volume).collect::<Vec<_>>()).await {
+                Ok(holders) => (holders, None),
+                Err(error) => (Vec::new(), Some(Err(ProviderError::unread("Incus volume attachments")(error)))),
+            };
+            let rows = volumes.into_iter().map(move |held| held.and_then(|(id, volume)| observed(project, id, volume, &holders)));
+            stream::iter(rows.chain(failure))
         };
-        listed.try_flatten_stream().boxed()
+        stream::once(listed).flatten().boxed()
     }
 
     async fn observe(project: &Project, Row { id, native }: Row) -> Result<Observation<Self>, ProviderError> {
@@ -118,9 +124,9 @@ impl Kind<Project> for Disk {
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let id = volume_id(project, owner)?;
         (!request.kind.is_some_and(DiskKind::has_rates)).ok_or_else(|| PROVIDER.refuse(&id, Refusal::Unsupported("Incus limits the rate of a volume on the device of its instance")))?;
-        let (content, config, source) = match request.snapshot {
+        let (content, config, source) = match request.source(project).await? {
             None => (request.kind.map_or("block", |kind| kind.name.as_str()).to_owned(), Properties::new(), json!({})),
-            Some(source) => copied(project, &request, source).await?,
+            Some(source) => copied(project, &request, &source).await?,
         };
         let stated = [(mark_key(), owner.to_string()), ("size".to_owned(), format!("{}B", request.bytes))];
         let config = config.into_iter().filter(|(key, _)| key != "dependent").chain(stated).collect::<Properties>();
@@ -134,7 +140,6 @@ impl Kind<Project> for Disk {
         let id = &found.identity.id;
         match change {
             Change::Grow(bytes) => {
-                found.observed.bytes.is_some().ok_or_else(|| PROVIDER.refuse(id, "growing it requires a known smaller size"))?;
                 let grown = configure(project, found, "size".to_owned(), format!("{bytes}B")).await;
                 let is_running = matches!(&grown, Err(ProviderError::Unconfirmed(source)) if matches!(&**source, ProviderError::Answered { body, .. } if body.contains(r#""In use""#)));
                 if is_running { Err(PROVIDER.refuse(id, Refusal::State("its pool grows a volume while no running instance holds it. Stop the instance first"))) } else { grown }
@@ -166,6 +171,23 @@ impl Kind<Project> for Disk {
 }
 
 // --- [READS]
+
+pub(super) fn guest_device(device: &str, kind: &DiskKind) -> Option<GuestDevice> {
+    (kind.name == "block").then(|| {
+        let escaped = device.replace('-', "--").replace('/', "-");
+        let hashed = URL_SAFE_NO_PAD.encode(Sha256::digest(&escaped));
+        let serials = [14, 30]
+            .into_iter()
+            .map(|limit| {
+                let name = if escaped.len() > limit { hashed.get(..limit).unwrap_or(&hashed) } else { &escaped };
+                format!("incus_{name}")
+            })
+            .unique()
+            .collect::<Vec<_>>();
+        let links = serials.iter().flat_map(|serial| ["scsi-0QEMU_QEMU_HARDDISK_", "virtio-"].map(|prefix| Path::new("/dev/disk/by-id").join(format!("{prefix}{serial}")))).collect();
+        GuestDevice { links, serials }
+    })
+}
 
 fn volume_id(project: &Project, owner: Uuid) -> Result<String, ProviderError> {
     let pool = project.pool.as_ref().ok_or_else(|| PROVIDER.refuse("a storage volume", "select a storage pool"))?;
@@ -343,7 +365,7 @@ pub async fn publish_snapshot(project: &Project, snapshot: &Observation<Instance
 
 async fn current<T: Kind<Project, Native = Row>>(project: &Project, source: &Observation<T>) -> Result<Observation<T>, ProviderError> {
     let sources: &dyn Supplier<T> = project;
-    sources.require(&Recorded { identity: source.identity.clone(), owner: None, account: None }).await
+    sources.require(&Recorded { identity: source.identity.clone(), owner: None, account: None, scope: None }).await
 }
 
 async fn publish(project: &Project, kind: &str, name: &str, owner: Uuid) -> Result<Submission, ProviderError> {

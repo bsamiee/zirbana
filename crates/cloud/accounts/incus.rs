@@ -157,7 +157,7 @@ impl Scope for Project {
 
     fn location(&self) -> &Location { &self.location }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.client.project().to_owned())) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(format!("{}/{}", self.client.api.host, self.client.project()))) }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let id = operation.receipt::<String>(PROVIDER)?;

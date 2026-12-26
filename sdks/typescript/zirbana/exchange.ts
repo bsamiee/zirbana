@@ -4,7 +4,14 @@ import type { Engine } from '#engine';
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const decodeInteger = (_key: string, value: unknown, { source = '' }): unknown =>
+export const encodeNumber = (_key: string, value: unknown): unknown => {
+    if (typeof value === 'number' && (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER)) {
+        throw new RangeError(`JSON cannot hold ${value} exactly. State a finite number, and a bigint outside the safe integers`);
+    }
+    return typeof value === 'bigint' ? JSON.rawJSON(String(value)) : value;
+};
+
+export const decodeInteger = (_key: string, value: unknown, { source = '' }): unknown =>
     typeof value === 'number' && !Number.isSafeInteger(value) && /^-?\d+$/u.test(source) ? BigInt(source) : value;
 
 async function* readMessages(output: Readable): AsyncGenerator<unknown, void> {

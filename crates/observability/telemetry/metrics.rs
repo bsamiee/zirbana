@@ -7,14 +7,16 @@ use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, DataPointFlags, Exemplar, Gauge, Metric, NumberDataPoint, Sum};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_proto::{tonic::common, tonic::metrics::v1::metric::Data, tonic::metrics::v1::number_data_point::Value, tonic::metrics::v1::summary_data_point::ValueAtQuantile};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::signals::unix_nanos;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum Instrument {
     Counter,
     UpDownCounter,
@@ -178,4 +180,4 @@ pub fn metrics(points: impl IntoIterator<Item = (Series, NumberDataPoint)>) -> V
 pub fn points(metric: &Metric) -> impl Iterator<Item = Point<'_>> { (0..).map_while(move |index| Point::nth(metric, index)) }
 
 #[cfg(feature = "storage")]
-pub(crate) fn families(reading: &str) -> impl Iterator<Item = &str> { iter::once(reading).chain(POPULATION.iter().filter_map(|suffix| reading.strip_suffix(suffix))) }
+pub fn families(reading: &str) -> impl Iterator<Item = &str> { iter::once(reading).chain(POPULATION.iter().filter_map(|suffix| reading.strip_suffix(suffix))) }

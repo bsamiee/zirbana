@@ -10,8 +10,8 @@ Other packages supply the kinds: machines and disks from [`zirbana-compute`](../
 [dependencies]
 futures = "0.3"
 uuid = "1"
-zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
-zirbana-compute = { version = "0.0.0", features = ["digitalocean"] }
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
+zirbana-compute = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
 ```
 
 This function finds a disk by its name and marks it as yours.
@@ -30,13 +30,13 @@ pub async fn adopt(token: &str, name: &str, owner: Uuid) -> Result<Option<Record
     let disks: &dyn Supplier<Disk> = &team;
     let named = disks.discover().try_filter(|disk| ready(disk.name.as_deref() == Some(name))).try_next().await?;
     let Some(disk) = named else { return Ok(None) };
-    let held = disks.record(disk.identity, Some(owner)).await?;
+    let held = disks.record(&disk, Some(owner)).await?;
     disks.adopt(&held, None).await?;
     Ok(Some(held))
 }
 ```
 
-Store the `Recorded` it returns. Later changes and removals take it, and refuse when the ID belongs to another object by then. It also names the account, so a login of another account gives an error and not the answer that the object is gone. Hostinger names no account, and there it counts as gone.
+Store the `Recorded` it returns. It preserves the provider, account when available, location, native ID and immutable identity. Later reads, changes and removals compare these with the supplier and its observation. A different account or location can reuse an ID. A failed account lookup leaves the result unread. Hostinger names no account.
 
 ## [02]-[CREDENTIALS]
 
@@ -52,6 +52,7 @@ Each provider is a feature, and no feature is on by default.
 |  [06]   | `hostinger`    | `hostinger::Client`                    | API token, which has every right of its user                          |
 |  [07]   | `cloudflare`   | `cloudflare::Client`, `Account`        | API token                                                             |
 |  [08]   | `doppler`      | `doppler::Client`                      | Service token of one config, or a personal token                      |
+|  [09]   | `openbao`      | `openbao::Client`                      | Token with read access to a KV v2 entry                               |
 
 Each package lists the rights its kinds need. Connecting asks the provider nothing, so a wrong token shows at the first request.
 
@@ -60,15 +61,27 @@ Each package lists the rights its kinds need. Connecting asks the provider nothi
 - `google::Client::account` names the signed-in account by its email, and is `None` for an external account that impersonates none
 - Access tokens of Azure and session tokens of AWS end after a while, and are not renewed
 - `ManagedIdentity` of Azure takes the client ID of a user-assigned identity, or `None` for the system-assigned one of the machine
+- `GitHub` of Azure exchanges a fresh assertion from `github::Identity` for each Azure token scope it needs
 - `Environment` passes over the system-assigned identity of an Azure machine, unless `AZURE_TOKEN_CREDENTIALS=prod` is set
 
-### [02.1]-[SECRETS_OF_AN_ENVIRONMENT]
+### [02.1]-[SECRET_VALUES]
 
-`doppler::Client::download` reads every secret of one Doppler config. It returns `None` when Doppler knows no such project or config.
+`doppler::Client::download` requests the static values of one Doppler config. It returns `None` when Doppler knows no such project or config.
 
 - Service tokens belong to one config, which Doppler returns whatever you ask for. `download` refuses the values of another one
 - Doppler adds `DOPPLER_PROJECT`, `DOPPLER_CONFIG` and `DOPPLER_ENVIRONMENT`. Leave them out when you pass the values on
 - Each call reads the present values, and nothing tells you of a later change
+
+| [INDEX] | [FEATURE]         | [CALL]                    | [RESULT]                          |
+| :-----: | :---------------- | :------------------------ | :-------------------------------- |
+|  [01]   | `aws-secrets`     | `aws::secret`             | Bytes of a Secrets Manager secret |
+|  [02]   | `google-secrets`  | `google::Client::secret`  | Bytes of a Secret Manager version |
+|  [03]   | `azure-key-vault` | `azure::Client::secret`   | Text of a Key Vault secret        |
+|  [04]   | `openbao`         | `openbao::Client::secret` | String values of a KV v2 entry    |
+
+Each call returns `None` for a missing secret. A successful read returns `SecretVersion` with the payload in `value` and the provider's revision in `version` when available. AWS returns a version ID, Google and Azure return the versioned resource name or URL, and OpenBao returns the KV version number as text. A deleted or destroyed OpenBao version returns an error with its version number.
+
+AWS reads the current stage when the stage is omitted. Google, Azure and OpenBao use the current version when the version is omitted.
 
 ## [03]-[OPERATIONS]
 
@@ -116,7 +129,7 @@ async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = "1"
-zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
 ```
 
 ```rust

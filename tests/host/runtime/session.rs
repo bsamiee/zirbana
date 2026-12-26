@@ -3,6 +3,7 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 use std::error::Report;
 use std::process::Stdio;
+use std::sync::Arc;
 
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, NetworkCreateRequest, VolumeCreateRequest};
 use bollard::query_parameters::{CreateContainerOptions, ListImagesOptions, ListNetworksOptions, ListVolumesOptions};
@@ -15,19 +16,21 @@ use tokio::time::timeout;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::project::Document;
 use zirbana_deployment::development::Session;
+use zirbana_deployment::development::sessions::Broker;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Engine, Run};
-use zirbana_deployment::ownership::{self, NAMESPACE};
+use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_deployment::{DeploymentError, FailureClass};
 use zirbana_docker::{Docker, Label, Owner, Project};
 use zirbana_docker_tests::Object;
+use zirbana_faults::{Line, wire};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseState};
 use zirbana_registry::PinnedImage;
 
 use crate::support::endpoint::{docker_host, local_docker};
 use crate::support::services::{LocalServices, decoded, deployment_failure, shared};
-use crate::support::{BUSYBOX, ENGINE, home, own, session, unique};
+use crate::support::{BUSYBOX, ENGINE, home, own, session, session_on, unique};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -62,34 +65,69 @@ async fn owners(docker: &Docker, project: &str) -> Result<Vec<BTreeSet<Owner>>, 
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn brokers_share_only_the_same_socket_and_daemon_and_report_startup_failures() -> Result<(), Box<dyn Error>> {
+    let (docker, home, engine) = (local_docker().await?, home()?, Engine::read(ENGINE.into())?);
+    let broker = Broker::connect(home.path(), &engine, &docker).await?;
+    let endpoint = broker.endpoint();
+    fs_err::create_dir_all(endpoint.socket.with_file_name(""))?;
+    fs_err::write(&endpoint.socket, "unrelated")?;
+    let refused = Command::new(ENGINE).args(["internal", "hold"]).env("HOME", home.path()).env("DOCKER_HOST", docker_host()?).output().await?;
+    assert_eq!((refused.status.code(), refused.stdout.is_empty(), String::from_utf8(refused.stderr)?.contains(&endpoint.socket.display().to_string())), (Some(69), true, true));
+    assert_eq!(fs_err::read_to_string(&endpoint.socket)?, "unrelated");
+    fs_err::remove_file(&endpoint.socket)?;
+    let socket = docker.host().local_socket().ok_or("missing Docker socket")?;
+    let daemon = docker.api().info().await?.id.ok_or("missing Docker daemon ID")?;
+    let _server = session_on(home.path(), &docker, false).await?;
+    let start = async |id: &str| Command::new(ENGINE).args(["internal", "leases", "--docker-socket"]).arg(socket).args(["--daemon", id]).env("HOME", home.path()).output().await;
+    let occupied = start(&daemon).await?;
+    let lock = endpoint.session_lock.display().to_string();
+    let reasons = [occupied.stdout, occupied.stderr].map(|bytes| String::from_utf8_lossy(&bytes).contains(&lock));
+    assert_eq!((occupied.status.code(), reasons), (Some(75), [true, true]));
+    let changed = start("a-different-daemon").await?;
+    assert!(!changed.status.success() && String::from_utf8(changed.stdout)?.contains(&daemon));
+    let relay = home.path().join("relay.sock");
+    let _proxy = wire::http(&relay, socket, &Arc::new(Line::intact()), |_, _| false)?;
+    let relayed = Docker::connect(zirbana_docker::Host::socket(&relay))?;
+    let _via_relay = session_on(home.path(), &relayed, false).await?;
+    let other = Broker::connect(home.path(), &engine, &relayed).await?;
+    let key = LeaseKey::try_new("parallel")?;
+    let mut held = broker.hold(&key).await?;
+    let mut peer = other.hold(&key).await?;
+    assert_ne!(broker.owner(key.as_ref())?, other.owner(key.as_ref())?);
+    for client in [&mut held, &mut peer] {
+        assert_eq!(client.status().await?.leases.get(&key), Some(&LeaseState::Held { holders: 1, expires_in_ms: None }));
+    }
+    Ok(())
+}
+
 #[rstest]
+#[case::input_closed(|holder: &mut Child, _: &mut Child| { drop(holder.stdin.take()); Ok(()) }, &["peer", "version", "home"])]
 #[case::its_only_holder(|holder: &mut Child, _: &mut Child| holder.start_kill(), &["peer", "version", "home"])]
 #[case::the_process_that_serves_it(|_: &mut Child, server: &mut Child| server.start_kill(), &["version", "home"])]
 #[tokio::test]
-async fn a_session_whose_process_is_killed_takes_its_objects_along_and_nobody_elses(
-    #[case] kill: fn(&mut Child, &mut Child) -> std::io::Result<()>,
-    #[case] remaining: &[&str],
-) -> Result<(), Box<dyn Error>> {
+async fn an_ended_session_takes_its_objects_along_and_nobody_elses(#[case] kill: fn(&mut Child, &mut Child) -> std::io::Result<()>, #[case] remaining: &[&str]) -> Result<(), Box<dyn Error>> {
     let (docker, home, elsewhere, project) = (local_docker().await?, home()?, home()?, unique("session"));
     own(&docker, &[Object::Labelled(&NAMESPACE.key(Label::Project), &project)])?;
     docker.acquire(&PinnedImage::parse(BUSYBOX)?, None).await?;
-    let (user, version) = (EngineHome::User(home.path()), Engine::read(ENGINE.into())?.version);
+    let engine = Engine::read(ENGINE.into())?;
+    let broker = Broker::connect(home.path(), &engine, &docker).await?;
     let mut server = session(home.path()).await?;
     let mut holder =
         Command::new(ENGINE).args(["internal", "hold"]).env("HOME", home.path()).env("DOCKER_HOST", docker_host()?).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
     let mut answer = BufReader::new(holder.stdout.take().ok_or("the holder has no output")?).lines();
     timeout(WITHIN, answer.next_line()).await??.ok_or("the holder left without a lease")?;
-    let mut peer = Client::new(UnixStream::connect(user.path(Location::Socket { version: &version })).await?);
+    let mut peer = Client::new(UnixStream::connect(broker.endpoint().socket).await?);
     let held = peer.status().await?.leases.into_keys().next().ok_or("the holder holds no lease")?;
     let other = LeaseKey::try_new(format!("{held}-peer"))?;
     peer.hold(&other, None).await?;
 
-    let foreign = [
-        ("peer", ownership::session(user, &version, other.as_ref())?),
-        ("version", ownership::session(user, "0.0.1-other", held.as_ref())?),
-        ("home", ownership::session(EngineHome::User(elsewhere.path()), &version, held.as_ref())?),
-    ];
-    let own = ownership::session(user, &version, held.as_ref())?;
+    let mut previous = engine.clone();
+    previous.version = "0.0.1-other".to_owned();
+    let older = Broker::connect(home.path(), &previous, &docker).await?;
+    let outside = Broker::connect(elsewhere.path(), &engine, &docker).await?;
+    let foreign = [("peer", broker.owner(other.as_ref())?), ("version", older.owner(held.as_ref())?), ("home", outside.owner(held.as_ref())?)];
+    let own = broker.owner(held.as_ref())?;
     for owner in foreign.iter().map(|(_, owner)| owner).chain([&own]) {
         allocated(&docker, &project, owner.clone()).await?;
     }
@@ -114,12 +152,26 @@ async fn pruning_ends_the_sessions_of_engines_that_are_gone_and_no_others() -> R
     let (docker, home, elsewhere, project) = (local_docker().await?, home()?, home()?, unique("prune"));
     own(&docker, &[Object::Labelled(&NAMESPACE.key(Label::Project), &project)])?;
     docker.acquire(&PinnedImage::parse(BUSYBOX)?, None).await?;
-    let [here, there] = [&home, &elsewhere].map(|folder| EngineHome::User(folder.path()));
-    let kept = [ownership::session(here, "1.5.0", "serving")?, ownership::session(there, "1.4.2", "foreign")?, ownership::session(here, "../../other", "broken")?];
-    for owner in kept.iter().cloned().chain([ownership::session(here, "1.4.2", "gone")?, ownership::session(here, "1.5.1-rc.1", "gone")?]) {
+    let engine = Engine::read(ENGINE.into())?;
+    let broker = Broker::connect(home.path(), &engine, &docker).await?;
+    let outside = Broker::connect(elsewhere.path(), &engine, &docker).await?;
+    let kept = [broker.owner("serving")?, outside.owner("foreign")?, Owner { engine: "../../other".to_owned(), ..broker.owner("broken")? }];
+    let _serving = session_on(home.path(), &docker, false).await?;
+    let _held = broker.hold(&LeaseKey::try_new("serving")?).await?;
+    let relay = home.path().join("old.sock");
+    let proxy = wire::http(&relay, docker.host().local_socket().ok_or("missing Docker socket")?, &Arc::new(Line::intact()), |_, _| false)?;
+    let relayed = Docker::connect(zirbana_docker::Host::socket(&relay))?;
+    let mut dead = session_on(home.path(), &relayed, false).await?;
+    let defunct = Broker::connect(home.path(), &engine, &relayed).await?;
+    let _holder = defunct.hold(&LeaseKey::try_new("serving")?).await?;
+    let mut earlier = engine.clone();
+    earlier.version = "1.5.1-rc.1".to_owned();
+    let gone = [Broker::connect(home.path(), &earlier, &docker).await?.owner("gone")?, defunct.owner("serving")?];
+    for owner in kept.iter().cloned().chain(gone) {
         allocated(&docker, &project, owner).await?;
     }
-    let _serving = Lock::acquire(&here.path(Location::SessionLock { version: "1.5.0" }), Access::Exclusive)?;
+    dead.kill().await?;
+    drop(proxy);
     let pruned = Command::new(ENGINE).arg("prune").env("HOME", home.path()).env("DOCKER_HOST", docker_host()?).output().await?;
     assert!(pruned.status.success(), "{}", String::from_utf8_lossy(&pruned.stderr));
     assert_eq!(owners(&docker, &project).await?, vec![BTreeSet::from(kept); 3]);
@@ -181,7 +233,8 @@ async fn a_session_starts_while_the_former_one_of_its_checkout_ends() -> Result<
     let (document, run) = (decoded(&services.document(&json!({}), &shared(ResourceKind::Cache, &[])))?, Run::new("up", host.started));
     let (home, key) = (EngineHome::User(&host.home), LeaseKey::try_new(&project.name)?);
     let _server = session(&host.home).await?;
-    let mut observer = Client::new(UnixStream::connect(home.path(Location::Socket { version: &host.engine.version })).await?);
+    let broker = Broker::connect(&host.home, &host.engine, &services.docker).await?;
+    let mut observer = Client::new(UnixStream::connect(broker.endpoint().socket).await?);
     let mut cleaning = async |waiters: usize| -> Result<(), LeaseError> {
         while observer.status().await?.leases.get(&key) != Some(&LeaseState::Cleaning { waiters }) {
             tokio::time::sleep(Duration::from_millis(20)).await;

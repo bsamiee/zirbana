@@ -1,5 +1,9 @@
 use core::{fmt, iter, ptr};
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+};
 
 use bollard::query_parameters::RemoveImageOptions;
 use futures::{StreamExt, TryStreamExt, future, stream};
@@ -17,7 +21,7 @@ use crate::buildkit::file_sync::FileTree;
 use crate::buildkit::{Builder, Observer};
 use crate::ecosystems::evaluation::Evaluation;
 use crate::ecosystems::{EcosystemError, join_within};
-use crate::image::{Content, Image, ImageDefinition, tag_with_suffix};
+use crate::image::{Content, Dockerfile, DockerfileFrontend, Image, ImageDefinition, tag_with_suffix};
 use crate::source::{Snapshot, SourceError, WorkingTree};
 use crate::{errors::BuildError, image::dockerfile::Recipe};
 
@@ -186,8 +190,12 @@ impl Capture {
             let (&docker, builder) = Builder::select(iter::zip(engines, &builders), &definition)?;
             let (name, exported) = (definition.published_in(build.repository).whole(), tag_with_suffix(target, Uuid::new_v4().simple()).whole());
             let digest = builder.image(&name, &exported, &definition, files.clone(), build).await?;
-            docker.tag_image(digest.as_ref(), &name).await?;
-            docker.api().remove_image(&exported, None::<RemoveImageOptions>, None).await.map_err(DockerError::from)?;
+            let tagged = docker.tag_image(digest.as_ref(), &name).await;
+            let removed = docker.api().remove_image(&exported, None::<RemoveImageOptions>, None).await.map_err(DockerError::from);
+            match (tagged, removed) {
+                (Err(failure), Err(cleanup)) => Err(DockerError::Cleanup { failure: Box::new(failure), cleanup: Box::new(cleanup) }),
+                (tagged, removed) => tagged.and(removed),
+            }?;
             Ok::<_, BuildError>((docker, digest))
         });
         join_results(building).await
@@ -200,17 +208,31 @@ impl WorkingTree {
     pub async fn capture<E>(&self, image: &Image, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Capture, E>
     where E: From<EcosystemError> + From<SourceError> {
         let Image { content, platforms, generated, labels } = image;
-        let recipe = match content {
-            Content::Files { folder, from: None } => Recipe::files(folder)?,
-            Content::Files { folder, from: Some(application) } => Recipe::application(application, application.inputs(self.manifests().await?, run).await?, Some(folder))?,
-            Content::Application(application) => Recipe::application(application, application.inputs(self.manifests().await?, run).await?, None)?,
+        let files = generated.iter().map(|(path, text)| Ok((join_within("", path)?, text.as_bytes().to_vec()))).collect::<Result<BTreeMap<_, _>, EcosystemError>>()?;
+        let capture = |source: Snapshot, dockerfile, frontend, arguments, secrets, cross| {
+            let definition = ImageDefinition { tree: source.tree(), dockerfile, frontend, arguments, secrets, labels: labels.clone(), cross, platforms: platforms.clone() }.normalized();
+            Capture { definition, source }
         };
-        let Recipe { dockerfile, arguments, secrets, cross, paths, placeholders } = recipe;
-        let generated = generated.iter().map(|(path, text)| Ok((join_within("", path)?, text.as_bytes().to_vec())));
-        let overlay = placeholders.into_iter().map(|path| Ok((path, vec![0xFF]))).chain(generated).collect::<Result<_, EcosystemError>>()?;
+        let Recipe { dockerfile, arguments, secrets, cross, paths, placeholders } = match content {
+            Content::Files { folder, from: None } => Recipe::files(folder)?,
+            Content::Files { from: Some(application), .. } | Content::Application(application) => {
+                let inputs = application.inputs(self.manifests().await?, run).await?;
+                let output = if let Content::Files { folder, .. } = content { Some(folder.as_path()) } else { None };
+                Recipe::application(application, inputs, output)?
+            }
+            Content::Dockerfile(Dockerfile { path, context, target, arguments, secrets }) => {
+                let path = join_within("", path)?;
+                let (parent, filename) = path.rsplit_once('/').unwrap_or(("", &path));
+                let context = PathBuf::from(context.as_ref().map(|folder| join_within("", folder)).transpose()?.unwrap_or_else(|| parent.to_owned()));
+                files.keys().try_for_each(|name| Path::new(name).starts_with(&context).ok_or_else(|| EcosystemError::OutsideContext { path: name.into(), context: context.clone() }))?;
+                let frontend = DockerfileFrontend { filename: filename.to_owned(), context, target: target.clone() };
+                let (source, dockerfile) = self.dockerfile(path.into(), frontend.context.clone(), files).await?;
+                return Ok(capture(source, dockerfile, Some(frontend), arguments.clone(), secrets.clone(), false));
+            }
+        };
+        let overlay = placeholders.into_iter().map(|path| (path, vec![0xFF])).chain(files).collect();
         let source = self.scope(paths).await?.with_files(overlay).await?;
-        let definition = ImageDefinition { tree: source.tree(), dockerfile, arguments, secrets, labels: labels.clone(), cross, platforms: platforms.clone() }.normalized();
-        Ok(Capture { definition, source })
+        Ok(capture(source, dockerfile, None, arguments, secrets, cross))
     }
 }
 

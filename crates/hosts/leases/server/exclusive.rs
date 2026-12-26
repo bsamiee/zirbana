@@ -45,16 +45,10 @@ impl Exclusive {
                 let _slot = acquiring.acquire().await;
                 acquire(request).await
             };
-            let mut resource = match cancelled.run_until_cancelled(acquired).await? {
-                Ok((resource, values)) => {
-                    call.answer(Ok(&Lease { handle, values }));
-                    resource
-                }
-                Err(error) => {
-                    call.answer(Err::<&(), _>(protocol::internal(Report::new(error))));
-                    return None;
-                }
-            };
+            let granted = cancelled.run_until_cancelled(acquired).await?.map(|(resource, values)| (resource, Lease { handle, values }));
+            let _grant = connection.granted(&call, handle);
+            call.answer(granted.as_ref().map(|(_, lease)| lease).map_err(|error| protocol::internal(Report::new(error))));
+            let (mut resource, _) = granted.ok()?;
             let mut ended = pin!(timeout(ttl, cancelled.cancelled()).fuse());
             loop {
                 let returned = tokio::select! {

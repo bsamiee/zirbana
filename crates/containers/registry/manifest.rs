@@ -50,10 +50,11 @@ impl ManifestDocument {
 
     pub(crate) fn decode(digest: Digest, bytes: Bytes) -> Result<Self, RegistryError> {
         let document = rename_platform_fields(decode_document(digest.as_ref(), &bytes)?, OCI_FIELDS, RUST_FIELDS);
-        let manifest = serde_path_to_error::deserialize(&document)
-            .map(Manifest::Index)
-            .or_else(|_| serde_path_to_error::deserialize(document).map(Manifest::Image))
-            .map_err(|source| RegistryError::Decode { subject: digest.to_string(), source })?;
+        let manifest = match document.get("manifests") {
+            Some(_) => serde_path_to_error::deserialize(document).map(Manifest::Index),
+            None => serde_path_to_error::deserialize(document).map(Manifest::Image),
+        }
+        .map_err(|source| RegistryError::Decode { subject: digest.to_string(), source })?;
         Ok(Self { digest, bytes, manifest })
     }
 
@@ -79,7 +80,7 @@ impl ManifestDocument {
                         Some(platform) => Ok(vec![Variant { platform, manifest: child.digest().clone() }]),
                         None => source.manifest(child.digest()).await?.variants(source).await,
                     });
-                    all(children).await?.concat()
+                    all(children).await?.into_iter().flatten().collect()
                 }
             };
             let is_stated = |named: String| !matches!(named.as_str(), "" | "unknown");
@@ -88,11 +89,13 @@ impl ManifestDocument {
         .boxed()
     }
 
-    pub(crate) fn join<'part>(parts: impl IntoIterator<Item = (&'part Self, &'part [Variant])>) -> Result<Self, RegistryError> {
-        let ordered = parts.into_iter().sorted_by_cached_key(|(_, variants)| variants.first().map(|variant| platforms::display(&variant.platform).to_string())).collect::<Vec<_>>();
-        let available = ordered.iter().flat_map(|(_, variants)| *variants).collect::<Vec<_>>();
-        let conflict =
-            available.iter().copied().array_combinations().find(|[first, second]| first.manifest != second.manifest && platforms::compare(&first.platform, &second.platform) == Some(Ordering::Equal));
+    pub(crate) fn join<'part>(parts: impl IntoIterator<Item = (&'part Self, &'part [Variant])>) -> Result<(Self, Vec<&'part Variant>), RegistryError> {
+        let ordered = parts
+            .into_iter()
+            .sorted_by_cached_key(|&(document, variants)| (variants.first().map(|variant| platforms::display(&variant.platform).to_string()), document.digest.as_ref()))
+            .collect::<Vec<_>>();
+        let available = ordered.iter().flat_map(|(_, variants)| *variants).unique_by(|&variant| &variant.manifest).collect::<Vec<_>>();
+        let conflict = available.iter().copied().array_combinations().find(|[first, second]| platforms::compare(&first.platform, &second.platform) == Some(Ordering::Equal));
         match conflict {
             Some([first, _]) => Err(RegistryError::Platform { required: Box::new(first.platform.clone()), available: available.into_iter().cloned().collect() }),
             None => {
@@ -104,7 +107,7 @@ impl ManifestDocument {
                         Either::Right(iter::once(entry))
                     }
                 });
-                Self::index(entries.unique_by(|entry| entry.digest().clone()).collect())
+                Ok((Self::index(entries.unique_by(|entry| entry.digest().clone()).collect())?, available))
             }
         }
     }
@@ -136,7 +139,10 @@ pub(crate) async fn all<T>(pending: impl IntoIterator<Item = impl Future<Output 
 
 pub(crate) fn verified(chunks: BlobStream, expected: Digest) -> impl Stream<Item = Result<Bytes, RegistryError>> + Send {
     stream::try_unfold((chunks, Sha256::default(), expected), async |(mut rest, hash, named)| match rest.try_next().await? {
-        Some(bytes) => Ok(Some((bytes.clone(), (rest, hash.chain(&bytes), named)))),
+        Some(bytes) => {
+            let hash = hash.chain(&bytes);
+            Ok(Some((bytes, (rest, hash, named))))
+        }
         None => match encoded(hash) {
             found if found == named => Ok(None),
             found => Err(RegistryError::Content { expected: named, found }),

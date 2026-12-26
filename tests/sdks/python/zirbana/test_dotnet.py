@@ -14,7 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[4]
 CONTRACT: Final[Mapping[str, Any]] = json.loads((ROOT / "tests/sdks/jobs.json").read_text(encoding="utf-8"))
-PLAYED: Final = (*CONTRACT["served"], *CONTRACT["faulted"], *CONTRACT["asked"])
+PLAYED: Final = (*CONTRACT["served"], *CONTRACT["faulted"], *CONTRACT["asked"], CONTRACT["external"]["recovered"])
 
 PROJECT = f"""\
 <Project Sdk="Microsoft.NET.Sdk">
@@ -57,6 +57,17 @@ try
         };
         await new Engine { Directory = args[0], Executable = "node" }.WorkAsync(queue, async (job, cancelled) =>
         {
+            if (job.Payload.ValueKind is JsonValueKind.Null)
+            {
+                JsonElement payment = await job.StepExternalAsync<JsonElement>("charge", (key, receipt) =>
+                {
+                    lock (seen) seen.Add($"effect {key} {receipt}");
+                    return Task.FromResult<EffectOutcome<JsonElement>>(new EffectOutcome<JsonElement>.Applied(JsonSerializer.SerializeToElement(new { amount = 7 }), receipt));
+                }, key => throw new InvalidOperationException($"Repeated charge {key}"));
+                lock (seen) seen.Add($"result {payment}");
+                return Outcome.Completed;
+            }
+
             foreach (JsonElement word in job.Payload[job.Attempt - 1].EnumerateArray())
             {
                 if (await FollowAsync(word, job, cancelled) is { } answer) return answer;
@@ -240,7 +251,7 @@ def client(tmp_path_factory: pytest.TempPathFactory) -> Path:
     folder = tmp_path_factory.mktemp("dotnet")
     (folder / "Client.csproj").write_text(PROJECT, encoding="utf-8")
     (folder / "Program.cs").write_text(CLIENT, encoding="utf-8")
-    subprocess.run(("dotnet", "build", "--nologo", "--disable-build-servers", "-warnaserror", folder), check=True, stdout=subprocess.PIPE, env={**os.environ, "DOTNET_CLI_HOME": str(folder)})
+    subprocess.run(("dotnet", "build", "--nologo", "--disable-build-servers", "-warnaserror", folder), check=True, env={**os.environ, "DOTNET_CLI_HOME": str(folder)})
     return folder / "bin/Debug/net11.0/Client.dll"
 
 

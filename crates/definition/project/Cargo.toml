@@ -31,7 +31,9 @@ oci-spec = { workspace = true, features = ["distribution", "image"] }
 percent-encoding = { workspace = true, features = ["alloc"] }
 petgraph = { workspace = true, features = ["graphmap", "std"] }
 regex.workspace = true
+rust_decimal = { workspace = true, features = ["serde-with-float"] }
 schemars = { workspace = true, features = ["derive", "std", "url2", "uuid1"] }
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
@@ -42,6 +44,8 @@ strum.workspace = true
 thiserror.workspace = true
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde"] }
+zirbana-jobs = { workspace = true, features = ["schema"] }
+zirbana-monitoring = { workspace = true, features = ["schema"] }
 zirbana-postgres = { workspace = true, features = ["schema"] }
 zirbana-service-manager = { workspace = true, features = ["schema"] }
 zirbana-telemetry = { workspace = true, features = ["schema"] }

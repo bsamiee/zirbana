@@ -1,41 +1,45 @@
 # [CACHES_AND_KEY_VALUE]
 
-`cache()` gives an app keys that the server can drop at any time. `kv()` gives it keys that stay until they are deleted or expire. Both use the Redis protocol and run on your machines, on Valkey or, with `selfHosted: ['redis']`, on Redis. No hosted supplier serves them.
+Use `cache()` for keys the app can rebuild and `kv()` for keys that must survive restarts. Both use the Redis protocol. Valkey serves them by default. Set `selfHosted: ['redis']` in an environment or in `local(...)` to use Redis.
 
 ## [01]-[CONNECTION]
 
-Logins of an app reach no key or channel outside its [prefix](../SHAPE.md#03-app_access). Commands that read or write without naming a key, such as `SCAN`, `KEYS` and `FLUSHALL`, fail with `NOPERM`.
+Give a Redis client the generated `url` and prepend the connection's `prefix` to every key and channel. Connections use no TLS. App logins can access only their own prefix. Commands that span prefixes, including `SCAN`, `KEYS` and `FLUSHALL`, fail with `NOPERM`. [Rotating a login](security.md#041-rotation) preserves the prefix.
 
-Apps that an [`instance`](../SHAPE.md#012-environments) puts on one server share its memory, so one app can push out the cached keys of another, or fill the store both write to. A cache and a key-value store never share a server, as eviction and persistence apply to all of it.
+Each request gets a server by default. Assign requests to an [`instance`](../SHAPE.md#012-environments) to share a server with separate logins and prefixes. Eviction and persistence apply to the whole server, so a cache and a durable store need separate instances. One app can evict another's cached keys or exhaust space for its durable writes.
 
 ## [02]-[LIMITS]
 
-| [INDEX] | [BEHAVIOR]     | [CACHE]                                         | [KEY_VALUE]                                        |
-| :-----: | :------------- | :---------------------------------------------- | :------------------------------------------------- |
-|  [01]   | Memory limit   | 512 MiB                                         | 1 GiB                                              |
-|  [02]   | Server is full | Drops least recently used keys, expiring or not | Refuses writes with `OOM`, still reads and deletes |
-|  [03]   | Kept on disk   | Logins alone                                    | Every write, flushed once a second                 |
+| [INDEX] | [SERVER]            | [CACHE]                        | [KEY_VALUE]                               |
+| :-----: | :------------------ | :----------------------------- | :---------------------------------------- |
+|  [01]   | Default `maxmemory` | 512 MiB                        | 1 GiB                                     |
+|  [02]   | At the limit        | Evicts keys with `allkeys-lru` | Returns `OOM` for writes that need memory |
+|  [03]   | Persistence         | Starts empty                   | Append-only file, synced once a second    |
 
-Memory limits apply to a server and not to each app. They come with the engine release, and no definition can state others. Give keys of a `kv()` an expiry or delete old ones, and compare its memory with `maxmemory` in `zirbana metrics production`.
+Caches [sample keys](https://valkey.io/topics/lru-cache/) and evict the least recently used, even keys without expiry. A full durable store can read and delete keys. Compare memory with `maxmemory` in `zirbana metrics production`.
+
+Set `cpus` to limit CPU use. An explicit `memory` sets both `maxmemory` and the container limit. Buffers and snapshots can push the process past the container limit even when the dataset fits.
 
 ## [03]-[LOSS_AND_INTERRUPTION]
 
-Caches are empty after a crash and after a restart of Docker or the machine. Your app has to work with an empty one, and its database has to bear the load that then arrives.
+Replacing a server for an image update ends connections for every app on it. A cache can change machine or engine and starts empty even with a volume. Apps must be able to refill it under load. A durable store reopens its volume. Changing its engine or machine requires a [move](backup-and-movement.md#06-moves).
 
-From a `kv()`, a crash can take the last second of writes although the app got its replies, and more on a slow disk. Locks and markers for finished work can vanish that way. Where that matters, send `WAITAOF 1 0 <milliseconds>` after the write, which answers `1` first once the write is on disk. Or keep the marker in PostgreSQL, in the transaction it belongs to.
+Crashes can lose acknowledged `kv()` writes since the last disk sync, about a second or more on a slow disk. After a write or `EXEC`, run [`WAITAOF 1 0 <milliseconds>`](https://valkey.io/commands/waitaof/) on the same connection with a positive timeout. A local count of `1` confirms a sync of prior writes. A count of `0` leaves their durability unknown. A lost disk can take even synced writes. Keep markers for database transactions in the transaction they belong to.
 
-- New engine releases can bring another server version. `apply` then replaces the server, which ends connections and empties a cache
-- Servers of a `kv()` keep their engine and [their machine](backup-and-movement.md#06-moves). Caches can change both, and start empty
+`backup create` and scheduled captures include every prefix on a durable server. [Select an archive](backup-and-movement.md#03-failure_and_retention) and preview [recovery](backup-and-movement.md#05-recovery) with `zirbana backup restore production <instance> --database 0 --archive "$ARCHIVE"`. Adding `--apply` replaces every prefix. Keys retain their expiration times and apps reconnect with their current logins. The [Valkey library](../../crates/databases/valkey/README.md) can reconcile users and copy a live dataset without a project.
 
 ## [04]-[REMOVAL]
 
-Once the declaration of a `kv()` is gone, the next `apply` stops a server that nobody else uses and keeps its volume. Declare it again, and it has its keys. On a shared server, the login goes and the keys stay. `destroy --delete` with the address of the request deletes them.
+[Local sessions](development.md#02-what_stays) leave durable data and credentials with the checkout. If deployment state is lost, [recover access](backup-and-movement.md#051-databases) from the surviving server.
 
-Caches that nobody else uses go with everything they kept, and leave neither volume nor record. On a shared cache, the login goes and the keys stay until they are evicted.
+In a named environment, remove the request and apply the whole definition. An unused durable server stops and keeps its volume. A shared server revokes the departed app's login. Restoring the request reopens its retained keys.
 
-Archive a store before you delete it. [`backup create`](backup-and-movement.md) keeps all keys of its server, and schedules cover it as they do databases.
+Removing an unused cache deletes its keys. On a shared cache, removing an app revokes its login and leaves its keys subject to expiration and eviction.
+
+Preview deletion with `zirbana destroy production --delete app:shop/kv:cart`. Add `--apply` to erase the prefix. Deleting the last prefix on a retired server can remove its implicit volume. Delete a [declared volume](machines.md#051-volumes) separately.
 
 ## [05]-[NOT_BUILT]
 
-- Failover stops the old writer first. It promotes a replica that holds the acknowledged writes, which its presence alone does not prove
-- Caches start empty after a move, unless the team asks for their content. The plan names the load that follows
+- Deploying DigitalOcean Valkey needs matching eviction, sync and grants. The [library](../../crates/databases/managed-databases/README.md) orders it
+- Promotion needs to stop the former writer and report possible loss when replica progress cannot account for acknowledged writes
+- Online moves need to preserve expirations and pause writes at the switch. Cache replacement needs a plan for refill load

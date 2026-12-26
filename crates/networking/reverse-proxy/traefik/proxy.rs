@@ -1,14 +1,15 @@
-use core::{iter, net::SocketAddr, time::Duration};
+use core::{iter, net::SocketAddr, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use backon::{BackoffBuilder, ExponentialBuilder};
+use itertools::{Either, Itertools};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::time::{Instant, sleep, timeout};
 
-use super::configuration::decode;
-use super::runtime::{ConfigurationIssue, LoadedConfiguration, configuration_file, render_revision};
+use super::configuration::{Endpoint, decode};
+use super::runtime::{ConfigurationIssue, LoadedConfiguration, configuration_file, render_revision, revision_service};
 use super::{Administration, RouteError, Routes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -23,6 +24,10 @@ pub trait Host: Send + Sync {
 
     async fn get(&self, url: &str) -> Result<Vec<u8>, Self::Error>;
 
+    async fn resolve(&self, host: &str, port: NonZero<u16>) -> Result<BTreeSet<SocketAddr>, Self::Error> {
+        tokio::net::lookup_host((host, port.get())).await.map(Iterator::collect).map_err(|source| RouteError::Resolve { host: host.to_owned(), source }.into())
+    }
+
     async fn peers(&self) -> Result<BTreeSet<SocketAddr>, Self::Error>;
 
     async fn log(&self) -> Result<Vec<u8>, Self::Error>;
@@ -35,7 +40,7 @@ pub struct Switch {
     pub retired: BTreeSet<SocketAddr>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Drain {
     pub routed: BTreeSet<SocketAddr>,
     pub connected: BTreeSet<SocketAddr>,
@@ -75,12 +80,36 @@ impl<H: Host> Proxy<H> {
 
     pub async fn loaded(&self) -> Result<LoadedConfiguration, H::Error> { self.get_json("rawdata").await }
 
+    pub async fn metrics(&self) -> Result<Vec<u8>, H::Error> { self.host.get(&format!("http://{}/metrics", self.administration.address())).await }
+
+    pub async fn addresses(&self, endpoints: impl IntoIterator<Item = Endpoint>) -> Result<BTreeSet<SocketAddr>, H::Error> {
+        let (mut addresses, names): (BTreeSet<_>, BTreeSet<_>) = endpoints.into_iter().partition_map(|endpoint| match endpoint {
+            Endpoint::Socket(socket) => Either::Left(canonical_address(socket)),
+            Endpoint::Name { host, port } => Either::Right((host, port)),
+        });
+        for (host, port) in names {
+            addresses.extend(self.host.resolve(&host, port).await?.into_iter().map(canonical_address));
+        }
+        Ok(addresses)
+    }
+
     pub async fn answering(&self, within: Duration) -> Result<LoadedConfiguration, H::Error> { poll_until(within, async || self.loaded().await, |_| true).await }
 
     pub async fn installed(&self, file: &str) -> Result<Option<Routes>, H::Error> {
-        let mut routes = self.host.read(&self.path(file)).await?.map(|contents| Routes::read(&contents)).transpose()?;
-        routes.iter_mut().for_each(|routes| drop(routes.services.remove(&configuration_file(file))));
-        Ok(routes)
+        self.host
+            .read(&self.path(file))
+            .await?
+            .map(|contents| {
+                let mut routes = Routes::read(&contents)?;
+                drop(routes.services.remove(&configuration_file(file)));
+                Ok(routes)
+            })
+            .transpose()
+    }
+
+    pub async fn is_current(&self, file: &str, routes: &Routes, loaded: &LoadedConfiguration) -> Result<bool, H::Error> {
+        let revision = revision_service(routes)?;
+        Ok(loaded.issues(file, routes, revision.as_ref()).is_some_and(|issues| issues.is_empty()) && self.host.read(&self.path(file)).await? == render_revision(file, routes, revision)?)
     }
 
     pub(super) async fn logged_errors(&self, field: &str, matches: impl Fn(&str) -> bool) -> Vec<String> {
@@ -98,9 +127,10 @@ impl<H: Host> Proxy<H> {
 
     pub async fn install(&self, file: &str, routes: &Routes, within: Duration) -> Result<LoadedConfiguration, H::Error> {
         let path = self.path(file);
-        self.host.write(&path, render_revision(file, routes)?.as_deref()).await?;
+        let revision = revision_service(routes)?;
+        self.host.write(&path, render_revision(file, routes, revision.clone())?.as_deref()).await?;
         let is_final = |issues: &[ConfigurationIssue]| issues.is_empty() || issues.iter().any(|issue| matches!(issue, ConfigurationIssue::Rejected(_)));
-        let observe = async || self.loaded().await.map(|loaded| (loaded.issues(file, routes), loaded));
+        let observe = async || self.loaded().await.map(|loaded| (loaded.issues(file, routes, revision.as_ref()), loaded));
         let (issues, loaded) = poll_until(within, observe, |(issues, _)| issues.as_deref().is_some_and(is_final)).await?;
         let reasons = match issues {
             Some(issues) => issues
@@ -123,24 +153,51 @@ impl<H: Host> Proxy<H> {
 
     // --- [ROUTES]
 
+    async fn retired(&self, previous: impl IntoIterator<Item = Endpoint>, routes: &Routes) -> Result<BTreeSet<SocketAddr>, H::Error> {
+        let active = routes.endpoints().collect::<BTreeSet<_>>();
+        let mut leaving = previous.into_iter().filter(|endpoint| !active.contains(endpoint)).peekable();
+        match leaving.peek() {
+            None => Ok(BTreeSet::new()),
+            Some(_) => {
+                let (held, next) = tokio::join!(self.addresses(leaving), self.addresses(active.iter().cloned()));
+                Ok(&held? - &next?)
+            }
+        }
+    }
+
     pub async fn prepare(&self, file: &str, routes: &Routes, loaded: &LoadedConfiguration, unfinished: Option<&Switch>) -> Result<Switch, H::Error> {
         let installed = self.installed(file).await?.unwrap_or_default();
-        let live = loaded.upstreams_of(iter::chain(installed.routers.keys(), routes.routers.keys()));
-        let earlier = unfinished.into_iter().flat_map(|change| &change.retired).copied();
-        let retired = &canonical_addresses(installed.upstreams().chain(live).chain(earlier)) - &canonical_addresses(routes.upstreams());
-        let previous = unfinished.map_or(installed, |change| change.previous.clone());
+        let unfinished = unfinished.filter(|change| change.file == file);
+        let names = iter::chain(installed.routers.keys(), routes.routers.keys()).chain(unfinished.into_iter().flat_map(|change| change.previous.routers.keys()));
+        let live = loaded.endpoints_of(names);
+        let earlier = unfinished.into_iter().flat_map(|change| change.retired.iter().copied().map(Endpoint::Socket).chain(change.previous.endpoints()));
+        let retired = self.retired(installed.endpoints().chain(live).chain(earlier), routes).await?;
+        let previous = unfinished.map_or_else(|| loaded.previous(file, installed, routes), |change| change.previous.clone());
         Ok(Switch { file: file.to_owned(), previous, retired })
     }
 
     pub async fn restore(&self, change: &Switch, within: Duration) -> Result<LoadedConfiguration, H::Error> { self.install(&change.file, &change.previous, within).await }
 
     pub async fn drain(&self, retired: &BTreeSet<SocketAddr>, loaded: &LoadedConfiguration, within: Duration) -> Result<Drain, H::Error> {
-        let routed = retired & &canonical_addresses(loaded.upstreams());
-        let connected = match retired - &routed {
-            none if none.is_empty() => none,
-            leaving => poll_until(within, async || self.host.peers().await.map(|peers| &leaving & &canonical_addresses(peers)), BTreeSet::is_empty).await?,
+        let ports = retired.iter().map(SocketAddr::port).collect::<BTreeSet<_>>();
+        let in_use = async |configuration: &LoadedConfiguration| {
+            let relevant = configuration.endpoints().filter(|endpoint| ports.contains(&endpoint.port()));
+            Ok::<_, H::Error>(retired & &self.addresses(relevant).await?)
         };
-        Ok(Drain { routed, connected })
+        let observed = match ports.len() {
+            0 => BTreeSet::new(),
+            _ => in_use(loaded).await?,
+        };
+        match retired - &observed {
+            none if none.is_empty() => Ok(Drain { routed: observed, connected: none }),
+            leaving => {
+                let peers = async || self.host.peers().await.map(|peers| peers.into_iter().map(canonical_address).filter(|peer| leaving.contains(peer)).collect());
+                let active = poll_until(within, peers, BTreeSet::is_empty).await?;
+                let routed = &observed | &in_use(&self.answering(Duration::ZERO).await?).await?;
+                let connected = &active - &routed;
+                Ok(Drain { routed, connected })
+            }
+        }
     }
 
     pub async fn hand_over(&self, change: &Switch, routes: &Routes, loads_within: Duration, drains_within: Duration) -> Result<Drain, HandOverError<H::Error>> {
@@ -148,8 +205,12 @@ impl<H: Host> Proxy<H> {
             Ok(loaded) => self.drain(&change.retired, &loaded, drains_within).await.map_err(HandOverError::Unobserved),
             Err(failure) => match self.restore(change, loads_within).await {
                 Ok(loaded) => {
-                    let withdrawn = &canonical_addresses(routes.upstreams()) - &canonical_addresses(change.previous.upstreams());
-                    Err(HandOverError::Returned { failure, drain: self.drain(&withdrawn, &loaded, drains_within).await })
+                    let drain = async {
+                        let candidates = routes.endpoints().chain(change.retired.iter().copied().map(Endpoint::Socket));
+                        let withdrawn = self.retired(candidates, &change.previous).await?;
+                        self.drain(&withdrawn, &loaded, drains_within).await
+                    };
+                    Err(HandOverError::Returned { failure, drain: drain.await })
                 }
                 Err(restoring) => Err(HandOverError::Unrestored { failure, restoring }),
             },
@@ -177,4 +238,4 @@ pub(super) async fn poll_until<T, E: From<RouteError>>(within: Duration, observe
 
 // --- [ADDRESSES]
 
-fn canonical_addresses(sockets: impl IntoIterator<Item = SocketAddr>) -> BTreeSet<SocketAddr> { sockets.into_iter().map(|socket| SocketAddr::new(socket.ip().to_canonical(), socket.port())).collect() }
+const fn canonical_address(socket: SocketAddr) -> SocketAddr { SocketAddr::new(socket.ip().to_canonical(), socket.port()) }

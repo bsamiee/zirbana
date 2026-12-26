@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use aws_sdk_rds::types::{DbInstance, Filter, Tag};
@@ -7,6 +7,7 @@ use aws_smithy_types_convert::date_time::DateTimeExt;
 use futures::{StreamExt, TryStreamExt};
 use reqwest::Method;
 use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, home_region, items, read_error, write_error};
 use zirbana_accounts::aws_sdk::SafeMutationRetries;
@@ -18,6 +19,13 @@ use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Logi
 
 const FAILED_STATES: [&str; 8] =
     ["failed", "inaccessible-encryption-credentials", "incompatible-create", "incompatible-network", "incompatible-restore", "insufficient-capacity", "restore-error", "upgrade-failed"];
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct Credentials {
+    password: SecretString,
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -35,10 +43,22 @@ impl Supplier<Server> for Account {
         let Request { name, origin, capacity, network, sources, .. } = request;
         let (client, zone) = (write_client(self, self.location()), self.location().zone.clone());
         let ((standby, storage), groups) = (capacity.resize_settings(None, Provider::Aws)?, sources.map(security_groups).transpose()?);
+        let inherited = match origin {
+            Origin::Restored { .. } if network.is_some() && sources.is_some() => None,
+            Origin::Empty { .. } => None,
+            Origin::Restored { server, point: Point::Backup(_) } => present(read_instance(self, self.location(), server).await)?,
+            Origin::Restored { server, point: Point::Time(_) } => Some(read_instance(self, self.location(), server).await?),
+        };
+        let subnet = network.map(|network| network.id.clone()).or_else(|| Some(inherited.as_ref()?.db_subnet_group()?.db_subnet_group_name()?.to_owned()));
+        let public = network.map(|network| network.public).or_else(|| inherited.as_ref()?.publicly_accessible());
+        let groups = groups.or_else(|| {
+            let inherited_groups = inherited.as_ref()?.vpc_security_groups().iter().filter_map(|group| group.vpc_security_group_id().map(str::to_owned)).collect::<Vec<_>>();
+            (!inherited_groups.is_empty()).then_some(inherited_groups)
+        });
         macro_rules! submit {
             ($call:expr, $operation:literal) => {{
                 let call = $call.engine("postgres").db_instance_class(&capacity.size).set_multi_az(standby).set_availability_zone(zone).copy_tags_to_snapshot(true).tags(ownership_tag(owner));
-                let call = call.set_db_subnet_group_name(network.map(|network| network.id.clone())).set_publicly_accessible(network.map(|_| false)).set_vpc_security_group_ids(groups);
+                let call = call.set_db_subnet_group_name(subnet).set_publicly_accessible(public).set_vpc_security_group_ids(groups);
                 call.send().await.map(|answer| Submission { id: answer.db_instance.and_then(|native| native.db_instance_identifier), operation: None }).map_err(write_error($operation))
             }};
         }
@@ -49,7 +69,12 @@ impl Supplier<Server> for Account {
                 let call = call.master_username(user.unwrap_or("administrator")).manage_master_user_password(password.is_none()).set_master_user_password(password);
                 submit!(call, "create the RDS instance")
             }
-            Origin::Restored { point: Point::Backup(backup), .. } => {
+            Origin::Restored { server, point: Point::Backup(backup) } => {
+                self.backups(server)
+                    .await?
+                    .iter()
+                    .any(|copy| copy.id == *backup && copy.ready)
+                    .ok_or_else(|| Provider::Aws.refuse(backup, Refusal::State("the source instance has no such available snapshot")))?;
                 let call = client.restore_db_instance_from_db_snapshot().db_instance_identifier(name).db_snapshot_identifier(backup).set_allocated_storage(storage);
                 submit!(call, "restore the RDS snapshot")
             }
@@ -62,7 +87,7 @@ impl Supplier<Server> for Account {
     }
 
     async fn mark(&self, found: &Observation<Server>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let arn = read_instance(self, found).await?.db_instance_arn.ok_or_else(|| ProviderError::incomplete(Provider::Aws, &found.identity.id))?;
+        let arn = read_instance(self, &found.location, &found.identity.id).await?.db_instance_arn.ok_or_else(|| ProviderError::incomplete(Provider::Aws, &found.identity.id))?;
         write_client(self, &found.location).add_tags_to_resource().resource_name(arn).tags(ownership_tag(owner)).send().await.map(|_| None).map_err(write_error("tag the RDS instance with its owner"))
     }
 
@@ -71,11 +96,12 @@ impl Supplier<Server> for Account {
         let call = match change {
             Change::Resize(capacity) => {
                 let (standby, grown) = capacity.resize_settings(found.observed.capacity.as_ref(), Provider::Aws)?;
-                let native = read_instance(self, found).await?;
+                let native = read_instance(self, &found.location, &found.identity.id).await?;
                 let iops = native.iops.filter(|iops| matches!((native.storage_type(), iops), (Some("io1" | "io2"), _) | (Some("gp3"), 3001..)));
                 call.db_instance_class(&capacity.size).set_multi_az(standby).set_allocated_storage(grown).set_iops(grown.and(iops))
             }
             Change::Admit(sources) => call.set_vpc_security_group_ids(Some(security_groups(sources)?)),
+            Change::ManageAdministrator => call.manage_master_user_password(true),
         };
         call.send().await.map(|_| None).map_err(write_error("change the RDS instance"))
     }
@@ -95,14 +121,14 @@ impl Supplier<Server> for Account {
 #[async_trait]
 impl Access for Account {
     async fn sign_in(&self, server: &Observation<Server>, connection: Connection) -> Result<Connection, ProviderError> {
-        let (config, native) = (self.at(&server.location), read_instance(self, server).await?);
-        let login = match native.master_user_secret.and_then(|secret| secret.secret_arn).zip(native.master_username) {
+        let (config, native) = (self.at(&server.location), read_instance(self, &server.location, &server.identity.id).await?);
+        let login = match native.master_user_secret() {
             None => None,
-            Some((arn, user)) => {
-                let held = aws_sdk_secretsmanager::Client::new(&config).get_secret_value().secret_id(&arn).send().await.map_err(read_error("read the RDS login"))?;
-                let secret = http::parse::<BTreeMap<String, SecretString>>(held.secret_string().unwrap_or_default().as_bytes());
-                let password = secret.map_err(ProviderError::sdk(Provider::Aws, "decode the RDS login"))?.remove("password");
-                Some(Login { user, password: password.ok_or_else(|| ProviderError::incomplete(Provider::Aws, &arn))? })
+            Some(_) => {
+                let (arn, user) = administrator(&native).ok_or_else(|| Provider::Aws.refuse(&server.identity.id, Refusal::State("the administrator login is not ready")))?;
+                let held = aws_sdk_secretsmanager::Client::new(&config).get_secret_value().secret_id(arn).send().await.map_err(read_error("read the RDS login"))?;
+                let secret = http::parse::<Credentials>(held.secret_string().unwrap_or_default().as_bytes()).map_err(ProviderError::sdk(Provider::Aws, "decode the RDS login"))?;
+                Some(Login { user: user.to_owned(), password: secret.password })
             }
         };
         Ok(Connection { login, authority: Some(certificate_bundle(config.region().map_or("", AsRef::as_ref)).await?), ..connection })
@@ -115,7 +141,7 @@ impl Access for Account {
                 let native = native?;
                 Ok(Backup {
                     id: native.db_snapshot_identifier.ok_or_else(|| ProviderError::incomplete(Provider::Aws, "an RDS snapshot"))?,
-                    created_at: native.original_snapshot_create_time.and_then(|at| at.to_jiff().ok()),
+                    created_at: native.original_snapshot_create_time.or(native.snapshot_create_time).and_then(|at| at.to_jiff().ok()),
                     bytes: native.full_snapshot_size_in_bytes.and_then(|size| size.try_into().ok()),
                     ready: native.status.as_deref() == Some("available"),
                 })
@@ -129,15 +155,22 @@ fn write_client(account: &Account, location: &Location) -> Client { Client::from
 
 fn ownership_tag(owner: Uuid) -> Tag { Tag::builder().key(Owner::KEY).value(owner).build() }
 
+fn administrator(native: &DbInstance) -> Option<(&str, &str)> {
+    let secret = native.master_user_secret()?;
+    let arn = secret.secret_arn().filter(|arn| !arn.is_empty())?;
+    let user = native.master_username().filter(|user| !user.is_empty())?;
+    matches!(secret.secret_status(), Some("active" | "impaired")).then_some((arn, user))
+}
+
 fn security_groups(sources: &BTreeSet<Source>) -> Result<Vec<String>, ProviderError> {
     (!sources.is_empty()).ok_or_else(|| Provider::Aws.refuse("an empty set of sources", Refusal::Unsupported("an RDS instance always has a security group")))?;
     access_rules(sources, Provider::Aws, "RDS admits the members of its security groups", |source| if let Source::SecurityGroup(id) = source { Some(id.clone()) } else { None })
 }
 
-async fn read_instance(account: &Account, server: &Observation<Server>) -> Result<DbInstance, ProviderError> {
-    let request = Client::new(&account.at(&server.location)).describe_db_instances().db_instance_identifier(&server.identity.id);
+async fn read_instance(account: &Account, location: &Location, id: &str) -> Result<DbInstance, ProviderError> {
+    let request = Client::new(&account.at(location)).describe_db_instances().db_instance_identifier(id);
     let answer = request.send().await.map_err(read_error("read the RDS instance"))?;
-    answer.db_instances.into_iter().flatten().next().ok_or_else(|| Provider::Aws.refuse(&server.identity.id, Refusal::Absent))
+    answer.db_instances.into_iter().flatten().next().ok_or_else(|| Provider::Aws.refuse(id, Refusal::Absent))
 }
 
 async fn certificate_bundle(region: &str) -> Result<String, ProviderError> {
@@ -180,10 +213,11 @@ fn observe_instance(native: &DbInstance) -> Result<Observation<Server>, Provider
         network: native.db_subnet_group().and_then(|group| group.db_subnet_group_name()).map(str::to_owned),
         sources: Some(native.vpc_security_groups().iter().filter_map(|group| Some(Source::SecurityGroup(group.vpc_security_group_id()?.to_owned()))).collect()),
         endpoints: address.map(|(host, port)| Endpoint { host, port, role, private: (native.publicly_accessible() == Some(false)).then_some(true), .. }).into_iter().collect(),
+        managed_administrator: native.master_user_secret().is_some(),
         ..
     };
     let owner = Owner::among(native.tag_list().iter().filter_map(|tag| tag.key().zip(tag.value())));
     let failure = (is_inoperable || FAILED_STATES.contains(&status)).then(|| format!("the server is {status}"));
-    let ready = matches!(status, "available" | "storage-initialization" | "storage-optimization");
+    let ready = matches!(status, "available" | "storage-initialization" | "storage-optimization") && (!observed.managed_administrator || administrator(native).is_some());
     Ok(Observation { name: Some(id.to_owned()), failure, ..Observation::new(id, immutable, owner, ready, observed) })
 }

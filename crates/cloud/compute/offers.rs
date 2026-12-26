@@ -52,7 +52,7 @@ pub trait Catalog: Allowance {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Offer {
     pub provider: Provider,
@@ -91,7 +91,7 @@ impl fmt::Display for Offer {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 pub struct Location {
     #[serde(flatten)]
     pub kind: LocationKind,
@@ -99,7 +99,7 @@ pub struct Location {
     pub availability: Availability,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum LocationKind {
     #[display("region ")]
@@ -112,7 +112,7 @@ pub enum LocationKind {
     Project,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Availability {
     #[display("offered")]
@@ -123,7 +123,7 @@ pub enum Availability {
     Unavailable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Storage {
     #[display("{} included storage", ByteSize::b(*_0).display().iec())]
@@ -134,7 +134,7 @@ pub enum Storage {
     AttachmentLimit { total_bytes: u64, devices: Option<u32> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[display(
     "responding host {architecture} has {cpu_threads} CPU threads{} and {} of {} memory in use at {observed}",
@@ -148,6 +148,7 @@ pub struct HostResources {
     pub gpus: Option<u32>,
     pub memory_bytes: u64,
     pub used_memory_bytes: u64,
+    #[schemars(with = "String")]
     pub observed: Timestamp,
 }
 

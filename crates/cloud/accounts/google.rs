@@ -13,6 +13,8 @@ use google_cloud_gax::{client_builder::ClientBuilder, client_builder::internal::
 use google_cloud_gax::{paginator::ItemPaginator, paginator::internal::PageableResponse};
 use google_cloud_gax::{retry_result::RetryResult, retry_state::RetryState};
 use reqwest::{StatusCode, header::AUTHORIZATION};
+#[cfg(feature = "google-secrets")]
+use secrecy::SecretSlice;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -78,6 +80,26 @@ impl Client {
 
     pub async fn token(&self) -> Result<String, ProviderError> { bearer(&self.credentials).await }
 
+    #[must_use]
+    pub fn credentials(&self) -> Credentials { self.credentials.clone() }
+
+    #[cfg(feature = "google-secrets")]
+    pub async fn secret(&self, name: &str, version: Option<&str>, endpoint: Option<&reqwest::Url>) -> Result<Option<crate::SecretVersion<SecretSlice<u8>>>, ProviderError> {
+        let endpoint = endpoint.map(reqwest::Url::as_str);
+        let builder = google_cloud_secretmanager_v1::client::SecretManagerService::builder();
+        let client = self.open_at(endpoint.unwrap_or_default(), endpoint.into_iter().fold(builder, ClientBuilder::with_endpoint)).await?;
+        let name = format!("{name}/versions/{}", version.unwrap_or("latest"));
+        let request = client.access_secret_version().set_name(&name);
+        optional(request.send().await, "read a Secret Manager version")?
+            .map(|answer| {
+                answer
+                    .payload
+                    .map(|payload| crate::SecretVersion { value: SecretSlice::from(Vec::from(payload.data)), version: Some(answer.name).filter(|resource| !resource.is_empty()) })
+                    .ok_or_else(|| ProviderError::Unusable { provider: Provider::Google, defect: "no secret value", resource: name })
+            })
+            .transpose()
+    }
+
     pub async fn account(&self) -> Result<Option<String>, ProviderError> {
         const NAME: &str = "name the signed-in account";
         let ambient = async || match credentials::Builder::default().with_scopes([SCOPE]).build_signer() {
@@ -99,10 +121,20 @@ impl Client {
         F: ClientFactory<Client = T, Credentials = Credentials>,
         T: Clone + Send + Sync + 'static,
     {
-        [HOST, &self.credential_key].into_iter().filter_map(reachability).collect::<Result<(), _>>()?;
-        let retries = ReachabilityRetry { credential_key: Arc::clone(&self.credential_key), policy: RetryThrottling.with_time_limit(Duration::from_mins(2)) };
-        let builder = builder.with_credentials(self.credentials.clone()).with_retry_policy(retries).with_retry_throttler(ReachabilityThrottler(AdaptiveThrottler::default()));
-        self.cache.get("", async || builder.build().await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"))).await
+        self.open_at("", builder).await
+    }
+
+    async fn open_at<F, T>(&self, endpoint: &str, builder: ClientBuilder<F, Credentials>) -> Result<T, ProviderError>
+    where
+        F: ClientFactory<Client = T, Credentials = Credentials>,
+        T: Clone + Send + Sync + 'static,
+    {
+        let host = if endpoint.is_empty() { HOST } else { endpoint };
+        [host, &self.credential_key].into_iter().filter_map(reachability).collect::<Result<(), _>>()?;
+        let host = Arc::from(host);
+        let retries = ReachabilityRetry { host: Arc::clone(&host), credential_key: Arc::clone(&self.credential_key), policy: RetryThrottling.with_time_limit(Duration::from_mins(2)) };
+        let builder = builder.with_credentials(self.credentials.clone()).with_retry_policy(retries).with_retry_throttler(ReachabilityThrottler(AdaptiveThrottler::default(), host));
+        self.cache.get(endpoint, async || builder.build().await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"))).await
     }
 }
 
@@ -119,13 +151,14 @@ impl RetryPolicy for RetryThrottling {
 
 #[derive(Debug)]
 struct ReachabilityRetry {
+    host: Arc<str>,
     credential_key: Arc<str>,
     policy: LimitedElapsedTime<RetryThrottling>,
 }
 
 impl RetryPolicy for ReachabilityRetry {
     fn on_error(&self, state: &RetryState, error: Error) -> RetryResult {
-        let host = if error.is_authentication() { self.credential_key.as_ref() } else { HOST };
+        let host = if error.is_authentication() { self.credential_key.as_ref() } else { &self.host };
         let is_unsent = error.is_connect() || causes(&error).any(is_unconnected);
         let is_silent = || error.is_timeout() || causes(&error).filter_map(<dyn error::Error>::downcast_ref).any(reqwest::Error::is_request);
         let is_unanswered = is_unsent || state.idempotent && is_silent();
@@ -149,7 +182,7 @@ impl RetryPolicy for ReachabilityRetry {
 }
 
 #[derive(Debug)]
-struct ReachabilityThrottler(AdaptiveThrottler);
+struct ReachabilityThrottler(AdaptiveThrottler, Arc<str>);
 
 impl RetryThrottler for ReachabilityThrottler {
     fn throttle_retry_attempt(&self) -> bool { self.0.throttle_retry_attempt() }
@@ -157,7 +190,7 @@ impl RetryThrottler for ReachabilityThrottler {
     fn on_retry_failure(&mut self, flow: &RetryResult) { self.0.on_retry_failure(flow); }
 
     fn on_success(&mut self) {
-        record_reachable(HOST);
+        record_reachable(&self.1);
         self.0.on_success();
     }
 }
@@ -268,6 +301,9 @@ mutations!(
     restore_backup google_cloud_sql_v1::model::SqlInstancesRestoreBackupRequest,
     update google_cloud_sql_v1::model::SqlInstancesUpdateRequest
 );
+
+#[cfg(feature = "google-sql")]
+mutations!(self, google_cloud_sql_v1::client::SqlUsersService, "sqladmin.users", Service::Sql, |_| false, update google_cloud_sql_v1::model::SqlUsersUpdateRequest);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

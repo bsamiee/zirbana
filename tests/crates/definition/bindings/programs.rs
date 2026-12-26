@@ -2,10 +2,11 @@ use core::{fmt::Display, iter, mem};
 use std::process::{Command, Output};
 use std::{collections::BTreeMap, io, path::Path};
 
-use heck::AsLowerCamelCase;
+use heck::{AsLowerCamelCase, ToLowerCamelCase};
 use itertools::{Either, Itertools};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use zirbana::resource::connection::Interface;
 use zirbana::{names::python_identifier, schema::EXTENSION};
 use zirbana_project_tests::samples::{definition, forms};
 
@@ -13,6 +14,7 @@ use zirbana_project_tests::samples::{definition, forms};
 
 pub(crate) const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 const PYTHON_PACKAGES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks/python/zirbana/python");
+const SUPPLIER: &str = "app:sample-values";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -25,6 +27,13 @@ pub(crate) enum Runtime {
 }
 
 impl Runtime {
+    pub(crate) fn project(self) -> io::Result<TempDir> {
+        TempDir::new_in(match self {
+            Self::TypeScript => env!("CARGO_MANIFEST_DIR"),
+            Self::Python => env!("CARGO_TARGET_TMPDIR"),
+        })
+    }
+
     fn function(self, name: &str) -> String {
         let (module, local) = name.split_once('.').map_or((None, name), |(module, local)| (Some(module), local));
         let local = AsLowerCamelCase(local).to_string();
@@ -91,7 +100,7 @@ impl Runtime {
             Self::TypeScript => format!("import {{ {names} }} from 'zirbana';"),
             Self::Python => format!("from zirbana import {names}"),
         };
-        let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+        let project = self.project()?;
         fs_err::write(project.path().join(self.filename("backend")), format!("{import}\n{statements}\n"))?;
         self.evaluate(project.path(), "backend").map(|(document, _)| document)
     }
@@ -114,14 +123,24 @@ pub(crate) struct Program<'schema> {
 }
 
 impl<'schema> Program<'schema> {
-    pub(crate) fn new(language: Runtime, schema: &'schema Value, document: &Value) -> Self {
-        let mut program = Self { language, schema, text: String::new(), document: document.clone(), calls: 0, lines: BTreeMap::new() };
-        let backend = program.render_value(schema, document, "", schema.get("title").and_then(Value::as_str).unwrap_or_default());
-        let text = match language {
-            Runtime::TypeScript => format!("export default {backend};\n"),
-            Runtime::Python => format!("import typing, zirbana; true, false = True, False; project = ({backend})\n"),
+    pub(crate) fn new(language: Runtime, schema: &'schema Value, mut document: Value) -> io::Result<Self> {
+        let mut program = Self { language, schema, text: String::new(), document: Value::Null, calls: 0, lines: BTreeMap::new() };
+        let (start, end) = match language {
+            Runtime::TypeScript => {
+                let supplying_app = supply_program_values(&mut document);
+                let fields = document.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
+                let apps = fields.entry("apps").or_insert_with(|| json!([])).as_array_mut().ok_or(io::ErrorKind::InvalidData)?;
+                let builder = schema.pointer("/$defs/App").ok_or(io::ErrorKind::InvalidData)?;
+                let supplier = program.render_call(builder, &supplying_app, &format!("/apps/{}", apps.len()), "App");
+                apps.push(supplying_app);
+                (format!("const supplier ={supplier}; export default "), ";")
+            }
+            Runtime::Python => ("import typing, zirbana; true, false = True, False; project = (".to_owned(), ")"),
         };
-        Self { text, ..program }
+        let source = document.clone();
+        program.document = document;
+        let backend = program.render_value(schema, &source, "", schema.get("title").and_then(Value::as_str).unwrap_or_default());
+        Ok(Self { text: format!("{start}{backend}{end}\n"), ..program })
     }
 
     fn record_python_line(&mut self, place: &str) {
@@ -134,6 +153,7 @@ impl<'schema> Program<'schema> {
     fn render_value(&mut self, node: &'schema Value, value: &Value, place: &str, name: &'schema str) -> String {
         let (name, target) = definition(self.schema, node).unwrap_or((name, node));
         match value {
+            _ if matches!(self.language, Runtime::TypeScript) && (value == SUPPLIER && place.ends_with("/app") || value.get("id").is_some_and(|id| id == SUPPLIER)) => "supplier".to_owned(),
             _ if ["reference", "kind"].iter().any(|word| role(node, word).or_else(|| role(target, word)).is_some()) => self.language.unchecked(value),
             _ if let Some((tag, builder)) = role(node, "copied").and_then(Value::as_str).and_then(|tag| Some((tag, self.find_tagged_variant(tag)?))) => {
                 let (calls, lines) = (self.calls, mem::take(&mut self.lines));
@@ -240,3 +260,37 @@ fn role<'schema>(node: &'schema Value, role: &str) -> Option<&'schema Value> { n
 fn is_record(node: &Value) -> bool { node.get("type").is_some_and(|word| word == "object") }
 
 fn properties(node: &Value) -> impl Iterator<Item = (&str, &Value)> { node.get("properties").and_then(Value::as_object).into_iter().flatten().map(|(key, field)| (key.as_str(), field)) }
+
+fn supply_program_values(document: &mut Value) -> Value {
+    let resources = [
+        ("db", Interface::RelationalDatabase, json!({"postgres": {}})),
+        ("media", Interface::ObjectStorage, json!({"bucket": {}})),
+        ("cache", Interface::Cache, json!({"cache": {}})),
+        ("events", Interface::Stream, json!({"stream": {}})),
+        ("login", Interface::IdentityConfidentialClient, json!({"identity": {"callback": "/signin"}})),
+    ];
+    let keys = resources.iter().flat_map(|(key, interface, _)| interface.properties().iter().map(move |field| (field.to_string().to_lower_camel_case(), *key))).collect();
+    link_program_values(document, &keys);
+    let resources = Value::from_iter(resources.into_iter().map(|(key, _, resource)| (key.to_owned(), resource)));
+    json!({"id": SUPPLIER, "source": {"node": {"path": "."}}, "resources": resources, "settings": {"region": "eu"}})
+}
+
+fn link_program_values(value: &mut Value, keys: &BTreeMap<String, &str>) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|item| link_program_values(item, keys)),
+        Value::Object(fields) => {
+            let resource = fields.get("connectionField").and_then(|program| program.get("field")).and_then(Value::as_str).and_then(|field| keys.get(field)).copied();
+            let mut link = |tag, key: Option<&str>| {
+                let program = fields.get_mut(tag).and_then(Value::as_object_mut);
+                program.zip(key).into_iter().for_each(|(program, key)| {
+                    program.insert("app".to_owned(), json!(SUPPLIER));
+                    program.insert("key".to_owned(), json!(key));
+                });
+            };
+            link("connectionField", resource);
+            link("appSetting", Some("region"));
+            fields.values_mut().for_each(|field| link_program_values(field, keys));
+        }
+        _ => (),
+    }
+}

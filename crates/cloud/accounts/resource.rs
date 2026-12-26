@@ -1,6 +1,6 @@
 use core::future::ready;
 
-use futures::{TryStreamExt, stream::BoxStream};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -12,22 +12,58 @@ use crate::provider::{Company, Provider};
 
 // --- [IDENTITIES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+pub struct SecretVersion<T> {
+    pub value: T,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Identity {
     pub id: String,
     pub immutable: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Recorded {
     pub identity: Identity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<NativeScope>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+impl Recorded {
+    #[must_use]
+    pub fn same_resource(&self, provider: Provider, other: &Self) -> bool {
+        is_same(provider, &self.identity.id, &other.identity.id)
+            && is_same(provider, &self.identity.immutable, &other.identity.immutable)
+            && self.account.as_ref().zip(other.account.as_ref()).is_none_or(|(left, right)| is_same(provider, left, right))
+            && self.scope.as_ref().zip(other.scope.as_ref()).is_none_or(|(left, right)| left.provider == right.provider && left.contains(provider, &right.location))
+    }
+
+    #[must_use]
+    pub fn matches<T>(&self, provider: Provider, account: Option<&str>, found: &Observation<T>) -> bool {
+        self.account.as_deref().is_none_or(|expected| account == Some(expected))
+            && self.scope.as_ref().is_none_or(|scope| scope.contains(provider, &found.location))
+            && found.is(provider, &self.identity)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct NativeScope {
+    pub provider: String,
+    pub location: Location,
+}
+
+impl NativeScope {
+    #[must_use]
+    pub fn contains(&self, provider: Provider, location: &Location) -> bool { self.provider == provider.to_string() && self.location.contains(provider, location) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Owner {
     Request(Uuid),
@@ -91,11 +127,11 @@ impl Lookup<'_> {
                 Self::Owner(owner) => found.is_owned_by(owner),
             })
         });
-        provider.unique(self, matching.try_collect::<Vec<_>>().await?)
+        provider.unique(self, matching.take(2).try_collect::<Vec<_>>().await?)
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Location {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,7 +158,7 @@ impl Location {
 
 pub type Discovery<'scope, T> = BoxStream<'scope, Result<Observation<T>, ProviderError>>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Observation<T> {
     pub identity: Identity,
     #[serde(default, skip_serializing_if = "Option::is_none")]

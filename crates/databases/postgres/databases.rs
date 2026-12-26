@@ -19,7 +19,7 @@ use crate::installation::{MAX_IDENTIFIER_LENGTH, RoleNames};
 use crate::maintenance::refresh_collations;
 use crate::ownership::{ClusterCatalog, DatabaseEntry, OwnershipComment, unowned};
 use crate::roles::{self, LoginSpec, Role, RoleChange, RoleState};
-use crate::schema::{Comparison, Declaration, Desired, Pending};
+use crate::schema::{Comparison, Declaration, Desired, Pending, changes::Catalog};
 use crate::{pgbouncer::PoolerLimits, roles::connection_limits::ConnectionLimits, roles::privileges::PrivilegeScope};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -82,8 +82,8 @@ impl<'spec> DatabaseSpec<'spec> {
     fn changes(&self, observed: &LiveState, temp_file_limit: Option<i32>) -> impl Iterator<Item = DatabaseChange> {
         let Self { name, roles, extensions, settings, schema, .. } = *self;
         let found = observed.databases.get(name);
-        let owner = if schema.is_some() { &roles.owner } else { &roles.writer };
-        let reowned = found.is_some_and(|held| held.owner != *owner);
+        let owner = roles.database_owner(schema.is_some());
+        let reowned = found.is_some_and(|held| held.owner != owner);
         let extended = observed.extension_changes.get(name).is_some_and(|changes| !changes.is_empty());
         let configured = found.map_or(!settings.is_empty(), |held| held.settings_drifted) || extended && settings.keys().any(|setting| setting.contains('.'));
         let granted = reowned || extended || !observed.grants(name, roles) || found.is_some_and(|held| held.claim != Claim::Own);
@@ -94,8 +94,8 @@ impl<'spec> DatabaseSpec<'spec> {
         let limited = limit.filter(|limit| found.map_or(&[None][..], |held| &held.temp_file_limits) != [limit.map(|kibibytes| kibibytes.to_string())]);
         let library_path = |path: &str| self.setting(path).or_else(|| observed.library_paths.get(path)).map(|value| (path.to_owned(), value.clone()));
         let changes = [
-            found.is_none().then(|| DatabaseChange::Create { owner: owner.clone() }),
-            reowned.then(|| DatabaseChange::AlterOwner { owner: owner.clone() }),
+            found.is_none().then(|| DatabaseChange::Create { owner: owner.to_owned() }),
+            reowned.then(|| DatabaseChange::AlterOwner { owner: owner.to_owned() }),
             found.is_some_and(|held| held.outdated_collation.is_some()).then_some(DatabaseChange::RefreshCollation),
             extended.then(|| DatabaseChange::UpdateExtensions { extensions: extensions.clone(), library_paths: extensions::PATHS.into_iter().filter_map(library_path).collect() }),
             granted.then(|| DatabaseChange::GrantPrivileges { roles: roles.clone(), declared_schema: schema.is_some(), adopts: found.is_some_and(|held| self.adopts(held)) }),
@@ -109,6 +109,7 @@ impl<'spec> DatabaseSpec<'spec> {
                     digest: declared.digest(),
                     lock_timeout: declared.lock_timeout,
                     compared: None,
+                    reviewed: declared.reviewed.cloned(),
                 })
             }),
         ];
@@ -172,6 +173,7 @@ pub struct Database {
     pub owner: String,
     pub claim: Claim,
     pub settings_drifted: bool,
+    pub settings: Option<BTreeMap<String, String>>,
     pub outdated_collation: Option<String>,
     pub schema: SchemaState,
     pub schema_basis: Option<String>,
@@ -243,6 +245,7 @@ pub struct DeclaredSchema {
     pub digest: String,
     pub lock_timeout: Duration,
     pub compared: Option<Result<Box<Comparison>, String>>,
+    pub reviewed: Option<crate::schema::Reviewed>,
 }
 
 impl DatabaseChange {
@@ -290,6 +293,8 @@ pub enum Refusal {
     SchemaStatement { path: PathBuf, statement: String, effect: Effect },
     #[error("holds {}, where schema {expected} was applied before", found.as_ref().map_or_else(|| "no declared schema".to_owned(), |found| format!("schema {found}")))]
     SchemaChanged { expected: String, found: Option<String> },
+    #[error("has catalog {found}, where its applied schema recorded {}", expected.as_deref().unwrap_or("no catalog"))]
+    CatalogChanged { expected: Option<String>, found: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -342,7 +347,7 @@ impl Server<'_> {
 
     async fn compared_changes(&self, database: &str, changes: Vec<DatabaseChange>, observed: &LiveState) -> Result<Vec<DatabaseChange>, PostgresError> {
         let settings = changes.iter().find_map(|change| if let DatabaseChange::Configure { settings } = change { Some(settings.clone()) } else { None });
-        let pending = Pending { extensions: observed.extension_changes.get(database).map_or_default(Vec::as_slice), settings: settings.as_ref() };
+        let pending = Pending { creating: !observed.databases.contains_key(database), extensions: observed.extension_changes.get(database).map_or_default(Vec::as_slice), settings: settings.as_ref() };
         let is_early =
             settings.is_some() || changes.iter().any(|change| matches!(change, DatabaseChange::GrantPrivileges { .. } | DatabaseChange::AlterOwner { .. } | DatabaseChange::UpdateExtensions { .. }));
         let (mut compared, mut is_altered) = (Vec::with_capacity(changes.len()), false);
@@ -436,6 +441,8 @@ impl Server<'_> {
         struct Row {
             temp_file_limits: Vec<Option<String>>,
             #[sqlx(json)]
+            settings: BTreeMap<String, String>,
+            #[sqlx(json)]
             extensions: BTreeMap<String, String>,
             outdated_collation: Option<String>,
             has_objects: bool,
@@ -444,7 +451,7 @@ impl Server<'_> {
         let managed = declared().find(|database| database.acquisition != Acquisition::Read);
         let inspecting = self.endpoints.with_session(name, async |connection| {
             let query = sqlx::query_as::<_, Row>(include_str!("databases.sql")).bind(managed.map_or_else(Vec::new, |database| database.roles.runtime().to_vec())).bind(self.reserved_schemas);
-            let Row { temp_file_limits, extensions, outdated_collation, has_objects } = query.fetch_one(&mut *connection).await?;
+            let Row { temp_file_limits, settings, extensions, outdated_collation, has_objects } = query.fetch_one(&mut *connection).await?;
             let mut granted_writers = BTreeSet::new();
             for DatabaseSpec { roles, acquisition, .. } in declared() {
                 let scope = if *acquisition == Acquisition::Read { PrivilegeScope::Access } else { PrivilegeScope::Managed };
@@ -457,12 +464,22 @@ impl Server<'_> {
             let (is_drifted, refusal) = drifted.map_or_else(|failure| (false, Some(failure.with_session_context(self.endpoints.administrator, name))), |changes| (changes.flatten().is_some(), None));
             let is_owned = managed.is_some_and(|database| database.roles.owner == held.owner) && cluster.owns_role(&held.owner, self.owner);
             let marked = held.observation(self.owner);
+            if let Some(Desired::Applied(schema_digest)) = managed.and_then(|database| database.schema)
+                && marked.schema.digest() == Some(schema_digest)
+            {
+                let expected = held.ownership_comment(self.owner).1.and_then(|mark| mark.schema_catalog);
+                let found = Catalog::read(connection, self.reserved_schemas, None).await?.identity();
+                (expected.as_ref() == Some(&found)).ok_or_else(|| DatabaseRefusal { database: name.to_owned(), reason: Refusal::CatalogChanged { expected, found } })?;
+            }
             let schema = match (marked.schema, has_objects) {
                 (SchemaState::Empty, true) if is_owned => SchemaState::Pending,
                 (SchemaState::Empty, true) => SchemaState::Unmanaged,
                 (recorded, _) => recorded,
             };
-            Ok((Database { settings_drifted: is_drifted || marked.settings_drifted, outdated_collation, schema, granted_writers, temp_file_limits, extensions, ..marked }, refusal))
+            Ok((
+                Database { settings_drifted: is_drifted || marked.settings_drifted, settings: Some(settings), outdated_collation, schema, granted_writers, temp_file_limits, extensions, ..marked },
+                refusal,
+            ))
         });
         inspecting.await.unwrap_or_else(|failure| (held.observation(self.owner), Some(failure)))
     }

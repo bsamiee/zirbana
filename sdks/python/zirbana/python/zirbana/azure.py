@@ -19,6 +19,7 @@ __all__ = [
     "ImageId",
     "ImageMarketplace",
     "ImageMarketplaceMarketplace",
+    "KeyVault",
     "Launch",
     "Security",
     "VirtualMachine",
@@ -26,6 +27,7 @@ __all__ = [
     "blob",
     "dns",
     "flexible_server",
+    "key_vault",
     "virtual_machine",
     "virtual_network",
 ]
@@ -167,6 +169,26 @@ def virtual_network(
         VirtualNetwork,
         {"subscription": subscription, "resourceGroup": resource_group, "region": region, "credential": credential},
         tag="azure.virtualNetwork",
+    )
+
+
+class KeyVault(Declaration):
+    """An Azure Key Vault secret holding a JSON object of string values."""
+
+    __slots__ = ()
+
+
+def key_vault(vault: str, secret: str, /, *, credential: str | None = None, version: str | None = None) -> KeyVault:
+    """An Azure Key Vault secret holding a JSON object of string values.
+
+    Args:
+        credential: Credential variable prefix. Omit to allow the machine's Azure identity.
+        version: Version identifier. Omit to read the current version.
+    """
+    return build(
+        KeyVault,
+        {"vault": vault, "secret": secret, "credential": credential, "version": version},
+        tag="azure.keyVault",
     )
 
 

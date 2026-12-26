@@ -172,7 +172,8 @@ impl Allocation {
     async fn fill(&mut self, configuration: &Configuration, declared: &FixtureDatabase<'_>, isolation: Isolation<'_>, passwords: &[SecretString; 2]) -> Result<(String, Ports), PostgresError> {
         match isolation {
             Isolation::Exclusive | Isolation::Durable => {
-                let containers = self.container().specs(&random_password(), configuration, None, matches!(isolation, Isolation::Durable))?;
+                let password = random_password();
+                let containers = self.container().specs(((crate::installation::ADMINISTRATOR, &password), None), configuration, None, matches!(isolation, Isolation::Durable))?;
                 self.held = Some(Held::Server { containers: containers.clone() });
                 let serving = self.container().serve(containers).await?;
                 provision(&serving.server(self.container(), declared.reserved_schemas), declared, declared.name, passwords).await?;
@@ -244,7 +245,7 @@ impl Container<'_> {
             Some(found) => found,
             None => {
                 let password = self.docker.container(&self.primary_name()).await?.as_ref().and_then(administrator).unwrap_or_else(random_password);
-                self.serve(self.specs(&password, configuration, None, false)?).await?
+                self.serve(self.specs(((crate::installation::ADMINISTRATOR, &password), None), configuration, None, false)?).await?
             }
         };
         drop(DropGuard::dismiss(starting));
@@ -271,7 +272,12 @@ impl Container<'_> {
     }
 }
 
-fn administrator(held: &ContainerInspectResponse) -> Option<SecretString> { held.config.as_ref()?.env.as_ref()?.iter().find_map(|setting| setting.strip_prefix(PASSWORD).map(Into::into)) }
+fn administrator(held: &ContainerInspectResponse) -> Option<SecretString> {
+    held.config.as_ref()?.env.as_ref()?.iter().find_map(|setting| {
+        let (variable, value) = setting.split_once('=')?;
+        (variable == PASSWORD).then(|| value.into())
+    })
+}
 
 // --- [DATABASES]
 

@@ -2,12 +2,13 @@ use core::error::Error;
 use std::sync::Arc;
 
 use rstest::rstest;
+use rustix::process::Signal;
 use serde_json::json;
 use zirbana_faults::{Fault, Line};
 use zirbana_provisioning::record::Record;
 
 use crate::support::machine::{Machine, answering, app, unrouted};
-use crate::support::succeeded;
+use crate::support::{interrupt_worker, succeeded};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -48,8 +49,7 @@ async fn a_rollback_goes_on_with_the_target_of_an_interrupted_one(#[case] interr
     machine.converge().await?;
     define("third")?;
     machine.through(&line, |_, uri| uri.path().ends_with("/containers/create"))?;
-    let ended = line.until_killed(machine.engine(interrupted).args(is_chosen.then_some(&first)).output()).await;
-    assert!(ended.is_none(), "the run ends with its first container: {ended:?}");
+    assert!(interrupt_worker(&line, machine.engine(interrupted).args(is_chosen.then_some(&first)), Signal::KILL).await?, "the run ends with its first container");
     machine.reconnect()?;
     for word in returned {
         succeeded(machine.engine(&["rollback", "production", "--apply"]).output().await?)?;

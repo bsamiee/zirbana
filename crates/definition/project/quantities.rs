@@ -3,7 +3,9 @@ use core::str::FromStr;
 
 use bytesize::ByteSize;
 use jiff::{SignedDuration, Span, SpanRelativeTo};
+use rust_decimal::Decimal;
 use schemars::JsonSchema;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use zirbana_service_manager::supervision::Period;
 
@@ -17,6 +19,45 @@ const INTERVAL: &str =
     "a time between runs that a day or a week repeats, so that no restart moves it: whole minutes that divide a day, such as `15m` or `6h`, or whole hours that divide a week, such as `7d`";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
+#[schemars(with = "f64", description = "CPUs from 0.01 up, whole or in thousandths, such as `2` or `0.5`.", extend("minimum" = 0.01, "multipleOf" = 0.001))]
+#[serde(try_from = "f64")]
+#[display("{}", f64::from(*self))]
+pub struct Cpus(NonZero<u32>);
+
+impl Cpus {
+    #[must_use]
+    pub fn from_thousandths(count: u32) -> Option<Self> { NonZero::new(count).filter(|count| count.get() >= 10).map(Self) }
+
+    #[must_use]
+    pub const fn thousandths(self) -> NonZero<u32> { self.0 }
+}
+
+impl From<NonZero<u16>> for Cpus {
+    fn from(whole: NonZero<u16>) -> Self { Self(NonZero::<u32>::from(whole).saturating_mul(const { NonZero::new(1000).unwrap() })) }
+}
+
+impl TryFrom<f64> for Cpus {
+    type Error = InvalidValue;
+
+    fn try_from(count: f64) -> Result<Self, Self::Error> {
+        let scaled = Decimal::try_from(count).ok().and_then(|cpus| cpus.checked_mul(Decimal::ONE_THOUSAND));
+        let thousandths = scaled.filter(Decimal::is_integer).and_then(|value| u32::try_from(value).ok());
+        thousandths.and_then(Self::from_thousandths).ok_or_else(|| InvalidValue::new("a number of CPUs from 0.01 up with three decimals at most, such as `2` or `0.5`", count.to_string()))
+    }
+}
+
+impl From<Cpus> for f64 {
+    fn from(value: Cpus) -> Self { Self::from(value.0.get()) / 1000.0 }
+}
+
+impl Serialize for Cpus {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let thousandths = self.0.get();
+        if thousandths.is_multiple_of(1000) { serializer.serialize_u32(thousandths / 1000) } else { serializer.serialize_f64((*self).into()) }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display)]
 #[schemars(description = "Time above zero, such as `30s`, `1h 30m` or `2d`, or in ISO 8601 such as `PT30S`. Units run from weeks to microseconds. A day is 24 hours.")]

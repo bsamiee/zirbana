@@ -88,7 +88,8 @@ impl Readers {
 
     fn digest(&self) -> [u8; 32] { Sha256::digest(self.to_string().as_bytes()).0 }
 
-    pub(crate) fn shares(&self, key: &StateKey) -> bool { key.readers.iter().any(|reader| self.0.contains_key(reader)) }
+    #[must_use]
+    pub fn shares(&self, key: &StateKey) -> bool { key.readers.iter().any(|reader| self.0.contains_key(reader)) }
 }
 
 #[serde_as]

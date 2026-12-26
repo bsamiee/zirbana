@@ -12,7 +12,6 @@ use zirbana_postgres::maintenance::ExtensionIndex;
 use zirbana_postgres::{PostgresError, Server};
 
 use crate::DeploymentError;
-use crate::accounts::requirements::Scope;
 use crate::continuity::{self, Database};
 use crate::host::{Host, Run};
 use crate::operator::Operator;
@@ -22,7 +21,7 @@ use crate::state::claimed;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub(crate) struct OutdatedIndexes {
     indexes: Vec<ExtensionIndex>,
     uncovered: Vec<&'static str>,
@@ -49,8 +48,8 @@ impl fmt::Display for OutdatedIndexes {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct Rebuilt {
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct Rebuilt {
     databases: BTreeMap<String, OutdatedIndexes>,
     #[serde(skip)]
     pub(crate) failures: Vec<DeploymentError>,
@@ -68,7 +67,7 @@ impl fmt::Display for Rebuilt {
 
 pub(crate) async fn rebuild(run: &Run, document: &Document, target: &Target, host: &Host, selected: Option<&Database>) -> Result<Rebuilt, DeploymentError> {
     let environment = target.environment(document)?;
-    let operator = Operator::open(run, document, environment, host, Scope::Access).await?;
+    let operator = Operator::connecting(run, document, environment, host);
     let state = run.bounded(async || operator.state().await).await?;
     let databases = match environment {
         None => owned(&local_resources(document, &state.native())?.instances, selected),

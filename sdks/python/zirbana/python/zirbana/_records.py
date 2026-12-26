@@ -12,35 +12,58 @@ lazy from typing import Literal, NotRequired
 lazy from zirbana._lists import ListOf
 
 __all__ = [
+    "ArchiveDeletion",
     "BackupSchedule",
+    "BootDisk",
+    "BuildImages",
+    "BurnRate",
     "DiskPlacementResourceGroup",
     "DiskPlacementStoragePool",
     "DiskSlotDevice",
     "DiskSlotLun",
     "Docker",
     "ExtensionNameVersion",
+    "Heartbeat",
+    "HostFile",
     "HostIdentityHostAuthority",
     "HostIdentityHostKey",
     "Lifecycle",
     "Limits",
     "Logs",
     "MachineConnection",
+    "Maintenance",
     "Message",
     "Origin",
     "PostgresLimits",
     "Process",
+    "ProcessRunSchedule",
     "ProcessRunSeed",
     "ReadyExec",
     "ReadyHttp",
     "ReadyTcp",
     "RegistryConnectionAuthority",
+    "Rehearsals",
     "RequestProcess",
+    "Schedule",
+    "SealedFileIdentityFile",
+    "SecretSources",
+    "SignalLimit",
+    "SignalRetention",
     "SshAlgorithms",
     "Stop",
     "Structure",
     "Supervision",
+    "SystemPackages",
+    "Upkeep",
 ]
 
+
+
+class ArchiveDeletion(TypedDict):
+    credential: str
+    """Credential variable prefix for deletion. The writer uses a different credential."""
+    on: NotRequired[zirbana.Machine]
+    """Machine that runs retention. It must not write archives. Omit to run retention through the operator."""
 
 
 class BackupSchedule(TypedDict):
@@ -52,6 +75,28 @@ class BackupSchedule(TypedDict):
     """Time to keep each copy the schedule made, such as `30d`. The newest one stays, and copies made on request stay until you remove them."""
     within: NotRequired[zirbana.Duration]
     """Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed."""
+
+
+class BootDisk(TypedDict):
+    """Capacity and optional provider disk type for the boot disk of a new machine."""
+
+    kind: NotRequired[zirbana.DiskKind]
+    """Provider disk type. Incus uses the type of its storage pool. Azure boot disks take no provisioned IOPS or throughput."""
+    size: zirbana.Size
+
+
+class BuildImages(TypedDict):
+    builder: str
+    runtime: str
+
+
+class BurnRate(TypedDict):
+    budget: float
+    """Fraction of the objective's error budget that can be used in both windows."""
+    long: zirbana.Duration
+    name: str
+    severity: NotRequired[zirbana.Severity]
+    short: zirbana.Duration
 
 
 class DiskPlacementResourceGroup(TypedDict):
@@ -84,6 +129,21 @@ class Docker(TypedDict):
 class ExtensionNameVersion(TypedDict):
     name: str
     version: str
+
+
+class Heartbeat(TypedDict):
+    endpoint: str
+    """External endpoint that accepts an HTTP POST and reports missed pings."""
+    every: zirbana.Duration
+    """Minimum time between successful pings."""
+
+
+class HostFile(TypedDict):
+    """Contents and POSIX mode of a host file. Keep secrets in secret sources."""
+
+    content: str
+    mode: NotRequired[int]
+    """POSIX permission bits as a whole number. Defaults to 420 (0644)."""
 
 
 class HostIdentityHostAuthority(TypedDict):
@@ -154,6 +214,15 @@ class MachineConnection(TypedDict):
     """Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script."""
 
 
+class Maintenance(TypedDict):
+    """Repeating window in which one enrolled machine at a time receives security updates, Docker updates and any reboot they require."""
+
+    opens: str
+    """Five-field cron expression in UTC, or with an IANA zone appended in brackets, such as `0 2 * * SUN [Europe/Vienna]`."""
+    within: zirbana.Duration
+    """How long the window stays open. Work already dispatched finishes before another host starts."""
+
+
 class Message(TypedDict):
     """JSON Schema of a value. State one type: `type` with its `properties` or `items`, `enum`, `const`, `anyOf` or `oneOf`."""
 
@@ -201,18 +270,26 @@ class Process(TypedDict):
     """CPUs requested and limited per replica, such as `2` or `0.5`. Omit for no limit."""
     entry: NotRequired[ListOf[str]]
     """Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command."""
+    env: NotRequired[Mapping[str, zirbana.ProgramValue]]
+    """Environment values for this process. These replace app environment values under the same variable names."""
     gpus: NotRequired[int]
     """Number of GPUs required per replica. Omit to request none."""
     keep: NotRequired[zirbana.Lifecycle]
     """Readiness criteria and shutdown behavior."""
     memory: NotRequired[zirbana.Size]
     """Memory requested and limited per replica. Omit for no limit."""
+    mounts: NotRequired[Mapping[str, zirbana.Volume]]
+    """Named volumes by absolute path in the container."""
     port: NotRequired[int]
     """Listening port used by routes and readiness. Static file servers default to 8787. Tasks cannot listen on a port."""
-    run: NotRequired[Literal["continuous", "release"] | zirbana.ProcessRunSeed]
-    """What runs the command: `continuous`, `release` for once before each release starts, or `seed` for once on a new database of this app."""
+    run: NotRequired[Literal["continuous", "release", "manual"] | zirbana.ProcessRunSeed | zirbana.ProcessRunSchedule]
+    """Run continuously, once per release, as a seed for a new database, on a schedule, or on request."""
     timeout: NotRequired[zirbana.Duration]
     """Time one run of a task may take before it is stopped and counts as failed. Omit for no limit. Continuous processes take none."""
+
+
+class ProcessRunSchedule(TypedDict):
+    schedule: zirbana.Schedule
 
 
 class ProcessRunSeed(TypedDict):
@@ -246,10 +323,63 @@ class RegistryConnectionAuthority(TypedDict):
     authority: str
 
 
+class Rehearsals(TypedDict):
+    every: zirbana.Interval
+    """Time between rehearsal attempts for each archive subject."""
+    freshFor: zirbana.Duration
+    """Time since the last successful rehearsal before the alert fires."""
+    on: NotRequired[zirbana.Machine]
+    """Machine that runs disposable restorations. Defaults to the monitoring machine."""
+    within: NotRequired[zirbana.Duration]
+    """Maximum time for one rehearsal. Defaults to the interval between attempts."""
+
+
 class RequestProcess(TypedDict):
     """Another app's process, reached through its address."""
 
     process: zirbana.ProcessReference
+
+
+class Schedule(TypedDict):
+    """A calendar command, with rules for runs missed during downtime and runs due while another is still active."""
+
+    cron: str
+    """Five-field cron expression with an optional time zone, such as `0 2 * * * [Europe/Vienna]`. The default zone is UTC."""
+    missed: NotRequired[zirbana.MissedTimes]
+    """Run the newest missed time, all missed times, or skip missed times."""
+    overlap: NotRequired[zirbana.Overlap]
+    """Skip a run when another is active, wait for the earlier one, or allow both to run."""
+
+
+class SealedFileIdentityFile(TypedDict):
+    file: str
+    """Identity file relative to the engine user's home directory."""
+
+
+class SecretSources(TypedDict):
+    """Independent sources for application values, supplier credentials and state credentials. Omitted environment fields inherit the backend's choice."""
+
+    application: NotRequired[zirbana.SecretSource]
+    """Program settings, build inputs, telemetry headers and alert destinations."""
+    state: NotRequired[zirbana.SecretSource]
+    """State store credentials and the ZIRBANA_ROOT_KEY identity."""
+    suppliers: NotRequired[zirbana.SecretSource]
+    """Machine keys, cloud and registry logins, archive and deletion credentials."""
+
+
+class SignalLimit(TypedDict):
+    age: NotRequired[zirbana.Duration]
+    """Maximum age from receipt."""
+    backlog: NotRequired[zirbana.Size]
+    """Maximum compressed bytes awaiting export per destination. Oldest deliveries drop first."""
+    size: NotRequired[zirbana.Size]
+    """Maximum total compressed payload bytes. Omit to limit by age alone."""
+
+
+class SignalRetention(TypedDict):
+    logs: NotRequired[zirbana.SignalLimit]
+    metrics: NotRequired[zirbana.SignalLimit]
+    traces: NotRequired[zirbana.SignalLimit]
 
 
 class SshAlgorithms(TypedDict):
@@ -287,7 +417,7 @@ class Supervision(TypedDict):
 
     attempts: NotRequired[zirbana.Attempts]
     """Maximum number of start attempts. Unlimited by default."""
-    ready: NotRequired[zirbana.Ready]
+    ready: NotRequired[zirbana.Readiness]
     """Readiness probe. A daemon is ready at startup by default."""
     restart: NotRequired[zirbana.Restart]
     """Restart policy after exit. Daemons restart after failure by default."""
@@ -295,3 +425,21 @@ class Supervision(TypedDict):
     """Start automatically at login for user daemons and at boot for system daemons."""
     stop: NotRequired[zirbana.Stop]
     """Shutdown signal and grace period."""
+
+
+class SystemPackages(TypedDict):
+    builder: NotRequired[ListOf[str]]
+    runtime: NotRequired[ListOf[str]]
+
+
+class Upkeep(TypedDict):
+    """Packages, files, kernel settings and inbound traffic the engine maintains on this Linux host."""
+
+    files: NotRequired[Mapping[str, zirbana.HostFile]]
+    """Plain text files, keyed by absolute host path. Removing a path leaves its file in place."""
+    firewall: NotRequired[bool]
+    """Use a host firewall with the same SSH operators and public routes as the provider. Requires nftables and systemd."""
+    packages: NotRequired[ListOf[str]]
+    """Native package names to keep installed. Removing a name leaves its package installed."""
+    sysctls: NotRequired[Mapping[str, str]]
+    """Kernel settings written to the running kernel and kept at boot. Removing a setting clears its boot declaration."""

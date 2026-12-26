@@ -1,6 +1,6 @@
 # [CODE_HOSTS]
 
-`zirbana-code-hosts` reads GitHub branches and pull requests. Build an exact commit, then compare it with the branch head to detect new pushes. Use nightly Rust, a Tokio runtime with I/O enabled and Git 2.32 or later in `PATH`.
+`zirbana-code-hosts` reads GitHub branches and pull requests, checks out commits and records deployments. Use nightly Rust, a Tokio runtime with I/O enabled and Git 2.49 or later for [`clone --revision`](https://git-scm.com/docs/git-clone).
 
 ```rust
 use secrecy::{ExposeSecret, SecretString};
@@ -27,13 +27,23 @@ Tokens need to read contents and, for `pull`, pull requests. Public repositories
 
 ## [01]-[COMMITS]
 
-`GitHub::open` resolves a repository name to its ID and clone URL. `head` and `pull` use the ID across renames. `checkout` rejects a `Commit` with a different repository ID and fetches from the saved clone URL. After a rename, reopen the repository under its new name to refresh that URL.
+`GitHub::open` resolves a repository name to its ID and clone URL. `head` and `pull` use the ID across renames. `checkout` rejects a `Commit` with a different repository ID and fetches from the saved clone URL. After a rename, use `GitHub::by_id` to reopen the repository and refresh its clone URL.
 
 `GitHub::commit` turns a pull request’s `head.sha` into a `Commit`, even for a fork. Building a fork gives its code access to everything your process can reach. To exclude forks and deleted repositories, build only when `head.repository.map(|repo| repo.id) == Some(github.id())`.
 
 `origin(folder)` reads the owner and repository name from a local `github.com` clone.
 
-## [02]-[CHECKOUTS]
+## [02]-[DELIVERY]
+
+`GitHub::merged_pull` finds a merge by commit and base branch across all pages. `GitHub::comment` returns an existing comment ID for matching text or posts a new comment. Include a run URL in each plan to distinguish separate runs. Comments need write access to pull requests.
+
+`GitHub::deployment` records a commit for an environment. Pass a unique task per deployment and reuse it on retries to recover its ID. With `None`, each call creates a deployment. Pass that ID to `deployment_status` with a state and optional log and environment URLs. An inactive deployment stays inactive. Both calls need write access to deployments.
+
+`commit_status` compares the latest status for a context by state, description and log URL. It needs write access to commit statuses. `workflow_finished` reads a run's conclusion with read access to Actions.
+
+After a lost reply, the client looks for a matching record when possible. An inconclusive lookup preserves `GitHubError::GitHub(ProviderError::Unconfirmed(_))`. Concurrent writers or delayed visibility can still cause duplicates. Serialize writes per subject and confirm an uncertain outcome before repeating it. `GitHubError::Limited` gives GitHub's retry time.
+
+## [03]-[CHECKOUTS]
 
 `checkout` returns a temporary folder with the files of the commit and of its submodules. Dropping it deletes the folder, so copy out what you built first. A killed process leaves its folder behind.
 
@@ -42,4 +52,5 @@ Tokens need to read contents and, for `pull`, pull requests. Public repositories
 - Git settings, hooks and logins of your user have no effect
 - Your token goes to the host of the repository alone. It is used for submodules there too, and needs access to them
 - Private submodules on another host make the checkout fail
-- Files in Git LFS need `git-lfs` in `PATH`, or the checkout fails
+- Submodules use the commits recorded in each parent, including modules with a different update policy in `.gitmodules`
+- Git LFS requires `git-lfs` in `PATH`. Checkout must download all tracked files, including paths excluded by `.lfsconfig`

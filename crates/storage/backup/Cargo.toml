@@ -14,24 +14,33 @@ test = false
 doctest = false
 bench = false
 
+[features]
+azure = ["dep:azure_core", "dep:azure_storage_blob", "zirbana-accounts/azure"]
+google = ["dep:google-cloud-storage", "zirbana-accounts/google"]
+
 [dependencies]
 async-trait.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-types-convert = { workspace = true, features = ["convert-jiff-1-x"] }
+azure_core = { workspace = true, features = ["reqwest_rustls"], optional = true }
+azure_storage_blob = { workspace = true, optional = true }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
+google-cloud-storage = { workspace = true, optional = true }
 hex.workspace = true
 http.workspace = true
 itertools.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
 object_store.workspace = true
 percent-encoding.workspace = true
+schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
-uuid = { workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde", "v4", "v5"] }
 zirbana-accounts = { workspace = true, features = ["object-store"] }
 zirbana-filesystem = { workspace = true, features = ["digests"] }
 zirbana-object-storage = { workspace = true, features = ["transfers"] }

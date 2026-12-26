@@ -9,20 +9,20 @@ use futures::{StreamExt, stream};
 use itertools::{ExactlyOneError, Itertools};
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
-use zirbana::machine::Machine;
+use zirbana::machine::{Machine, Reach};
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::resource::Request;
 use zirbana_docker::containers::names;
 use zirbana_docker::{Docker, Label};
-use zirbana_placement::catalog::{Generated, ServiceEngine};
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement};
+use zirbana_postgres::installation::ADMINISTRATOR;
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::ExitStatus;
 
-use crate::accounts::requirements::Scope;
 use crate::application::container::process_name;
 use crate::application::task::TaskRun;
 use crate::host::{Host, Run};
@@ -82,9 +82,19 @@ impl<'run> Lookup<'run> {
             [Segment::Machine(machine), subject @ ..] => (Some(machine), subject),
             subject => (None, subject),
         };
-        let operator = Operator::open(run, document, environment, host, Scope::Access).await?;
-        let declared = environment.map_or_else(|| vec![(operator.name(), None)], |named| named.machines.iter().map(|machine| (machine.id.name().clone(), Some(machine))).collect());
-        let machines = declared.into_iter().filter(|(name, _)| selected.is_none_or(|stated| stated == name)).collect::<Vec<_>>();
+        let operator = Operator::connecting(run, document, environment, host);
+        let machines = match environment {
+            Some(named) => named
+                .machines
+                .iter()
+                .filter(|machine| selected.map_or_else(|| machine.reach() != Reach::Priced, |name| machine.id.name() == name))
+                .map(|machine| (machine.id.name().clone(), Some(machine)))
+                .collect(),
+            None => {
+                let local = operator.name();
+                selected.is_none_or(|name| name == &local).then_some((local, None)).into_iter().collect::<Vec<_>>()
+            }
+        };
         selected.filter(|_| machines.is_empty()).map_or(Ok(()), |name| Err(unavailable(address, format!("the environment holds no machine `{name}`"))))?;
         let state = operator.known_state().await?;
         Ok(Self { address, subject, operator, state, machines })
@@ -181,19 +191,24 @@ fn unavailable(address: &Address, reason: impl Into<String>) -> DeploymentError 
 impl Service {
     fn client(&self, record: &Record) -> Result<(Vec<String>, Option<Vec<String>>), DeploymentError> {
         let Self { instance, engine, account } = self;
-        let client = format!("{engine}-cli");
-        let (command, variable) = match (engine, account) {
-            (ServiceEngine::Postgres, None) => (vec!["psql", "-X", "-U", "postgres", "-d", "postgres"], None),
-            (ServiceEngine::Postgres, Some((user, database))) => (vec!["psql", "-X", "--host=127.0.0.1", "-U", user, "-d", database], Some("PGPASSWORD")),
-            (ServiceEngine::Valkey | ServiceEngine::Redis, None) => (vec![client.as_str()], None),
-            (ServiceEngine::Valkey | ServiceEngine::Redis, Some((user, _))) => (vec![client.as_str(), "--user", user], Some(zirbana_valkey::container::Engine::PASSWORD_VARIABLE)),
-            (ServiceEngine::Seaweedfs | ServiceEngine::Rustfs | ServiceEngine::Traefik | ServiceEngine::Zitadel | ServiceEngine::Cloudflared, _) => (vec!["sh"], None),
+        let (bootstrap, variable) = match engine {
+            ServiceEngine::Postgres => (ADMINISTRATOR, "PGPASSWORD"),
+            ServiceEngine::Valkey | ServiceEngine::Redis => (zirbana_valkey::ADMINISTRATOR, zirbana_valkey::container::Engine::PASSWORD_VARIABLE),
+            _ => return Ok((vec!["sh".to_owned()], None)),
         };
-        let password = |(name, (user, _)): (&str, &(String, String))| {
-            let password = record.stored(instance)?.credential(user, Generated::Password)?;
-            Ok::<_, DeploymentError>(vec![format!("{name}={}", password.expose_secret())])
+        let stored = record.stored(instance)?;
+        let (user, password) = match account {
+            Some((logical, _)) => stored.login(logical)?,
+            None => stored.administrator(bootstrap)?,
         };
-        Ok((command.into_iter().map(str::to_owned).collect(), variable.zip(account.as_ref()).map(password).transpose()?))
+        let command = match engine {
+            ServiceEngine::Postgres => {
+                let database = account.as_ref().map_or(ADMINISTRATOR, |(_, database)| database.as_str());
+                ["psql", "-X", "--host=127.0.0.1", "-U", user, "-d", database].map(str::to_owned).into()
+            }
+            _ => vec![format!("{engine}-cli"), "--user".to_owned(), user.to_owned()],
+        };
+        Ok((command, Some(vec![format!("{variable}={}", password.expose_secret())])))
     }
 }
 

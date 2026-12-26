@@ -1,4 +1,4 @@
-use core::{assert_matches, error::Error, time::Duration};
+use core::{assert_matches, error::Error, net::SocketAddr, time::Duration};
 use std::{collections::BTreeSet, sync::Arc};
 
 use nonempty_collections::NEBTreeSet;
@@ -31,8 +31,8 @@ async fn a_new_host_gets_its_certificate_once_its_name_leads_to_any_entry_point(
     let trusted = "--certificatesResolvers.public.acme.caCertificates=/test/certs/pebble.minica.pem".to_owned();
     let proxy = start_proxy(&network, &["--volumes-from", &authority], startup.arguments().chain([trusted])).await?;
 
-    let backends = NEBTreeSet::new("192.0.2.12:8080".parse()?);
-    let route = Route { host: HOST, path: None, entry_point: "tls", terminates_tls: true, backends: &backends, response_timeout: None };
+    let backends = NEBTreeSet::new("192.0.2.12:8080".parse::<SocketAddr>()?);
+    let route = Route { host: HOST, path: None, entry_point: "tls", terminates_tls: true, backends: &backends, response_timeout: None, health: None };
     let hosts = BTreeSet::from([HOST.to_owned()]);
     let routes = Routes::new([route])?;
     proxy.install("shop", &routes, WITHIN).await?;

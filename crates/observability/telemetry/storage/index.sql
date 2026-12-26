@@ -20,6 +20,17 @@ CREATE TABLE IF NOT EXISTS telemetry_source (
 CREATE INDEX IF NOT EXISTS telemetry_source_resource
     ON telemetry_source (resource);
 
+CREATE TABLE IF NOT EXISTS telemetry_usage (
+    signal TEXT PRIMARY KEY,
+    bytes INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TRIGGER IF NOT EXISTS telemetry_accounted AFTER INSERT ON telemetry_source WHEN NEW.position = 0
+BEGIN
+    INSERT INTO telemetry_usage (signal, bytes) SELECT signal, length(payload) FROM telemetry_batch WHERE sequence = NEW.batch
+    ON CONFLICT (signal) DO UPDATE SET bytes = bytes + excluded.bytes;
+END;
+
 CREATE VIRTUAL TABLE IF NOT EXISTS telemetry_text
     USING fts5 (body, keys, content = '', contentless_delete = 1);
 
@@ -34,6 +45,7 @@ CREATE TABLE IF NOT EXISTS telemetry_record (
     severity INTEGER,
     kind TEXT,
     route TEXT,
+    server TEXT,
     method TEXT,
     failed INTEGER
 ) STRICT;
@@ -43,10 +55,6 @@ CREATE INDEX IF NOT EXISTS telemetry_record_span
 
 CREATE INDEX IF NOT EXISTS telemetry_record_request
     ON telemetry_record (last) WHERE kind IS NOT NULL;
-
-CREATE VIEW IF NOT EXISTS telemetry_latest AS
-SELECT * FROM telemetry_record AS record
-WHERE NOT EXISTS (SELECT 1 FROM telemetry_record AS later WHERE (later.first, later.trace, later.span) = (record.first, record.trace, record.span) AND later.id > record.id);
 
 CREATE TABLE IF NOT EXISTS telemetry_error (
     id INTEGER PRIMARY KEY,
@@ -68,6 +76,7 @@ CREATE INDEX IF NOT EXISTS telemetry_error_exception
 
 CREATE TRIGGER IF NOT EXISTS telemetry_batch_forgotten AFTER DELETE ON telemetry_batch
 BEGIN
+    UPDATE telemetry_usage SET bytes = bytes - length(OLD.payload) WHERE signal = OLD.signal;
     DELETE FROM telemetry_exception
     WHERE id IN (SELECT exception FROM telemetry_error WHERE record BETWEEN OLD.sequence << 28 AND (OLD.sequence + 1 << 28) - 1)
         AND NOT EXISTS (SELECT 1 FROM telemetry_error WHERE exception = telemetry_exception.id AND record NOT BETWEEN OLD.sequence << 28 AND (OLD.sequence + 1 << 28) - 1);

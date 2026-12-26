@@ -1,6 +1,6 @@
 # [CLI]
 
-`zirbana` runs, deploys and repairs the backend that `backend.ts` or `backend.py` in the current folder defines. When a command failed, start at the [situations](#04-situations). `zirbana <command> --help` lists every option.
+`zirbana` runs, deploys and repairs the backend defined by the nearest `backend.ts` or `backend.py` in the current folder or a parent. Start with [installation](#016-installation) or `zirbana <command> --help`.
 
 ```sh
 zirbana up
@@ -27,6 +27,7 @@ zirbana rollback production
 |  [04]   | `apply`                      | Installs services, containers and daemons that outlast a session       | Apps, which only `up` starts  |
 |  [05]   | `prune`                      | Removes what ended sessions, unused engines and deleted checkouts left | Volumes, which it lists       |
 |  [06]   | `rebind <engine>`            | Binds the checkout to the Docker engine in use, in place of a lost one | Engines that hold its data    |
+|  [07]   | `init`                       | Discovers apps and writes a backend definition                         | Existing definitions          |
 
 `prune` prints the engines and checkouts it removed. [Development](../docs/design/development.md) explains sessions and how to delete local data. On a machine you deploy to, `prune --system` cleans the engine installed there.
 
@@ -50,13 +51,23 @@ zirbana plan production --out release.json
 zirbana apply --plan release.json
 ```
 
-- Both computers need the same definition, schema files, state and engine release. Development builds (`0.0.0`) must be the identical program
+- Use matching definitions, schemas, state and bundle revisions. Builds without a revision require the same executable
 - With a [`registry`](../docs/design/builds.md#04-delivery), `plan --out` uploads the source of each app. Without one, both need the same files
 - Plans of chosen apps stay valid when other apps are released
-- After an interruption, the same file continues
 - `--out` replaces a plan saved before, and refuses to write over any other file
-- `rollback`, `repeat`, `destroy`, `backup remove` and `backup restore` save such a file with `--out` too
-- After an interruption, plan a rollback again, and finish a `repeat` with `apply`
+- `rollback`, `repeat`, `destroy`, `backup remove`, `backup restore` and `backup forget` accept `--out`
+- With `--apply`, these operations also start and follow a run. To detach or hand off, use `apply --plan` with the saved file
+
+`apply` starts and follows a worker. Use `--detach` for an immediate receipt or `--handoff` to leave a named run for an enrolled controller with shared state.
+
+```sh
+zirbana apply production --detach --json
+zirbana run follow <id> production --json
+zirbana run cancel <id> production
+zirbana run resume <id> production
+```
+
+Read `status.state` in a follow report for the outcome. Each page includes up to 128 events with the worker attempt on each one. Use `--after <cursor>` until `cursor` reaches `end`. Cancellation can take time while a step finishes. [Resuming a run](../docs/design/releases.md#03-interruption) keeps its ID, definition and event sequence. The `supersedes` field names a newer release that the retained definition can replace.
 
 ### [01.3]-[RUNNING_SYSTEM]
 
@@ -83,16 +94,53 @@ State records what the engine made, which releases an environment had and who ch
 
 ### [01.5]-[OTHER_COMMANDS]
 
-- `backup` archives the databases and key-value stores on your machines, tests that an archive loads and removes one by its ID. `backup restore` returns a hosted database to a backup of its supplier. [Backups](../docs/design/backup-and-movement.md)
+- [`backup`](../docs/design/backup-and-movement.md) creates, rehearses, restores and removes archives
+- [`controller`](../docs/design/releases.md#041-controllers) installs, updates and removes controllers and reports leadership
+- [`workload`](../docs/design/processes.md#041-scheduled_and_requested_runs) starts jobs on request and reads scheduled and requested runs
+- [`queue`](../docs/design/jobs-and-streams.md) manages jobs, dead letters and consumer groups
+- [`maintain`](../docs/design/machines.md#031-upkeep) applies pending host updates during a maintenance window
+- [`rotate`](../docs/design/security.md#041-rotation) replaces credentials and moves their consumers
+- [`preview`](../docs/design/releases.md#061-previews) lists and removes pull request environments
+- [`drift` and `inventory`](../docs/design/releases.md#011-observation) compare declarations, records and live objects
 - `reindex` rebuilds the PostgreSQL indexes that an extension update left as they were. [Extensions](../docs/design/postgresql.md#05-extensions)
-- `cost`, `metrics` and `telemetry` read prices and bills, sample an environment and check endpoints. [Observability](../docs/design/observability.md)
+- [`cost`, `metrics`, `telemetry` and `alert`](../docs/design/observability.md) report prices, observations and alert history
 - `mcp` serves these commands to an [agent](../crates/infrastructure/mcp/README.md)
+
+### [01.6]-[INSTALLATION]
+
+Use the [installation bundle](../README.md#01-start) to run a TypeScript definition with the standalone command and evaluator. To import an SDK into your app, install the npm tarball, wheel or NuGet package from the bundle. [TypeScript](../sdks/typescript/zirbana/README.md), [Python](../sdks/python/zirbana/README.md), [.NET](../sdks/dotnet/Zirbana.Engine/README.md)
+
+For deployments from macOS, a GNU/Linux source build or a different CPU architecture, set `ZIRBANA_ENGINE_ASSETS` to the absolute path of the bundle's `engines` directory. It holds `SHA256SUMS`, `zirbana-linux-x64` and `zirbana-linux-arm64`. The command sends the matching build over SSH. A static Linux musl executable can install itself on a Linux host of the same architecture.
+
+In a repository with one HTTP app, replace the example values with your port, server and domain.
+
+```sh
+zirbana init --port 8080 --host deploy.example.com --domain example.com
+zirbana up
+```
+
+End `up` with Ctrl+C and run `zirbana apply production` to deploy.
+
+- [Discovery](../docs/design/development.md#031-initialization) finds .NET executables and Node, Python and Rust apps with locked dependencies
+- `--app` selects a folder or manifest. A Dockerfile takes precedence in its folder unless you name a manifest
+- For static files, select a subfolder with `index.html`, such as `--app public`
+- Supply `--port` for a single HTTP app and `--host` to add an SSH machine in `production`. `--user` and `--ssh-port` set its login
+- Set `ZIRBANA_MACHINE_SERVER_KEY` for the generated machine or declare its SSH agent in the definition
+- Point the DNS record for `--domain` at the deployment machine before applying
+- `--language` selects `typescript` or `python`. Python-only projects default to Python
+- `-C` or `ZIRBANA_DIR` selects a starting folder. `init` writes there. Project commands resolve paths from the nearest definition
+
+Choose a supported lockfile for your package manager. [Build inputs](../docs/design/builds.md)
+
 ## [02]-[OPTIONS]
 
-- `--timeout` and the `timeout` of the definition stop a command as Ctrl+C does. The shorter one counts
-- Both limit only the start of `up`, `exec`, `connect`, `logs --follow` and `telemetry probe --watch`, which then run until you stop them
-- `--parallel` limits the steps at once on each machine, and not how many apps are released at once
-- `-v` prints each change as it starts and ends
+- Commands use the shorter of `--timeout` and the declared `timeout`. Deployment workers get their limit from the request
+- Time limits cover startup for `up`, `exec`, `connect`, `logs --follow` and `telemetry probe --watch`. These run until you stop them
+- `--parallel` limits concurrent deployment operations
+- `--progress text` shows when changes start, wait, reach suppliers and finish. Terminals show progress by default. Use `-q` to suppress it
+- `--progress json` writes one event per line to standard error. `--progress none` hides progress
+- Use an absolute `--history` path to share telemetry across folders
+- Relative `--history` paths start in the definition's folder for project commands and the starting folder for standalone commands
 
 Installed in a Python virtual environment, `zirbana` runs `backend.py` with that environment's Python, also before you activate it. To complete commands, options and files with Tab, add the line of your shell to its start file, in `zsh` after `compinit`:
 
@@ -102,7 +150,7 @@ source <(ZIRBANA_COMPLETE=zsh zirbana)
 ZIRBANA_COMPLETE=fish zirbana | source
 ```
 
-Commands read credentials from their environment, and `plan` names each one that is missing.
+Commands use the [declared secret sources](../docs/design/security.md#011-sources). Without a source, supply values in your environment.
 
 | [INDEX] | [VARIABLE]                     | [HOLDS]                                                                                    |
 | :-----: | :----------------------------- | :----------------------------------------------------------------------------------------- |
@@ -120,6 +168,8 @@ Commands read credentials from their environment, and `plan` names each one that
 
 Reports go to standard output, errors and progress to standard error. Commands that fail halfway still print their report. After `error:` with the causes, a line with `next:` can name the command that helps. Read the situation below before you run it.
 
+Use `--json` for a report as JSON. `config` prints the evaluated definition and `config --json` includes the defaults the engine applies. For a typed result, failure and progress events, use the [TypeScript](../sdks/typescript/zirbana/README.md), [Python](../sdks/python/zirbana/README.md) or [.NET](../sdks/dotnet/Zirbana.Engine/README.md) SDK.
+
 | [INDEX] | [STATUS] | [MEANING]                                                                         |
 | :-----: | :------: | :-------------------------------------------------------------------------------- |
 |  [01]   |   `0`    | Done, or nothing to do                                                            |
@@ -136,7 +186,9 @@ Reports go to standard output, errors and progress to standard error. Commands t
 
 ### [04.1]-[APPLY_STOPPED]
 
-Repeat the same command, also after Ctrl+C, a timeout or a lost connection. It continues with what is missing. Finished apps, databases, schema statements and tasks are not repeated.
+Ctrl+C or a lost connection can leave a worker running. Follow the run ID with `zirbana run follow <id> production --json`. To request a stop, use `zirbana run cancel <id> production`. Omit `production` for a local run.
+
+After a timeout, failure or cancellation, review `zirbana state history production`. Use `zirbana run resume <id> production` to continue from retained inputs. A fresh `apply` uses your current definition.
 
 - One app failed -> it serves its former version, and the others are released. Correct it and apply again
 - `another order that may exist at its supplier` -> you edited the definition in between. Run `state repair production`, then `apply`
@@ -183,8 +235,7 @@ zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 
 - `unresolved:` -> something could not be read or placed. `apply` still runs what does not depend on it
 - `is protected` -> declare `protect: false` and apply that first. [Protection](../docs/design/definition.md#022-protection)
-- `requires a volume transfer`, `is stored on` -> undo the edit, as [no command moves data](../docs/design/backup-and-movement.md#06-moves)
-- Same message for an app copy or a container -> [`apply` once without it](../docs/design/processes.md#01-declarations)
+- `requires a volume transfer`, `is stored on` -> restore the original placement or [move the data](../docs/design/backup-and-movement.md#06-moves)
 
 ### [04.5]-[BAD_RELEASE]
 
@@ -193,19 +244,19 @@ zirbana rollback production
 zirbana rollback production --apply
 ```
 
-Without `--apply`, the command shows which app returns to which release. Then revert the definition as well, or the next `apply` deploys the bad version again.
+Without `--apply`, rollback shows which app returns to which release. Rollback suspends automatic promotion until `zirbana release resume production`. Revert the bad change before a direct `apply` or resuming delivery.
 
 - Another `rollback` goes forward to the release you left
 - `--to <id>` takes a release from `state history production`. IDs under `apps` in its `--json` report return one app alone
-- Interrupted rollback -> repeat it. It returns to the same release, also without `--to`
+- Interrupted rollback -> [follow or resume the run](#041-apply_stopped). A new rollback plan also selects the interrupted release
 
 If the rollback is refused, [Rollback](../docs/design/releases.md#05-rollback) says why and what to do.
 
 ### [04.6]-[RUNNER_DIED]
 
-With state in a store, repeat the command on any computer that has the definition and the credentials, or `apply --plan` with the saved file. Claims of the dead run end within a minute. Both versions of an app can run until that `apply` finishes or removes the new one.
+With shared state, a controller can take over after the worker's claim expires. To [resume](#041-apply_stopped) from another computer, supply the definition and credentials for that state.
 
-State on the disk of that runner is gone with it, and so are the generated passwords of the databases. Zirbana then refuses to start a server on a volume it finds.
+If state was on a lost disk, [reclaim surviving machines](../docs/design/machines.md#073-lost_state). Preserve backend and environment names, service addresses, engines, mounts and containers. `apply` can [recover access](../docs/design/backup-and-movement.md#051-databases) from each service volume's access file or, if absent, a matching container that mounts it.
 
 ### [04.7]-[TEAMMATE_NEEDS_ACCESS]
 
@@ -217,7 +268,7 @@ export ZIRBANA_ROOT_KEY="$(cat root-key.txt)"
 zirbana state move --to '{"google.storage":{"bucket":"studio-state"}}'
 ```
 
-`state move` prints the value for `state` in the definition. From then on, commands with the old definition fail and name the new store. Environments that another run holds stay behind, and the answer names them. Keep the old definition and repeat the command until none is left, also after an interruption. `--to local` moves the state back into plain files on this computer.
+`state move` reports completed and remaining transfers. Keep the original definition and repeat until none remain. Update `state` and reinstall [controllers](../docs/design/releases.md#041-controllers) for the new store. After `--to local`, remove `state` to use plain files on this computer.
 
 Teammates and runners make a key the same way and send you the line that `age-keygen -y root-key.txt` prints. Put all lines into one file, yours included, and run `share`.
 
@@ -240,22 +291,25 @@ zirbana destroy production --delete app:shop/database:db
 zirbana destroy production --delete app:shop/database:db --apply
 ```
 
-Read the first report before you run the second command. `destroy` removes everything on its list, not only what you named, and makes no copy of data.
+Review the whole plan before adding `--apply`. `destroy` removes every listed object selected for deletion without copying its data.
 
 - Data that nobody recorded, such as a database made by hand, keeps the volume of its server. `--delete instance:rows/runtime` deletes all of it
-- Volumes that app copies and declared containers kept stay, and `docker volume rm` on their machine deletes them
+- Select retained volumes with `--delete volume:data`, `--delete container:worker` or `--delete app:shop/process:web`
+- To select one copy, include its machine and replica, as in `--delete app:shop/process:web/machine:web/replica:1`
+- For a [failed order](../docs/design/releases.md#07-removal), use its full address, as in `--delete machine:web/order:<uuid>`
 - Ordered servers run on and cost money until [`retireMachine`](../docs/design/machines.md#08-retirement) names them
 - Servers you own run on, and `destroy` [empties them](../docs/design/machines.md#09-servers_you_keep) once they left the definition
-- While a release is unfinished, `destroy` refuses. Complete it with `apply` first
-- After an interruption, repeat the command
+- Finish a pending release before removing obsolete resources
+- After an interruption, [follow or resume the run](#041-apply_stopped)
 
-`destroy production --workloads --apply` stops the whole environment: all containers, daemons and public DNS names, declared or not. Volumes, machines and managed servers stay, and the next `apply` starts everything on the same data. [Removal](../docs/design/releases.md#07-removal) says what happens to each kind of object, and how to close an environment for good.
+`destroy production --workloads --apply` can abandon a pending release. It stops workloads and removes routes. Machines, managed servers and volumes stay. Use [workload removal](../docs/design/releases.md#07-removal) separately from `--delete` and machine retirement.
+
+Use the declared volume or workload address when choosing retained data. [Volumes](../docs/design/machines.md#051-volumes)
 
 ### [04.9]-[MACHINE_GONE]
 
-While a machine does not answer, `plan` lists it as `unresolved:` and `apply` runs what does not need it. Processes can start on another machine their `place` allows. Services wait for the machine that holds their data.
+SSH failures leave machines unresolved. Look up the machine's recorded ID at the supplier and locate surviving disks. After a reinstall, set `connection.host` to the confirmed host key.
 
-- Reinstalled at the same address -> the new host key is refused. Make sure that it is yours, state it as `connection.host` and apply
-- No longer at its provider -> name it in `retireMachine` and run `destroy production --apply`. Then declare it again under the same name
+For an owned machine the supplier deleted, keep its declaration and run `zirbana apply production --recover-machine machine:web`. [Replacement](../docs/design/machines.md#071-replacement) reattaches surviving disks and reserves archives for lost machine-local data.
 
-Services, app copies and containers that lost a volume do not start empty, and the error says `retained volume ... is missing` with its owner, path and machine. [Loss](../docs/design/machines.md#07-loss) shows how to give the data of a service up, and [recovery](../docs/design/backup-and-movement.md#05-recovery) how to load an archive. An app copy or a container starts empty after one `apply` without it.
+When `awaitingRestore` lists data, keep writers stopped. Review `zirbana backup restore production` and [restore the reserved archives](../docs/design/backup-and-movement.md#05-recovery) before resuming writes. Without pending selections, that command targets all covered databases. For a server the engine cannot order again, use [manual recovery](../docs/design/machines.md#072-manual_recovery).

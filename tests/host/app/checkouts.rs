@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::num::NonZero;
 use core::time::Duration;
 use std::io;
 use std::process::Output;
@@ -10,6 +11,7 @@ use bollard::query_parameters::ListImagesOptions;
 use itertools::Itertools;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncTypedCommands, Client, ConnectionAddr, IntoConnectionInfo, RedisConnectionInfo};
+use rustix::process::Signal;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
@@ -30,7 +32,7 @@ use super::up::site;
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
 use crate::support::services::{credential, recorded_port};
-use crate::support::{BUSYBOX, own, own_project, succeeded, unique};
+use crate::support::{BUSYBOX, own, own_project, signal_worker, succeeded, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -77,26 +79,32 @@ async fn pruned_by(trial: &Checkout, id: &str, volumes: Value) -> Result<Output,
 
 #[tokio::test]
 async fn prune_cleans_a_gone_checkout_on_its_own_engine_and_keeps_its_login_and_data_until_that_lists_no_volume_of_it() -> Result<(), Box<dyn Error>> {
-    let (docker, aside) = (local_docker().await?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
+    let docker = local_docker().await?;
     let trial = Checkout::new(&docker, "gone")?;
     trial.define(&sessions())?;
     succeeded(trial.engine(&["apply"])?.output().await?)?;
     let original = stored(&trial).await?;
     connected(&trial, &original).await?.set(KEY, WORD).await?;
 
-    let away = aside.path().join("away");
-    fs_err::rename(trial.root.path(), &away)?;
-    let (own, none) = (docker.api().info().await?.id.ok_or("the engine has no ID")?, json!({ "Volumes": [] }));
-    succeeded(pruned_by(&trial, &unique("engine"), none.clone()).await?)?;
+    let away = TempDir::new_in(trial.root.path().with_file_name(""))?;
+    fs_err::rename(trial.root.path(), away.path())?;
+    let own = docker.api().info().await?.id.ok_or("the engine has no ID")?;
+    succeeded(pruned_by(&trial, &unique("engine"), json!({ "Volumes": [] })).await?)?;
     assert_eq!(docker.project_containers(&trial.project).await?, [], "containers of the gone checkout, while another engine is selected");
     let Output { status, stderr, .. } = pruned_by(&trial, &own, json!({ "Volumes": [], "Warnings": ["volume driver unavailable"] })).await?;
     assert_eq!(ExitCode::try_from(status).ok(), Some(ExitCode::Unavailable), "{}", String::from_utf8_lossy(&stderr));
-    fs_err::rename(&away, trial.root.path())?;
+    fs_err::rename(away.path(), trial.root.path())?;
     succeeded(trial.engine(&["apply"])?.output().await?)?;
     assert_eq!(connected(&trial, &original).await?.get(KEY).await?.as_deref(), Some(WORD), "the returned checkout answers its former login");
 
     fs_err::remove_dir_all(trial.root.path())?;
-    succeeded(pruned_by(&trial, &own, none).await?)?;
+    succeeded(pruning(&trial)?.output().await?)?;
+    let held = docker.observe_project(&trial.project, NonZero::<usize>::MIN).await.map_err(|errors| format!("{errors:?}"))?;
+    assert!(!held.volumes.is_empty() && trial.state().await?.checkout.is_some());
+    for volume in held.volumes.iter().filter(|volume| trial.project.owns(Some(&volume.labels))) {
+        docker.remove_observed_volume(volume).await?;
+    }
+    succeeded(pruning(&trial)?.output().await?)?;
     assert_eq!(trial.state().await?.checkout, None, "its own engine accounts for every volume");
     Ok(())
 }
@@ -115,7 +123,7 @@ async fn prune_ends_an_expired_container_of_a_checkout_while_another_engine_is_s
 
 #[tokio::test]
 async fn prune_passes_by_a_checkout_that_applies_and_takes_it_once_that_ends() -> Result<(), Box<dyn Error>> {
-    let (docker, aside) = (local_docker().await?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
+    let docker = local_docker().await?;
     let Host::Socket(engine) = docker.host() else { return Err("the engine has no local socket".into()) };
     let [busy, idle] = [Checkout::new(&docker, "busy")?, Checkout::new(&docker, "idle")?];
     busy.define(&sessions())?;
@@ -129,16 +137,17 @@ async fn prune_passes_by_a_checkout_that_applies_and_takes_it_once_that_ends() -
     let _silent = wire::http(&socket, engine, &line, |_, _| true)?;
     let mut apply = busy.engine(&["apply"])?.env("DOCKER_HOST", format!("unix://{}", socket.display())).spawn()?;
     assert_eq!(line.until_killed(apply.wait()).await.transpose()?, None, "the apply waits for Docker's first answer");
-    let away = aside.path().join("away");
-    fs_err::rename(busy.root.path(), &away)?;
+    let away = TempDir::new_in(busy.root.path().with_file_name(""))?;
+    fs_err::rename(busy.root.path(), away.path())?;
     fs_err::remove_dir_all(idle.root.path())?;
     succeeded(pruning(&busy)?.output().await?)?;
     assert_eq!(docker.project_containers(&idle.project).await?, [], "containers of the idle checkout");
     assert_eq!(connected(&busy, &original).await?.get(KEY).await?.as_deref(), Some(WORD), "the applying checkout still serves");
     assert_eq!(apply.try_wait()?, None, "the apply outlasts the prune");
-    apply.kill().await?;
+    signal_worker(&apply, Signal::KILL)?;
+    apply.wait().await?;
 
-    fs_err::rename(&away, busy.root.path())?;
+    fs_err::rename(away.path(), busy.root.path())?;
     succeeded(pruning(&busy)?.output().await?)?;
     assert_eq!(connected(&busy, &original).await?.get(KEY).await?.as_deref(), Some(WORD), "the returned checkout still serves");
     fs_err::remove_dir_all(busy.root.path())?;

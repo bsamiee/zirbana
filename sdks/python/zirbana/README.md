@@ -2,33 +2,48 @@
 
 `zirbana` lets a team declare its backend in Python: the apps, the PostgreSQL databases, caches, buckets and queues they need, and the Linux machines that run them. `zirbana up` starts that definition on a laptop, and `zirbana apply` deploys it over SSH. Apps also use this package to send and handle jobs, and tests to get a real PostgreSQL database.
 
+Download the [installation bundle](https://github.com/bsamiee/zirbana/blob/main/README.md#01-start) with GitHub CLI. For Python, use `uv` to install the command from the matching wheel. Set `platform` to `linux-x64`, `linux-arm64` or `darwin-arm64`.
+
 ```sh
-uv add zirbana
+uv tool install --python 3.15 "$bundle"/wheels/engine-"$platform"/*.whl
+export PATH="$(uv tool dir --bin):$PATH"
+export ZIRBANA_ENGINE_ASSETS="$bundle/engines"
 ```
 
 - Python 3.15 or later, on Linux (x64, arm64) or a Mac with Apple silicon
 - Docker on your computer. [Without one](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#06-docker), Zirbana installs it
-- Psycopg to send jobs, which `uv add 'zirbana[postgres]'` installs
+- Psycopg to send jobs or commit worker writes, included with the `postgres` extra
 
-No version is on PyPI before the first release. Until then, [install the package from a checkout](#051-checkout).
+Use `zirbana` outside an active virtual environment to run `backend.py` with the tool's Python. To import the SDK from an app on both macOS and Linux, add `find-links = ["vendor/zirbana"]` to `[tool.uv]` in `pyproject.toml`. Keep the wheels and lockfile in the repository.
+
+```sh
+mkdir -p vendor/zirbana
+cp "$bundle"/wheels/engine-*/*.whl vendor/zirbana/
+uv add "zirbana[postgres]==$version"
+```
+
+To develop the SDK itself, [install it from a checkout](#051-checkout).
 
 ## [01]-[DECLARE]
 
 Write `backend.py` in the folder of your project. `project` is the backend, here with one app and its database.
 
 ```python
-from zirbana import app, backend, environment, machine, postgres, python, ssh
+from zirbana import app, backend, connection_field, environment, machine, postgres, python, ssh
 
 shop = app(
     "shop",
     python("./shop"),
     resources={"db": postgres()},
+    env={"DATABASE_URL": connection_field("db", "poolUrl")},
     processes={"web": {"entry": ["python", "-m", "shop"], "port": 8080}},
 )
 host = machine("web", ssh(host="203.0.113.7"))
 
 project = backend("studio", shop, environment("production", host))
 ```
+
+Database clients can read `DATABASE_URL` from the environment. Write `connection_field("db", "poolUrl", app=shop)` in a container or daemon that uses the shop's login.
 
 `zirbana up` writes the module `app_resources` into the package of the app, and so does `zirbana generate`. `shop/shop/__main__.py` reads its connection from this module:
 
@@ -54,11 +69,11 @@ HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
 `shop` is a uv project that depends on `psycopg[binary]`, and `uv.lock` stands in its folder or above. Start everything, and ask the app from a second terminal:
 
 ```sh
-uv run zirbana up
+zirbana up
 curl http://127.0.0.1:8080/
 ```
 
-It answers `shop_db`. To [deploy](https://github.com/bsamiee/zirbana/blob/main/README.md#03-deploy), run `uv run zirbana plan production`, which shows what changes, and then `uv run zirbana apply production`.
+It answers `shop_db`. To [deploy](https://github.com/bsamiee/zirbana/blob/main/README.md#04-deploy), run `zirbana plan production` to see what changes, then `zirbana apply production`.
 
 Databases start empty under a new name, unless you state the old one in [`aliases`](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#021-aliases). Your computer records what is deployed in `~/.zirbana`, and no other computer can continue without that record. Name a [store](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#05-stores) in `state` before a second person deploys.
 
@@ -78,10 +93,12 @@ from zirbana.jobs import send
 def place_order(order: str) -> None:
     with psycopg.connect(get_db().pool_url) as db:
         db.execute("INSERT INTO orders (id) VALUES (%s)", (order,))
-        send(db, get_receipts(), {"order": order}, delay=timedelta(minutes=5))
+        send(db, get_receipts(), {"order": order}, delay=timedelta(minutes=5), key=order, key_retention=timedelta(days=1))
 ```
 
 On an `AsyncConnection`, await `send`. On a connection with `autocommit`, open a transaction first, or the job stays when a later statement fails.
+
+Queues reserve `key` while a job is unfinished. Set `key_retention` to preserve the reservation after success, failure or cancellation, even past payload expiry. Duplicate sends return the original job ID in the receiving database. Forwarded sends return the outbox ID before the receiver checks for duplicates. Streams use keys for ordering and reject `key_retention`.
 
 State the JSON Schema of the messages as `message` of the queue or stream in the definition. For a type checker, `send` then accepts that type alone, and `job.payload` of a `Job[ReceiptsMessage]` has it. The types check your code, not the jobs a queue already holds. Without a schema, both are `object`.
 
@@ -102,11 +119,16 @@ async def handle(job: Job) -> None:
 asyncio.run(work(get_receipts(), handle, slots=10, handler_timeout=timedelta(minutes=2)))
 ```
 
-Jobs run at least once, and attempts of one job can overlap. `job.id` is the same on every attempt, so pass it to an outside service as its idempotency key.
+Jobs run at least once, and attempts of one job can overlap. For a single delivery, pass `job.id` to a supplier that deduplicates requests for the full retry period.
 
 - Raise to repeat a job after a wait, and return `Failed(reason)` to give up
 - After 5 failed attempts, which can take only 15 seconds, a job is a dead letter. Set `retry` to survive longer outages
-- Queues delete their dead letters after 7 days, unless `retention` states otherwise
+- Dead letters stay until an operator releases them or monitoring releases them after alert delivery
+- Released letters expire after the queue's `retention` from failure, seven days by default. Unresolved effects keep the letter from expiring
+- Use the queue, `--job` and `--finished` from `queue dead` to replay, release or discard a failure
+- `queue replay` resets attempts and keeps the job ID and steps. Cancellation or another job's reservation of the key blocks replay
+- Resolve pending effects with the supplier before `queue discard` deletes their keys and receipts
+- Seeking a stream back replaces delivery history and can repeat effects
 - State a `handler_timeout`. Without one, a handler that hangs keeps its job and slot forever
 - When you catch the error of a failed `job.step`, return `Failed` or `Retry`, as the attempt can no longer complete
 - Let `CancelledError` pass. Handlers that catch it run on beside the next attempt
@@ -114,24 +136,79 @@ Jobs run at least once, and attempts of one job can overlap. `job.id` is the sam
 - Outside the main thread, or beside a SIGTERM handler of your own, pass an `asyncio.Event` as `shutdown` and set it to stop
 - `work` raises when its database refuses it or its engine ends. Let the process exit, and its container starts again
 
-Record each effect of a job as a step. Steps run side by side, and an effect can take steps of its own. `charge`, `label` and `mail` are async functions of the app.
+Record work as steps. Ordinary steps can run side by side and call other steps. Here `quote`, `label` and `mail` are async functions of the app.
 
 ```python
 async def handle(job: Job) -> None:
-    payment, printed = await asyncio.gather(
-        job.step("charge", lambda: charge(job.payload, f"{job.id}/charge")),
+    price, printed = await asyncio.gather(
+        job.step("quote", lambda: quote(job.payload)),
         job.step("label", lambda: label(job.payload)),
     )
     await job.sleep(timedelta(hours=1))
-    await job.step("mail", lambda: mail(payment, printed, f"{job.id}/mail"))
+    await job.step("mail", lambda: mail(price, printed, job.idempotency_key("mail")))
 ```
 
-Pass `job.id` with the name of the step as the key of an outside service, as an effect that was not recorded runs again.
+`job.idempotency_key(name)` gives the same key anywhere in this job, including inside nested steps and across retries. Give each distinct request a distinct name.
 
-- After a retry the handler starts from its first line, and recorded steps return their result without running
-- Give an inner step a name that no other step of the job has
+- Retries restart the handler and read recorded results. Ordinary steps can repeat if the worker dies before recording them
+- Calls of each name count within their enclosing step. Replaying a recorded parent skips its children
+- Unfinished parents must read their recorded children again before finishing
 - `sleep` and `wait` suspend the job once the steps before them are recorded. Inside an effect they are refused
 - When a step fails, the ones beside it are still recorded. Later calls of `step`, `sleep` and `wait` in that attempt fail too
+
+`step_in_transaction` records a result with the app's writes. Make `complete_in_transaction` the last operation to commit final writes with job completion. Both require the database that holds the job. Here Shop declares a private queue beside its orders table.
+
+```python
+from zirbana import postgres, queue
+
+resources = {
+    "db": postgres(),
+    "receipts": queue(message={"type": "object", "properties": {"order": {"type": "string"}}, "required": ["order"]}),
+}
+```
+
+Give each operation an idle psycopg `AsyncConnection`. Use the supplied connection for every write and let the SDK commit or roll back.
+
+```python
+import asyncio
+from psycopg import AsyncConnection
+from shop.app_resources import ReceiptsMessage, get_db, get_receipts
+from shop.payments import charge_order, find_charge
+from zirbana.jobs import Job, work
+
+
+async def handle(job: Job[ReceiptsMessage]) -> None:
+    order = job.payload["order"]
+
+    async def reserve(transaction: AsyncConnection) -> None:
+        await transaction.execute("UPDATE orders SET reserved = true WHERE id = %s", (order,))
+
+    async with await AsyncConnection.connect(get_db().pool_url) as connection:
+        await job.step_in_transaction("reserve", connection, reserve)
+
+    payment = await job.step_external("charge", find_charge, lambda key: charge_order(order, key))
+
+    async def complete(transaction: AsyncConnection) -> None:
+        await transaction.execute("UPDATE orders SET receipt = %s WHERE id = %s", (payment["id"], order))
+
+    async with await AsyncConnection.connect(get_db().pool_url) as connection:
+        await job.complete_in_transaction(connection, complete)
+
+
+asyncio.run(work(get_receipts(), handle))
+```
+
+`step_external` reserves a key for this occurrence of the step under its parent before calling `charge_order`. Pass that key to the supplier. After an interruption, `find_charge` receives the same key and any saved receipt. It must also work when the worker lost the reply before saving a receipt.
+
+- You can call `step_external` inside `step` or `step_in_transaction`. Rolling back the database transaction leaves the supplier request in place
+- Successful lookups skip dispatch. Supplier callbacks cannot run nested steps, sleeps or waits
+- Return `EffectApplied(result, receipt)` for an applied charge. The receipt is optional
+- Return `EffectUnknown(receipt)` to retry lookup with any saved receipt. `EffectUnknownError` reports the key and receipt
+- Return `"absent"` only when lookup confirms no request exists and repeating the request is safe
+- Timeouts and expired supplier records leave the outcome unknown
+- New jobs get new effect keys. Keep one charge per order in application data if resubmissions can outlive the queue key
+- After a lost commit reply, the SDK reads back the step or completion
+- Let the worker retry after `CommitUnknownError`, which identifies the job and delivery if the lookup fails
 
 [Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) explains queues, workflows, schedules and streams. Read it before you change the [steps](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md#05-workflows) of a handler, as open jobs can fail.
 
@@ -152,39 +229,55 @@ def test_finds_a_similar_word() -> None:
 
 For the tables, extensions and settings of an app, pass `fixtures.db` from its `app_resources` in place of `postgres(...)`. [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) lists what a fixture contains and what it cannot test.
 
-- Fixtures hold no rows and no queue. Test jobs and other services under `uv run zirbana exec app:shop -- <command>`
+- Fixtures hold no rows and no queue. Test jobs and other services under `zirbana exec app:shop -- <command>`
 - `instance="own"` starts a server for one fixture, to count connections or change logins
 - Tests that start outside the project pass `engine=Engine(directory="/srv/studio")`
 - `fixture` blocks while the database starts, also in an async test
 
 ## [04]-[COMMANDS]
 
-`Engine` runs any [command](https://github.com/bsamiee/zirbana/blob/main/cli/README.md) from a program.
+`Engine.invoke` takes typed operation arguments and returns a result or a failure with any partial result. Project commands search upward from `directory` for the nearest definition. This example starts a deployment and follows its run.
 
 ```python
-import json
+import asyncio
 from zirbana.engine import Engine
+from zirbana.operations import APPLY, RUN_FOLLOW
 
-engine = Engine(directory="/srv/studio")
-plan = engine.run("plan", "production", "--json")
-plan.check_returncode()
-print(json.loads(plan.stdout))
+async def main() -> None:
+    engine = Engine(directory="/srv/studio")
+    started = await engine.invoke(APPLY, {"environment": "production", "detach": True})
+    if started["status"] == "failed":
+        print(started["failure"])
+    elif started["result"]["kind"] == "receipt":
+        run = started["result"]["value"]
+        print(run)
+        followed = await engine.invoke(RUN_FOLLOW, {"id": run["id"], "environment": run["environment"]}, on_progress=print)
+        print(followed["result"]["status"] if followed["status"] == "completed" else followed["failure"])
+
+asyncio.run(main())
 ```
 
-- `run` does not raise when a command fails, so look at its [exit status](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#03-results)
+- Import operation constants and types from `zirbana.operations`
+- Read `failure["diagnostics"]` for messages and source positions
+- `failure.get("run")` identifies an accepted run. Use `RUN_RESUME` if the worker failed to start
+- For `EXEC`, `CONNECT` and `LOGS`, inspect `result["exitCode"]`, `result["signal"]` and `result["interruption"]` even on a completed call
+- Keep `environment` and `id` for `RUN_FOLLOW`, `RUN_RESUME` and `RUN_CANCEL`
+- Cancelling a follow stops the call and leaves the worker running. Use `RUN_CANCEL` to request a stop
+- Read `status["state"]` in a completed follow. When it is `"failed"`, read `status["failure"].get("partial")`
+- `on_progress` receives changes in order. To follow again, pass the last processed `runEvent` sequence as `after`
+- While `UP` follows local edits, a `session` event carries the current processes and ports in `event["value"]`
+- `run` returns the exit status and bytes of a [command](https://github.com/bsamiee/zirbana/blob/main/cli/README.md)
 - `start` returns a `Popen`, for `logs --follow` and commands that need a terminal
-
-When you stop an `apply`, a part of its changes is made. [Repeat it](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#041-apply_stopped) for the rest.
 
 ## [05]-[ENGINE]
 
 Commands, workers and fixtures run in the engine, a native program. The wheel contains it. `executable` of an `Engine` names another one.
 
-Update `zirbana` in the project and in each app that handles jobs together. The engine refuses a definition of another version, and a worker whose protocol differs.
+See [definition versions](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md) for SDK releases the engine reads. Keep packages that handle jobs on the worker protocol of their engine.
 
 ### [05.1]-[CHECKOUT]
 
-Install the package from the checkout. This compiles the engine, so run it in the [shell of the repository](https://github.com/bsamiee/zirbana/blob/main/README.md#02-run), which has Rust.
+Install the package from the checkout. This compiles the engine, so run it in the [shell of the repository](https://github.com/bsamiee/zirbana/blob/main/README.md#03-run), which has Rust.
 
 ```sh
 uv add --editable '/path/to/zirbana/sdks/python/zirbana[postgres]'

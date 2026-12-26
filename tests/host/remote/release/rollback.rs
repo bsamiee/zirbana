@@ -3,11 +3,15 @@ use core::iter;
 use std::collections::BTreeMap;
 
 use rstest::rstest;
+use rustix::process::Signal;
 use serde_json::{Value, json};
+use sysexits::ExitCode;
 use tokio::time::timeout;
-use zirbana_postgres::installation::PORT;
+use zirbana_deployment::rollback::RestoreError;
 
-use super::{Trial, WITHIN, creates_application, prepared, source, succeeded};
+use super::{Trial, creates_application, source};
+use crate::support::machine::WITHIN;
+use crate::support::{signal_worker, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -46,40 +50,39 @@ async fn an_app_returns_to_a_release_unless_one_of_its_own_tasks_ran_since() -> 
         Value::Array(web.into_iter().chain([json!({ "id": "app:api", "source": source(), "processes": { "serve": serve(api) } })]).collect())
     };
     let first = versions.first().map(|version| apps(0, version)).ok_or("no version")?;
-    Box::pin(prepared("return-tasks", (first.clone(), json!([]), None), async |trial| {
-        let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
-        let declared = fs_err::read_to_string(&definition)?;
-        assert!(declared.contains(PLACED), "{declared}");
-        let (mut releases, mut wrong) = (Vec::<BTreeMap<&str, String>>::new(), Vec::new());
-        for (index, version) in versions.iter().enumerate() {
-            let placed = if version.web.is_some() { PLACED } else { r#""place":[]"# };
-            fs_err::write(&definition, declared.replace(&first.to_string(), &apps(index, version).to_string()).replace(PLACED, placed))?;
-            if version.is_killed {
-                trial.machine.written();
-                trial.machine.holding.send_replace(creates_application);
-                let mut controller = trial.command(&trial.author, &["apply", &environment]).spawn()?;
-                timeout(WITHIN, trial.machine.application_create()).await??;
-                controller.kill().await?;
-                trial.machine.holding.send_replace(|_| false);
-            } else {
-                timeout(WITHIN, trial.command(&trial.author, &["apply", &environment]).output()).await??;
-            }
-            let state = trial.state().await?;
-            let release = |app: &'static str| Some((app, state.record(&format!("app:{app}/release").parse().ok()?)?.standing.as_ref()?.id.to_string()));
-            releases.push(["web", "api"].into_iter().filter_map(release).collect());
-            for &(app, to, is_allowed) in version.returns {
-                let to_release = releases.get(to).and_then(|held| held.get(app)).ok_or_else(|| format!("{app} has no release in version {to}"))?;
-                let planned = timeout(WITHIN, trial.command(&trial.author, &["rollback", &environment, "--to", to_release]).output()).await??;
-                let refused = String::from_utf8_lossy(&planned.stderr).contains("ran a task after that release");
-                if (planned.status.success(), refused) != (is_allowed, !is_allowed) {
-                    wrong.push(format!("in version {index}, {app} to version {to}, allowed should be {is_allowed}: {}{}", planned.status, String::from_utf8_lossy(&planned.stderr)));
-                }
+    let trial = &mut Trial::start("return-tasks", &first).await?;
+    let (definition, environment) = (trial.machine.author.path().join("backend.ts"), "production");
+    let declared = fs_err::read_to_string(&definition)?;
+    assert!(declared.contains(PLACED), "{declared}");
+    let (mut releases, mut wrong) = (Vec::<BTreeMap<&str, String>>::new(), Vec::new());
+    for (index, version) in versions.iter().enumerate() {
+        let placed = if version.web.is_some() { PLACED } else { r#""place":[]"# };
+        fs_err::write(&definition, declared.replace(&first.to_string(), &apps(index, version).to_string()).replace(PLACED, placed))?;
+        if version.is_killed {
+            trial.written();
+            trial.holding.send_replace(creates_application);
+            let mut controller = trial.machine.engine(&["apply", environment]).spawn()?;
+            timeout(WITHIN, trial.application_create()).await??;
+            signal_worker(&controller, Signal::KILL)?;
+            controller.wait().await?;
+            trial.holding.send_replace(|_| false);
+        } else {
+            timeout(WITHIN, trial.machine.engine(&["apply", environment]).output()).await??;
+        }
+        let state = trial.machine.state().await?;
+        let release = |app: &'static str| Some((app, state.record(&format!("app:{app}/release").parse().ok()?)?.standing.as_ref()?.id.to_string()));
+        releases.push(["web", "api"].into_iter().filter_map(release).collect());
+        for &(app, to, is_allowed) in version.returns {
+            let to_release = releases.get(to).and_then(|held| held.get(app)).ok_or_else(|| format!("{app} has no release in version {to}"))?;
+            let planned = timeout(WITHIN, trial.machine.engine(&["rollback", environment, "--to", to_release]).output()).await??;
+            let refused = String::from_utf8_lossy(&planned.stderr).contains("ran a task after that release");
+            if (planned.status.success(), refused) != (is_allowed, !is_allowed) {
+                wrong.push(format!("in version {index}, {app} to version {to}, allowed should be {is_allowed}: {}{}", planned.status, String::from_utf8_lossy(&planned.stderr)));
             }
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
-        Ok(())
-    }))
-    .await
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
 }
 
 #[rstest]
@@ -94,19 +97,17 @@ async fn a_rollback_runs_no_task_again_that_its_release_finished(#[case] case: &
     };
     let first = app("one", json!({ "migrate": { "entry": ["sh", "-c", "echo first"], "run": "release" } }));
     let second = app("two", beside);
-    Box::pin(prepared(case, (first.clone(), json!([]), None), async |trial| {
-        let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
-        let run = async |held: &mut Trial, arguments: &[&str]| -> Result<usize, Box<dyn Error>> {
-            succeeded(timeout(WITHIN, held.command(&held.author, arguments).output()).await??)?;
-            Ok(held.machine.written().iter().filter(|write| creates_application(write) && write.contains(".app.web.migrate")).count())
-        };
-        assert_eq!(run(trial, &["apply", &environment]).await?, 1, "the first release migrates");
-        fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace(&first.to_string(), &second.to_string()))?;
-        assert_eq!(run(trial, &["apply", &environment]).await?, started, "the second release states no task");
-        assert_eq!(run(trial, &["rollback", "--apply", &environment]).await?, 0, "the migration of the first release has run");
-        Ok(())
-    }))
-    .await
+    let trial = &mut Trial::start(case, &first).await?;
+    let (definition, environment) = (trial.machine.author.path().join("backend.ts"), "production");
+    let run = async |held: &mut Trial, arguments: &[&str]| -> Result<usize, Box<dyn Error>> {
+        succeeded(timeout(WITHIN, held.machine.engine(arguments).output()).await??)?;
+        Ok(held.written().iter().filter(|write| creates_application(write) && write.contains(".app.web.migrate")).count())
+    };
+    assert_eq!(run(trial, &["apply", environment]).await?, 1, "the first release migrates");
+    fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace(&first.to_string(), &second.to_string()))?;
+    assert_eq!(run(trial, &["apply", environment]).await?, started, "the second release states no task");
+    assert_eq!(run(trial, &["rollback", "--apply", environment]).await?, 0, "the migration of the first release has run");
+    Ok(())
 }
 
 #[tokio::test]
@@ -118,42 +119,37 @@ async fn a_rollback_never_changes_a_schema() -> Result<(), Box<dyn Error>> {
         json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": { "structure": { "folder": "sql", "allow": ["drop-column"] } } } },
         "processes": { "serve": { "entry": ["sh", "-c", format!("echo {word}; exec sleep infinity")] } } })
     };
-    Box::pin(prepared("return-schema", (json!([app("one")]), json!([]), None), async |trial| {
-        let (definition, environment, folder) = (trial.author.path().join("backend.ts"), trial.environment.to_string(), trial.author.path().join("sql"));
-        fs_err::create_dir(&folder)?;
-        let run = async |arguments: &[&str]| -> Result<String, Box<dyn Error>> {
-            let output = timeout(WITHIN, trial.command(&trial.author, arguments).output()).await??;
-            Ok(format!("{}\n{}{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)))
-        };
-        let schema = |text: &str| fs_err::write(folder.join("note.sql"), text);
-        let columns = async || -> Result<Vec<String>, Box<dyn Error>> {
-            let columns = "SELECT attname::text FROM pg_attribute WHERE attrelid = 'note'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum";
-            Ok(sqlx::query_scalar(columns).fetch_all(&mut trial.database(PORT).await?).await?)
-        };
-        for (word, text) in [("one", FIRST), ("two", SECOND), ("three", SECOND)] {
-            schema(text)?;
-            fs_err::write(&definition, ["one", "two", "three"].iter().fold(fs_err::read_to_string(&definition)?, |held, earlier| held.replace(&format!("echo {earlier};"), &format!("echo {word};"))))?;
-            succeeded(timeout(WITHIN, trial.command(&trial.author, &["apply", &environment]).output()).await??)?;
-        }
-        let first = trial.state().await?.history().last().map(|committed| committed.release.revision.id.to_string()).ok_or("no first release")?;
-        let mut changed = Vec::new();
-        for (case, reviewed, later, returning) in [
-            ("the files of the target release are checked out", FIRST, FIRST, &["rollback", "--apply", "--to", &first, &environment][..]),
-            ("the files hold an edit nobody applied", UNAPPLIED, UNAPPLIED, &["rollback", "--apply", &environment]),
-            ("the files changed after the rollback was saved", SECOND, UNAPPLIED, &["apply", "--plan", "back.json"]),
-        ] {
-            schema(reviewed)?;
-            run(&["rollback", "--out", "back.json", &environment]).await?;
-            schema(later)?;
-            let applied = columns().await?;
-            let answer = run(returning).await?;
-            let found = columns().await?;
-            if found != applied {
-                changed.push(format!("{case}: {applied:?} became {found:?} after {answer}"));
-            }
-        }
-        assert!(changed.is_empty(), "{changed:#?}");
-        Ok(())
-    }))
-    .await
+    let trial = &mut Trial::start("return-schema", &json!([app("one")])).await?;
+    let (definition, environment, folder) = (trial.machine.author.path().join("backend.ts"), "production", trial.machine.author.path().join("sql"));
+    fs_err::create_dir(&folder)?;
+    let run = async |arguments: &[&str]| -> Result<_, Box<dyn Error>> { Ok(timeout(WITHIN, trial.machine.engine(arguments).output()).await??) };
+    let schema = |text: &str| fs_err::write(folder.join("note.sql"), text);
+    let columns = async || -> Result<Vec<String>, Box<dyn Error>> {
+        let columns = "SELECT attname::text FROM pg_attribute WHERE attrelid = 'note'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum";
+        Ok(sqlx::query_scalar(columns).fetch_all(&mut trial.machine.postgres("web_db").await?).await?)
+    };
+    let declared = fs_err::read_to_string(&definition)?;
+    for (word, text) in [("one", FIRST), ("two", SECOND), ("three", SECOND)] {
+        schema(text)?;
+        fs_err::write(&definition, declared.replace(&app("one").to_string(), &app(word).to_string()))?;
+        succeeded(run(&["apply", environment]).await?)?;
+    }
+    let first = trial.machine.state().await?.history().last().map(|committed| committed.release.revision.id.to_string()).ok_or("no first release")?;
+    schema(FIRST)?;
+    let refused = run(&["rollback", "--apply", "--to", &first, environment]).await?;
+    let reason = String::from_utf8_lossy(&refused.stderr);
+    let incompatible = RestoreError::Schema(Box::new("app:web/database:db".parse()?));
+    assert_eq!((ExitCode::try_from(refused.status), reason.contains(&incompatible.to_string())), (Ok(ExitCode::DataErr), true), "{reason}");
+    assert_eq!(columns().await?, ["id", "body"]);
+
+    schema(UNAPPLIED)?;
+    succeeded(run(&["rollback", "--apply", environment]).await?)?;
+    assert_eq!(columns().await?, ["id", "body"]);
+
+    schema(SECOND)?;
+    succeeded(run(&["rollback", "--out", "back.json", environment]).await?)?;
+    schema(UNAPPLIED)?;
+    succeeded(run(&["apply", "--plan", "back.json"]).await?)?;
+    assert_eq!(columns().await?, ["id", "body"]);
+    Ok(())
 }

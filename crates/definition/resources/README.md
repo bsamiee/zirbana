@@ -1,6 +1,8 @@
 # [RESOURCES]
 
-`zirbana-resources` reads the connections of a program from environment variables into types that a library can accept, such as a PostgreSQL database or a bucket. One error names every variable that is missing or malformed. It opens no connection, has no dependencies and builds on stable Rust.
+`zirbana-resources` reads connection details from environment variables into Rust records. One error names every variable that is missing or malformed. The crate opens no connection, has no dependencies and builds on stable Rust.
+
+Add the crate from a local checkout with `cargo add --path /path/to/Zirbana/crates/definition/resources`.
 
 ```rust
 use zirbana_resources::{RelationalDatabase, Resource, Unset};
@@ -21,24 +23,23 @@ fn main() -> Result<(), Unset> {
 In a Zirbana project, `zirbana generate` writes these constants for each app that depends on this crate. [SHAPE](../../../docs/SHAPE.md#03-app_access) says when to use `url`, `pool_url` or `read_url`.
 
 - `read` looks at the environment each time you call it and keeps nothing
-- `read_from` takes the variables from a function, such as a map in a test: `DB.read_from(|name| values.get(name))`
+- `DB.read_from(|name| values.get(name))` leaves the map intact for another read
+- `DB.read_from(|name| values.remove(name))` moves values in declaration order. Failed reads still consume all available values
 - Ports, whole numbers and flags have one spelling, so `080`, `+80` and `True` are malformed. An empty text is a value
 
 After `read`, the error advises to start the program with `zirbana exec`. Outside of a Zirbana project, call `read_from(|name| std::env::var_os(name))`, which leaves this out.
 
 ## [01]-[RECORDS_OF_YOUR_OWN]
 
-State each field once with its type and the end of its variable's name.
+State each field once with its type and the end of its variable's name. Fields share the visibility of the record.
 
 ```rust
 use zirbana_resources::{RelationalDatabase, Resource, Secret, Unset, Value, Variables, record};
 
 record! {
-    /// What the search service needs.
     pub struct Search {
         database: RelationalDatabase = "DATABASE",
         token: Secret = "TOKEN",
-        /// Seconds to wait for an answer.
         timeout: Seconds = "TIMEOUT",
     }
 }

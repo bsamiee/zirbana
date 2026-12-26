@@ -4,15 +4,19 @@ use croner::CronError;
 use croner::parser::{CronParser, FixedTimeRule, Seconds, Year};
 use jiff::fmt::temporal::{DateTimeParser, DateTimePrinter};
 use jiff::{SignedDuration, Span, SpanRelativeTo, Timestamp, tz::TimeZone};
-use serde::{Deserialize, Deserializer, Serialize, de::Error};
-use serde_with::{DeserializeAs, DeserializeFromStr, SerializeDisplay};
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "runtime")]
+use serde::{Deserializer, de::Error};
+#[cfg(feature = "runtime")]
+use serde_with::DeserializeAs;
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [DURATIONS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema), schemars(with = "String"))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(with = "String"))]
 #[serde(try_from = "Span")]
 pub struct PositiveDuration(#[serde(serialize_with = "jiff::fmt::serde::unsigned_duration::required::serialize")] Duration);
 
@@ -44,8 +48,10 @@ impl TryFrom<Span> for PositiveDuration {
 #[error("`{0:#}` is not a span of time above zero in whole microseconds, up to a thousand years and with no month or year")]
 pub struct DurationError(pub Span);
 
+#[cfg(feature = "runtime")]
 pub(crate) struct NonnegativeDuration;
 
+#[cfg(feature = "runtime")]
 impl<'de> DeserializeAs<'de, Duration> for NonnegativeDuration {
     fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
         duration_with_fixed_days(Span::deserialize(deserializer)?).map(|length| length.max(SignedDuration::ZERO).unsigned_abs()).map_err(D::Error::custom)
@@ -55,7 +61,7 @@ impl<'de> DeserializeAs<'de, Duration> for NonnegativeDuration {
 // --- [CRON]
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
     pub cron: Cron,
@@ -70,7 +76,7 @@ impl From<Cron> for Schedule {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum MissedTimes {
     #[default]
@@ -80,7 +86,7 @@ pub enum MissedTimes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display, SerializeDisplay, DeserializeFromStr)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema), schemars(with = "String"))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(with = "String"))]
 #[display("{text}")]
 pub struct Cron {
     expression: Box<croner::Cron>,

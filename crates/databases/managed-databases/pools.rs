@@ -8,7 +8,7 @@ use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Answer, Team};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{CONCURRENT_READS, Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Submission, Supplier};
+use zirbana_accounts::{CONCURRENT_READS, Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Standing, Submission, Supplier};
 
 use crate::servers::digitalocean::{Cluster, Credentials, slug};
 use crate::servers::{Endpoint, Engine, Role, Server};
@@ -34,11 +34,27 @@ pub struct Request<'input> {
     pub size: NonZero<u32>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Change<'input> {
+    pub target: Request<'input>,
+    pub previous_database: Option<&'input str>,
+}
+
 impl Resource for Pool {
     type Request<'input> = Request<'input>;
-    type Change<'input> = NonZero<u32>;
+    type Change<'input> = Change<'input>;
 
-    fn compare(found: &Observation<Self>, size: &NonZero<u32>, _: Provider) -> Standing { if found.observed.size == *size { Standing::Settled } else { Standing::Differs } }
+    fn compare(found: &Observation<Self>, change: &Change<'_>, _: Provider) -> Standing {
+        let Change { target, previous_database } = *change;
+        let pool = &found.observed;
+        match pool.database.as_str() {
+            _ if !found.ready => Standing::Refused(Refusal::State("the pool is not in transaction mode")),
+            db if pool.server != target.server.identity.id || pool.user.as_deref() != Some(target.user) || db != target.database && Some(db) != previous_database =>
+                Standing::Refused(Refusal::State("the pool serves another database or login")),
+            db if db == target.database && pool.size == target.size => Standing::Settled,
+            _ => Standing::Differs,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -68,28 +84,56 @@ impl ConnectionPool {
 #[async_trait]
 impl Supplier<Pool> for Team {
     fn list(&self) -> Discovery<'_, Pool> {
-        let clusters = self.client.rows::<Cluster>(["databases"], []).try_filter(|cluster| ready(cluster.engine == slug(Engine::Postgres)));
-        let pools = clusters.map_ok(async |cluster| list_for_server(self, &cluster.id).await).try_buffered(CONCURRENT_READS);
+        let clusters = self
+            .client
+            .rows::<Cluster>(["databases"], [])
+            .try_filter(move |cluster| ready(cluster.engine == slug(Engine::Postgres) && self.location().region.as_ref().is_none_or(|region| region == &cluster.region)));
+        let pools = clusters
+            .map_ok(async |cluster| {
+                let pools = list_for_server(self, &cluster.id).await?;
+                Ok(pools.into_iter().map(move |mut pool| {
+                    pool.location.region = Some(cluster.region.clone());
+                    pool
+                }))
+            })
+            .try_buffered(CONCURRENT_READS);
         pools.map_ok(|observed| stream::iter(observed).map(Ok)).try_flatten().boxed()
     }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Pool>>, ProviderError> {
-        let Lookup::Id(id) = lookup else { return lookup.select(Provider::Digitalocean, self.list()).await };
-        let path @ [_, server, ..] = pool_path(id)?;
-        Ok(self.client.find::<Answer<ConnectionPool>>(path).await?.map(|answer| answer.item.observe(server)))
+        match lookup {
+            Lookup::Owner(_) => lookup.select(Provider::Digitalocean, self.list()).await,
+            Lookup::Id(id) => {
+                let path @ [_, server, ..] = pool_path(id)?;
+                Ok(self.client.find::<Answer<ConnectionPool>>(path).await?.map(|answer| answer.item.observe(server)))
+            }
+        }
     }
 
     fn marks(&self) -> bool { false }
 
+    async fn recover(&self, request: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Pool>>, ProviderError> {
+        let id = format!("{}/{}", request.server.identity.id, Owner::name("pool", owner));
+        let found = Supplier::<Pool>::find(self, Lookup::Id(&id)).await?;
+        let Some(pool) = found else { return Ok(None) };
+        match Pool::compare(&pool, &Change { target: *request, previous_database: None }, Provider::Digitalocean) {
+            Standing::Refused(reason) => Err(Provider::Digitalocean.refuse(id, reason)),
+            _ => Ok(Some(Observation { location: request.server.location.clone(), ..pool })),
+        }
+    }
+
     async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let (server, name) = (&request.server.identity.id, Owner::name("pool", owner));
+        self.location.contains(Provider::Digitalocean, &request.server.location).ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::State("the cluster is outside the selected region")))?;
+        request.server.ready.ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::State("the cluster is not ready")))?;
         request.server.observed.runs(Engine::Postgres, None).ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::Unsupported("connection pools require a PostgreSQL cluster")))?;
         let body = json!({ "name": name, "mode": "transaction", "db": request.database, "user": request.user, "size": request.size });
         self.client.submit(Method::POST, ["databases", server, "pools"], Some(&body)).await.map(|()| Submission::new(format!("{server}/{name}"), None))
     }
 
-    async fn apply(&self, found: &Observation<Pool>, size: &<Pool as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let body = json!({ "mode": "transaction", "db": found.observed.database, "user": found.observed.user, "size": size });
+    async fn apply(&self, found: &Observation<Pool>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let Request { database, user, size, .. } = change.target;
+        let body = json!({ "mode": "transaction", "db": database, "user": user, "size": size });
         self.client.submit(Method::PUT, pool_path(&found.identity.id)?, Some(&stated(body))).await.map(|()| None)
     }
 
@@ -97,8 +141,7 @@ impl Supplier<Pool> for Team {
 }
 
 pub async fn list_for_server(team: &Team, server: &str) -> Result<Vec<Observation<Pool>>, ProviderError> {
-    let pools = team.client.find::<Answer<Option<Vec<ConnectionPool>>>>(["databases", server, "pools"]).await?.and_then(|answer| answer.item);
-    Ok(pools.into_iter().flatten().map(|pool| pool.observe(server)).collect())
+    team.client.rows::<ConnectionPool>(["databases", server, "pools"], []).map_ok(|pool| pool.observe(server)).try_collect().await
 }
 
 fn pool_path(id: &str) -> Result<[&str; 4], ProviderError> {

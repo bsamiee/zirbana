@@ -13,10 +13,11 @@ use crate::graph::{Action, Change, Reason};
 // --- [REQUESTS]
 
 #[expect(unevaluated_default_field_value, reason = "the defaults are the same for every address")]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, bound(deserialize = "Address: Ord + Deserialize<'de>"))]
 pub struct Request<Address> {
     pub id: Uuid,
+    #[schemars(with = "String")]
     pub at: Timestamp,
     pub release: Option<Uuid> = None,
     pub action: Action,
@@ -28,6 +29,7 @@ pub struct Request<Address> {
     pub basis: Option<Uuid>,
     pub receipt: Option<Value> = None,
     pub outcome: Option<Result<Outputs, String>> = None,
+    #[schemars(with = "Option<String>")]
     pub ended: Option<Timestamp> = None,
 }
 
@@ -51,12 +53,16 @@ impl<Address> Request<Address> {
     }
 
     pub(crate) fn settle(&mut self, outcome: Result<Outputs, String>) { (self.outcome, self.ended) = (Some(outcome), Some(Timestamp::now())); }
+
+    pub(crate) fn matches<Work>(&self, change: &Change<Address, Work>, work: &Value) -> bool {
+        (self.action, self.basis, &self.scope, &self.work) == (change.action, change.basis, &change.scope, work)
+    }
 }
 
 // --- [RECORDS]
 
 #[expect(unevaluated_default_field_value, reason = "the default is the same for every address")]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, bound(deserialize = "Address: Ord + Deserialize<'de>"))]
 pub struct Record<Address> {
     pub standing: Option<Request<Address>>,
@@ -73,6 +79,8 @@ impl<Address> Record<Address> {
     pub fn basis(&self) -> Option<Uuid> { self.standing.as_ref().map(|request| request.id) }
 
     pub fn requests(&self) -> impl Iterator<Item = &Request<Address>> { self.standing.iter().chain(&self.left).chain(&self.latest) }
+
+    pub(crate) fn current(&self) -> Option<&Request<Address>> { self.latest.as_ref().or_else(|| self.left.last().filter(|request| request.basis == self.basis())).or(self.standing.as_ref()) }
 
     pub fn live(&self) -> impl Iterator<Item = &Request<Address>> { self.standing.iter().chain(&self.left).chain(self.open()) }
 
@@ -92,8 +100,10 @@ impl<Address> Record<Address> {
     pub fn is_protected(&self) -> bool { self.standing.as_ref().is_some_and(|request| request.protected) }
 
     #[must_use]
-    pub fn map(self, describe: impl Fn(Request<Address>) -> Request<Address>) -> Self {
-        Self { standing: self.standing.map(&describe), left: self.left.into_iter().map(&describe).collect(), latest: self.latest.map(&describe) }
+    pub fn map(self, describe: impl Fn(Request<Address>) -> Request<Address>) -> Self { self.try_map::<!>(|request| Ok(describe(request))).into_ok() }
+
+    pub fn try_map<E>(self, describe: impl Fn(Request<Address>) -> Result<Request<Address>, E>) -> Result<Self, E> {
+        Ok(Self { standing: self.standing.map(&describe).transpose()?, left: self.left.into_iter().map(&describe).collect::<Result<_, _>>()?, latest: self.latest.map(describe).transpose()? })
     }
 
     #[must_use]
@@ -101,10 +111,19 @@ impl<Address> Record<Address> {
 
     pub fn outputs_mut(&mut self) -> Option<&mut Outputs> { self.standing.as_mut()?.outcome.as_mut()?.as_mut().ok() }
 
-    pub fn intend(&mut self, action: Action, work: Value, receipt: Value, release: Option<Uuid>) -> Uuid {
-        let open = self.latest.take_if(|open| open.outcome.is_none() && (open.action, &open.work) == (action, &work));
-        let request = open.unwrap_or_else(|| Request { id: Uuid::new_v4(), at: Timestamp::now(), action, work, inputs: Outputs::default(), protected: self.is_protected(), basis: self.basis(), .. });
-        self.latest.insert(Request { release: request.release.or(release), receipt: Some(receipt), ..request }).id
+    pub fn intend(&mut self, address: &Address, action: Action, work: Value, receipt: Value, release: Option<Uuid>) -> Result<Uuid, ChangeError<Address>>
+    where Address: Clone {
+        let (protected, basis) = (self.is_protected(), self.basis());
+        let request = match &mut self.latest {
+            Some(open) if open.outcome.is_none() => {
+                ((open.action, &open.work) == (action, &work)).ok_or_else(|| ChangeError { address: address.clone(), request: Some(open.id), fault: Fault::Open })?;
+                open
+            }
+            latest => latest.insert(Request { id: Uuid::new_v4(), at: Timestamp::now(), action, work, inputs: Outputs::default(), protected, basis, .. }),
+        };
+        request.release = request.release.or(release);
+        request.receipt = Some(receipt);
+        Ok(request.id)
     }
 
     pub fn complete(&mut self, outputs: Outputs) { self.settle(Ok(outputs)); }
@@ -127,21 +146,4 @@ impl<Address> Record<Address> {
     }
 
     pub fn protect(&mut self, protected: bool) { self.standing.iter_mut().chain(&mut self.latest).for_each(|request| request.protected = protected); }
-
-    pub(crate) fn matching_request<Work>(&self, change: &Change<Address, Work>, work: &Value, inputs: Option<&Outputs>) -> Result<Option<&Request<Address>>, ChangeError<Address>>
-    where Address: Clone {
-        let matches_change = |request: &&Request<Address>| {
-            (request.action, request.basis, &request.scope, &request.work) == (change.action, change.basis, &change.scope, work)
-                && inputs.is_none_or(|inputs| request.inputs == *inputs)
-                && request.outcome.as_ref().is_none_or(|outcome| outcome.is_ok() && request.protected == change.protected)
-        };
-        match self.open() {
-            Some(sent) if matches_change(&sent) => Ok(Some(sent)),
-            Some(sent) => Err(change.refused(Some(sent.id), Fault::Open)),
-            None => match self.requests().find(matches_change) {
-                None if self.basis() != change.basis => Err(change.refused(None, Fault::Stale)),
-                answer => Ok(answer),
-            },
-        }
-    }
 }

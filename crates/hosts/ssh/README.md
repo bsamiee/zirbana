@@ -58,7 +58,10 @@ After `SshError::HostKey`, compare the presented fingerprint with the host over 
 
 - `open` tries the next address of a host name after 250 ms, or at once when one fails, and uses the first that connects
 - `jump` connects through another `Client`
+- `authenticate` opens a separate connection with a new login identity and keeps the current connection open
+- After `open_stream`, supply a fresh stream to `open_stream` for a new login. Both `reconnect` and `authenticate` return `SshError::CallerStream`
 - `max_sessions` is 10, and further commands wait. State `MaxSessions` of the server when it is lower
+- After a channel closes, the client waits for a reply to `ping` before reusing its slot so OpenSSH can release the session
 - `hold` starts a command that stays, such as `journalctl --follow`, on another connection when no second session is free
 
 Connections stay open until their last `Client`, process, forward and stream is dropped.
@@ -85,6 +88,6 @@ After `SshError::NoExitStatus` with the reason `NoExitStatus::Missing`, the comm
 - `forward_local` listens here and connects there
 - `forward_remote` listens on the host at a TCP address or Unix socket, and connects to one that this computer reaches
 
-Keep the `Forward` for as long as you need it, because dropping it ends the listener and its connections. Forwards also end with their connection, which completes `Forward::ended`. `reconnect` does not open them again.
+Dropping a `Forward` starts closing its listener and connections. Await `Forward::close` to wait for relays and receive any error from canceling a remote listener. Losing the SSH connection completes `Forward::ended`. Open new forwards after `reconnect`.
 
 On OpenSSH, only the login user and `root` can connect to a forwarded socket, unless `StreamLocalBindMask` admits others. Released versions leave its file behind and refuse a path that exists. `close` does not delete the file, as another program can have taken the path. Delete it before you forward there again, or set `StreamLocalBindUnlink yes` on the server.

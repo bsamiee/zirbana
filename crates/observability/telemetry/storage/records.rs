@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use opentelemetry_proto::{tonic::common::v1::KeyValue, tonic::common::v1::any_value::Value};
+use opentelemetry_semantic_conventions::attribute::{HTTP_ROUTE, SERVER_ADDRESS};
 use serde::Serialize;
 use sqlx::types::Json;
 use sqlx_sqlite::SqliteConnection;
 
 use super::{database::UnixNanos, errors::ErrorRow, latency::RequestRow};
-use crate::signals::{self, record_time, timestamp};
+use crate::signals::{self, record_time, text, timestamp};
 use crate::{Batch, metrics::points};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -29,6 +30,14 @@ pub(super) struct RecordRow<'batch> {
     text: Option<Cow<'batch, str>> = None,
     request: Option<RequestRow<'batch>> = None,
     errors: Vec<ErrorRow> = Vec::new(),
+}
+
+impl RecordRow<'_> {
+    pub(super) fn matches_route(&self, route: &str) -> bool {
+        let path = self.request.as_ref().and_then(|request| request.route).or_else(|| text(self.attributes, HTTP_ROUTE));
+        let host = self.request.as_ref().and_then(|request| request.server).or_else(|| text(self.attributes, SERVER_ADDRESS));
+        path == Some(route) || host.zip(path).is_some_and(|(host, path)| route.strip_prefix(host) == Some(path))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -78,7 +87,7 @@ pub(super) async fn index_batch(connection: &mut SqliteConnection, sequence: i64
     let keys = keys.into_iter().collect::<Vec<_>>().join(" ");
     let bodies = rows.iter().enumerate().filter(|(_, row)| row.text.is_some()).map(|(position, row)| (position, row.text.as_deref(), None));
     let texts = bodies.chain([((1 << 28) - 1, None, Some(keys))]).collect::<Vec<_>>();
-    let noted = rows.iter().enumerate().filter(|(_, row)| row.request.is_some() || !row.errors.is_empty()).collect::<Vec<_>>();
+    let noted = rows.iter().enumerate().filter(|(_, row)| row.span.is_some() || row.request.is_some() || !row.errors.is_empty()).collect::<Vec<_>>();
     let whole = sqlx::query(
         "
         INSERT OR IGNORE INTO telemetry_resource (attributes) SELECT value ->> 0 FROM json_each(?2);
@@ -92,9 +101,9 @@ pub(super) async fn index_batch(connection: &mut SqliteConnection, sequence: i64
     whole.bind(sequence).bind(Json(sources.collect::<Vec<_>>())).bind(Json(texts)).execute(&mut *connection).await?;
     let each = sqlx::query(
         "
-        INSERT INTO telemetry_record (id, resource, first, last, trace, span, severity, kind, route, method, failed)
+        INSERT INTO telemetry_record (id, resource, first, last, trace, span, severity, kind, route, server, method, failed)
         SELECT ?1 << 28 | value ->> 0, resource, value ->> '$[1].first', value ->> '$[1].last', unhex(value ->> '$[1].traces[0]'), unhex(value ->> '$[1].span'), value ->> '$[1].severity',
-               value ->> '$[1].request.kind', value ->> '$[1].request.route', value ->> '$[1].request.method', value ->> '$[1].request.failed'
+               value ->> '$[1].request.kind', value ->> '$[1].request.route', value ->> '$[1].request.server', value ->> '$[1].request.method', value ->> '$[1].request.failed'
         FROM jsonb_each(?2) CROSS JOIN telemetry_source ON batch = ?1 AND position = value ->> '$[1].source';
 
         INSERT INTO telemetry_exception (identity, first, deployment)

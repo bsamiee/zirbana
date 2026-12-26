@@ -40,7 +40,7 @@ async fn retries_back_off_until_attempts_run_out(#[case] failure: HandlerFailure
     let (opened, seen) = (Instant::now(), RefCell::new(Vec::new()));
     let worker = queue.worker(WorkerConfig { timeout: Some(seconds(3)), ..worker_config() });
     let exhausted = async {
-        while queue.dead_letters().is_empty() {
+        while queue.dead_letters(NonZero::<u16>::MAX).is_empty() {
             sleep(Duration::from_millis(1)).await;
         }
     };
@@ -54,7 +54,7 @@ async fn retries_back_off_until_attempts_run_out(#[case] failure: HandlerFailure
     });
     run.await?;
     assert_eq!(seen.into_inner(), (1..).zip(starts).collect::<Vec<_>>(), "the start of each attempt");
-    assert_eq!(queue.dead_letters().iter().map(|letter| (letter.id, letter.cause, letter.failure.as_deref())).collect::<Vec<_>>(), [(id, DeadLetterCause::Attempts, Some(reason))]);
+    assert_eq!(queue.dead_letters(NonZero::<u16>::MAX).iter().map(|letter| (letter.id, letter.cause, letter.failure.as_deref())).collect::<Vec<_>>(), [(id, DeadLetterCause::Attempts, Some(reason))]);
     Ok(())
 }
 
@@ -108,7 +108,7 @@ async fn a_paused_worker_keeps_an_expired_lease_until_reassignment() -> Result<(
     };
     let (ran, ()) = tokio::join!(run, suspended);
     ran?;
-    assert_eq!((attempts.into_inner(), queue.dead_letters().len()), (vec![1], 0), "the store alone says that a lease is lost");
+    assert_eq!((attempts.into_inner(), queue.dead_letters(NonZero::<u16>::MAX).len()), (vec![1], 0), "the store alone says that a lease is lost");
     Ok(())
 }
 

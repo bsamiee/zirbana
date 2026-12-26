@@ -72,6 +72,12 @@ instance:main on machine:web (1)
 
 `placed` lists the machines that the definition allows for each workload, so you know which ones to observe. Leave an amount of `Limits` at `None` when you could not read it. Workloads that need a stated amount are then refused there.
 
+Use `Limits::available` to mark a machine suitable for consideration. An absent entry means its availability is unknown. Deployment can estimate placement and price for an offering, and requires launch settings or an existing server ID to act on it.
+
+Use `Limits::incompatible` for restrictions specific to a machine. An app address excludes its processes. A resource address excludes its self-hosted server or the programs that need its hosted supplier. An instance address applies to every share.
+
+Saved assignments must still meet current replica counts, machine restrictions and disk attachments. Admission uses the solved assignments even when new evidence includes a different review.
+
 What other projects and programs hold on a machine goes into `Limits`: `reserved_bytes` is taken off `memory_bytes`, and `listeners` are the TCP sockets they listen on. Leave out the sockets and memory of your own workloads, or a running one is refused beside itself.
 
 Pass the names that servers and databases already have as `NativeNames`. The library derives missing names from addresses, so a renamed app would get a new, empty server while its data stays on the old one.
@@ -104,6 +110,7 @@ Chosen workloads get a machine by the [rules of placement](../../../docs/design/
 - Set `SolveOptions::time_limit`, as the search blocks its thread and has no limit of its own
 - Releases count one set of copies, although old and new ones run side by side. Leave memory free for the second set
 - Prices decide only among machines on which nothing else runs, and only when all of them have one in the same currency
+- Bucket servers share one proxy reservation per machine. PostgreSQL divides spare memory after reservations for other programs
 - `Limits::failure_domain` spreads copies over zones or regions. Machines without one count as no further domain
 
 ## [04]-[BEFORE_YOU_ACT]
@@ -117,8 +124,12 @@ Machines change between observing and acting. Read them again and call `Placemen
 
 Each request of an app for a database, cache or bucket gets a server of its own, unless a declared `instance` or a hosted service takes it. `connection::Bindings` finds the server behind each request. `Bindings::connect` returns the environment variables of an app, once you pass ports, endpoints and passwords.
 
+`Bindings::field` resolves one field for a process, container or daemon. Select `Access` for the network of that program and pass the servers it uses to `Access::authorities` for their certificates. `Placement::connections` lists the private links that carry these requests between machines.
+
 Engines that no deployment can run, as Zitadel for `identity()`, are `Hosting::Unserved`. They get no machine, memory or port, and nothing that needs them is refused, so hold back the apps that use them.
 
 Self-hosted servers run the images pinned in [`images.toml`](images.toml). `Instance::postgres_installation` collects the requested extensions. `postgres::image` picks its image, and `Installation::parameters` derives the required settings.
+
+Set `memory`, `cpus`, `volume` and `settings` on the instance. A declared volume places all its users on one machine. CPU limits start at `0.01` and accept thousandths. Use PostgreSQL parameter names, Redis and Valkey option names without `--`, SeaweedFS `mini` flags without `-`, or RustFS environment variable names beginning with `RUSTFS_`. Redis and Valkey receive booleans as `yes` or `no`. The pinned engine determines which native options apply. The deployment owns credentials, ports and data paths.
 
 For a definition that runs on one computer, `resources::resolved` returns the servers, containers and daemons, and `resources::runs` the processes. Neither takes evidence.

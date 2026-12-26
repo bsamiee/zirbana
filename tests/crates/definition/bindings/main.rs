@@ -32,9 +32,9 @@ fn ordered(value: Value) -> Value {
 #[rstest]
 fn each_builder_writes_its_record_and_its_line_in_each_language(#[values(Runtime::TypeScript, Runtime::Python)] language: Runtime) -> Result<(), Failure> {
     let schema = Document::schema();
-    let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let project = language.project()?;
     let checked = |(index, document): (usize, Value)| {
-        let (stem, program) = (format!("document{index}"), Program::new(language, schema.as_value(), &document));
+        let (stem, program) = (format!("document{index}"), Program::new(language, schema.as_value(), document)?);
         fs_err::write(project.path().join(language.filename(&stem)), &program.text)?;
         let (found, sites) = language.evaluate(project.path(), &stem).map_err(|error| io::Error::other(error.to_string()))?;
         assert_eq!(found, program.document, "{}", program.text);

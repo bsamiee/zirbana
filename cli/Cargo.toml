@@ -32,30 +32,31 @@ derive_more = { workspace = true, features = ["display"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 idna_adapter.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["std"] }
 rustix = { workspace = true, features = ["fs"] }
-secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
 sysexits.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "signal"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "signal"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+uuid.workspace = true
 zirbana.workspace = true
 zirbana-deployment.workspace = true
 zirbana-jobs = { workspace = true, features = ["bindings"] }
 zirbana-leases.workspace = true
 zirbana-machine.workspace = true
 zirbana-mcp.workspace = true
-zirbana-registry.workspace = true
 zirbana-service-manager.workspace = true
 zirbana-telemetry = { workspace = true, features = ["export", "viewer"] }
 zirbana-terminal = { workspace = true, features = ["program"] }
 
 [dev-dependencies]
+age.workspace = true
 async-trait.workspace = true
 aws-sdk-iam = { workspace = true, features = ["behavior-version-latest"] }
 aws-sdk-s3 = { workspace = true, features = ["behavior-version-latest"] }
@@ -65,7 +66,6 @@ bollard.workspace = true
 flate2.workspace = true
 hex.workspace = true
 http.workspace = true
-itertools = { workspace = true, features = ["use_std"] }
 hyper.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 object_store = { workspace = true, features = ["aws", "azure"] }
@@ -80,6 +80,7 @@ rmcp.workspace = true
 rstest.workspace = true
 russh.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
+secrecy.workspace = true
 serde_path_to_error.workspace = true
 sqlx = { workspace = true, features = ["derive", "postgres"] }
 tar.workspace = true
@@ -111,6 +112,7 @@ zirbana-postgres = { workspace = true, features = ["client"] }
 zirbana-project-tests.workspace = true
 zirbana-ssh-tests.workspace = true
 zirbana-provisioning.workspace = true
+zirbana-registry.workspace = true
 zirbana-reverse-proxy.workspace = true
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true

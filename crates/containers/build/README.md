@@ -1,6 +1,6 @@
 # [APPLICATION_IMAGES]
 
-`zirbana-build` builds container images of Node, Python, Rust and .NET applications and of static files, without a Dockerfile. It derives the build steps from lockfile and manifests, runs them on BuildKit and names the result by its inputs, so that nobody builds the same thing twice.
+`zirbana-build` captures, builds and publishes container images through BuildKit. `Content` takes an existing Dockerfile, a project with a supported lockfile, or a directory of static files. The capture digest identifies the inputs across builders and registries.
 
 ## [01]-[BUILD_AND_PUBLISH]
 
@@ -8,10 +8,10 @@
 [dependencies]
 nonempty-collections = "1.5"
 oci-spec = "0.10"
-zirbana-build = "0.0.0"
-zirbana-docker = "0.0.0"
-zirbana-filesystem = { version = "0.0.0", features = ["cache"] }
-zirbana-registry = "0.0.0"
+zirbana-build = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+zirbana-docker = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+zirbana-filesystem = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["cache"] }
+zirbana-registry = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
 This function builds a Node application for the platform of the local Docker Engine and publishes it. It needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
@@ -38,7 +38,7 @@ async fn publish(home: &Path, checkout: &Path, repository: &Reference) -> Result
     let web = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "apps/web".into(), .. }, .. };
     let image = Image { content: Content::Application(web), platforms: NEVec::new(platform.clone()), .. };
     let working = WorkingTree::read(checkout).await.map_err(BuildError::from)?;
-    let capture = working.capture(&image, async |evaluation| evaluator.run(&docker, &platform, evaluation).await).await?;
+    let capture = working.capture(&image, async |evaluation| evaluator.run(&docker, &platform, evaluation, &Default::default()).await).await?;
 
     let builders = [Builder::docker(&docker).await?];
     capture.build(&Build { registry: &registry, repository, destination: Destination::Registry(&builders), .. }).await
@@ -51,9 +51,13 @@ It returns the reference with its digest, which [zirbana-docker](../docker/READM
 
 [Builds](../../../docs/design/builds.md#01-sources) lists the lockfiles, default build commands and image contents of each ecosystem, which are the same here.
 
+`WorkingTree::discover` lists apps with their build source and entry point. Each result names the declaring manifest or Dockerfile. A malformed manifest returns its own error and leaves other candidates available.
+
+`WorkingTree::archive` returns the metadata and tar bytes of the working tree. Keep both for `ArchivedTree::materialize` to restore the same sources on another runner. A missing Git object or unreadable submodule prevents capture of the apps that need that path.
+
 ### [01.1]-[DIGEST]
 
-`ImageDefinition::digest` names a build. It covers the files, build command, `arguments`, names of `secrets`, labels, platforms, base images and build steps. Base images and steps change with releases of this package. Another commit or checkout with the same inputs has the same digest.
+`ImageDefinition::digest` covers captured files, Dockerfile text, context path, stage, `arguments`, secret names, labels and platforms. Generated Dockerfiles include their base image digests and system package arguments. Another commit or checkout with the same inputs has the same digest.
 
 Nothing in a digest describes what comes out: builds that download unpinned packages can differ each time. Each platform is built under the digest of the definition for it alone, as `<digest>-<platform>`, so images with other sets of platforms share it. To build the same inputs again, delete that tag and `<digest>` first.
 
@@ -62,8 +66,13 @@ Nothing in a digest describes what comes out: builds that download unpinned pack
 - `Image.platforms` lists the platforms of the image. Each needs a builder that offers it
 - `Destination::Registry` publishes to `Build.repository`. `Destination::Engines` builds in the Docker Engines you name, without provenance
 - `Content::Files` makes an image of static files, which an application can build first
+- `Content::Dockerfile` reads the stated file and captures the folder given by `context`, which defaults to the Dockerfile's parent
+- `<Dockerfile>.dockerignore` beside the recipe takes precedence over the context root's `.dockerignore`
+- Ignore patterns match context paths, including `Image.generated` files, before hashing and publication
+- `Dockerfile.target` selects a build stage and `Dockerfile.arguments` supplies its `ARG` values
 - `Application.command` and `Application.images` replace the default build command and the pinned base images
-- `Ecosystem::Node.include_workspace_root` installs the root of a pnpm workspace too, whose tools a build script can then run
+- `Application.packages` adds Debian packages to the builder and runtime. A static file server needs its own Debian-based runtime to install packages
+- `Ecosystem::Node.include_workspace_root` installs the pnpm root's tools and builds their local packages before the app
 - `Application.cache` keeps folders between builds with the same `project`. Their content is not part of the image
 - `Build.cache` names a repository in which builders share finished steps
 
@@ -73,7 +82,9 @@ Nothing in a digest describes what comes out: builds that download unpinned pack
 
 `Destination::Registry` publishes the source files with their build steps under the tag `<digest>-capture`. Whoever can pull the image can read that source, so keep the repository private for closed code. `Build.cache` holds files with the source too.
 
-State the name of a token in `Application.secrets` and its value in `Build.secrets`, which can hold others that BuildKit never gets. Build steps get it as an environment variable, and image and capture hold the name alone, unless your command writes the value into a file. A command that prints it shows it in the events and in the error of its step. Values of `Application.arguments` are public to every reader.
+State the name of a token in `Application.secrets` or `Dockerfile.secrets` and its value in `Build.secrets`. Generated steps get it as an environment variable. In a Dockerfile, give its ID to `RUN --mount=type=secret`. The capture and BuildKit provenance hold the names alone. A command can add a token to the image by writing it into a file. Build arguments are public to readers of a capture.
+
+Pass the same values to `Evaluator::run` when .NET uses a private project SDK. The evaluator sends the variables over standard input to a temporary container and keeps no cached result for that reading. Python builds with pip use the nearest `pip.conf` at or above the project. Supply private index credentials through a mounted variable such as `PIP_INDEX_URL`.
 
 ## [04]-[FAILURES]
 
@@ -86,7 +97,7 @@ Repeat a call that failed or was interrupted. It continues from what exists.
 - `<digest>` is written last, so it never names an incomplete image
 - Interrupted builds in an engine can leave an image under `<digest>-` and a random name, which you remove yourself
 
-Builds have no time limit. Nothing is deleted from the registry.
+Builds have no time limit. After the solve ends, status collection stops when the stream closes or stays idle for five seconds. Dropping the build future closes the local session and its outstanding requests. A file read already running on a blocking thread can finish. Nothing is deleted from the registry.
 
 ## [05]-[REQUIREMENTS]
 

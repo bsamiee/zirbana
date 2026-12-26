@@ -2,13 +2,13 @@ use core::{net::Ipv4Addr, str::FromStr, time::Duration};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::{borrow::Cow, collections::BTreeMap};
-use std::{env, sync::Arc, thread};
+use std::{env, sync::Arc};
 
 use docker_credential::{CredentialRetrievalError, DockerCredential};
 use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret, SecretString};
-use tokio::{sync::oneshot, time::timeout};
+use tokio::{task, time::timeout};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,19 +54,25 @@ pub enum Credential {
     Identity(SecretString),
 }
 
+impl Credential {
+    fn basic(&self) -> (&str, &str) {
+        match self {
+            Self::Password(user, password) => (user, password.expose_secret()),
+            Self::Identity(token) => ("00000000-0000-0000-0000-000000000000", token.expose_secret()),
+        }
+    }
+}
+
 impl PartialEq for Credential {
-    fn eq(&self, other: &Self) -> bool { RegistryAuth::from(self) == RegistryAuth::from(other) }
+    fn eq(&self, other: &Self) -> bool { self.basic() == other.basic() }
 }
 
 impl Eq for Credential {}
 
 impl From<&Credential> for RegistryAuth {
     fn from(credential: &Credential) -> Self {
-        const AZURE_TOKEN_USER: &str = "00000000-0000-0000-0000-000000000000";
-        match credential {
-            Credential::Password(user, password) => Self::Basic(user.clone(), password.expose_secret().to_owned()),
-            Credential::Identity(token) => Self::Basic(AZURE_TOKEN_USER.to_owned(), token.expose_secret().to_owned()),
-        }
+        let (user, password) = credential.basic();
+        Self::Basic(user.to_owned(), password.to_owned())
     }
 }
 
@@ -95,15 +101,19 @@ impl AuthConfig {
 
     pub async fn find(&self, host: &Host) -> Result<Option<Credential>, CredentialError> {
         const PATIENCE: Duration = Duration::from_mins(2);
-        if let Some(held) = self.hosts.get(host) {
-            return Ok(Some(held.clone()));
+        match self.hosts.get(host) {
+            Some(held) => Ok(Some(held.clone())),
+            None if self.document.is_none() && self.file.is_none() => Ok(None),
+            None => {
+                let server = if *host == Host::DOCKER_HUB { "https://index.docker.io/v1/".to_owned() } else { host.to_string() };
+                let config = Self { document: self.document.clone(), file: self.file.clone(), ..Self::default() };
+                match timeout(PATIENCE, task::spawn_blocking(move || config.read_docker_config(&server))).await {
+                    Ok(read) => read.map_err(io::Error::from).flatten(),
+                    Err(_) => Err(ErrorKind::TimedOut.into()),
+                }
+                .map_err(|source| CredentialError { host: host.clone(), source: Arc::new(source) })
+            }
         }
-        let server = if *host == Host::DOCKER_HUB { "https://index.docker.io/v1/".to_owned() } else { host.to_string() };
-        let (sender, receiver) = oneshot::channel();
-        let config = self.clone();
-        thread::spawn(move || sender.send(config.read_docker_config(&server)));
-        let found = timeout(PATIENCE, receiver).await.ok().and_then(Result::ok);
-        found.unwrap_or_else(|| Err(ErrorKind::TimedOut.into())).map_err(|source| CredentialError { host: host.clone(), source: Arc::new(source) })
     }
 
     fn read_docker_config(&self, server: &str) -> io::Result<Option<Credential>> {

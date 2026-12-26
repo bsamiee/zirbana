@@ -20,6 +20,7 @@ pub mod doppler;
 #[cfg(feature = "aws-compute")]
 pub mod ec2;
 mod errors;
+pub mod github;
 #[cfg(feature = "google")]
 pub mod google;
 #[cfg(feature = "hostinger")]
@@ -29,6 +30,8 @@ pub mod http;
 pub mod incus;
 #[cfg(feature = "object-store")]
 pub mod object_store;
+#[cfg(feature = "openbao")]
+pub mod openbao;
 mod provider;
 mod resource;
 mod supplier;
@@ -39,6 +42,6 @@ mod survey;
 pub use errors::{Call, ProviderError, Refusal, present};
 pub use http::look_once;
 pub use provider::{Company, MutationBatch, Operation, PollingBackoff, Progress, Provider, Replay, Submission, uncontended};
-pub use resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded, is_same};
+pub use resource::{Discovery, Identity, Location, Lookup, NativeScope, Observation, Owner, Recorded, SecretVersion, is_same};
 pub use supplier::{CONCURRENT_READS, Cache, Fixed, Kind, Natives, Resource, Scope, Standing, Supplier, observed};
 pub use survey::{Declaration, Holder, Records, Survey, Surveyed};

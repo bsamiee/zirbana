@@ -5,7 +5,7 @@ use heck::{AsLowerCamelCase, AsUpperCamelCase};
 use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana::resource::connection::{Encoding, Interface};
-use zirbana::resource::postgres::Setting;
+use zirbana::values::SettingValue;
 
 use crate::messages::{Body, Messages, Syntax};
 use crate::variables::{Entry, Record, VariableType, Variables, WHOLE, format_source};
@@ -29,7 +29,7 @@ impl Syntax for JavaScript {
         }
     }
 
-    fn constant(values: &[Setting]) -> js::Tokens { quote!($(values.iter().map(|value| json!(value)).join(" | "))) }
+    fn constant(values: &[SettingValue]) -> js::Tokens { quote!($(values.iter().map(|value| json!(value)).join(" | "))) }
 
     fn list(item: js::Tokens) -> js::Tokens { quote!(ReadonlyArray<$item>) }
 

@@ -13,7 +13,7 @@ use crate::schema::{Annotation, record};
 pub struct Queue {
     #[schemars(description = "Name shared by sending and receiving apps.", transform = Annotation::Named("queue"))]
     pub name: Option<Name> = None,
-    #[schemars(description = "Retention of completed and dead-letter jobs. Defaults to 7 days.")]
+    #[schemars(description = "Retention from completion or failure. Defaults to 7 days. Dead letters also wait for alert delivery or manual release.")]
     pub retention: Duration = retention(),
     #[schemars(description = "Type of each job's payload, which the generated connection of each app carries. Without one, a payload is any JSON value.")]
     pub message: Option<Message> = None,
@@ -37,7 +37,7 @@ pub struct Receive {
 pub struct Received {
     #[schemars(description = "Name shared by sending and receiving apps.")]
     pub name: Name,
-    #[schemars(description = "Retention of completed and dead-letter jobs. Defaults to 7 days.")]
+    #[schemars(description = "Retention from completion or failure. Defaults to 7 days. Dead letters also wait for alert delivery or manual release.")]
     #[serde(default = "retention")]
     pub retention: Duration,
     #[schemars(description = "Type of each job's payload, which the generated connection of each app carries. Without one, a payload is any JSON value.")]

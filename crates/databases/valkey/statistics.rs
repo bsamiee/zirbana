@@ -6,8 +6,9 @@ use serde::Serialize;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct ServerSample {
+    #[schemars(with = "String", extend("format" = "date-time"))]
     pub time: Timestamp,
     pub info: BTreeMap<String, String>,
     pub databases: BTreeMap<u32, BTreeMap<String, u64>>,

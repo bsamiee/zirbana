@@ -37,7 +37,7 @@ fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 hex = { workspace = true, features = ["std"] }
 hex-literal.workspace = true
-ipnet = { workspace = true, features = ["serde"] }
+ipnet = { workspace = true, features = ["serde", "schemars1"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, optional = true }
 oci-spec = { workspace = true, features = ["image"] }
@@ -46,6 +46,7 @@ opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "met
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 procfs-core = { workspace = true, features = ["serde1"] }
 rustix = { workspace = true, features = ["process", "system"] }
+schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true

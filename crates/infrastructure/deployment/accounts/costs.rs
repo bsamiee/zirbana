@@ -16,14 +16,14 @@ use super::{AccountError, Accounts};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 pub struct BillingScope<'account> {
     #[serde(flatten)]
     pub account: BilledAccount<'account>,
     pub credential: Option<&'account VariableName>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(tag = "provider", rename_all = "kebab-case")]
 pub enum BilledAccount<'account> {
     Aws { region: &'static str },

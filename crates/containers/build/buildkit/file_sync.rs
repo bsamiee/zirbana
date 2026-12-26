@@ -8,8 +8,7 @@ use bollard_buildkit_proto::fsutil::types::{Packet, Stat};
 use bollard_buildkit_proto::moby::filesync::v1::file_sync_server::FileSync;
 use bytes::Bytes;
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
-use gix::{ObjectId, Repository, ThreadSafeRepository, bstr::ByteSlice, object::tree::EntryKind, traverse::tree::recorder::Entry};
-use tokio::task;
+use gix::{ObjectId, Repository, bstr::ByteSlice, object::tree::EntryKind, traverse::tree::recorder::Entry};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::image::dockerfile::BUILD_CONTEXT;
@@ -19,25 +18,25 @@ use crate::source::{Snapshot, SourceError, entries, permissions};
 
 #[derive(Clone)]
 pub(crate) struct FileTree {
-    repository: ThreadSafeRepository,
+    source: Snapshot,
     files: Arc<[(Stat, ObjectId)]>,
 }
 
 impl FileTree {
     pub(crate) async fn from_snapshot(snapshot: &Snapshot) -> Result<Self, SourceError> {
+        let source = snapshot.clone();
         snapshot
-            .open(|git, tree| {
+            .open(move |git, tree| {
                 let mut files = entries(&git, tree)?.into_iter().map(|entry| Ok((stat(&git, &entry)?, entry.oid))).collect::<Result<Vec<_>, SourceError>>()?;
                 files.sort_unstable_by(|(left, _), (right, _)| Path::new(&left.path).cmp(Path::new(&right.path)));
-                Ok(Self { repository: git.into_sync(), files: files.into() })
+                Ok(Self { source, files: files.into() })
             })
             .await
     }
 
     async fn content(self, id: u32) -> Result<Bytes, Status> {
         let object = usize::try_from(id).ok().and_then(|index| self.files.get(index)).map(|(_, object)| *object).ok_or_else(|| Status::invalid_argument(format!("no source file with ID {id}")))?;
-        let reading = task::spawn_blocking(move || self.repository.to_thread_local().find_blob(object).map(|mut blob| blob.take_data()).map_err(|error| Status::data_loss(error.to_string())));
-        Ok(reading.await.map_err(|error| Status::internal(error.to_string()))??.into())
+        self.source.open(move |git, _| Ok(git.find_blob(object)?.take_data().into())).await.map_err(|error| Status::data_loss(error.to_string()))
     }
 }
 

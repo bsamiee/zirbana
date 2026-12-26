@@ -1,32 +1,63 @@
 # [MACHINES]
 
-Machines are Linux servers that the engine reaches over SSH. You name a server you own, or `apply` orders one from a [supplier](providers.md#02-support). The [compute package](../../crates/cloud/compute/README.md) manages servers without a Zirbana project.
+Machines are Linux servers that run Docker workloads and native services. The engine connects over SSH. An environment can use servers you operate, manage existing servers at a [supplier](providers.md#02-support) or order new ones. Rust callers can manage servers directly with [compute](../../crates/cloud/compute/README.md).
 
 ## [01]-[DECLARATION]
 
-Name a server you own with `machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }))`. Its login needs `sudo` without a password. When a host name has more than one address, the engine tries the next after 250 ms and keeps the first that connects.
+For a server you operate, write `machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }))`. Put `user` and `port` inside `ssh`. The defaults are `root` and 22. A non-root login needs passwordless `sudo`. When a name has more than one address, the engine tries the next after 250 ms and keeps the first connection.
 
-Builders such as `digitalocean.droplet` order a server once you state what it starts with, as in `launch: { image: 'debian-13-x64' }`. AWS takes `launch.ami`, and Hostinger `order`. Without that option, `plan` prints the price of the size and `apply` creates nothing. New servers accept the key you supply for the [machine](../../cli/README.md#02-options). Their boot disk has the size of the image or plan, and the definition has no option for it.
+For a provider machine, put the login in `connection` on `machine`. Choose one way to acquire the server.
 
-State a server that already exists by its native ID, as [`existing` or `adopt`](definition.md#03-existing_objects). With `existing`, the engine never resizes, starts or deletes the server. It still installs Docker there and runs workloads.
+- Supply `launch` on the provider offering, or `order` at Hostinger, to let `apply` buy the server
+- Give `machine` an [`existing` ID](definition.md#03-existing_objects) to leave power, size and disposal to its operator
+- Give `machine` an `adopt` ID to take over management. The first apply can stop the server to resize it
+- Omit both launch settings and native ID to price the offering without ordering
 
-When you state another port than 22 in `connection.port`, a new server listens for SSH on that port alone from its first boot. In a network you made yourself, open the port too: the `default` network of Google Cloud lets in 22 alone. To change the port or the login after the order, change it on the server first. On Hostinger, any port but 22 and any login but `root` needs a `postInstallScript` that sets it.
+Both `ssh` and `existing` allow [changes inside the host](#03-host_changes). To enroll a running server separately from deployment, run `zirbana state adopt production machine:web`. This records its SSH host key. For a provider server it also acquires the native ID according to `existing` or `adopt`.
 
-`connection.host` pins the host key. Without it, the first key a server presents is recorded and trusted from then on. For a server you own, a key or an `@cert-authority` line in `known_hosts` decides that first connection.
+### [01.1]-[SSH]
 
-Every connection reads `known_hosts` again and refuses the keys of its `@revoked` lines, also one that `connection.host` states. Once the recorded key is revoked, only another key or an `@cert-authority` line for this host replaces it, and `apply` records the key it presents. Without that line, the engine refuses each new key. While the recorded key is not revoked, other keys in `known_hosts` change nothing, as a new key can mean that the server was [reinstalled](#07-loss).
+Supply `ZIRBANA_MACHINE_WEB_KEY` for `machine:web` or choose an [SSH agent or certificate](security.md#04-changed_values) in `connection.identity`. Use `connection.jump` for another machine in this environment that can reach the server. On a provider machine, `connection.private` selects a private or public address. Without it, the engine follows the launch settings or tries a public address first for an existing server.
+
+`connection.host` selects a host key or certificate authority. Otherwise `apply` records the first accepted host key and requires it on later connections. On a preexisting server, matching keys and `@cert-authority` entries in `known_hosts` apply to the first connection.
+
+Matching `@revoked` entries apply even to a declared key. If the recorded key is revoked, `apply` can record a replacement that `known_hosts` trusts directly or through an authority. To replace an unrevoked host key, set `connection.host`. See [loss](#07-loss) after a reinstall.
+
+### [01.2]-[SHARED_HOSTS]
+
+[Maintenance](#031-upkeep) and [SSH key rotation](security.md#043-ssh_keys) use declarations and deployment state to identify shared machines.
+
+- Another environment declares the same SSH host and port or the same provider and native ID
+- Deployment state records the same SSH host key under another machine name, in another environment or in a preview
+
+`zirbana rotate production machine:web` can replace the login key on an enrolled machine. On a shared host the selected machine needs a distinct SSH user. Rotation reports it as unsupported if another login has the same or an unknown username, or if it cannot read the other environments' state. Different keys for the same user still count as a shared login.
+
+Rotation looks again before removing the old key. If it then finds a shared login, the replacement stays active and the old key remains authorized. Unreadable state at this stage leaves rotation pending.
 
 ## [02]-[ORDER]
 
-On AWS, Azure and Google Cloud, the boot disk, public address and traffic are billed beside the price that `plan` prints. Changes show `cost: unknown` when the catalog lists more than one price for a size, such as each prepaid term of Hostinger, or none. `apply` orders them all the same. Addresses, snapshots, images and NAT gateways always show it, and so do [disks](#05-disks_and_addresses) whose price is more than one rate.
+Offerings select the account, location and size. A [declared subnet](networks.md#03-provider_networks) can supply the network attachment.
 
-`apply` waits up to 15 minutes until a new server runs, and up to 15 more until it accepts the key, finishes cloud-init and has Docker. When a step fails or runs out of time, the server stays, and it costs money. Your next `apply` continues with it and orders no second one, as it does after a [lost reply](providers.md#04-lost_replies).
+| [INDEX] | [SUPPLIER]   | [ORDER]                                                           | [LOGIN]                    |
+| :-----: | :----------- | :---------------------------------------------------------------- | :------------------------- |
+|  [01]   | AWS          | `launch.ami` and either `launch.subnet` or a declared subnet      | Set `connection.user`      |
+|  [02]   | Azure        | `resourceGroup`, `launch.image` and a network interface or subnet | Non-root `connection.user` |
+|  [03]   | Google Cloud | `launch.image` with a network or subnet. Private by default       | Non-root `connection.user` |
+|  [04]   | DigitalOcean | `region` and `launch.image`. Defaults to the regional VPC         | Non-root `connection.user` |
+|  [05]   | Hostinger    | `dataCenter`, `order.price` for the term and `order.template`     | `root` by default          |
+|  [06]   | Incus        | `launch.image` by fingerprint or alias, with optional profiles    | Private address by default |
 
-Orders wait while the catalog does not answer or no location offers the size. Hostinger can also hold one until you pay it, or until you finish a failed setup in hPanel. Do that, then run `apply` again. Hostinger orders that are refunded or cancelled bring nothing, and the next `apply` buys again.
+Set `connection.port` to listen on another port and [admit SSH](networks.md#02-ssh_access) there. Hostinger needs `order.postInstallScript` for another port or user. After the order, change the login or port on the server before updating its declaration.
+
+On `machine`, set `boot: { size: '80 GiB' }` for a new AWS, Azure, Google Cloud or Incus server. Add `boot.kind` for a provider disk type. AWS and Google Cloud accept provisioned rates where supported. Azure derives them from the type. Incus uses the storage pool's type. DigitalOcean and Hostinger set the boot disk from the plan.
+
+Unavailable catalogs or sizes hold up the order. A missing or ambiguous price permits it with `cost: unknown`. Addresses, snapshots, images, NAT gateways and [disks with more than one rate](#05-disks_and_addresses) also show unknown cost. The plan prices an explicit `boot` at AWS and Google Cloud, and at Azure with a disk type. Allow for default boot storage, public addresses and traffic beyond the server price.
+
+`apply` allows 15 minutes for a server to run and 15 more for SSH, cloud-init and Docker. A timeout can leave a billable server. Repeat `apply` to continue with it or [resolve an unanswered order](providers.md#04-lost_replies). Hostinger can require payment or setup in hPanel. After a cancellation or refund, `apply` can buy again.
 
 ### [02.1]-[QUOTAS]
 
-New servers, disks, snapshots and addresses count together against the quotas of their account. When they pass one, `plan` names it and `apply` orders nothing.
+New servers, disks, snapshots and addresses count together against the quotas of their account. `plan` names any exceeded quota before purchase.
 
 - Free slots of a matching reservation at AWS or Google Cloud are used up first. At AWS, it has to be open to every matching server
 - AWS servers without a zone count the free slots of their whole region, and AWS can still place them where none is free
@@ -35,102 +66,214 @@ New servers, disks, snapshots and addresses count together against the quotas of
 
 ### [02.2]-[OS_LOGIN]
 
-Google Cloud projects with `enable-oslogin` in their metadata, which organizations can enforce, admit no key from the metadata of a server. There, `apply` adds the key to the OS Login profile of the account it signs in with. The engine logs in as the user of that profile, in place of `connection.user`.
+Google Cloud projects with `enable-oslogin` in their metadata ignore SSH keys in server metadata. Give the order a non-root `connection.user` even there. `apply` adds the key to the signed-in account's OS Login profile and uses that profile's username.
 
 - Grant that account `roles/compute.osAdminLogin`, and enable the OS Login API
 - External accounts have to impersonate a service account, or the order is refused
 - When a project enables it later, add the key with `gcloud compute os-login ssh-keys add`, or its running servers refuse the engine
 - Retired servers leave the key, as others can use it. Remove it with `gcloud compute os-login ssh-keys remove`
 
+[Rotation](#012-shared_hosts) can replace an SSH key in the instance's own metadata. It reports OS Login, inherited project keys and expiring entries as unsupported.
+
 ## [03]-[HOST_CHANGES]
 
-On every server, also one you own, the engine changes this beside the containers, networks, images and volumes in Docker:
+`apply` prepares each machine it uses.
 
-| [INDEX] | [CHANGE]                                                  | [WHEN]                                               |
-| :-----: | :-------------------------------------------------------- | :--------------------------------------------------- |
-|  [01]   | Docker Engine, installed and enabled as a service         | Docker is missing, stopped or too old for the engine |
-|  [02]   | Login user in the group `docker`                          | That user cannot reach Docker                        |
-|  [03]   | Units in systemd                                          | Daemon, message relay, backup schedule               |
-|  [04]   | `/usr/local/sbin/zirbana`, `/var/lib/zirbana` and a timer | Daemon, message relay, backups, expiring container   |
-|  [05]   | One file in `/etc/sysctl.d` that enables forwarding       | Machine forwards a static route                      |
-|  [06]   | `insecure-registries` in `/etc/docker/daemon.json`        | Registry stated as `http`                            |
-|  [07]   | `/etc/docker/certs.d/<host>/ca.crt`                       | Registry stated with an `authority`                  |
+| [INDEX] | [CHANGE]                                            | [WHEN]                                                 |
+| :-----: | :-------------------------------------------------- | :----------------------------------------------------- |
+|  [01]   | Docker Engine, installed and enabled as a service   | Docker is missing, stopped or too old for the engine   |
+|  [02]   | Login user in the group `docker`                    | That user cannot reach Docker                          |
+|  [03]   | Systemd units and timers                            | Daemons, message relay, liveness, scheduled backups    |
+|  [04]   | Engine binary, data directory and cleanup timer     | Host services or expiring containers                   |
+|  [05]   | One file in `/etc/sysctl.d` that enables forwarding | Machine forwards a static route                        |
+|  [06]   | `insecure-registries` in `/etc/docker/daemon.json`  | Registry stated as `http`                              |
+|  [07]   | `/etc/docker/certs.d/<host>/ca.crt`                 | Registry stated with an `authority`                    |
+|  [08]   | Persistent journal and collection service           | Continuous [collection](observability.md#03-collector) |
+|  [09]   | Monitoring service                                  | This machine evaluates alerts                          |
+|  [10]   | Mount and automount units                           | [Disk](#05-disks_and_addresses) with a filesystem      |
 
-Docker has to reach `quay.io` for the helper of HTTP and TCP checks and of draining, beside the registries of your images.
+Docker needs access to the image registries and `quay.io` for the HTTP, TCP and draining helper. The system installation uses `/usr/local/sbin/zirbana` and `/var/lib/zirbana`. For deployments from macOS or across CPU architectures, supply the matching Linux builds and `SHA256SUMS` in [`ZIRBANA_ENGINE_ASSETS`](../../cli/README.md#016-installation). Install a [controller](releases.md#041-controllers) separately.
 
-`destroy` undoes the first, third and fourth row on a server you own once it [left the definition](#09-servers_you_keep). On an ordered server they go with it. Its login stays in the group `docker`.
+Use `zirbana metrics production` for [machine activity](observability.md) and `zirbana connect machine:web production` for a shell.
+
+### [03.1]-[UPKEEP]
+
+Put `upkeep` on a machine and `maintenance` on its environment. Here `apply` installs a package, writes a file and sets a kernel value. The update window opens on Sundays at 02:00 in Vienna.
+
+```ts
+import { environment, machine, ssh } from 'zirbana';
+
+const web = machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }), {
+    upkeep: {
+        packages: ['jq'],
+        files: { '/etc/motd': { content: 'Production\n', mode: 0o644 } },
+        sysctls: { 'vm.swappiness': '10' },
+    },
+});
+
+export const production = environment('production', web, {
+    maintenance: { opens: '0 2 * * SUN [Europe/Vienna]', within: '2h' },
+});
+```
+
+Host files take absolute paths and plain text. The mode defaults to `0o644`. Kernel values are single-line strings. Removing a package or path leaves it installed. Removing a kernel setting clears its boot entry and leaves its live value. Set `upkeep.firewall` for the [host firewall](networks.md#021-host_firewall).
+
+`opens` takes five cron fields, in UTC unless a zone follows in brackets. A controller or `zirbana maintain production` installs security and Docker updates one machine at a time. Maintenance needs systemd and supports Debian, Ubuntu, Fedora, RHEL, CentOS, Rocky Linux, AlmaLinux and Oracle Linux. A plan that observes an unsupported distribution reports it.
+
+Maintenance skips stopped environments. Each machine, including one under `ssh` or `existing`, needs a recorded host key and the last applied capacity, connection and choice of ownership. An active [scheduled or requested run](processes.md#041-scheduled_and_requested_runs) defers that host.
+
+Before starting updates or requesting a reboot, maintenance refuses [shared hosts](#012-shared_hosts) even under different users. It also defers the host when it cannot read the other environments' state or finds any of these workloads.
+
+- Running containers outside the project, including unlabeled ones. The shared preview proxy is exempt
+- Running, paused or restarting project containers the engine cannot match to a deployed workload or ingress
+- Active `zirbana.` services outside the project or loaded from an unexpected file. The cleanup service is exempt
+
+Maintenance reports these refusals as errors. It can continue to other hosts until a pending update needs attention. `apply` still installs declared packages and writes host files on a shared machine.
+
+Maintenance records the host, boot ID and transient systemd unit before dispatch. After a lost reply, repeat `zirbana maintain production`. It resumes the pending host and reads the same unit while the host still matches. A failed unit stops the run. Use `journalctl -u` with the unit name in the error. The next attempt can repeat package commands if the unit was reset or disappeared, even if some packages changed.
+
+Dispatched updates can finish after the window closes. Maintenance restores workloads while a required reboot waits for the next window. After a reboot it expects a new boot ID and the selected kernel when known. It waits for Docker and disk-backed volumes, resumes recorded containers and services, and restores affected routes before advancing. A single copy can be unavailable during the update.
+
+### [03.2]-[HOST_DRIFT]
+
+`zirbana drift production` compares [declared, recorded and observed values](releases.md#011-observation) for provider identity, power, size, SSH host key, Docker engine ID and mounted filesystems. For `web`, upkeep differences appear under `machine:web/runtime`.
+
+- Packages report whether each declared name is installed
+- Files report mode and content at the exact declared paths. A symlink or directory counts as an absent file
+- Drift normalizes whitespace in live kernel values and compares the project's boot profile even after removal of the last setting
+
+For file and profile contents, the report shows `declared` or `recorded` for a match and `changed` for other contents. It omits both text and digests.
+
+For the [host firewall](networks.md#021-host_firewall), the report compares this project's policy on the host with its declaration. This comparison alone has no recorded baseline. When the host holds a policy for this project, drift compares the saved rules with the combined policies of all projects and reports whether the systemd unit has the expected contents and is enabled at boot.
+
+Live comparison covers only the engine's nftables table. It reports a missing table and compares the rules with the last saved fingerprint when available, ignoring the temporary rule for the applying SSH session.
 
 ## [04]-[CHANGES]
 
-Another size, or other `cpus` and `memory` on Incus, stops the server, changes it and starts it again. Everything on the machine is down meanwhile. Guests get about 7 minutes to shut down and are then switched off. If the supplier refuses the new size, for lack of capacity for example, the server starts again at the old one. Disks keep their size and data, but local SSDs of AWS and Google Cloud are erased by every stop. One `apply` can stop all machines it resizes at the same time, so change one after another.
+Changing size, or `cpus` and `memory` on Incus, stops the server and its workloads before resizing. The engine requests a guest shutdown and can force it off when needed. If a resize is refused after shutdown, it tries to restart the old size. A resize preserves persistent disks. At AWS and Google Cloud a stop can erase local SSD data. Change one machine per `apply` when separate outages matter, since resizes can run concurrently.
 
-Nothing else about an ordered server can change, such as its image, network, account or region, or the plan at Hostinger. Declare a new machine beside it, move the workloads with [`place`](../SHAPE.md#012-environments) and [retire](#08-retirement) the old one. Databases, buckets and key-value stores [cannot move](backup-and-movement.md#06-moves), as their data is in a Docker volume on the boot disk.
+Changing the launch image, launch network, provider scope, boot disk or Hostinger plan requires a replacement. Declare the new machine beside the old one, move workloads with [`place`](../SHAPE.md#012-environments) and [retire](#08-retirement) the former machine. Move machine-local data through [archive and recovery](backup-and-movement.md#06-moves) or reattach a declared disk.
 
 If somebody stops or suspends a server at its supplier, the next `apply` starts it, unless it is `existing`.
 
 ## [05]-[DISKS_AND_ADDRESSES]
 
-`disk`, `diskSnapshot`, `machineImage` and `reservedAddress` declare objects that outlive a server.
+Declare `disk`, `diskSnapshot`, `machineImage` and `reservedAddress` in the environment. Each can outlive its server. Here PostgreSQL stores its data in a directory on an attached disk.
 
-Disks arrive in the server as raw block devices. Zirbana does not format or mount them, and no service stores its data there. After a disk grew, extend its partition and filesystem yourself.
+```ts
+import { app, backend, disk, environment, instance, machine, node, postgres, volume } from 'zirbana';
+import { digitalocean } from 'zirbana/digitalocean';
 
-- On AWS, Azure and Google Cloud, `kind: { name: 'io2', iops: 4000 }` states the type of a disk. Some types also take `throughput`
-- Without `kind`, disks are `gp3` at AWS, `Standard_LRS` at Azure and `pd-standard` at Google Cloud
-- Ordered disks keep their type, and `plan` refuses another
-- `plan` prints the monthly or hourly price of the whole disk, without what use adds, such as operations on `Standard_LRS`
-- Disks with `iops` or `throughput`, Hyperdisk, `pd-extreme` and `UltraSSD_LRS` show `cost: unknown`, and so do disks on Incus
-- Disks leave a server only while it is stopped. Stop it at its supplier first, and `apply` starts it after the disk has left
-- When servers exchange disks, move one disk with each `apply`
-- `machineImage` copies the boot disk of a stopped server. Stop it first, and `apply` starts it after the copy
-- At AWS, an image that `destroy` deletes takes its snapshots along, except one that another image uses
-- On Azure, `machineImage` needs a server that you generalized, which never starts again, and was ordered with `security: 'standard'`
-- Azure chooses Trusted Launch for new servers where image and size allow it, unless `launch.security` states `'standard'` or `'trusted-launch'`
-- Trusted Launch turns on Secure Boot and a virtual TPM, so unsigned drivers such as CUDA need `'standard'`. An ordered server keeps its choice
-- Regional disks and global addresses of Google Cloud have their resource path as ID, such as `projects/shop/regions/europe-west1/disks/data`
-- Regional disks work like others. Global addresses are adopted and removed alone, as they belong to a load balancer and no server takes one
-- Reserved addresses replace the public address a server was launched with. AWS, Azure and Google Cloud give that one up, and connections to it end
-- AWS and DigitalOcean move an address in one step. Azure and Google Cloud release it first, and it answers nowhere for that moment
-- When public traffic enters at the address, it moves last, after apps, services and routes run on the new machine
+const shop = app('shop', node('./shop'), { resources: { db: postgres() } });
+const offer = digitalocean.droplet({ region: 'fra1', size: 's-2vcpu-4gb', launch: { image: 'debian-13-x64' } });
+const web = machine('web', offer, { connection: { user: 'deploy' } });
+const storage = disk('storage', { on: web, size: '80 GiB', filesystem: 'ext4' });
+const data = volume('data', { disk: storage });
+const primary = instance('postgres', 'primary', { serves: [shop], volume: data });
+
+export default backend('shop', shop, environment('production', web, storage, data, primary));
+```
+
+`on` selects the machine, account and location. Where the offering omits the AWS or Azure zone or DigitalOcean region, an attached disk order waits for the machine's observed location. A new disk needs a size. Increase it to grow the disk and any declared filesystem. A disk cannot shrink or change type.
+
+At AWS, Azure and Google Cloud, pass a type such as `diskKind('io2', { iops: 4000 })` to `disk`. Some types also take `throughput`. Defaults are `gp3`, `Standard_LRS` and `pd-standard` respectively.
+
+Disk pricing covers capacity per hour or month. Operations can cost extra. Provisioned IOPS or throughput, Hyperdisk, `pd-extreme`, `UltraSSD_LRS` and Incus disks give `cost: unknown`.
+
+Without `filesystem`, the engine leaves a raw device. With `ext4` or `xfs`, it needs a writable whole disk on one machine, with no other mounts. Incus needs a block volume. `apply` identifies the guest device from the provider attachment.
+
+Declare `filesystem` on the original disk order to initialize a blank disk. The engine formats it only when the order, owner and device still match and it finds no signatures. It uses the order UUID for the filesystem. Snapshot copies, disks under `existing` or `adopt` and disks ordered without `filesystem` must already have the matching filesystem.
+
+Systemd mounts by filesystem UUID under `/var/lib/zirbana/disks`. The engine records the disk identity, filesystem type, UUID and mount path. A changed identity or duplicate UUID on the host blocks preparation. Detach a mounted disk before dropping its filesystem declaration.
+
+At boot, systemd starts an automount before Docker. Boot can continue without the disk. Access to its path can wait or fail until it appears. On a running host, adding a mount leaves existing workloads running. During deployment, consumers wait for the engine to prepare their volume.
+
+Machines with disk-backed volumes run the [liveness daemon](processes.md#021-liveness). It retries startup after a late disk attachment when Docker reports a local volume mount failure under the disk path. The container must belong to the current deployment, have stopped or failed to start and use `always` or `unless-stopped`. Other startup errors may require another `apply` after the disk returns.
+
+### [05.1]-[VOLUMES]
+
+Use `volume('uploads')` for Docker storage on the chosen machine. Add `{ disk: storage }` for a directory on its mounted filesystem. Declare each volume by name in every environment that uses it. Local development uses Docker storage. Volumes take neither `existing` nor `adopt`.
+
+Set `mounts: { '/uploads': uploads }` on a process or container. Each path must be absolute, with no empty, `.` or `..` components. All consumers run on the volume's machine. At most one self-hosted instance can use a given `volume`. [Backups](backup-and-movement.md#01-coverage) capture that service's data through the service and other named volumes as files.
+
+Recorded machine-local volumes stay on their machine. For a disk-backed volume, `apply` can recreate the Docker mount on another machine after moving the same disk. A [rename](definition.md#021-aliases) preserves the recorded directory and original archive address. Use the current volume address for [recovery](backup-and-movement.md#06-moves). Another backing disk or a missing directory requires a transfer or restore.
+
+Remove the mounts and declaration before deleting a volume. Review the whole `zirbana destroy production --delete volume:data` plan before adding `--apply`. It can also remove other obsolete resources. Deleting a disk-backed volume removes its directory and keeps the disk. For retained storage of a container or process, select `container:worker`, `app:shop/process:web` or a copy such as `app:shop/process:web/machine:web/replica:1`.
+
+### [05.2]-[ATTACHMENTS]
+
+Set `detached: true` to reserve a disk or address without attaching it. A detached asset can take its own credential prefix. An attached one shares the machine's account and needs a compatible location. `existing` keeps the current attachment. Use `adopt` to move it.
+
+To move a disk, change `on` and include all consumers in the apply. A protected or omitted consumer can prevent the move. The engine requires the recorded attachment and a compatible destination before detaching. A different source, slot or extra attachment blocks the move. Move one disk per apply when servers exchange disks.
+
+On a running managed source with a recorded mount, `apply` uses SSH to disable the matching mount and automount units for the next boot. It then powers off the server and detaches the disk. Stop the source yourself for a raw disk, an operator-managed server or a stop that would erase local storage.
+
+Host preparation removes old unit files if it reaches the former host later in that apply. Otherwise the files can remain. On a source already stopped at detach, they can still be enabled.
+
+`reservedAddress('front', { on: web })` assigns IPv4 by default. At AWS, Azure and Google Cloud it replaces the public launch address, ending connections to it. AWS and DigitalOcean move the reservation in one step. Azure and Google Cloud unassign it first, leaving a gap. A public ingress address moves after apps, services and routes are running at the destination.
+
+Google Cloud regional disks and global addresses use resource paths such as `projects/shop/regions/europe-west1/disks/data`. Regional disks support attachment. Global addresses can be adopted and removed but cannot attach to a server.
+
+### [05.3]-[COPIES]
+
+`diskSnapshot('before', storage)` captures a disk. Use `snapshot` on a new disk to start from that copy. A machine can stand in for the source disk to locate an existing snapshot in its account and location. Stop writers before taking a consistent copy.
+
+`machineImage('base', web)` captures the boot disk of a stopped server. Stop it first. The engine can restart a managed server after capture. At AWS, deleting an image also deletes its snapshots unless another image uses them.
+
+Azure requires a generalized server, which cannot restart, and `launch.security: 'standard'`. Otherwise Azure can choose Trusted Launch where supported. Explicit `'trusted-launch'` enables Secure Boot and a virtual TPM. Select `'standard'` for unsigned drivers.
 
 ## [06]-[PLACEMENT]
 
-`plan` chooses a machine for each workload and prints what ruled the others out. `place` limits the choice. These rules apply in order:
-1. Machine runs the platform of the image, reaches what the workload calls, and holds the service's data if there is any
-2. Processors, memory, GPUs, disk and ports suffice for everything on it, beside what others hold, and [quotas](#021-quotas) for what is ordered
-3. Copies that run stay where they are
-4. Copies spread over zones or regions, then over machines
-5. Cheapest machines win. Unknown prices or mixed currencies turn this rule off
+`plan` chooses a machine for each workload and reports conflicts. `place` limits the choice. The [placement library](../../crates/infrastructure/placement/README.md#03-results) applies these rules in order.
 
-Processes and daemons reserve the memory and processors they state, and each service a fixed amount of memory. `place(api, { memory: '2GiB', cpus: 1.5 })` gives a process another size in one environment. PostgreSQL servers [share what is left](postgresql.md#041-memory). What states no memory reserves none, and containers never do. Old and new copies of a process run side by side in a release and count once, so leave memory free for the second set.
+1. Require the image platform, access to retained storage and a [path](networks.md#04-private_paths) to dependencies
+2. Fit CPU, memory, GPU, disk and port requirements alongside existing use and fit orders within [quotas](#021-quotas)
+3. Prefer keeping running copies where they are
+4. Spread copies across zones or regions, then across machines
+5. Prefer cheaper unused machines when their prices are known in one currency
 
-Other projects, programs and the system of a server hold ports and memory too, which `plan` reads over SSH:
-- Ports count as taken while anybody else listens there. Processes without a route need theirs at `127.0.0.1`
-- Ingress needs 80 at every address, and 443 with `acme(...)`. Port 8081 of private routes is not compared, so `apply` can still find it taken
-- Memory in use counts, without that of this project's containers and units. Containers with a limit count with all of it
-- Neither stops what runs. Where a release no longer fits, `plan` names the machine with the port or the missing memory
-- Without Docker or an answer, nothing counts as held, and `plan` says that it is unknown
-- Orders are planned with the memory in the catalog. Leave some for the system, or `apply` refuses the workloads once the server runs
+Processes, containers, daemons and self-hosted instances count their declared memory and CPU limits. `place(api, { memory: '2GiB', cpus: 1.5 })` overrides a process in one environment. Service defaults reserve capacity when the instance omits a limit. PostgreSQL servers without a declared memory limit [share what is left](postgresql.md#041-memory). Old and new process copies can overlap during a release and count once in placement, so leave room for both.
 
-Servers that no deployment can run, such as the one behind `identity()`, take no machine, memory or port. `plan` prints that beside their name.
+`plan` reads TCP listeners and memory use over SSH. Machines reporting the same boot ID are unavailable for placement. The plan excludes this environment's containers and units from outside use and reserves the unused part of other containers' memory limits. Processes without a route need their port on loopback. [Ingress ports](networks.md#01-open_ports) depend on the route. A conflict on private port 8081 can first surface during `apply`.
+
+When usage is unread, the plan reports it as unknown and cannot reserve that capacity. For new servers it uses catalog memory and declared or included boot capacity. Leave room for the system. `apply` can refuse a workload once the machine reports its actual capacity. An unsupported service such as `identity()` takes no machine, memory or port.
 
 ## [07]-[LOSS]
 
-When a supplier no longer holds a server, `plan` says that it does not exist. Credentials of another account give the same answer, so check them first. On AWS, Azure and Google Cloud, look for the boot disk too, as it can outlive its server with every volume on it. To replace the server:
-1. Declare the new machine under another name. State [`retireMachine`](#08-retirement) for a lost server that `apply` had ordered
-2. Run `destroy production --apply` with `--delete app:shop/database:db` for each lost database, bucket and key-value store, which forgets them
-3. Run `apply`. The apps start on the new machine, and their databases are empty until you [load an archive](backup-and-movement.md#05-recovery)
+SSH failure alone leaves server existence unknown. Look up the recorded ID in the [supplier account](providers.md#03-ownership), especially at Hostinger. On AWS, Azure and Google Cloud, look for a surviving boot disk that may hold Docker volumes. After a reinstall, confirm the new SSH key and set `connection.host` to reconnect. Recover erased storage before starting workloads.
 
-Take a server you own out of the definition and add `--delete machine:web` to the second step. `destroy` then forgets the server and its named data without a connection, so a volume stays there if the machine still exists. The volumes that app copies and declared containers kept on that server are forgotten with it.
+### [07.1]-[REPLACEMENT]
 
-Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data or of its `instance`, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
+Use `zirbana apply production --recover-machine machine:web` for a missing server the environment owns and can order again. This requires a whole-environment apply. Omit individual apps and saved plans.
 
-When the state is lost and the server still stands, take the server back [with its mark](definition.md#032-lost_state). The engine then refuses to start a service on a volume that needs a password from the lost state, and the volume stays as it is. Boot disks take the new mark together with the server, as do network card and address on Azure.
+Resolve [unfinished orders](providers.md#04-lost_replies) for the machine first. The engine confirms absence at the supplier before ordering under the same name. It keeps records of disk-backed volumes for reattachment. A machine with no lost local data needs no backup destination or restore.
 
-After you reinstall a server you own, it presents a new host key, and its volumes are gone. Give it another name in the definition and follow the same steps.
+For lost machine-local data, the engine reserves the latest archive of each affected database, bucket and named volume before ordering. A service using a named volume needs archives of its data. Lost data without a declared writable source or retained archive blocks replacement. The engine defers changes to dependent workloads until recovery.
+
+Keep independent writers off the replacement. Review `zirbana backup restore production` and [restore the selected archives](backup-and-movement.md#05-recovery) before reopening writes. Once the selections clear, an unqualified restore again targets all covered databases.
+
+### [07.2]-[MANUAL_RECOVERY]
+
+For a lost server the engine cannot replace from its declaration, first identify any surviving disks and recovery copies.
+
+1. Replace the declaration with a new machine under another name. Include [`retireMachine`](#08-retirement) for an owned provider machine
+2. Preview `zirbana destroy production` with `--delete` for each lost resource, such as `--delete app:shop/database:db`
+3. For a lost direct SSH machine also add `--delete machine:web`. Name any lost [volume](#051-volumes) separately
+4. Add `--apply` to forget those records, then apply the replacement and restore data before reopening writes
+
+Protection keeps data recorded. Once the machine has left the definition, set `protect: false` on the protected data or instance before `destroy --delete`. If only the volume is gone and the machine is still declared, apply the change to protection first, even if the service cannot start.
+
+### [07.3]-[LOST_STATE]
+
+If the server survives but deployment state is lost, keep the backend and environment names and reconnect to the same machine. Use [`adopt` with `mark`](definition.md#032-lost_state) for marked provider objects. The boot disk and, at Azure, the network card and address take the machine's new mark too.
+
+For each named volume, `apply` looks for a surviving Docker volume from this project under its current name or [aliases](definition.md#021-aliases). More than one match blocks recovery. For a disk-backed volume, the Docker mount identifies the directory on the disk. Without state or that mount, the disk alone cannot tell the engine which directory to reopen.
+
+Keep each service's address, engine and container in place. The ownership mark carries no credentials. For a self-hosted service, `apply` can recover server access from the volume's access file or, when the file is absent, a matching container that mounts the volume. Follow [database recovery](backup-and-movement.md#051-databases) to reconnect clients.
 
 ## [08]-[RETIREMENT]
 
-Taking an ordered server out of the definition neither stops nor deletes it, and it keeps costing money. `destroy` names it from then on, and `plan` does not. State `retireMachine` with its account, location and the native ID that `plan` printed.
+Ordered or adopted servers stay billable after their declarations leave. To retire the current server, replace its declaration with `retireMachine` using its original name, provider, credential prefix, location and native ID. Here `former` identifies the machine to retire. Only `web-2` joins the environment.
 
 ```ts
 import { environment, machine, retireMachine } from 'zirbana';
@@ -143,52 +286,48 @@ const web = machine('web-2', digitalocean.droplet({ ...size, launch: { image: 'd
 export const production = environment('production', web, retireMachine(former, digitalocean.droplet(size), '481516234', { storage: 'delete' }));
 ```
 
-Run `apply` first, which moves the apps. `destroy production` then shows the removal, and `destroy production --apply` runs it.
+Move retained data and apply the new placement first. Review `zirbana destroy production` for the server and the disks it will erase or leave. Add `--apply` to retire it.
 
-- Boot disks stay unless you state `storage: 'delete'`. DigitalOcean, Hostinger, Incus and ephemeral boot disks need it, as none of them is kept
-- Other disks stay, except those local to the host. `destroy` names the disks it erases and the ones it leaves
-- EC2 servers on Spot or instance store, and Azure servers with an ephemeral boot disk, are deleted without a stop
-- Their supplier refuses that stop for most of them. It asks the guest to shut down before it deletes the server
-- End an EC2 fleet or Auto Scaling group before you retire a server of it. Otherwise it orders another one
-- Retirement is refused while an app, container, daemon or the proxy runs on the server, and with `delete` also while a service, app copy or declared container has a volume there
+- `retireMachine` keeps the boot disk by default. DigitalOcean, Hostinger, Incus and ephemeral boot disks require `storage: 'delete'`
+- Other attached disks stay. Local storage disappears with its host
+- EC2 Spot and instance-store servers, and Azure servers with an ephemeral boot disk, use the supplier's direct removal operation
+- End an EC2 fleet or Auto Scaling group before retiring a member to prevent an automatic replacement
+- Active workloads or routes block retirement. `storage: 'delete'` also refuses any retained volume on the server
 - Hostinger servers lose their renewal, and run with their disk until the paid term ends. The environment forgets them at once
-- With a token of another Hostinger account, `destroy` says that the server is gone and forgets it, and it renews. Check the token first
 
-After `destroy`, suppliers still bill these objects. Find them in the supplier's console by their [mark](providers.md#03-ownership).
+When `destroy` lists a separate [failed order](releases.md#07-removal), `--delete machine:web/order:<uuid>` selects that request and leaves the current server in place. Removal deletes the failed server's boot disk, including any data on it. Separate data disks stay.
+
+Suppliers can continue billing for retained objects. Use their recorded IDs or [ownership marks](providers.md#03-ownership) to locate them.
 
 | [INDEX] | [OBJECT]                       | [TO_END_IT]                                                          |
 | :-----: | :----------------------------- | :------------------------------------------------------------------- |
 |  [01]   | Boot disk of a retired server  | Delete it at the supplier, as state holds no record of it            |
-|  [02]   | Disk, snapshot or image        | Name it, as in `--delete disk:data`                                  |
+|  [02]   | Disk, snapshot or image        | Remove the declaration and name it, as in `--delete disk:storage`    |
 |  [03]   | Address on a server that stays | State `detached: true` and apply, then take it out and run `destroy` |
 
-`detached: true` takes a disk or address off its server and keeps it. Stop the server first for a disk.
+Attached disks and addresses stay with a server that remains. [Detach](#052-attachments) them before removal. Adopted addresses also need `--delete`. If a reservation lacks both a provider mark and a distinct immutable ID, the engine refuses release.
 
 ## [09]-[SERVERS_YOU_KEEP]
 
-Take a server you own out of the definition to end its use, and run `apply`, which moves the apps. `plan` lists it as `undeclared:` from then on. `destroy production` shows what goes, and `destroy production --apply` empties the server, which runs on:
-1. Containers and networks of the environment and the images of its releases, once cached DNS answers that led there have expired
-2. Units of the environment, such as daemons, the message relay and the backup schedule
-3. Engine, its timer and its folders, unless a unit or expiring container of another environment needs them
-4. Docker, if the engine installed it and no container, volume or unit is left on the server
+For a direct SSH machine, remove its declaration and apply the new placement. Keep the previous login and key usable. `plan` lists the former machine as undeclared. `zirbana destroy production` previews cleanup and `--apply` performs it while the server keeps running.
 
-- Volumes stay until `--delete` names their data, and Docker stays with them
-- Until then the server stays recorded, so that a later `destroy --delete` reaches the data
-- Volumes of app copies and declared containers stay as well, and `docker volume rm` alone deletes them
-- `destroy` names those volumes and forgets them together with the server
-- What daemons wrote to `/var/lib/zirbana` stays, and so do images in `/var/lib/docker` and `/var/lib/containerd`
-- Nothing on the server goes while a declared app, service or route still uses it, or while something protected runs there
-- After a failure, repeat the command. It removes what is left
-- While a machine of the definition does not answer, the server waits, as both names can lead to the same one
-- Servers that are declared under another name are only forgotten under the old one
-- `apply` forgets that old name by itself when both state the same address and port and no data is recorded there
-- `--delete machine:web` forgets the server and changes nothing on it, for one that is gone or that you empty yourself
+1. Remove environment containers, networks and release images after cached DNS answers pointing there expire
+2. Remove the environment's units, its [firewall rules](networks.md#021-host_firewall) and boot entries for kernel settings
+3. Remove the engine and cleanup timer unless another environment's units or expiring containers need them
+4. Remove Docker only if the engine installed it and no container, volume or unit remains
 
-`destroy` reaches the server with the address and login of the last complete `apply`, so keep its key set until then. A server that no complete `apply` recorded, and one under `existing`, are not emptied. Declare it again and run `destroy production --workloads --apply`, which removes its containers and units.
+Declared or protected workloads, active routes and retained [volumes](#051-volumes) can prevent cleanup. Docker stays with its volumes. Files and packages from upkeep, daemon data in `/var/lib/zirbana` and unrelated images under `/var/lib/docker` or `/var/lib/containerd` stay. Repeat `destroy` after a failure to remove what remains.
+
+If a declared machine fails to answer, cleanup waits because different names may reach the same server. A shared Docker engine ID identifies a server already in use under another name. With the same SSH address and port and no retained data, a complete `apply` can forget the former name directly.
+
+`--delete machine:web` forgets a former SSH machine without connecting to it. This also forgets storage records for its process replicas and containers. Service data and named volumes need separate selections. Any files still on the server remain there.
+
+Machines under `existing` and those never recorded by a complete `apply` get no automatic host cleanup. To stop their workloads, keep them declared and use [`destroy production --workloads --apply`](releases.md#07-removal). This stops workloads throughout the environment.
 
 ## [10]-[NOT_BUILT]
 
-- K3s runs without its own ingress and registry, as routes and images must work the same on Docker and on a cluster
-- Daemons stay units of a declared machine and never become pods, as they need its host
-- Shrinking a group of machines never deletes a disk
-- Failover between regions stops writers in the old one first. If that region cannot be reached, an operator accepts the stated loss
+- Keep process images, routes and connections portable to team-operated K3s. Keep host daemons native for access to machine facilities
+- Disable bundled ingress and registry services where the environment already provides them to avoid competing owners
+- Start with a namespace on an existing cluster so teams can see which resources and scheduling guarantees the engine controls
+- Prepare capacity before draining machines and retain declared disks on scale-down so replacing compute preserves data
+- Stop former writers before regional promotion to prevent conflicting writes. Require explicit loss acceptance for an unreachable region

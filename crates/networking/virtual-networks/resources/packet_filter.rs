@@ -2,6 +2,7 @@ use core::{fmt, iter, net::IpAddr};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use uuid::Uuid;
@@ -12,11 +13,12 @@ use super::{INTERNET, overlap, standing};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_as]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Firewall {
     pub subnets: Option<BTreeSet<IpNet>>,
     pub ingress: BTreeSet<IngressRule>,
     #[serde_as(as = "Vec<(_, _)>")]
+    #[schemars(with = "Vec<(IngressRule, String)>")]
     pub blocked: BTreeMap<IngressRule, String>,
     pub unmanaged: BTreeSet<IngressRule>,
     pub undecoded: BTreeSet<String>,
@@ -54,16 +56,18 @@ impl Firewall {
             let mut near = ahead(native.precedence).filter(|denial| denial.list == native.list || !planned.contains_key(rule));
             near.any(|denial| denial.traffic.as_ref().is_none_or(|closed| closed.iter().any(|closed| closed.meets(rule)))) || obstacle(rule, native.precedence).is_some()
         };
-        let is_clear = |native: &&NativeRule| !native.denies && native.traffic.as_ref().is_some_and(|rules| is_own(native) || !rules.iter().any(|rule| is_cut(rule, native)));
-        let (clear, unclear): (Vec<_>, Vec<_>) = natives.iter().partition(is_clear);
-        let (own, open): (Vec<_>, Vec<_>) = clear.into_iter().partition(|native| is_own(native));
-        let held = own.into_iter().flat_map(|native| native.traffic.iter().flatten().map(move |rule| (*rule, native.precedence))).collect::<BTreeMap<_, _>>();
+        let allows = natives.iter().filter(|native| !native.denies);
+        let own = allows.clone().filter(|native| is_own(native)).sorted_by_key(|native| core::cmp::Reverse(native.precedence));
+        let held = own.flat_map(|native| native.traffic.iter().flatten().map(move |rule| (*rule, native.precedence))).collect::<BTreeMap<_, _>>();
+        let open = allows.filter(|native| !is_own(native)).flat_map(|native| native.traffic.iter().flatten().map(move |rule| (native, rule)));
+        let (clear, cut): (Vec<_>, Vec<_>) = open.partition(|(native, rule)| !is_cut(rule, native));
+        let unclear = natives.iter().filter(|native| native.denies || native.traffic.is_none()).chain(cut.into_iter().map(|(native, _)| native));
         Self {
             subnets,
             ingress: held.keys().copied().collect(),
             blocked: planned.into_iter().chain(held).collect::<BTreeMap<_, _>>().into_iter().filter_map(|(rule, place)| Some((rule, obstacle(&rule, place)?))).collect(),
-            unmanaged: open.into_iter().flat_map(|native| &native.traffic).flatten().copied().collect(),
-            undecoded: unclear.into_iter().map(|native| native.text.clone()).collect(),
+            unmanaged: clear.into_iter().map(|(_, rule)| *rule).collect(),
+            undecoded: unclear.map(|native| native.text.clone()).collect(),
         }
     }
 
@@ -96,7 +100,7 @@ pub struct NativeRule {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[display("{protocol} from {source}")]
 pub struct IngressRule {
     pub protocol: Protocol,
@@ -130,10 +134,10 @@ impl IngressRule {
     }
 
     pub fn read<'text>(protocol: &str, ports: impl IntoIterator<Item = &'text str>, sources: impl IntoIterator<Item = &'text str>) -> Option<BTreeSet<Self>> {
-        let ports = ports.into_iter().map(|ports| ports.parse::<Ports>().ok()).collect::<Option<Vec<_>>>()?;
+        let ports = ports.into_iter().flat_map(|ports| ports.split(',')).map(|ports| ports.trim().parse::<Ports>().ok().filter(|ports| ports.first <= ports.last)).collect::<Option<Vec<_>>>()?;
         let ports = if ports.is_empty() { vec![Ports::ALL] } else { ports };
         let protocols = ports.into_iter().map(|ports| Protocol::read(protocol, ports)).collect::<Option<Vec<_>>>()?.concat();
-        let sources = sources.into_iter().map(|source| match source {
+        let sources = sources.into_iter().map(|source| match source.trim() {
             "*" | "Internet" => Some(INTERNET.to_vec()),
             source => Some(vec![source.parse().or_else(|_| source.parse::<IpAddr>().map(IpNet::from)).ok()?.trunc()]),
         });
@@ -142,7 +146,7 @@ impl IngressRule {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     #[display("tcp {_0}")]
@@ -184,7 +188,7 @@ impl Protocol {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Ports {
     pub first: u16,
     pub last: u16,
@@ -209,9 +213,9 @@ impl core::str::FromStr for Ports {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text.split_once('-') {
-            None if matches!(text, "" | "0" | "all" | "*") => Ok(Self::ALL),
+            None if matches!(text, "all" | "*") => Ok(Self::ALL),
             None => text.parse::<u16>().map(Self::from),
-            Some((first, last)) => Ok(Self { first: first.parse()?, last: last.parse()? }),
+            Some((first, last)) => Ok(Self { first: first.trim().parse()?, last: last.trim().parse()? }),
         }
     }
 }

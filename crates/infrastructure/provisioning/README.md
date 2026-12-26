@@ -1,6 +1,6 @@
 # [PROVISIONING]
 
-`zirbana-provisioning` runs changes to servers, disks and other things in the order they need, and remembers how far it came. When your program is cut off, run it again: finished work stays, and an order whose reply was lost is looked up at the supplier before anything is bought twice.
+`zirbana-provisioning` runs changes in dependency order and records their results. After an interruption, run the same plan again. It reuses completed work and looks up orders whose replies were lost.
 
 ## [01]-[ONE_PROGRAM]
 
@@ -11,12 +11,13 @@ object_store = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "signal"] }
 tokio-util = "0.7"
-zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
-zirbana-compute = { version = "0.0.0", features = ["digitalocean"] }
-zirbana-provisioning = { version = "0.0.0", features = ["state", "suppliers"] }
-zirbana-state = "0.0.0"
+uuid = "1"
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
+zirbana-compute = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
+zirbana-provisioning = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["state", "suppliers"] }
+zirbana-state = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
 This program orders a disk at DigitalOcean and writes its ID to a file. It prints the plan, and `apply` as its argument runs it. It needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
@@ -88,22 +89,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Ok(claim.release().await?);
     }
 
-    let stop = CancellationToken::new();
-    let interrupted = stop.clone();
-    tokio::spawn(async move { tokio::signal::ctrl_c().await.map(|()| interrupted.cancel()) });
-    let run: Run<'_, String, Failed> = Run { limit: NonZero::<usize>::MIN, stop, records: Some(&claim), .. };
+    let run: Run<'_, String, Failed> = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. };
     let execution = graph.execute(&run, async |step, work| match work {
         Work::Disk { bytes } => {
             let made = step.create(disks, disks::Request { bytes, kind: None, snapshot: None }).await?;
-            Ok(Outputs::default().with("disk", &Recorded { identity: made.identity, owner: Some(step.request.id) })?)
+            let disk = disks.record(&made, Some(step.request.id)).await.map_err(Failure::Effect)?;
+            Ok(Outputs::default().with("disk", &disk)?)
         }
         Work::Inventory { file } => {
             let disk: Recorded = step.input("disk")?;
-            std::fs::write(file, disk.identity.id)?;
+            tokio::fs::write(file, disk.identity.id).await?;
             Ok(Outputs::default())
         }
     });
-    let execution = execution.await;
+    tokio::pin!(execution);
+    let execution = tokio::select! {
+        result = &mut execution => result,
+        _ = tokio::signal::ctrl_c() => {
+            run.stop.cancel();
+            execution.await
+        }
+    };
 
     execution.failed.iter().for_each(|(address, failure)| eprintln!("{address} failed: {failure}"));
     execution.withheld.iter().for_each(|(address, needs)| eprintln!("{address} did not start, it needs {needs:?}"));
@@ -146,28 +152,41 @@ Your program reads the record of each address and states one `Change`:
 - Order failed and left an object -> `Record::basis` is set and `Record::outputs` is empty. Remove or replace the object, as it can cost money
 - Order failed beside an object that stands -> `Record::left` holds it. `Step::abandoned` finds its object, and `Step::remove` takes it off the record
 
-State `basis` in each case. `Create` for something that stands orders a second one, which the library cannot notice.
+State `basis` in each case. `Create` with the current object's ID as the basis orders a second object. To reuse a completed result, repeat the original inputs, dependencies, scope and basis.
 
-Connect changes through `outputs` and `inputs`, as the disk and the inventory above. When one fails, those that need it are withheld, all others go on, and nothing is undone. `Execution` returns each group.
+Open requests block different changes at the same address, including `Keep`. Use `Request::resumed` to recover an unfinished order with its recorded inputs when the original graph is unavailable.
+
+Connect changes through `outputs` and `inputs`, as in the disk and inventory above. `Graph::new` matches each input to a declared output by name and schema identity. Declare secret edges with `Output::Secret` and `Input::secret`. Supply public outputs with `Outputs::with` and secrets with `Outputs::with_secret`. A missing name, a value in the wrong channel or a name in both channels fails the producer with `Fault::Unusable`. This applies to fresh results, `Keep` and replayed requests. A consumer starts once its inputs are available. Read them with `Step::input` or `Step::secret`.
+
+Use `dependencies` for changes that must succeed and `after` for changes that only have to finish. `Step::incomplete` names failed or withheld predecessors in `after`. A change with `part_of` can finish when its parent calls `Step::settle_part`, even if another part later fails. Its explicit dependencies, input producers and ordering still apply. An unsettled part runs after its parent succeeds. `Execution` returns completed, failed and withheld changes separately.
 
 Your closure for `execute` does the work, and runs from its beginning after an interruption:
 - `Step` has `create`, `adopt`, `release`, `change` and `remove` for any `Supplier` of [`zirbana-accounts`](../../cloud/accounts/README.md)
-- Make the same calls in the same order each time, as those that are done return at once
+- Receipts keep the provider, native location and account ID when available to distinguish repeated resource IDs on retry
+- Repeat the same calls in the same order. Lost replies leave their calls open
+- After the ledger records a rejection, use `Step::change` to undo an earlier change. The rejection and any acquired object stay on record
 - Before another effect that cannot bear a repetition, call `step.submit(&receipt)`. The next run reads it with `step.receipt()`
 - Put the owner into the outputs of an object, as the example does. Later changes prove with it that the object is yours
 
-After a removal, the record stays so that a repeated plan does not remove again. Delete each record with `Record::is_vacant` once the plan is complete.
+Outside the scheduler, use `Record::intend` to submit an intent. It retains the request ID when given the same action and work. A different open request returns `Fault::Open` with its ID.
+
+After a removal, the record stays so that a repeated plan does not remove again. A record with former objects remains live. Delete vacant records once the plan is complete.
 
 ## [03]-[LIMITS_AND_STOP]
 
-- `Run::limit` is the number of changes at work in one `scope`, such as an account
-- `Change::within` limits one change, which otherwise waits for its supplier without end
-- Cancel `Run::stop` to end a run and record the replies of orders under way. After a dropped future of `execute`, the next run has to look for them
+- `Run::limit` bounds concurrent work in each `scope`, such as an account. Override individual scopes in `Run::limits`
+- Set `Run::events` to follow changes. `Event::Waiting` gives pending prerequisites in `needs` and retry delays in `retry_in`
+- `needs` and `retry_in` are empty while waiting for a scope permit or an operation passed to `Step::idle`
+- With a ledger, supplier submissions report their native ID after saving the receipt. Read result values from `Execution::completed`
+- `Step::pause` and `Step::idle` release the scope permit while waiting and reacquire it before returning successfully
+- `Change::within` limits the change and its supplier calls. Orders still running at the deadline keep their intent for recovery
+- Cancel `Run::stop` and await `execute` to stop queued work and record replies to orders under way. Dropping the future defers recovery
+- Cancellation during the ledger write before dispatch restores the previous receipt
 - Run long work of your own through `Step::bounded`, or neither limit nor stop reaches it
 
 ## [04]-[REVIEWED_PLANS]
 
-Graphs serialize when `Work` does. To let a person review one, save it with [the basis of the state](../state/README.md#04-reviewed_plans) and release the claim. Before the run, claim again and call `claim.require_basis(&basis, |address, record| graph.carries(address, record))`. It refuses when somebody else changed one of the addresses, and accepts what an interrupted run of this graph did.
+Graphs serialize when `Work` does. To let a person review one, save it with a release ID and [the basis of the state](../state/README.md#04-reviewed_plans), then release the claim. Before execution, claim again and call `claim.require_basis(&basis, |address, record| graph.carries(release, address, record))`. Set `Run::release` to that ID on every attempt. This accepts recorded progress from the same reviewed change and release.
 
 State `Change::observed` to refuse a change with `Stale` when somebody changed the object at its supplier after the review.
 
@@ -183,6 +202,7 @@ State `Change::observed` to refuse a change with `Stale` when somebody changed t
 |  [04]   | `Open`       | Run the former plan again, as its order for something else is unfinished |
 |  [05]   | `Rejected`   | Correct the change, and look for an object the failed order left         |
 |  [06]   | `Unresolved` | Look at the supplier, then decide as below                               |
+|  [07]   | `Unusable`   | Correct the named input, output or receipt before resuming               |
 
 `Unresolved` means that a reply was lost, no object is found, and a second order could buy a second object. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists the suppliers where this can happen. Run once more first, as their lists can lag. Then search the console of the supplier for the ID in the message and record what you found:
 

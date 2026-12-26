@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use futures::future::join_all;
 use itertools::Itertools;
+use secrecy::ExposeSecret;
 use validated::Validated;
 use zirbana::app::App;
 use zirbana::errors::Site;
@@ -13,8 +14,8 @@ use zirbana::project::Document;
 use zirbana::resource::Request;
 use zirbana_configuration::queries::Query;
 use zirbana_configuration::{GeneratedFile, SourceTree, Toolchain, Written};
-use zirbana_postgres::schema::read;
 
+use crate::accounts::Secrets;
 use crate::development::checkouts::register;
 use crate::development::fixtures::describe;
 use crate::host::Host;
@@ -24,13 +25,25 @@ use crate::{DeploymentError, FailureClass};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn source_tree<'root>(host: &'root Host, root: &'root Path, bound: NonZero<usize>) -> SourceTree<'root> {
-    SourceTree { root, toolchain: Toolchain { path: Some(&host.path), compiler_root: Some(&host.root) }, bound: Some(bound) }
+    SourceTree { root, toolchain: Toolchain { path: Some(&host.path), compiler_root: Some(&host.root) }, bound: Some(bound), .. }
 }
 
+pub(crate) fn discovery_secrets(app: &App) -> bool { !SourceTree::reader_secrets(app).is_empty() }
+
 pub async fn write<'app>(document: &Document, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>) -> Result<Written, DeploymentError> {
+    let apps = apps.into_iter().collect::<Vec<_>>();
+    let held = Secrets::application_if(document, None, host, apps.iter().copied().any(discovery_secrets)).await?;
+    write_using(document, apps, host, bound, &held).await
+}
+
+pub(crate) async fn write_using<'app>(document: &Document, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>, held: &Secrets) -> Result<Written, DeploymentError> {
     let tree = source_tree(host, &host.root, bound);
-    let located = tree.locate(apps).await?.into_iter().map(|(app, file)| file.map(|file| (app, file)).map_err(|error| DeploymentError::from((app.id.name().clone(), error))));
-    let generated = render(host, &host.root, collected(located)?, bound).await?;
+    let located = tree
+        .locate(apps, |name| held.names.get(name.as_ref()).map(ExposeSecret::expose_secret))
+        .await?
+        .into_iter()
+        .map(|(app, file)| file.map(|file| (app, file)).map_err(|error| DeploymentError::from((app.id.name().clone(), error))));
+    let generated = render(host, collected(located)?, bound).await?;
     let written = place(host, &document.apps, generated).await?;
     if !written.files.is_empty() {
         register(host, &checkout(&document.backend, &host.root)).await?;
@@ -49,21 +62,21 @@ pub(crate) async fn place<'app>(host: &Host, declared: &[App], files: impl IntoI
     Ok(written)
 }
 
-pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app App, GeneratedFile)>, bound: NonZero<usize>) -> Result<Vec<(&'app App, PathBuf, String)>, DeploymentError> {
+pub(crate) async fn render<'app>(host: &Host, located: Vec<(&'app App, GeneratedFile)>, bound: NonZero<usize>) -> Result<Vec<(&'app App, PathBuf, String)>, DeploymentError> {
     let databases = located.iter().flat_map(|&(app, _)| {
         app.resources.iter().filter_map(move |(key, request)| match request {
-            Request::Postgres(database) => Some((app, key, database, root.join(&*app.source.folder()?.join(database.queries.as_ref()?)))),
+            Request::Postgres(database) => Some((app, key, database, app.source.folder()?.join(database.queries.as_ref()?).to_path_buf())),
             _ => None,
         })
     });
     let read = join_all(databases.map(async |(app, key, database, directory)| {
         let refused = |reason: String| Site::from(&app.id).keys(&["resources", key.as_ref(), "queries"]).refuse(format!("cannot be read from {}. {reason}", directory.display()));
-        let statements = statements(read(&directory).await?).map_err(refused)?;
+        let statements = statements(std::sync::Arc::unwrap_or_clone(host.read_sql(&directory).await?)).map_err(refused)?;
         let subject = Request::Postgres(database.clone()).address(&app.id, key);
         Ok::<_, DeploymentError>(((app.id.name(), key, directory), (subject, app.fixture(database), statements)))
     }));
     let (named, requests): (Vec<_>, Vec<_>) = collected(read.await)?.into_iter().unzip();
-    let described = Box::pin(describe(root, host, bound, requests)).await?;
+    let described = Box::pin(describe(host, bound, requests)).await?;
     let queries = collected(iter::zip(named, described).map(|((app, resource, directory), described)| {
         let described = described.map_err(|source| DeploymentError::QueryFiles { app: app.clone(), resource: resource.clone(), directory, source: Box::new(source) })?;
         Ok(described.into_iter().map(move |(statement, description)| (app, Query { resource: resource.as_ref(), statement, description })))

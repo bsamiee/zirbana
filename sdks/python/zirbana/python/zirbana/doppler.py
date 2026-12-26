@@ -11,11 +11,15 @@ __all__ = ["Project", "project"]
 
 
 class Project(Declaration):
-    """A Doppler project named for the backend with one config per environment."""
+    """Secret values of an existing Doppler project and config."""
 
     __slots__ = ()
 
 
-def project() -> Project:
-    """A Doppler project named for the backend with one config per environment."""
-    return build(Project, {}, tag="doppler.project")
+def project(project: str, config: str, /, *, token: str | None = None) -> Project:
+    """Secret values of an existing Doppler project and config.
+
+    Args:
+        token: Variable holding the Doppler token. Omit to read DOPPLER_TOKEN.
+    """
+    return build(Project, {"project": project, "config": config, "token": token}, tag="doppler.project")

@@ -10,8 +10,8 @@ No operation was ever sent to a real account. Try an order, a restore and a remo
 [dependencies]
 tokio = { version = "1", features = ["time"] }
 uuid = "1"
-zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
-zirbana-managed-databases = { version = "0.0.0", features = ["digitalocean"] }
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
+zirbana-managed-databases = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
 ```
 
 Order a PostgreSQL server that one Droplet can reach, and wait until it accepts connections:
@@ -91,8 +91,13 @@ Each supplier is a feature, and none is on by default.
 Restoring creates another server and leaves the source as it is. Order it with `Origin::Restored`, at a `Point::Backup` with an ID from `Access::backups`, or at a `Point::Time`. The new server has the data, version and logins of its source, and the size you state.
 
 - Azure restores without a standby. Add it afterwards with `Change::Resize`
+- RDS can restore a retained snapshot after source removal
+- Use `Change::ManageAdministrator` on restored RDS and wait for a ready observation before reading the login
+- Use `Access::reset_administrator` on Azure or Cloud SQL. Wait for any returned operation and connect with the new password
+- DigitalOcean restores in the selected region with the source engine
+- Omit `sources` to copy DigitalOcean firewall rules. Supply replacement rules when DigitalOcean cannot report the originals
 - Cloud SQL returns to a time by cloning, and refuses a time its log does not reach before anything is ordered
-- Clones start with the engine, region, size and `sources` of their source, and a request for others is refused. Change size and `sources` afterwards
+- Clones inherit their source's engine, region, network, size and `sources`. Change size and `sources` afterwards
 - Clones copy the labels of their source, so the mark that counts is `owning-request-<hash of the server's name>`
 - Cost reports of Google read `owning-request`, which names the owner of the source on a clone
 - For a server you removed at Azure, pass the time of removal as `Point::Time`
@@ -101,7 +106,9 @@ Restoring creates another server and leaves the source as it is. Order it with `
 
 ## [05]-[CONNECTION_POOLS]
 
-`Supplier<Pool>` creates a connection pool in transaction mode for a server, database and user at DigitalOcean. Later you can change its size alone.
+`Supplier<Pool>` creates a transaction pool on an online DigitalOcean PostgreSQL cluster. After a lost reply, `Supplier::made` looks up the order on that cluster and refuses a different database, login or mode.
+
+`Supplier::change` resizes the pool or moves it from `previous_database` to the requested database on the same cluster with the same login. A retry accepts the requested database if the move already took effect.
 
 ## [06]-[PERMISSIONS]
 

@@ -52,7 +52,7 @@ fn account(endpoint: &str, line: &Arc<Line>) -> ObjectStorage {
 async fn reconcile_bucket(buckets: &dyn Supplier<Bucket>, name: &str, spec: &BucketSpec, owner: Uuid) -> Result<Recorded, Failure> {
     buckets.create((name, spec), owner).await?;
     let found = buckets.made(&(name, spec), owner).await?.ok_or("the bucket was not made")?;
-    let held = Recorded { identity: found.identity, owner: Some(owner), account: None };
+    let held = Recorded { identity: found.identity, owner: Some(owner), account: None, scope: None };
     buckets.change(&held, spec, Uuid::new_v4()).await?;
     Ok(held)
 }

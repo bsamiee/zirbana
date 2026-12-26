@@ -1,13 +1,12 @@
 use core::{future::ready, num::NonZero, time::Duration};
 
 use aws_sdk_s3::primitives::DateTime;
-use aws_sdk_s3::types::{DefaultRetention, DeleteMarkerEntry, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, ObjectVersion, Tag, Tagging};
-use futures::{Stream, TryFutureExt, TryStreamExt};
-use itertools::Either;
-use zirbana_accounts::{Provider, ProviderError, Refusal, present};
+use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, Tag, Tagging};
+use futures::TryStreamExt;
+use zirbana_accounts::{Provider, ProviderError, Refusal};
 
 use super::{UNREPRESENTABLE, replace_managed};
-use crate::objects::is_missing_object;
+use crate::objects::{Capability, is_missing_object, write_objects};
 use crate::s3::{ObjectStorage, with_subject};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -86,6 +85,8 @@ impl RetentionState {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ObjectStorage {
+    pub async fn has_object_lock(&self, bucket: &str) -> Result<bool, ProviderError> { Ok(self.supports(Capability::ObjectLock) && self.object_lock(bucket).await?.is_some()) }
+
     pub(super) async fn object_lock(&self, bucket: &str) -> Result<Option<ObjectLock>, ProviderError> {
         let answer = self.read("read the bucket's object lock", self.s3.get_object_lock_configuration().bucket(bucket).send()).await?;
         let enabled = answer.and_then(|answer| answer.object_lock_configuration).filter(|lock| lock.object_lock_enabled == Some(ObjectLockEnabled::Enabled));
@@ -158,31 +159,37 @@ impl ObjectStorage {
         })
     }
 
-    fn versions<'storage>(&'storage self, bucket: &str) -> impl Stream<Item = Result<Either<ObjectVersion, DeleteMarkerEntry>, ProviderError>> + use<'storage> {
-        let request = self.s3.list_object_versions().bucket(bucket);
-        self.paginate("list the bucket's object versions", move |[key, version]| {
-            let answer = request.clone().set_key_marker(key).set_version_id_marker(version).send();
-            answer.map_ok(|page| {
-                let listed = page.versions.into_iter().flatten().map(Either::Left).chain(page.delete_markers.into_iter().flatten().map(Either::Right));
-                (listed.collect(), page.is_truncated, [page.next_key_marker, page.next_version_id_marker])
-            })
-        })
-    }
-
     pub async fn empty(&self, bucket: &str) -> Result<(), ProviderError> {
+        let incomplete = || ProviderError::incomplete(self.provider, format_args!("an object version of {bucket}"));
+        let versions = self
+            .list_object_versions(bucket, "")
+            .and_then(async |entry| {
+                let (key, version, etag) = entry.either(|object| (object.key, object.version_id, Some(object.e_tag)), |marker| (marker.key, marker.version_id, None));
+                let key = key.filter(|key| !key.is_empty()).ok_or_else(incomplete)?;
+                let version = version.filter(|id| !id.is_empty()).ok_or_else(incomplete)?;
+                let condition = etag
+                    .filter(|_| version == "null")
+                    .map(|etag| {
+                        self.supports(Capability::ConditionalDelete).ok_or_else(|| self.provider.refuse(&key, Refusal::Unsupported("it cannot condition deletion on the object's ETag")))?;
+                        etag.filter(|value| !value.is_empty() && value != "*").ok_or_else(incomplete)
+                    })
+                    .transpose()?;
+                Ok((key, version, condition))
+            })
+            .try_collect::<Vec<_>>()
+            .await;
+        let listed = match versions {
+            Err(error) if error.status() == Some(http::StatusCode::NOT_FOUND) && self.locate_bucket(bucket).await?.is_none() => return Ok(()),
+            listed => listed?,
+        };
         let ended = self.abort_uploads(bucket, "", |_, _| true, CONCURRENT_HOLDS).await?;
         ended.into_iter().next().map_or(Ok(()), |(_, error)| Err(error))?;
-        let deleting = self.versions(bucket).map_ok(async |listed| {
-            let (key, version) = listed.either(|version| (version.key, version.version_id), |marker| (marker.key, marker.version_id));
-            let key = key.ok_or_else(|| ProviderError::incomplete(self.provider, format_args!("an object version of {bucket}")))?;
-            let request = self.s3.delete_object().bucket(bucket).key(&key).set_version_id(version.filter(|id| !id.is_empty())).bypass_governance_retention(true);
-            present(request.send().await.map_err(|error| self.write_error("delete an object version")(with_subject(&key, error)))).map(drop)
-        });
-        deleting.try_buffer_unordered(CONCURRENT_HOLDS.get()).try_collect().await
+        let deleting = listed.into_iter().map(async |(key, version, etag)| self.remove_object(bucket, &key, Some(&version), etag, true).await);
+        write_objects(deleting, CONCURRENT_HOLDS).await.map(drop)
     }
 
     async fn hold_versions(&self, bucket: &str, days: u32) -> Result<(), ProviderError> {
-        let held = self.versions(bucket).try_filter_map(async |version| Ok(version.left())).map_ok(async |version| {
+        let held = self.list_object_versions(bucket, "").try_filter_map(async |version| Ok(version.left())).map_ok(async |version| {
             let identified = version.key().zip(version.version_id().filter(|id| !id.is_empty())).zip(version.last_modified());
             let ((key, id), written) = identified.ok_or_else(|| ProviderError::incomplete(self.provider, format_args!("an object version of {bucket}")))?;
             let until = DateTime::from_secs(written.secs() + 1 + Duration::from_hours(24).as_secs().cast_signed() * i64::from(days));
@@ -195,11 +202,13 @@ impl ObjectStorage {
     }
 
     pub async fn retain_until(&self, bucket: &str, key: &str, version: &str, until: DateTime, mode: &ObjectLockRetentionMode) -> Result<(), ProviderError> {
+        self.supports(Capability::ObjectLock).ok_or_else(|| self.provider.refuse(bucket, Refusal::Unsupported("it cannot lock an object version")))?;
+        let selected = self.object_version(key, Some(version))?;
         if Some(until) <= self.now() {
             return Ok(());
         }
         let subject = format!("{bucket}/{key}@{version}");
-        let found = self.read("read the retention of an object version", self.s3.get_object_retention().bucket(bucket).key(key).version_id(version).send()).await;
+        let found = self.read("read the retention of an object version", self.s3.get_object_retention().bucket(bucket).key(key).set_version_id(selected).send()).await;
         let held = found.map_err(ProviderError::unread(&subject))?.and_then(|answer| answer.retention);
         let mut stated = held.clone().unwrap_or_else(|| ObjectLockRetention::builder().build());
         stated.mode = stated.mode.filter(|current| *current == ObjectLockRetentionMode::Compliance).or_else(|| Some(mode.clone()));

@@ -18,7 +18,7 @@ use self::state_machine::Input;
 use crate::errors::JobsError;
 use crate::job::{Cancellation, CancellationReason, Completion, Envelope, Outcome};
 use crate::schedule::{PositiveDuration, Schedule};
-use crate::workflow::{Answer, Call, Delivery};
+use crate::workflow::{Answer, Call, Delivery, Settlement};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -29,6 +29,8 @@ pub(crate) mod state_machine;
 
 #[derive(Debug)]
 pub struct Worker {
+    id: Uuid,
+    draining: watch::Receiver<Option<Draining>>,
     inputs: UnboundedSender<Input>,
     request_sequence: AtomicU32,
     slots: watch::Sender<Option<u16>>,
@@ -38,6 +40,16 @@ pub struct Worker {
     stopped: Shared<BoxFuture<'static, Result<(), JobsError>>>,
     #[cfg(feature = "postgres")]
     pub(crate) postgres: Option<crate::Postgres>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draining {
+    pub handling: Vec<Uuid>,
+    pub settling: Vec<Uuid>,
+    pub leasing: bool,
+    pub cancellations: usize,
+    pub handling_until: time::Instant,
+    pub shutdown_until: time::Instant,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -51,6 +63,10 @@ pub struct WorkerConfig {
     pub lease: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(30)).unwrap() },
     pub poll_interval: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(1)).unwrap() },
     pub grace_period: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(8)).unwrap() },
+}
+
+impl WorkerConfig {
+    fn timeout_reason(&self) -> Option<String> { self.timeout.map(|limit| format!("ran longer than {}", SpanPrinter::new().unsigned_duration_to_string(&limit.get()))) }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -83,6 +99,12 @@ pub enum WorkerEvent {
 }
 
 impl Worker {
+    #[must_use]
+    pub const fn id(&self) -> Uuid { self.id }
+
+    #[must_use]
+    pub fn draining(&self) -> watch::Receiver<Option<Draining>> { self.draining.clone() }
+
     pub async fn poll(&self, slots: u16) -> Result<WorkerEvent, JobsError> {
         let mut events = self.events.lock().await;
         let _asking = match events.try_recv() {
@@ -102,7 +124,7 @@ impl Worker {
 
     pub(crate) fn call(&self, (id, delivery): (Uuid, Uuid), call: Call) -> impl Future<Output = Result<Answer, JobsError>> {
         let (reply, answer) = oneshot::channel();
-        drop(self.inputs.send(Input::Called { delivery, call, reply }));
+        drop(self.inputs.send(Input::Called { id, delivery, call, reply }));
         async move {
             match answer.await {
                 Ok(answered) => answered,
@@ -135,7 +157,7 @@ impl Worker {
                     cancellations.remove(&delivery);
                     settling.extend(completion.map(|completion| self.settle(completion)));
                 }
-                () = settling.by_ref().collect::<()>(), if !settling.is_empty() => {}
+                Some(()) = settling.next() => {}
                 polled = self.poll(free) => match polled {
                     Ok(WorkerEvent::Work(envelope)) => {
                         let (delivery, (cancel, cancelled)) = (envelope.lease.delivery, watch::channel(None));
@@ -161,7 +183,7 @@ impl Worker {
     }
 
     async fn handle<R: Into<Outcome>>(&self, envelope: Envelope, cancelled: watch::Receiver<Option<CancellationReason>>, process: &impl AsyncFn(&Delivery<'_>) -> R) -> Option<Completion> {
-        let delivery = Delivery { worker: self, envelope, cancelled, released: AtomicBool::default(), cooperative: AtomicBool::default() };
+        let delivery = Delivery { worker: self, envelope, cancelled, settlement: std::sync::nonpoison::Mutex::default(), cooperative: AtomicBool::default() };
         let lease = delivery.envelope.lease;
         let span = tracing::info_span!(
             "process work",
@@ -191,7 +213,7 @@ impl Worker {
             () = expiring => None,
         };
         let has_timed_out = *delivery.cancelled.borrow() == Some(CancellationReason::Timeout);
-        let overrun = self.config.timeout.filter(|_| has_timed_out).map(|limit| format!("ran longer than {}", SpanPrinter::new().unsigned_duration_to_string(&limit.get())));
+        let overrun = has_timed_out.then(|| self.config.timeout_reason()).flatten();
         let outcome = match (ended, overrun) {
             (Some(Ok(Outcome::Retry { delay, reason })), overrun) => Outcome::Retry { delay, reason: reason.or(overrun) },
             (Some(Ok(outcome)), _) => outcome,
@@ -201,7 +223,14 @@ impl Worker {
             }
             (None, None) => return None,
         };
-        (!delivery.released.into_inner()).then(|| lease.completion(outcome))
+        match delivery.settlement.into_inner() {
+            Settlement::Open => Some(lease.completion(outcome)),
+            Settlement::Suspended => None,
+            #[cfg(feature = "postgres")]
+            Settlement::Transaction(Outcome::Retry { .. }) if outcome != Outcome::Completed => Some(lease.completion(outcome)),
+            #[cfg(feature = "postgres")]
+            Settlement::Transaction(stored) => Some(lease.completion(stored)),
+        }
     }
 
     async fn settle(&self, completion: Completion) {

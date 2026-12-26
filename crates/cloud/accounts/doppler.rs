@@ -20,7 +20,8 @@ impl Client {
     pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.doppler.com/v3/")?.authorized("Bearer", token).map(Self) }
 
     pub async fn download(&self, project: &str, config: &str) -> Result<Option<BTreeMap<String, SecretString>>, ProviderError> {
-        let request = self.0.request(Method::GET, ["configs", "config", "secrets", "download"])?.query(&[("project", project), ("config", config), ("format", "json")]);
+        let request =
+            self.0.request(Method::GET, ["configs", "config", "secrets", "download"])?.query(&[("project", project), ("config", config), ("format", "json"), ("include_dynamic_secrets", "false")]);
         let found: Option<BTreeMap<_, SecretString>> = present(self.0.send(request).await.and_then(Response::decode))?;
         let is_foreign = [("DOPPLER_PROJECT", project), ("DOPPLER_CONFIG", config)]
             .into_iter()

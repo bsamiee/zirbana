@@ -1,5 +1,7 @@
 use core::num::NonZero;
 
+use itertools::Either;
+
 use crate::hosting::{ResourceKind, ServiceKind};
 use crate::names::{Key, Label, Name};
 use crate::quantities::Duration;
@@ -112,11 +114,11 @@ impl Request {
         }
     }
 
-    pub(crate) fn sharing(&self) -> Option<Self> {
+    pub(crate) fn sharing(&self) -> Option<impl Eq> {
         match self {
-            Self::Queue(queue) => Received::try_from(queue.clone()).ok().map(|queue| Receive { queue, database: None }.into()),
-            Self::Receive(Receive { queue, .. }) => Some(Receive { queue: queue.clone(), database: None }.into()),
-            Self::Bucket(Bucket { name: Some(_), .. }) => Some(self.clone()),
+            Self::Queue(Queue { name: Some(_), retention, message, options, .. }) | Self::Receive(Receive { queue: Received { retention, message, options, .. }, .. }) =>
+                Some(Either::Left((retention, message, options))),
+            Self::Bucket(bucket @ Bucket { name: Some(_), .. }) => Some(Either::Right(bucket)),
             _ => None,
         }
     }

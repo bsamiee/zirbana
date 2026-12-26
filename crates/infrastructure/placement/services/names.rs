@@ -26,6 +26,8 @@ impl NativeNames {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 enum Claim<'instance> {
+    #[display("the address `{_0}`")]
+    Address(Address),
     #[display("the service name `{_0}`")]
     Service(Name),
     #[display("the name `{name}` at {within}")]
@@ -99,7 +101,8 @@ pub(crate) fn collisions<P: ServicePlacement>(instances: &[Instance<P>], within:
         let messages = share.kind.received().map(|(message, _)| (Claim::Message(&message.native_name), &message.name));
         iter::chain(object, logins).chain(messages).map(|(claim, owner)| (claim, Site::from(owner.clone())))
     });
-    let clashes = repeated(services.into_iter().chain(claimed), |claim| format!("{claim} also belongs to"));
+    let identities = instances.iter().map(|instance| (Claim::Address(instance.address()), instance.site(within)));
+    let clashes = repeated(services.into_iter().chain(identities).chain(claimed), |claim| format!("{claim} also belongs to"));
     let clashes = clashes.into_iter().unique_by(|Refusal { at, related, .. }| iter::chain([at], related).join(" "));
     let clashes = clashes.map(|refusal| Refusal { reason: format!("{} {}", refusal.reason, refusal.related.iter().format(", ")).into(), ..refusal });
     long.into_iter().chain(shares.flat_map(|(instance, share)| invalid_identifiers(instance, share))).chain(clashes).collect()

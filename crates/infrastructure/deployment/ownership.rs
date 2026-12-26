@@ -1,5 +1,6 @@
 use core::hash::BuildHasher;
 use core::iter;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
@@ -10,7 +11,7 @@ use uuid::Uuid;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::reference::LOCAL;
-use zirbana_docker::projects::{Namespace, Owner};
+use zirbana_docker::projects::Namespace;
 use zirbana_docker::{Label, Project};
 use zirbana_postgres::installation::POOLER;
 
@@ -27,6 +28,7 @@ pub const NAMESPACE: Namespace = Namespace::new("zirbana");
 pub enum WorkloadLabel {
     Application,
     Ingress,
+    Liveness,
     ServiceEngine,
     Release,
     Claim,
@@ -36,6 +38,18 @@ pub enum WorkloadLabel {
 
 #[must_use]
 pub fn project(backend: &Name, environment: &Name) -> Project { Project::new(NAMESPACE, format!("{backend}.{environment}")) }
+
+pub(crate) fn preview_project(backend: &Name, environment: &Name) -> Project {
+    let project = Project::new(NAMESPACE, format!("{backend}.preview.{environment}"));
+    Project { network_peers: [ingress_project(&project).name.clone()].into(), ..project }
+}
+
+pub(crate) fn ingress_project(project: &Project) -> Cow<'_, Project> {
+    match project.name.split_once(".preview.") {
+        Some((backend, _)) => Cow::Owned(Project::new(NAMESPACE, format!("{backend}.preview.ingress"))),
+        None => Cow::Borrowed(project),
+    }
+}
 
 pub(crate) fn owner(project: &Project) -> Uuid { Uuid::new_v5(&Uuid::NAMESPACE_OID, project.to_string().as_bytes()) }
 
@@ -84,5 +98,3 @@ pub fn home_identity(home: EngineHome<'_>) -> io::Result<String> {
     let path = canonical(&std::path::absolute(home.path(Location::Directory(Directory::Session)))?)?;
     Ok(hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes())))
 }
-
-pub fn session(home: EngineHome<'_>, engine: &str, session: &str) -> io::Result<Owner> { Ok(Owner { home: home_identity(home)?, session: session.to_owned(), engine: engine.to_owned() }) }

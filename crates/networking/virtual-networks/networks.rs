@@ -9,7 +9,7 @@ use itertools::Itertools;
 use zirbana_accounts::Owner;
 use zirbana_accounts::{Discovery, Observation, Provider, ProviderError, Refusal, Supplier};
 
-use crate::resources::{Firewall, IngressRule, IpForwarding, NatGateway, Network, Occupant, Peering, Resource, RouteTable, Subnet};
+use crate::resources::{Firewall, IngressRule, IpForwarding, NatGateway, Network, Occupant, Peering, Protocol, Resource, RouteTable, Subnet};
 use crate::topology::{NatSpec, NetworkSpec, Source, SubnetSpec};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -72,21 +72,22 @@ pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + 
 
 impl dyn Networks + '_ {
     pub fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
-        let parts = spec.subnets.iter().flat_map(|(range, subnet)| {
+        let subnet_claims = spec.subnets.iter().flat_map(|(range, subnet)| {
             let made = (subnet.source == Source::Create).then_some(Claim::Subnet(*range, subnet));
             let routes = subnet.routes.iter().map(move |(destination, via)| Claim::Route { subnet: *range, destination: *destination, via: via.as_deref() });
             made.into_iter().chain(subnet.nat.as_ref().map(|nat| Claim::NatGateway(*range, nat))).chain(routes)
         });
         let made = (spec.source == Source::Create).then_some(Claim::Network(&spec.prefixes));
-        let mut claims = made.into_iter().chain(parts).chain(spec.ingress.iter().flatten().map(Claim::Ingress));
-        let looped = |claim: Claim<'_>| match claim {
+        let mut claims = made.into_iter().chain(subnet_claims).chain(spec.ingress.iter().flatten().map(Claim::Ingress));
+        let invalid = |claim: Claim<'_>| match claim {
+            Claim::Ingress(IngressRule { protocol: Protocol::Tcp(ports) | Protocol::Udp(ports), .. }) if ports.first > ports.last => Some(Refusal::Invalid("the first port exceeds the last port")),
             Claim::Route { subnet, destination, via: Some(machine) } if self.provider() != Provider::Digitalocean && destination.prefix_len() == 0 => {
                 let is_inside = spec.subnets.get(&subnet).is_some_and(|held| held.machines.contains(machine));
                 is_inside.then_some(Refusal::Invalid("it leads to a machine inside the subnet, whose own traffic would come back to it"))
             }
             _ => None,
         };
-        claims.find_map(|claim| Some(self.provider().refuse(claim, self.fault(spec, claim).or_else(|| looped(claim))?))).map_or(Ok(()), Err)
+        claims.find_map(|claim| Some(self.provider().refuse(claim, self.fault(spec, claim).or_else(|| invalid(claim))?))).map_or(Ok(()), Err)
     }
 
     pub fn discover(&self) -> Discovery<'_, Resource> {

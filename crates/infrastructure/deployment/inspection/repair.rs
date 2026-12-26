@@ -17,6 +17,8 @@ use zirbana_provisioning::execution::{ChangeError, Execution, Fault, Outputs};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::{Record, Request};
 
+use crate::DeploymentError;
+use crate::accounts::compute::provider;
 use crate::application::task::{self, Attempt, TaskRun};
 use crate::apply::{completed, execute};
 use crate::changes::{self, acquisition_action, change, object_input, object_outputs};
@@ -24,10 +26,9 @@ use crate::host::{Host, Run};
 use crate::ingress::{Publication, publications};
 use crate::ownership::{WorkloadLabel, labelled, unit_name};
 use crate::release::Running;
-use crate::state::{Claim, DeploymentIdentity, Snapshot, claimed, is_released};
+use crate::state::{Claim, DeploymentIdentity, Snapshot, claimed};
 use crate::storage::refused;
 use crate::suppliers::{Identities, Suppliers};
-use crate::{DeploymentError, accounts::requirements::Scope};
 use crate::{machines::connections::Connections, machines::servers, operator::Operator};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -36,7 +37,7 @@ const ADOPTION: &str = "adoption";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Adoption {
     pub environment: Name,
@@ -55,7 +56,7 @@ impl fmt::Display for Adoption {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Decision {
     pub environment: Name,
     pub address: Address,
@@ -75,7 +76,7 @@ impl fmt::Display for Decision {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct RepairReport {
     pub environment: Name,
     pub machine: Option<Name>,
@@ -117,7 +118,7 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
         Some(name) => vec![declared_machine(named, name)?],
         None => named.machines.iter().filter(|machine| machine.reach() != Reach::Priced).collect(),
     };
-    let operator = Operator::open(run, document, Some(named), host, Scope::Repair).await?;
+    let operator = Operator::connecting(run, document, Some(named), host);
     let (state, unrecorded, observed) = run
         .bounded(async || {
             let (state, connections) = (operator.state().await?, operator.connections(named));
@@ -136,7 +137,7 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
     let requests = unfinished(&state, named, selected)?;
     let touched = requests.iter().map(claimed).chain(engines.values().flat_map(|engine| engine.interrupted.values().cloned())).collect::<BTreeSet<_>>();
     let settling = (!touched.is_empty()).then(async || {
-        let scope = zirbana_state::Scope::write(&touched).reading([crate::state::environment()]);
+        let scope = zirbana_state::Scope::write(&touched).reading([crate::state::environment(), Segment::Backup.into()]);
         operator.claimed(run, scope, format!("state repair {environment}"), async |claim| settle(run, &operator, named, claim, &requests, &engines).await).await
     });
     let settled = OptionFuture::from(settling).await.transpose()?.unwrap_or_default();
@@ -202,6 +203,8 @@ fn unfinished(state: &Snapshot, named: &Environment, selected: Option<&Name>) ->
 
 fn supplied(address: &Address, record: &Record<Address>) -> Result<(), DeploymentError> {
     match address.segments() {
+        [Segment::Backup, Segment::Machine(machine)] => Err(refused(address, format!("has unfinished archive reservations. Repeat `apply` with `--recover-machine {machine}`"))),
+        [Segment::Backup, Segment::Snapshot(_), ..] => Err(refused(address, "has an unfinished restore. Repeat its backup restore command or apply its saved plan")),
         [Segment::App(_), Segment::Release] => {
             let read = |request: Option<&Request<Address>>| Ok::<_, DeploymentError>(request.map(Running::read).transpose()?.flatten().unwrap_or_default());
             let [standing, open] = [record.standing.as_ref(), record.open()].try_map(read)?;
@@ -225,6 +228,7 @@ async fn settle(
     engines: &BTreeMap<Id<{ Kind::Machine }>, Engine>,
 ) -> Result<BTreeMap<Address, Result<(), DeploymentError>>, DeploymentError> {
     let state = claim.state();
+    let waiting = engines.values().any(|engine| !engine.interrupted.is_empty()).then(|| crate::continuity::replacement::waiting(operator, &state)).transpose()?.unwrap_or_default();
     let dockers = engines.iter().map(|(machine, engine)| (machine.clone(), claim.fenced(engine.docker.clone()))).collect::<BTreeMap<_, _>>();
     let declared = state.declared.as_deref().unwrap_or(named);
     let adopting = named.machines.iter().filter(|machine| declared.machines.iter().all(|held| held.id != machine.id));
@@ -245,6 +249,8 @@ async fn settle(
     };
     let settling = execute(run, graph, BTreeMap::new(), claim, true, pending(), async |step| match step.change.address.segments() {
         [Segment::Machine(name), Segment::Runtime] if let Some((engine, docker)) = engines.get(name).zip(dockers.get(name)) => {
+            let held = engine.interrupted.values().filter(|owner| waiting.contains(*owner) || !waiting.is_empty() && **owner == step.change.address);
+            DeploymentError::all(held.map(|owner| refused(owner, "finish restoring its data before resuming an interrupted replacement")))?;
             docker.recover_replacements(&operator.project, |unit| engine.interrupted.contains_key(unit)).await?;
             Ok(Outputs::default())
         }
@@ -270,14 +276,11 @@ fn reason(failure: DeploymentError) -> String {
 
 pub async fn decide(run: &Run, document: &Document, host: &Host, environment: &Name, request: Uuid, object: Option<&str>) -> Result<Decision, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
-    let operator = Operator::open(run, document, Some(named), host, Scope::Repair).await?;
+    let operator = Operator::connecting(run, document, Some(named), host);
     let state = run.bounded(async || operator.state().await).await?;
     let open = state.records.iter().find(|(_, record)| record.open().is_some_and(|open| open.id == request));
     let (address, record) = open.ok_or_else(|| DeploymentError::Unsupported { target: environment.clone(), reason: format!("no open request has the ID {request}. `state inspect` lists them") })?;
-    match supplied(address, record) {
-        Err(refusal) if is_released(address) => Err(refusal),
-        _ => Ok(()),
-    }?;
+    supplied(address, record)?;
     let scope = zirbana_state::Scope::write([claimed(address)]).reading([crate::state::environment()]);
     let settling = operator.claimed(run, scope, format!("state settle {environment} {request}"), async |claim| {
         let faulty = |fault| ChangeError { address: address.clone(), request: Some(request), fault };
@@ -302,11 +305,12 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
     let (name, address) = (machine.id.name(), Address::from(&machine.id));
     let is_direct = matches!(machine.capacity, Capacity::Ssh(_));
     (is_direct || machine.origin != Origin::Create).ok_or_else(|| servers::unsupported(machine, "adoption requires a machine declared with `adopt` or `existing`"))?;
-    let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
+    let operator = Operator::connecting(run, document, Some(named), host);
     let scope = zirbana_state::Scope::write([&address]).reading([crate::state::environment()]);
     let adopting = operator.claimed(run, scope, format!("state adopt {environment} {name}"), async |claim| {
         let (connections, state) = (&operator.connections(named), &*claim.state());
-        let (runtime, is_held) = (changes::machine_address(name, Some(Segment::Runtime)), is_direct || state.acquired(&address, &machine.origin)?.is_some());
+        let supplier = provider(&machine.capacity);
+        let (runtime, is_held) = (changes::machine_address(name, Some(Segment::Runtime)), is_direct || state.acquired(&address, &machine.origin, supplier)?.is_some());
         let order = Change {
             protected: changes::protected(document, Some(named)).contains(&address),
             outputs: object_outputs(),
@@ -325,7 +329,7 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
                 if !is_known {
                     servers::record_host(claim, name, ssh_host_key.clone()).await?;
                 }
-                let allocation = identities.acquired(&address, &machine.origin)?.map(|held| held.identity.id);
+                let allocation = identities.acquired(&address, &machine.origin, supplier)?.map(|held| held.identity.id);
                 let adoption = Adoption { environment: environment.clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed: !(is_held && is_known) };
                 Ok(Outputs::default().with(ADOPTION, &adoption)?)
             }

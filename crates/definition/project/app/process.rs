@@ -1,23 +1,27 @@
 use core::{fmt, num::NonZero, str::FromStr};
+use std::collections::BTreeMap;
 use std::{borrow::Cow, sync::LazyLock};
 
 use http::uri::PathAndQuery;
 use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
-use serde::de::{Error, Unexpected};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Value, json};
-use serde_untagged::UntaggedEnumVisitor;
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use zirbana_service_manager::supervision::{Check, Stop};
 
-use crate::decoding::read;
-use crate::errors::{InvalidValue, prefixed};
+use crate::decoding::{read, variables};
+use crate::errors::{InvalidValue, Refusal, Site, prefixed};
 use crate::literal;
 use crate::names::{Key, Name};
-use crate::quantities::{Duration, Size};
+use crate::quantities::{Cpus, Duration, Size};
+use crate::reference::{Id, Kind};
+use crate::schedule::Schedule;
 use crate::schema::{Annotation, record};
+use crate::values::ProgramEnvironment;
+use crate::volume::MountPath;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -33,6 +37,9 @@ pub struct Process {
     #[schemars(description = "Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     pub entry: Option<NEVec<String>> = None,
+    #[schemars(description = "Environment values for this process. These replace app environment values under the same variable names.")]
+    #[serde(deserialize_with = "variables", skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: ProgramEnvironment = BTreeMap::new(),
     #[schemars(description = "Listening port used by routes and readiness. Static file servers default to 8787. Tasks cannot listen on a port.")]
     pub port: Option<NonZero<u16>> = None,
     #[schemars(description = "Memory requested and limited per replica. Omit for no limit.")]
@@ -41,51 +48,15 @@ pub struct Process {
     pub cpus: Option<Cpus> = None,
     #[schemars(description = "Number of GPUs required per replica. Omit to request none.")]
     pub gpus: Option<NonZero<u16>> = None,
-    #[schemars(description = "What runs the command: `continuous`, `release` for once before each release starts, or `seed` for once on a new database of this app.")]
+    #[schemars(description = "Named volumes by absolute path in the container.")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mounts: BTreeMap<MountPath, Id<{ Kind::Volume }>> = BTreeMap::new(),
+    #[schemars(description = "Run continuously, once per release, as a seed for a new database, on a schedule, or on request.")]
     pub run: Trigger = Trigger::Continuous,
     #[schemars(description = "Time one run of a task may take before it is stopped and counts as failed. Omit for no limit. Continuous processes take none.")]
     pub timeout: Option<Duration> = None,
     #[schemars(description = "Readiness criteria and shutdown behavior.")]
     pub keep: Lifecycle,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
-#[schemars(with = "f64", description = "CPUs from 0.01 up, whole or in thousandths, such as `2` or `0.5`.", extend("minimum" = 0.01, "multipleOf" = 0.001))]
-#[serde(try_from = "f64")]
-#[display("{}", f64::from(*self))]
-pub struct Cpus(NonZero<u32>);
-
-impl Cpus {
-    #[must_use]
-    pub fn from_thousandths(count: u32) -> Option<Self> { NonZero::new(count).filter(|count| count.get() >= 10).map(Self) }
-
-    #[must_use]
-    pub const fn thousandths(self) -> NonZero<u32> { self.0 }
-}
-
-impl From<NonZero<u16>> for Cpus {
-    fn from(whole: NonZero<u16>) -> Self { Self(NonZero::<u32>::from(whole).saturating_mul(const { NonZero::new(1000).unwrap() })) }
-}
-
-impl TryFrom<f64> for Cpus {
-    type Error = InvalidValue;
-
-    fn try_from(count: f64) -> Result<Self, Self::Error> {
-        let exact = core::time::Duration::try_from_secs_f64(count).ok().filter(|seconds| seconds.subsec_nanos().is_multiple_of(1_000_000));
-        let thousandths = exact.and_then(|seconds| u32::try_from(seconds.as_millis()).ok());
-        thousandths.and_then(Self::from_thousandths).ok_or_else(|| InvalidValue::new("a number of CPUs from 0.01 up with three decimals at most, such as `2` or `0.5`", count.to_string()))
-    }
-}
-
-impl From<Cpus> for f64 {
-    fn from(value: Cpus) -> Self { Self::from(value.0.get()) / 1000.0 }
-}
-
-impl Serialize for Cpus {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let thousandths = self.0.get();
-        if thousandths.is_multiple_of(1000) { serializer.serialize_u32(thousandths / 1000) } else { serializer.serialize_f64((*self).into()) }
-    }
 }
 
 #[record(Default, derive_more::Display)]
@@ -98,15 +69,23 @@ pub enum Trigger {
     Release,
     #[display("when database {_0} is created")]
     Seed(#[schemars(transform = Annotation::Key("postgres"))] Key),
+    #[display("on schedule {}", _0.cron)]
+    Schedule(Schedule),
+    #[display("on request")]
+    Manual,
 }
 
 impl Trigger {
     #[must_use]
-    pub const fn is_task(&self) -> bool { matches!(self, Self::Release | Self::Seed(_)) }
+    pub const fn is_task(&self) -> bool { !matches!(self, Self::Continuous) }
+
+    #[must_use]
+    pub const fn is_deferred(&self) -> bool { matches!(self, Self::Schedule(_) | Self::Manual) }
 }
 
-#[record(Default)]
-#[schemars(description = "Readiness and shutdown settings for an application process or container.", rename = "Lifecycle", bound = "P: Default, Ready<P>: JsonSchema")]
+#[record]
+#[schemars(description = "Readiness and shutdown settings for an application process or container.", rename = "Lifecycle", bound = "Ready<P>: JsonSchema")]
+#[serde(default)]
 #[serde(bound(deserialize = "Lifecycle<P>: Default, Ready<P>: Deserialize<'de>", serialize = "Ready<P>: Serialize"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Lifecycle<P = Option<NonZero<u16>>> {
@@ -116,9 +95,26 @@ pub struct Lifecycle<P = Option<NonZero<u16>>> {
     pub stop: Stop<Duration>,
 }
 
+impl<P> Default for Lifecycle<P> {
+    fn default() -> Self { Self { stop: Stop::default(), .. } }
+}
+
 impl Lifecycle {
     #[must_use]
     pub fn at(self, port: Option<NonZero<u16>>) -> Lifecycle<NonZero<u16>> { Lifecycle { ready: self.ready.and_then(|ready| ready.at(port)), stop: self.stop } }
+
+    pub(crate) fn faults(&self, at: &Site, task: bool, port: Option<NonZero<u16>>, timeout: Option<Duration>) -> impl Iterator<Item = Refusal> + use<> {
+        let ready = match (&self.ready, task) {
+            (None, _) => None,
+            (Some(_), true) => Some("a task runs to completion and has no readiness probe"),
+            (Some(ready), false) => ready.unanswered(port),
+        };
+        at.faults([
+            (&["port"], (task && port.is_some()).then(|| "a task listens on no port".to_owned())),
+            (&["timeout"], (!task && timeout.is_some()).then(|| "only a task ends. State `run`, or drop the time limit".to_owned())),
+            (&["keep", "ready"], ready.map(str::to_owned)),
+        ])
+    }
 }
 
 impl<P> fmt::Display for Lifecycle<P>
@@ -134,16 +130,12 @@ where Ready<P>: fmt::Display
 // --- [READINESS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase", bound = "Probe<P>: Serialize")]
+#[serde(bound = "Probe<P>: Serialize")]
 #[expect(unevaluated_default_field_value, reason = "The default names no type parameter, so every instance evaluates it alike")]
-pub enum Ready<P = Option<NonZero<u16>>> {
-    Notify,
-    #[serde(untagged)]
-    Probe {
-        #[serde(flatten)]
-        probe: Probe<P>,
-        within: Duration = Ready::within(),
-    },
+pub struct Ready<P = Option<NonZero<u16>>> {
+    #[serde(flatten)]
+    pub probe: Probe<P>,
+    pub within: Duration = Ready::within(),
 }
 
 impl Ready {
@@ -152,20 +144,18 @@ impl Ready {
 
     #[must_use]
     pub fn at(self, port: Option<NonZero<u16>>) -> Option<Ready<NonZero<u16>>> {
-        let Self::Probe { probe, within } = self else { return Some(Ready::Notify) };
-        let probe = match probe {
+        let probe = match self.probe {
             Probe::Http(Http { port: stated, path }) => Probe::Http(Http { port: stated.or(port)?, path }),
             Probe::Tcp(accepting) => Probe::Tcp(accepting),
             Probe::Exec(command) => Probe::Exec(command),
         };
-        Some(Ready::Probe { probe, within })
+        Some(Ready { probe, within: self.within })
     }
 
     pub(crate) const fn unanswered(&self, port: Option<NonZero<u16>>) -> Option<&'static str> {
-        match (self, port) {
-            (Self::Notify, _) => Some("runs in a container, where nothing reads `notify`. State a probe of `http`, `tcp` or `exec`"),
-            (Self::Probe { probe: Probe::Http(Http { port: None, .. }), .. }, None) => Some("listens on no stated port to ask. State its `port`, or one before the path as in `:8080/health`"),
-            (Self::Probe { .. }, _) => None,
+        match (&self.probe, port) {
+            (Probe::Http(Http { port: None, .. }), None) => Some("needs a port for HTTP readiness. State one before the path as in `:8080/health`"),
+            _ => None,
         }
     }
 }
@@ -173,12 +163,7 @@ impl Ready {
 impl<P> fmt::Display for Ready<P>
 where Probe<P>: fmt::Display
 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Notify => f.write_str("ready after notification"),
-            Self::Probe { probe, within } => write!(f, "{probe} ready within {within}"),
-        }
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{} ready within {}", self.probe, self.within) }
 }
 
 impl FromStr for Ready {
@@ -189,7 +174,7 @@ impl FromStr for Ready {
 
 impl<'de> Deserialize<'de> for Ready {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        const EXPECTED: &str = "`notify`, or one probe of `http`, `tcp` or `exec` beside an optional `within`, such as `{\"http\":\"/health\"}`";
+        const EXPECTED: &str = "one probe of `http`, `tcp` or `exec` beside an optional `within`, such as `{\"http\":\"/health\"}`";
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Stated {
@@ -199,31 +184,26 @@ impl<'de> Deserialize<'de> for Ready {
             #[serde(default = "Ready::within")]
             within: Duration,
         }
-        UntaggedEnumVisitor::new()
-            .expecting(EXPECTED)
-            .string(|word| (word == "notify").then_some(Self::Notify).ok_or_else(|| Error::invalid_value(Unexpected::Str(word), &EXPECTED)))
-            .map(|fields| {
-                let Stated { http, tcp, exec, within } = fields.deserialize()?;
-                let probe = [http.map(Probe::Http), tcp.map(Probe::Tcp), exec.map(Probe::Exec)].into_iter().flatten().exactly_one();
-                probe.map(|probe| Self::Probe { probe, within }).map_err(|_| Error::custom(InvalidValue::withheld(EXPECTED)))
-            })
-            .deserialize(deserializer)
+        let Stated { http, tcp, exec, within } = Stated::deserialize(deserializer)?;
+        let probe = [http.map(Probe::Http), tcp.map(Probe::Tcp), exec.map(Probe::Exec)].into_iter().flatten().exactly_one();
+        probe.map(|probe| Self { probe, within }).map_err(|_| Error::custom(InvalidValue::withheld(EXPECTED)))
     }
 }
 
-impl JsonSchema for Ready {
+impl<P> JsonSchema for Ready<P>
+where Probe<P>: JsonSchema
+{
     fn schema_name() -> Cow<'static, str> { "Ready".into() }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let mut schema = <Probe>::json_schema(generator);
+        let mut schema = Probe::<P>::json_schema(generator);
         let within = Value::from(generator.subschema_for::<Duration>());
         if let Some(Value::Array(forms)) = schema.get_mut("oneOf") {
             forms.iter_mut().filter_map(|form| form.get_mut("properties")?.as_object_mut()).for_each(|fields| {
                 fields.insert("within".to_owned(), within.clone());
             });
-            forms.insert(0, json!({ "type": "string", "const": Self::Notify, "description": "The program tells systemd itself." }));
         }
-        schema.insert("description".to_owned(), "When a started workload counts as ready: on the word of systemd's notify protocol, or once a probe answers.".into());
+        schema.insert("description".to_owned(), "The workload is ready once the probe answers.".into());
         schema
     }
 }

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use azure_core::http::poller::PollerStatus;
-use futures::future::{OptionFuture, join_all};
+use futures::future::join_all;
 use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::IpNet;
 use itertools::Itertools;
@@ -13,7 +13,7 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{PUBLIC_ADDRESSES, Reference, ResourceType, Subscription};
 use zirbana_accounts::{Kind, Natives, Observation, Operation, ProviderError, Refusal, Submission, azure};
 
-use super::{NETWORKS, PROVIDER, observed, parent_resource_id, rewrite, sibling_resource_id, unsettled};
+use super::{NETWORKS, PROVIDER, observed, owned, parent_resource_id, rewrite, sibling_resource_id, unsettled};
 use crate::networks::named;
 use crate::resources::{NatGateway, NatGatewayRequest, State, TimeoutSeconds};
 use crate::topology::NatSpec;
@@ -74,7 +74,9 @@ impl Kind<Subscription> for NatGateway {
             (State::Stale, true) => {
                 let owner = PROVIDER.owner(found)?;
                 let own = own_address(id, owner);
-                if account.fetch(PUBLIC_ADDRESSES, &own).await?.is_none() {
+                if let Some(address) = account.fetch(PUBLIC_ADDRESSES, &own).await? {
+                    owned(&address, owner)?;
+                } else {
                     let properties = json!({ "publicIPAllocationMethod": "Static", "publicIPAddressVersion": "IPv4" });
                     let body = account.tracked(owner, json!({ "sku": { "name": "Standard" }, "zones": account.zones(), "properties": properties }))?;
                     return account.place(PUBLIC_ADDRESSES, &own, attempt, body).await.map(|placed| placed.operation);
@@ -93,8 +95,9 @@ impl Kind<Subscription> for NatGateway {
     }
 
     async fn delete(account: &Subscription, found: &Observation<Self>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let own = found.owning_request().map(|owner| own_address(&found.identity.id, owner));
-        let bought = OptionFuture::from(own.as_deref().map(|own| account.fetch(PUBLIC_ADDRESSES, own))).await.transpose()?.flatten();
+        let owner = PROVIDER.owner(found)?;
+        let bought = account.fetch(PUBLIC_ADDRESSES, &own_address(&found.identity.id, owner)).await?;
+        bought.as_ref().map(|address| owned(address, owner)).transpose()?;
         match bought {
             None => account.erase(NAT_GATEWAYS, found, attempt).await,
             Some(bought) if found.observed.state == State::Stale => account.discard(PUBLIC_ADDRESSES, bought.path()?, bought.etag.as_deref(), attempt).await,

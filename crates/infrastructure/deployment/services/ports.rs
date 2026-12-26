@@ -9,6 +9,7 @@ use zirbana::names::Name;
 use zirbana::reference::{Address, Kind, Segment};
 use zirbana_docker::projects::plan::{Plan, Progress};
 use zirbana_docker::{Docker, DockerError, Project};
+use zirbana_placement::dependencies::Dependencies;
 use zirbana_postgres::docker;
 use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::execution::{Outputs, Step};
@@ -29,6 +30,7 @@ pub(crate) struct Installing {
 #[derive(Default)]
 pub(crate) struct Operations {
     pub(crate) plan: Plan,
+    pub(crate) prepared: BTreeMap<Address, Outputs>,
     pub(crate) instances: BTreeMap<Address, Installing>,
     pub(crate) units: BTreeMap<String, Address>,
     pub(crate) unread: Vec<(Address, DeploymentError)>,
@@ -43,14 +45,15 @@ impl Operations {
         let mounted = self.instances.iter().filter(|(owner, _)| claim.writes(owner)).flat_map(|(owner, held)| held.volumes.iter().map(move |(path, volume)| (owner, path, volume)));
         mounted.for_each(|(owner, path, volume)| {
             let replica = Replica { owner: owner.clone(), machine: machine.cloned(), number: None };
-            volumes.0.entry(MountPoint { replica, path: path.clone() }).or_insert_with(|| Retained { volume: volume.clone(), created: None });
+            volumes.0.entry(MountPoint { replica, path: path.clone() }).or_insert_with(|| Retained { volume: volume.clone(), created: None, .. });
         });
     }
 
     pub(crate) fn of(self, is_included: impl Fn(&Address) -> bool) -> Result<Self, DockerError> {
-        let Self { plan, instances, units, unread } = self;
+        let Self { plan, prepared, instances, units, unread } = self;
         Ok(Self {
             plan: plan.select(|resource| units.get(resource.name()).is_none_or(&is_included))?,
+            prepared: prepared.into_iter().filter(|(address, _)| is_included(address)).collect(),
             instances: instances.into_iter().filter(|(address, _)| is_included(address)).collect(),
             units: units.into_iter().filter(|(_, owner)| is_included(owner)).collect(),
             unread: unread.into_iter().filter(|(owner, _)| is_included(owner)).collect(),
@@ -58,7 +61,7 @@ impl Operations {
     }
 
     fn separated(self) -> Vec<(BTreeSet<Address>, Self)> {
-        let Self { plan, mut instances, units, mut unread } = self;
+        let Self { plan, mut prepared, mut instances, units, mut unread } = self;
         let parts = plan.separate(|resource| units.get(resource.name()).cloned());
         let started = parts.iter().flat_map(|(owners, _)| owners).collect::<BTreeSet<_>>();
         let idle = units.values().chain(unread.iter().map(|(owner, _)| owner)).filter(|owner| !started.contains(owner)).cloned().collect::<BTreeSet<_>>();
@@ -66,6 +69,7 @@ impl Operations {
         let groups = parts.map(|(owners, part)| {
             let operations = Self {
                 plan: part,
+                prepared: prepared.extract_if(.., |address, _| owners.contains(address)).collect(),
                 instances: instances.extract_if(.., |address, _| owners.contains(address)).collect(),
                 units: units.clone(),
                 unread: unread.extract_if(.., |(owner, _)| owners.contains(owner)).collect(),
@@ -77,6 +81,11 @@ impl Operations {
 }
 
 // --- [EXECUTION]
+
+pub(crate) fn unmounted(step: &Step<'_, Address, DeploymentError>, dependencies: &Dependencies) -> BTreeSet<Address> {
+    let unavailable = step.incomplete();
+    dependencies.links().iter().filter(|link| link.to.kind() == Kind::Volume && unavailable.contains(&link.to)).map(|link| link.from.clone()).collect()
+}
 
 pub(crate) async fn start(
     docker: &Docker,
@@ -122,7 +131,10 @@ pub(crate) async fn start(
         });
         let recorded = recording.buffered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Result<Vec<_>, _>>()?;
         recorded.into_iter().for_each(|(owner, error)| failures.entry(owner).or_default().extend(error));
-        owners.iter().for_each(|address| settle(step, address, DeploymentError::all(failures.remove(&Some(address.clone())).unwrap_or_default())));
+        owners.iter().for_each(|address| {
+            let result = DeploymentError::all(failures.remove(&Some(address.clone())).unwrap_or_default());
+            step.settle_part(&part(address), result.map(|()| operations.prepared.remove(address).unwrap_or_default()));
+        });
         DeploymentError::all(failures.into_values().flatten())
     }));
     DeploymentError::all(started.await.into_iter().filter_map(Result::err))
@@ -136,20 +148,32 @@ pub(crate) fn settle(step: &Step<'_, Address, DeploymentError>, owner: &Address,
 
 impl Installing {
     async fn record(self, docker: &Docker, project: &Project, bound: NonZero<usize>, claim: &Claim, is_started: bool) -> Result<(), DeploymentError> {
-        let Self { name, postgres, .. } = self;
+        let Self { name, postgres, volumes } = self;
         let (state, unit) = (claim.state(), project.container_name(&name));
         let stored = state.services.stored(&name)?;
-        let Some((server, installation)) = postgres.filter(|_| is_started) else { return Ok(()) };
-        ServiceTarget { docker, project, stored, bound }.postgres()?.reload(&server).await?;
-        let system = match stored.instance.system_identifier {
-            Some(_) if stored.instance.postgres.as_deref() == Some(&installation) => return Ok(()),
-            Some(system) => system,
-            None => docker::identity(docker, &unit, "postgres").await?.system,
-        };
-        let keeping = claim.update(|next| {
-            next.services.instances.entry(name.clone()).and_modify(|held| (held.postgres, held.system_identifier) = (Some(Box::new(installation)), Some(system)));
-            Ok(())
+        let postgres = postgres.filter(|_| is_started).map(async |(server, installation)| {
+            ServiceTarget { docker, project, stored, bound }.postgres()?.reload(&server).await?;
+            match stored.instance.system_identifier {
+                Some(_) if stored.instance.postgres.as_deref() == Some(&installation) => Ok(()),
+                prior => {
+                    let system = match prior {
+                        Some(system) => system,
+                        None => docker::identity(docker, &unit, "postgres").await?.system,
+                    };
+                    claim
+                        .update(|next| {
+                            next.services.instances.entry(name.clone()).and_modify(|held| (held.postgres, held.system_identifier) = (Some(Box::new(installation)), Some(system)));
+                            Ok::<_, DeploymentError>(())
+                        })
+                        .await
+                }
+            }
         });
-        keeping.await
+        futures::future::OptionFuture::from(postgres).await.transpose()?;
+        let updated = claim.state();
+        let current = updated.services.stored(&name)?;
+        let preserve = (is_started && current.instance.keeps_data()).then(|| current.instance.volume.as_ref().or_else(|| volumes.values().next())).flatten();
+        let saving = preserve.map(async |volume| super::access::keep(docker, project, &updated, &name, volume).await);
+        futures::future::OptionFuture::from(saving).await.transpose().map(drop)
     }
 }

@@ -10,14 +10,15 @@ use crate::queries::{Query, QueryError, QueryTypes};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn render(queries: &[Query<'_>], typed: bool) -> Result<js::Tokens, QueryError> {
-    let repeated = queries.iter().find_map(|query| Some((query, query.description.columns.iter().map(|column| &column.name).duplicates().next()?)));
-    repeated.map_or(Ok(()), |(query, column)| Err(query.refused(format!("it returns more than one column named {column:?}. Give each a name of its own with `AS`"))))?;
-    let databases = queries.iter().chunk_by(|query| query.resource);
+    let duplicate_column = queries.iter().find_map(|query| Some((query, query.description.columns.iter().map(|column| &column.name).duplicates().next()?)));
+    duplicate_column.map_or(Ok(()), |(query, column)| Err(query.refused(format!("it returns more than one column named {column:?}. Give each a name of its own with `AS`"))))?;
+    let repeated = queries.iter().duplicates_by(|query| (query.resource, &query.description.name)).next();
+    repeated.map_or(Ok(()), |query| Err(query.refused("another statement has the same name in this database".to_owned())))?;
     let of = |annotation: &'static str| typed.then(|| static_literal(annotation));
     Ok(quote! {
         $(static_literal("/** Named SQL queries of each database, for a Postgres.js client or transaction. */"))
         export const queries = {
-            $(for (resource, named) in &databases =>
+            $(for (resource, named) in Query::databases(queries) =>
                 $resource: {
                     $(for query in named => $(operation(query, typed)),$['\r'])
                 },

@@ -45,7 +45,11 @@ impl Inputs<'_> {
         let engines = read.iter().filter_map(|(name, _, runtime)| Some((name.clone(), runtime.as_ref()?.engine.clone()))).collect::<Vec<_>>();
         let is_known = |name: &Name, engine: &str| reached.values().any(|held| held.engine == engine) || engines.iter().any(|(other, held)| held == engine && other < name);
         let (known, standing): (Vec<_>, Vec<_>) = read.into_iter().partition(|(name, _, runtime)| runtime.as_ref().is_some_and(|runtime| is_known(name, &runtime.engine)));
-        let settled = self.forgotten.iter().chain(known.iter().map(|(name, ..)| name)).map(|name| Ok(abandoned(name))).chain(lost).collect();
+        let shared = known.iter().map(|(name, ..)| {
+            let data = state.volumes.on(name).cloned().collect::<BTreeSet<_>>();
+            data.is_empty().then(|| abandoned(name)).ok_or_else(|| Outcome::kept(changes::machine_address(name, None), Reason::Data(data)))
+        });
+        let settled = self.forgotten.iter().map(|name| Ok(abandoned(name))).chain(shared).chain(lost).collect();
         let (services, runtimes): (BTreeMap<_, _>, Vec<_>) = standing.into_iter().map(|(name, services, runtime)| ((name.clone(), services), runtime.map(|runtime| (name, runtime)))).unzip();
         Departure { services, runtimes: runtimes.into_iter().flatten().collect(), settled }
     }
@@ -68,8 +72,13 @@ impl Inputs<'_> {
             let runtime = machines.get(name);
             let helpers = runtime.into_iter().flat_map(|runtime| &runtime.view.helpers);
             let gone = containers.flatten().chain(helpers).chain(emptied).map(String::as_str).collect::<BTreeSet<_>>();
-            let stored = state.stored().filter(|(instance, on)| *on == name && !emptied.contains(&self.operator.project.container_name(instance)));
-            let stored = stored.filter_map(|(instance, _)| Some(state.services.instances.get(instance)?.data(instance))).flatten().collect::<BTreeSet<_>>();
+            let stored = state.volumes.0.iter().filter(|(point, held)| point.replica.machine.as_ref() == Some(name) && !emptied.contains(&held.volume));
+            let stored = stored
+                .flat_map(|(point, _)| {
+                    let owner = &point.replica.owner;
+                    state.services.server(owner).map_or_else(|| BTreeSet::from([owner.clone()]), |(service, instance)| instance.data(service))
+                })
+                .collect::<BTreeSet<_>>();
             match staying.as_slice() {
                 [] => match Emptying::observe(services, &self.operator.project, runtime.map(|runtime| &runtime.docker), &gone).await {
                     Ok(found) if found.is_done() && !stored.is_empty() => Err(Outcome::kept(changes::machine_address(name, None), Reason::Data(stored))),

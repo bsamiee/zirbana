@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
 use serde::Deserialize;
-use zirbana_machine::files::Entry;
+use zirbana_machine::commands::Privilege;
+use zirbana_machine::files::{Entry, assignments};
 
 use crate::errors::{ServiceError, duration};
 use crate::manager::ServiceManager;
@@ -24,10 +25,14 @@ pub(crate) fn render_units(manager: &ServiceManager, service: &Service) -> Resul
     let Service { id, arguments, user, limits: Limits { memory, cpus, files }, after, start, schedule, background, restart, attempts, readiness, stop, .. } = service;
     let Stop { signal, within } = stop;
     let (program, folder) = manager.execution(service)?;
-    let environment = manager.variables(service).map(|variables| (manager.state_path(id, "env"), environment_file(variables)));
+    let environment = manager.variables(service).map(|variables| (manager.state_path(id, "env"), Entry::File(environment_file(variables).into_bytes())));
+    let environment_path = |path: &Path| {
+        path.is_absolute().ok_or_else(|| manager.unsupported(&id.name, Field::Environment, path.display().to_string()))?;
+        directive(manager, id, "EnvironmentFile", &escape_glob(&manager.text(&id.name, path)?))
+    };
     let timer = schedule.as_ref().map(|schedule| timer_settings(manager, id, &schedule.timing)).transpose()?;
     let startup = match (schedule, readiness) {
-        (Some(Schedule { within: run, .. }), _) => format!("Type=oneshot\nTimeoutStartSec={}", duration_setting(*run)),
+        (Some(Schedule { within: run, .. }), _) => format!("Type=oneshot\nTimeoutStartSec={}", duration_setting(service.runtime_limit.unwrap_or(*run).min(*run))),
         (None, Some(Readiness::Notify { within: ready })) => format!("Type=notify\nTimeoutStartSec={}", duration_setting(*ready)),
         (None, Some(Readiness::Check { within: ready, runner, .. })) if let [checker, options @ ..] = runner.as_slice() =>
             format!("Type=exec\nExecStartPost={}\nTimeoutStartSec={}", encode_exec(manager, id, checker, options)?, duration_setting(ready.saturating_add(<Stop>::GRACE))),
@@ -42,7 +47,8 @@ pub(crate) fn render_units(manager: &ServiceManager, service: &Service) -> Resul
     let settings = [
         Some(startup),
         Some(format!("ExecStart={}", encode_exec(manager, id, &program, arguments)?)),
-        environment.as_ref().map(|(path, _)| directive(manager, id, "EnvironmentFile", &escape_glob(&manager.text(&id.name, path)?))).transpose()?,
+        environment.as_ref().map(|(path, _)| environment_path(path)).transpose()?,
+        service.environment_file.as_deref().map(environment_path).transpose()?,
         folder.map(|folder| directive(manager, id, "WorkingDirectory", &folder)).transpose()?,
         user.as_ref().map(|user| directive(manager, id, "User", user)).transpose()?,
         memory.map(|bytes| format!("MemoryMax={bytes}")),
@@ -50,6 +56,8 @@ pub(crate) fn render_units(manager: &ServiceManager, service: &Service) -> Resul
         files.map(|files| format!("LimitNOFILE={files}")),
         background.then(|| "Nice=1\nIOSchedulingClass=idle".to_owned()),
         Some("StandardOutput=journal\nStandardError=journal".to_owned()),
+        service.runtime_limit.filter(|_| schedule.is_none()).map(|limit| format!("RuntimeMaxSec={}", duration_setting(limit))),
+        (service.retain_exit && schedule.is_none()).then(|| "RemainAfterExit=yes".to_owned()),
         Some(match restart {
             Restart::Never => "Restart=no".to_owned(),
             Restart::OnFailure | Restart::Always => format!("Restart={restart}\nRestartSec=1s\nRestartSteps=5\nRestartMaxDelaySec=32s"),
@@ -108,9 +116,51 @@ fn duration_setting(within: Duration) -> String { duration(Duration::from_micros
 
 // --- [SERIALIZATION]
 
-fn environment_file(variables: BTreeMap<&str, &str>) -> Entry {
-    let lines = variables.into_iter().map(|(key, value)| format!("{key}=\"{}\"\n", value.replace('\\', r"\\").replace('"', r#"\""#)));
-    Entry::File(lines.collect::<String>().into_bytes())
+fn environment_file(variables: BTreeMap<impl AsRef<str>, impl AsRef<str>>) -> String {
+    variables.into_iter().format_with("", |(key, value), write| write(&format_args!("{}=\"{}\"\n", key.as_ref(), value.as_ref().replace('\\', r"\\").replace('"', r#"\""#)))).to_string()
+}
+
+impl ServiceManager {
+    pub async fn update_systemd_environment<E: From<ServiceError>>(
+        &self,
+        id: &ServiceId,
+        program: Option<&Path>,
+        key: &str,
+        update: impl FnOnce(&str) -> Result<Option<String>, E>,
+    ) -> Result<bool, E> {
+        let path = self.state_path(id, "env");
+        let privilege = Privilege::from(id.scope);
+        let opened = self.machine.read(&path, privilege).await.map_err(ServiceError::from)?;
+        let Some(raw) = opened else { return Ok(false) };
+        let mut variables = assignments(&raw).map_err(ServiceError::from)?;
+        let Some(previous) = variables.get_mut(key) else { return Ok(false) };
+        let Some(next) = update(previous)? else { return Ok(false) };
+        if let Some(program) = program {
+            self.move_systemd_program(id, program, privilege).await?;
+        }
+        if *previous != next {
+            *previous = next;
+            self.machine.write(&path, environment_file(variables).as_bytes(), 0o600, privilege).await.map_err(ServiceError::from)?;
+        }
+        Ok(true)
+    }
+
+    async fn move_systemd_program(&self, id: &ServiceId, program: &Path, privilege: Privilege) -> Result<(), ServiceError> {
+        let unit = self.unit_path(id, Start::Login);
+        let malformed = || self.unsupported(&id.name, Field::Text, unit.display().to_string());
+        let installed = self.machine.read(&unit, privilege).await?.ok_or_else(malformed)?;
+        let installed = str::from_utf8(&installed).map_err(|_| malformed())?;
+        let command = installed.lines().find_map(|line| line.strip_prefix("ExecStart=")).ok_or_else(malformed)?;
+        let parsed = command_arguments(command).ok_or_else(malformed)?;
+        let [former, arguments @ ..] = parsed.as_slice() else { return Err(malformed()) };
+        let program = self.text(&id.name, program)?;
+        if former != &program {
+            let replacement = encode_exec(self, id, &program, arguments)?;
+            let revised = installed.replacen(&format!("ExecStart={command}\n"), &format!("ExecStart={replacement}\n"), 1);
+            self.machine.write(&unit, revised.as_bytes(), 0o644, privilege).await?;
+        }
+        self.connect(id.scope, privilege, None).await?.ok_or_else(|| self.offline(id.scope))?.reload().await
+    }
 }
 
 fn escape_glob(path: &str) -> String { path.chars().flat_map(|character| matches!(character, '*' | '?' | '[' | '\\').then_some('\\').into_iter().chain([character])).collect() }
@@ -132,15 +182,16 @@ fn command_line(words: impl IntoIterator<Item: AsRef<str>>) -> String {
 
 pub(crate) fn command_words(unit: &[u8]) -> Option<BTreeSet<String>> {
     let lines = str::from_utf8(unit).ok()?.lines().map(str::trim_ascii).filter(|line| line.starts_with("Exec"));
-    let stated = lines.map(|line| {
-        let (_, value) = line.split_once('=')?;
-        let mut reader = serde_json::Deserializer::from_str(value.strip_prefix(':')?);
-        let words = iter::from_fn(|| reader.end().is_err().then(|| String::deserialize(&mut reader)));
-        let words = words.map(|word| Some(word.ok()?.replace("%%", "%"))).collect::<Option<Vec<_>>>()?;
-        (command_line(&words) == value).then_some(words)
-    });
+    let stated = lines.map(|line| command_arguments(line.split_once('=')?.1));
     let words = stated.collect::<Option<Vec<_>>>()?.into_iter().flatten().collect::<BTreeSet<_>>();
     (!words.is_empty()).then_some(words)
+}
+
+fn command_arguments(value: &str) -> Option<Vec<String>> {
+    let mut reader = serde_json::Deserializer::from_str(value.strip_prefix(':')?);
+    let words = iter::from_fn(|| reader.end().is_err().then(|| String::deserialize(&mut reader)));
+    let words = words.map(|word| Some(word.ok()?.replace("%%", "%"))).collect::<Option<Vec<_>>>()?;
+    (command_line(&words) == value).then_some(words)
 }
 
 fn is_executable(program: &str) -> bool {

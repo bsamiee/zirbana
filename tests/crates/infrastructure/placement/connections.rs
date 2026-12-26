@@ -146,7 +146,7 @@ fn machine_connections_cover_all_remote_servers(#[strategy = backends()] backend
             runs.filter(|source| *source != on).for_each(|source| _ = crossed.entry([source, on]).or_default().insert(server));
         }
     }
-    prop_assert_eq!(placement.connections(&document.apps), crossed);
+    prop_assert_eq!(placement.connections(), crossed);
 }
 
 // --- [ADDRESSES]
@@ -236,7 +236,7 @@ fn database_urls_and_certificates_follow_the_endpoint() -> Result<(), Failure> {
         let url = |login: &str, reached: &str| format!("postgresql://{login}:main-app-shop-db%2F{login}@{reached}?sslmode={sslmode}");
         let want = [at.to_owned(), listens.to_owned(), url("shop_db", direct), url("shop_db", pooled), url("shop_db_read", reading), tls.to_owned()];
         assert_eq!(got, want.each_ref().map(|value| Some(value.as_str())), "{access:?}");
-        assert_eq!(Bindings::new(&instances).authorities(shop, &serving), files, "certificates beside {sslmode}");
+        assert_eq!(access.authorities(&serving), files, "certificates beside {sslmode}");
     }
     Ok(())
 }

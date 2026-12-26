@@ -21,6 +21,8 @@ use crate::schema::{builder, record};
 pub enum Source {
     #[schemars(description = "Static files served directly or produced by an app build.", transform = builder(&["folder", "from"]))]
     Files(Files),
+    #[schemars(description = "Build an existing Dockerfile. A process without an `entry` runs the image command.", transform = builder(&["path"]))]
+    Dockerfile(Dockerfile),
     #[schemars(description = "Existing container image pinned by digest.", transform = builder(&["reference"]))]
     Image(Image),
     #[schemars(description = "Source project built with a supported toolchain.")]
@@ -36,6 +38,7 @@ enum Tagged {
     Dotnet(Package),
     Rust(Crate),
     Files(Files),
+    Dockerfile(Dockerfile),
     Image(Image),
 }
 
@@ -47,6 +50,7 @@ impl From<Tagged> for Source {
             Tagged::Dotnet(package) => Self::Base(Base::Dotnet(package)),
             Tagged::Rust(package) => Self::Base(Base::Rust(package)),
             Tagged::Files(files) => Self::Files(files),
+            Tagged::Dockerfile(dockerfile) => Self::Dockerfile(dockerfile),
             Tagged::Image(image) => Self::Image(image),
         }
     }
@@ -57,7 +61,7 @@ impl Source {
     pub const fn default_port(&self) -> Option<NonZero<u16>> {
         match self {
             Self::Files(_) => NonZero::new(8787),
-            Self::Base(_) | Self::Image(_) => None,
+            Self::Base(_) | Self::Dockerfile(_) | Self::Image(_) => None,
         }
     }
 
@@ -67,7 +71,7 @@ impl Source {
     pub const fn base(&self) -> Option<&Base> {
         match self {
             Self::Base(base) | Self::Files(Files { from: Some(base), .. }) => Some(base),
-            Self::Files(Files { from: None, .. }) | Self::Image(_) => None,
+            Self::Files(Files { from: None, .. }) | Self::Dockerfile(_) | Self::Image(_) => None,
         }
     }
 
@@ -76,13 +80,27 @@ impl Source {
         match self {
             Self::Files(Files { folder, from: None }) => Some(folder.clone()),
             Self::Base(base) | Self::Files(Files { from: Some(base), .. }) => Some(base.folder()),
+            Self::Dockerfile(source) => source.context.clone().or_else(|| source.path.parent()),
             Self::Image(_) => None,
         }
     }
 
+    #[must_use]
+    pub fn build_secrets(&self) -> &[VariableName] {
+        match self {
+            Self::Dockerfile(source) => &source.secrets,
+            source => source.base().map_or(&[], |base| base.package().secrets.as_slice()),
+        }
+    }
+
     pub(crate) fn check(&self, at: &Site) -> Vec<Refusal> {
-        let at = if matches!(self, Self::Files(_)) { at.keys(&["files", "from"]) } else { at.clone() };
-        self.base().map_or_default(|base| base.check(&at.key(<&str>::from(base))))
+        match self {
+            Self::Dockerfile(Dockerfile { env, secrets, .. }) => build_variables(&at.key("dockerfile"), env, secrets).collect(),
+            source => {
+                let at = if matches!(source, Self::Files(_)) { at.keys(&["files", "from"]) } else { at.clone() };
+                source.base().map_or_default(|base| base.check(&at.key(<&str>::from(base))))
+            }
+        }
     }
 }
 
@@ -94,7 +112,7 @@ impl Source {
 pub enum Base {
     #[schemars(description = "A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`.", transform = builder(&["path"]))]
     Node(NodePackage),
-    #[schemars(description = "A project folder of a uv workspace. Each process states its `entry`.", transform = builder(&["path"]))]
+    #[schemars(description = "A Python project folder locked by uv, Poetry or pip. Each process states its `entry`.", transform = builder(&["path"]))]
     Python(Package),
     #[schemars(description = "A .NET project file. A process without an `entry` runs the executable named after the file, unless `build` replaces the build.", transform = builder(&["path"]))]
     Dotnet(Package),
@@ -130,7 +148,6 @@ impl Base {
     }
 
     fn check(&self, root: &Site) -> Vec<Refusal> {
-        const ENGINE: [&str; 4] = ["BUILDPLATFORM", "SOURCE_DATE_EPOCH", "TARGETARCH", "TARGETPLATFORM"];
         let Package { path, cache, env, secrets, .. } = self.package();
         let source = self.folder().normalized_path();
 
@@ -139,33 +156,71 @@ impl Base {
         let unbuildable = unbuildable.then(|| root.key("path").refuse(format!("`{path}` is not a project file, such as `api/Api.csproj`")));
         let hiding = root.rows("cache", cache).filter(|(_, kept)| source.starts_with(kept.normalized_path()));
         let hiding = hiding.map(|(at, kept)| at.refuse(format!("a cache at `{kept}` hides the source at `{path}`. Name a folder the build writes")));
-        let owned = env.keys().map(|name| (root.key("env").key(name), name)).chain(root.rows("secrets", secrets)).filter(|(_, name)| ENGINE.contains(&name.as_ref()));
-        let owned = owned.map(|(at, name)| at.refuse(format!("the engine sets `{name}` in every build")));
-        let public = root.rows("secrets", secrets).filter(|(_, name)| env.contains_key(*name));
-        let public = public.map(|(at, name)| at.refuse(format!("`env` gives `{name}` a value that every reader of the definition sees. Remove it there")));
-        unbuildable.into_iter().chain(hiding).chain(owned).chain(public).collect()
+        unbuildable.into_iter().chain(hiding).chain(build_variables(root, env, secrets)).collect()
     }
 }
 
-#[record]
-#[schemars(description = "Build settings for a project of the repository.")]
-pub struct Package {
+macro_rules! package {
+    (@input $input:ident for $output:ident, $extra:ident: $extension:ty, $($field:ident: $type:ty $(= $default:expr)? $(=> $decode:literal)?),+) => {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct $input {
+            $($(#[serde(default)] ${ignore($default)})? $(#[serde(deserialize_with = $decode)])? $field: $type,)+
+            #[serde(default)]
+            $extra: $extension,
+        }
+
+        impl From<$input> for $output {
+            fn from($input { $($field,)+ $extra }: $input) -> Self { Self { package: Package { $($field),+ }, $extra } }
+        }
+    };
+    ($($(#[$schema:meta])* $field:ident: $type:ty $(= $default:expr)? $(=> $decode:literal)?),+ $(,)?) => {
+        #[record]
+        #[schemars(description = "Build settings for a project of the repository.")]
+        pub struct Package {
+            $($(#[$schema])* $(#[serde(deserialize_with = $decode)])? pub $field: $type $(= $default)?,)+
+        }
+
+        package!(@input NodeOptions for NodePackage, include_workspace_root: bool, $($field: $type $(= $default)? $(=> $decode)?),+);
+        package!(@input RustOptions for Crate, bin: Option<BinaryName>, $($field: $type $(= $default)? $(=> $decode)?),+);
+    };
+}
+
+package! {
     #[schemars(description = "Path of the project relative to the repository root.")]
-    pub path: Folder,
+    path: Folder,
     #[schemars(description = "Custom build command run after installing dependencies. Replaces the default build command.", with = "Option<Vec<String>>", length(min = 1))]
-    pub build: Option<NEVec<String>> = None,
+    build: Option<NEVec<String>> = None,
     #[schemars(description = "Cache directories relative to the repository root, preserved between builds.")]
-    pub cache: Vec<Folder> = Vec::new(),
+    cache: Vec<Folder> = Vec::new(),
     #[schemars(description = "Build environment. Every environment deploys the same build, so state values that differ between them as app settings.")]
-    #[serde(deserialize_with = "variables")]
-    pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
+    env: BTreeMap<VariableName, String> = BTreeMap::new() => "variables",
     #[schemars(description = "Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from \
         where it reads app secrets.")]
-    pub secrets: Vec<VariableName> = Vec::new(),
+    secrets: Vec<VariableName> = Vec::new(),
+    #[schemars(description = "Builder and runtime base images pinned by digest. The builder provides the project's tools.")]
+    images: Option<BuildImages> = None,
+    #[schemars(description = "Debian packages installed in the builder or runtime image.")]
+    packages: Option<SystemPackages> = None,
 }
 
 #[record]
-#[schemars(description = "Build settings for a Node package.")]
+pub struct BuildImages {
+    #[schemars(with = "String")]
+    pub builder: ImageDigest,
+    #[schemars(with = "String")]
+    pub runtime: ImageDigest,
+}
+
+#[record]
+pub struct SystemPackages {
+    pub builder: Vec<String> = Vec::new(),
+    pub runtime: Vec<String> = Vec::new(),
+}
+
+#[record]
+#[serde(from = "NodeOptions")]
+#[schemars(!from, description = "Build settings for a Node package.")]
 pub struct NodePackage {
     #[serde(flatten)]
     pub package: Package,
@@ -174,7 +229,8 @@ pub struct NodePackage {
 }
 
 #[record]
-#[schemars(description = "Build settings for a Rust crate and its executable.")]
+#[serde(from = "RustOptions")]
+#[schemars(!from, description = "Build settings for a Rust crate and its executable.")]
 pub struct Crate {
     #[serde(flatten)]
     pub package: Package,
@@ -205,9 +261,25 @@ macro_rules! located {
     )+};
 }
 
-located!(Package(path), NodePackage(package), Crate(package), Files(folder));
+located!(Package(path), NodePackage(package), Crate(package), Files(folder), Dockerfile(path));
 
 // --- [IMAGES]
+
+#[record]
+#[schemars(description = "A Dockerfile and its build arguments, context and secret names.")]
+pub struct Dockerfile {
+    #[schemars(description = "Path of the Dockerfile relative to the repository root.")]
+    pub path: Folder,
+    #[schemars(description = "Build context relative to the repository root. Defaults to the Dockerfile's folder.")]
+    pub context: Option<Folder> = None,
+    #[schemars(description = "Dockerfile stage to export. Defaults to the final stage.")]
+    pub target: Option<String> = None,
+    #[schemars(description = "Build arguments read by `ARG` instructions.")]
+    #[serde(deserialize_with = "variables")]
+    pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
+    #[schemars(description = "BuildKit secret IDs read by `RUN --mount=type=secret`. Values come from the app secret source.")]
+    pub secrets: Vec<VariableName> = Vec::new(),
+}
 
 #[record(derive_more::From, derive_more::FromStr)]
 #[schemars(description = "Prebuilt container image.")]
@@ -266,6 +338,14 @@ pub enum RegistryConnection {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn build_variables<'source>(root: &'source Site, env: &'source BTreeMap<VariableName, String>, secrets: &'source [VariableName]) -> impl Iterator<Item = Refusal> + 'source {
+    const ENGINE: [&str; 4] = ["BUILDPLATFORM", "SOURCE_DATE_EPOCH", "TARGETARCH", "TARGETPLATFORM"];
+    let owned = env.keys().map(|name| (root.key("env").key(name), name)).chain(root.rows("secrets", secrets)).filter(|(_, name)| ENGINE.contains(&name.as_ref()));
+    let owned = owned.map(|(at, name)| at.refuse(format!("the engine sets `{name}` in every build")));
+    let public = root.rows("secrets", secrets).filter(|(_, name)| env.contains_key(*name));
+    owned.chain(public.map(|(at, name)| at.refuse(format!("`env` gives `{name}` a value that every reader of the definition sees. Remove it there"))))
+}
 
 pub(crate) fn parse_image_reference(text: &str) -> Result<(Reference, Option<Digest>), InvalidValue> {
     let read = || {

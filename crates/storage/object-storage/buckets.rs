@@ -11,7 +11,6 @@ use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::json;
 use uuid::Uuid;
 use validated::Validated;
 use zirbana_accounts::aws_sdk::SafeMutationRetries;
@@ -21,6 +20,7 @@ use self::access::{Access, CONTESTED, allows_anonymous, merge_public_access_bloc
 use self::cors::merge_browser_rule;
 use self::lifecycle::{RELEASED_DAYS, expiration_days, is_released, merge_expiration_rule};
 use self::retention::pairs;
+use crate::objects::Capability;
 use crate::s3::{ObjectStorage, is_unsupported};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -61,6 +61,7 @@ pub enum BucketChange {
 }
 
 #[derive(Debug, Default)]
+#[cfg_attr(feature = "transfers", derive(schemars::JsonSchema), schemars(with = "Description<'static>"))]
 pub struct Bucket {
     pub access: Result<Access, ProviderError> = Ok(Access::Policy(None)),
     pub public_access_block: Result<Option<PublicAccessBlockConfiguration>, ProviderError> = Ok(None),
@@ -70,6 +71,47 @@ pub struct Bucket {
     pub object_lock: Result<Option<ObjectLock>, ProviderError> = Ok(None),
     pub retention: Result<RetentionState, ProviderError> = Ok(RetentionState { .. }),
     pub encryption: Result<BTreeSet<String>, ProviderError> = Ok(BTreeSet::new()),
+}
+
+#[derive(Serialize)]
+#[cfg_attr(feature = "transfers", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct Description<'bucket> {
+    versioning: Option<&'bucket str>,
+    public: Option<bool>,
+    expiration_days: Option<BTreeSet<u32>>,
+    origins: Option<BTreeSet<&'bucket str>>,
+    object_lock: Option<Lock<'bucket>>,
+    public_access_block: Option<PublicAccess>,
+    encryption: Option<&'bucket BTreeSet<String>>,
+    unresolved: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(feature = "transfers", derive(schemars::JsonSchema))]
+struct Lock<'bucket> {
+    enabled: bool,
+    mode: Option<&'bucket str>,
+    days: Option<i32>,
+    years: Option<i32>,
+}
+
+#[derive(Default, Serialize)]
+#[cfg_attr(feature = "transfers", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct PublicAccess {
+    #[serde(flatten)]
+    acls: AclBlock,
+    block_public_policy: bool,
+    restrict_public_buckets: bool,
+}
+
+#[derive(Default, Serialize)]
+#[cfg_attr(feature = "transfers", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct AclBlock {
+    block_public_acls: bool,
+    ignore_public_acls: bool,
 }
 
 impl Resource for Bucket {
@@ -120,6 +162,8 @@ impl Bucket {
         let settings = BucketSpec::default();
         let BucketSpec { versioned, append_only, origins, .. } = spec.unwrap_or(&settings);
         let (versioned, append_only) = (*versioned, *append_only);
+        (!append_only || provider != Provider::Digitalocean).ok_or(Refusal::Unsupported("Spaces cannot hold object versions"))?;
+        (versioned.is_none() || provider != Provider::Cloudflare).ok_or(Refusal::Unsupported("R2 keeps one version of each object"))?;
         let longest = if provider == Provider::Backblaze { 3_000 } else { 36_500 };
         let retention_days = append_only.then(|| days.map_or(longest, |days| days.get().cast_unsigned().min(longest)));
         let lock = readable(&self.object_lock, append_only)?;
@@ -160,8 +204,12 @@ impl Bucket {
 
     #[must_use]
     pub fn is_public(&self) -> Option<bool> {
-        let is_restricted = self.public_access_block.as_ref().ok().and_then(Option::as_ref).is_some_and(|block| block.restrict_public_buckets == Some(true));
-        self.access.as_ref().ok().map(|access| access.is_public() && !is_restricted)
+        let access = self.access.as_ref().ok()?;
+        match &self.public_access_block {
+            Err(error) if matches!(access, Access::Policy(_)) && access.is_public() && !is_unsupported(error) => None,
+            Ok(Some(block)) if block.restrict_public_buckets == Some(true) => Some(false),
+            _ => Some(access.is_public()),
+        }
     }
 
     #[must_use]
@@ -208,20 +256,28 @@ impl fmt::Display for Bucket {
 impl Serialize for Bucket {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where S: Serializer {
-        let lock = self.object_lock.as_ref().ok().map(|lock| {
+        let object_lock = self.object_lock.as_ref().ok().map(|lock| {
             let held = lock.as_ref().and_then(|lock| lock.default_retention.as_ref());
             let mode = held.and_then(DefaultRetention::mode).map(ObjectLockRetentionMode::as_str);
-            json!({ "enabled": lock.is_some(), "mode": mode, "days": held.and_then(DefaultRetention::days), "years": held.and_then(DefaultRetention::years) })
+            Lock { enabled: lock.is_some(), mode, days: held.and_then(DefaultRetention::days), years: held.and_then(DefaultRetention::years) }
         });
-        let block = self.public_access_block.as_ref().ok().map(|block| {
-            let [acls, ignored, policy, restricted] =
-                block.as_ref().map_or_default(|held| [held.block_public_acls, held.ignore_public_acls, held.block_public_policy, held.restrict_public_buckets].map(Option::unwrap_or_default));
-            json!({ "blockPublicAcls": acls, "ignorePublicAcls": ignored, "blockPublicPolicy": policy, "restrictPublicBuckets": restricted })
+        let public_access_block = self.public_access_block.as_ref().ok().map(|block| {
+            block.as_ref().map_or_default(|held| PublicAccess {
+                acls: AclBlock { block_public_acls: held.block_public_acls.unwrap_or_default(), ignore_public_acls: held.ignore_public_acls.unwrap_or_default() },
+                block_public_policy: held.block_public_policy.unwrap_or_default(),
+                restrict_public_buckets: held.restrict_public_buckets.unwrap_or_default(),
+            })
         });
-        json!({
-            "versioning": self.version_status(), "public": self.is_public(), "expirationDays": self.expiration_days(), "origins": self.origins(),
-            "objectLock": lock, "publicAccessBlock": block, "encryption": self.encryption.as_ref().ok(), "unresolved": self.unresolved().collect::<Vec<_>>()
-        })
+        Description {
+            versioning: self.version_status(),
+            public: self.is_public(),
+            expiration_days: self.lifecycle.as_ref().ok().map(|_| self.expiration_days()),
+            origins: self.cors.as_ref().ok().map(|_| self.origins()),
+            object_lock,
+            public_access_block,
+            encryption: self.encryption.as_ref().ok(),
+            unresolved: self.unresolved().collect(),
+        }
         .serialize(serializer)
     }
 }
@@ -229,7 +285,9 @@ impl Serialize for Bucket {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ObjectStorage {
-    pub async fn bucket_names(&self) -> Result<BTreeSet<String>, ProviderError> { Ok(self.list_buckets(None).await?.into_iter().filter_map(|bucket| bucket.name).collect()) }
+    pub async fn bucket_names(&self) -> Result<BTreeSet<String>, ProviderError> {
+        self.list_buckets(None).await?.into_iter().map(|bucket| bucket.name.filter(|name| !name.is_empty()).ok_or_else(|| ProviderError::incomplete(self.provider, "a listed bucket"))).collect()
+    }
 
     pub async fn bucket(&self, name: &str) -> Result<Option<Observation<Bucket>>, ProviderError> {
         let settings = future::join4(self.policy(name), self.public_access_block(name), self.versioning(name), self.lifecycle(name));
@@ -343,6 +401,8 @@ impl Supplier<Bucket> for ObjectStorage {
 
     async fn create(&self, (name, spec): <Bucket as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         const CREATE: &str = "create the bucket";
+        (spec.versioned.is_none() || self.supports(Capability::Versions)).ok_or_else(|| self.provider.refuse(name, Refusal::Unsupported("it keeps no object versions")))?;
+        (!spec.append_only || self.supports(Capability::ObjectLock)).ok_or_else(|| self.provider.refuse(name, Refusal::Unsupported("it cannot lock an object version")))?;
         if self.locate_bucket(name).await?.is_some() && has_owned_bucket(self, name, owner).await? {
             return Ok(Submission::new(name, None));
         }

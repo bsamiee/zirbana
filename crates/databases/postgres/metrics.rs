@@ -11,7 +11,7 @@ use zirbana_telemetry::metrics::Instrument::{Counter, Gauge, UpDownCounter};
 use zirbana_telemetry::metrics::{Series, metrics, number};
 
 use crate::pgbouncer::PoolerSample;
-use crate::statistics::{Backends, DatabaseSizes, ServerSample, SlotState};
+use crate::statistics::{Backends, DatabaseSample, DatabaseSizes, ServerSample, SlotState};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -80,17 +80,13 @@ impl ServerSample {
             .map(|(name, unit, value)| since(held.reset, name, unit).point(value, [KeyValue::new("lock_type", kind.clone())]))
         });
         let databases = self.databases.iter().flat_map(|(database, held)| {
-            [
-                (since(held.reset, "postgresql.commits", "{commit}"), held.commits),
-                (since(held.reset, "postgresql.rollbacks", "{rollback}"), held.rollbacks),
-                (since(held.reset, "postgresql.blks_read", "{blks_read}"), held.blocks_read),
-                (since(held.reset, "postgresql.blks_hit", "{blks_hit}"), held.blocks_hit),
-                (since(held.reset, "postgresql.deadlocks", "{deadlock}"), held.deadlocks),
-                (since(held.reset, "postgresql.temp.io", "By"), held.temp_bytes),
+            let totals = database_totals(self.time, held.reset, database, [held.commits, held.rollbacks, held.blocks_read, held.blocks_hit, held.deadlocks, held.temp_bytes]);
+            let ages = [
                 (series("postgresql.database.transaction_age", "{transaction}", Gauge), held.transaction_age),
                 (series("postgresql.database.multixact_age", "{multixact}", Gauge), held.multixact_age),
             ]
-            .map(|(whole, value)| whole.point(number(value), [KeyValue::new(DB_NAMESPACE, database.clone())]))
+            .map(|(whole, value)| whole.point(number(value), [KeyValue::new(DB_NAMESPACE, database.clone())]));
+            totals.chain(ages)
         });
         let consumers = self
             .senders
@@ -142,6 +138,31 @@ impl DatabaseSizes {
         let sizes = Series { time: self.time, start: None, name: "postgresql.db_size", unit: "By", instrument: UpDownCounter };
         metrics(self.databases.iter().map(|(database, bytes)| sizes.point(number(*bytes), [KeyValue::new(DB_NAMESPACE, database.clone())]))).into_iter()
     }
+}
+
+impl DatabaseSample {
+    pub fn metrics(&self) -> impl Iterator<Item = Metric> {
+        let attributes = [KeyValue::new(DB_NAMESPACE, self.database.clone())];
+        let series = |name, unit| Series { time: self.time, start: None, name, unit, instrument: UpDownCounter };
+        let current =
+            [series("postgresql.db_size", "By").point(number(self.bytes), attributes.clone()), series("postgresql.database.connections", "{connection}").point(number(self.connections), attributes)];
+        let totals = database_totals(self.time, self.reset, &self.database, [self.commits, self.rollbacks, self.blocks_read, self.blocks_hit, self.deadlocks, self.temp_bytes]);
+        metrics(totals.chain(current)).into_iter()
+    }
+}
+
+fn database_totals(time: Timestamp, start: Option<Timestamp>, database: &str, values: [u64; 6]) -> impl Iterator<Item = (Series, opentelemetry_proto::tonic::metrics::v1::NumberDataPoint)> + '_ {
+    [
+        ("postgresql.commits", "{commit}"),
+        ("postgresql.rollbacks", "{rollback}"),
+        ("postgresql.blks_read", "{blks_read}"),
+        ("postgresql.blks_hit", "{blks_hit}"),
+        ("postgresql.deadlocks", "{deadlock}"),
+        ("postgresql.temp.io", "By"),
+    ]
+    .into_iter()
+    .zip(values)
+    .map(move |((name, unit), value)| Series { time, start, name, unit, instrument: Counter }.point(number(value), [KeyValue::new(DB_NAMESPACE, database.to_owned())]))
 }
 
 // --- [POOLER]

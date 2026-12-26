@@ -8,7 +8,7 @@ use serde_json::json;
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zirbana_accounts::{Observation, Owner, Progress, Recorded, Refusal, Replay};
+use zirbana_accounts::{Observation, Owner, Progress, Recorded, Refusal, Replay, Supplier};
 use zirbana_faults::{Broken, Fault, Line, sweep};
 use zirbana_provisioning::execution::{self, Execution, Failure, Outputs, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph};
@@ -62,24 +62,28 @@ fn record(claim: &Claim<String, Record<String>>) -> Record<String> { claim.state
 async fn claim_state() -> Result<Claim<String, Record<String>>, StateFailure> { over(Memory::default()).claim(Scope::everything(), &holder("ann")).await }
 
 async fn execute(claim: &Claim<String, Record<String>>, servers: &Servers, plan: Change<String, Order>, held: Option<&Recorded>, settles: bool) -> Result<Outcome, TestError> {
+    let supplier: &dyn Supplier<Server> = servers;
     let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(claim), settles, .. };
-    let execution = Graph::new([plan], claim.state().iter())?.execute(&run, async |step, order| {
+    let needs = plan.dependencies.iter().cloned().map(|address| change(address, Action::Keep, plan.work));
+    let graph = Graph::new(needs.chain([plan.clone()]), claim.state().iter())?;
+    let execution = graph.execute(&run, async |step, order| {
         match (order, held) {
             (Order::Create(size), _) => drop(step.create(servers, size).await?),
             (Order::CreateThenResize, _) => {
-                let created = Recorded { identity: step.create(servers, 1).await?.identity, owner: Some(step.request.id), account: None };
+                let created = supplier.record(&step.create(servers, 1).await?, Some(step.request.id)).await.map_err(Failure::Effect)?;
                 let resized = step.change(servers, &created, Update::Resize(2), None).await;
-                step.change(servers, &created, Update::Resize(3), None).await.and(resized)?;
+                let stopped = step.change(servers, &created, Update::Stop, None).await;
+                resized.and(stopped)?;
             }
             (Order::ReplaceAndRemoveAbandoned, _) => {
                 step.create(servers, 3).await?;
                 for (owner, found) in step.abandoned(servers).await? {
-                    step.remove(servers, &Recorded { identity: found.identity, owner: Some(owner), account: None }).await?;
+                    step.remove(servers, &supplier.record(&found, Some(owner)).await.map_err(Failure::Effect)?).await?;
                 }
             }
-            (Order::Adopt, Some(held)) => drop(step.adopt(servers, &held.identity, None).await?),
+            (Order::Adopt, Some(held)) => drop(step.adopt(servers, &held.identity.id, None).await?),
             (Order::AdoptThenResize, Some(held)) => {
-                let adopted = Recorded { identity: step.adopt(servers, &held.identity, None).await?.identity, owner: Some(step.request.id), account: None };
+                let adopted = supplier.record(&step.adopt(servers, &held.identity.id, None).await?, Some(step.request.id)).await.map_err(Failure::Effect)?;
                 step.change(servers, &adopted, Update::Resize(2), None).await?;
             }
             (Order::Resize, Some(held)) => {
@@ -90,10 +94,12 @@ async fn execute(claim: &Claim<String, Record<String>>, servers: &Servers, plan:
         }
         Ok(Outputs::default())
     });
-    let Execution { completed, failed, .. } = execution.await;
-    match failed.into_values().next() {
-        None if completed.is_empty() => Ok(Outcome::Withheld),
-        None => Ok(Outcome::Completed),
+    let Execution { completed, mut failed, withheld } = execution.await;
+    let failure = failed.remove(&plan.address);
+    assert!(failed.is_empty(), "unexpected dependency failures: {failed:?}");
+    match failure {
+        None if withheld.contains_key(&plan.address) => Ok(Outcome::Withheld),
+        None => completed.contains_key(&plan.address).then_some(Outcome::Completed).ok_or(TestError::Fixture),
         Some(TestError::Change(error) | TestError::Supplier(Failure::Change(error))) => match error.fault {
             execution::Fault::Stale => Ok(Outcome::Stale),
             execution::Fault::Open => Ok(Outcome::Open),
@@ -102,7 +108,8 @@ async fn execute(claim: &Claim<String, Record<String>>, servers: &Servers, plan:
             execution::Fault::Rejected(_) => Ok(Outcome::Rejected),
             execution::Fault::Unrecorded(_) | execution::Fault::Unusable { .. } => Err(error.into()),
         },
-        Some(TestError::Supplier(Failure::Effect(error))) => Ok(error.refusal().filter(|_| error.is_rejected()).map_or(Outcome::LostReply, Outcome::Refused)),
+        Some(TestError::Supplier(Failure::Effect(error))) if !error.is_rejected() => Ok(Outcome::LostReply),
+        Some(TestError::Supplier(Failure::Effect(error))) => error.refusal().map(Outcome::Refused).ok_or_else(|| Failure::Effect(error).into()),
         Some(error) => Err(error),
     }
 }
@@ -114,6 +121,9 @@ async fn execute(claim: &Claim<String, Record<String>>, servers: &Servers, plan:
 #[case::current_basis(PriorRequest::Completed, |change, basis| Change { work: Order::Create(2), basis, ..change }, Outcome::Completed, &[1, 2])]
 #[case::lost_reply_different_size(PriorRequest::LostReply, |change, _| Change { work: Order::Create(2), ..change }, Outcome::Open, &[1])]
 #[case::lost_reply_different_account(PriorRequest::LostReply, |change, _| Change { scope: Some("other".to_owned()), ..change }, Outcome::Open, &[1])]
+#[case::lost_reply_new_dependency(PriorRequest::LostReply, |change, _| Change { dependencies: ["network".to_owned()].into(), ..change }, Outcome::Open, &[1])]
+#[case::completed_new_dependency(PriorRequest::Completed, |change, _| Change { dependencies: ["network".to_owned()].into(), ..change }, Outcome::Stale, &[1])]
+#[case::keep_during_unanswered_order(PriorRequest::LostReply, |change, _| Change { action: Action::Keep, ..change }, Outcome::Open, &[1])]
 #[case::unsent_request(PriorRequest::ReadRefused, |change, _| Change { work: Order::Create(2), ..change }, Outcome::Completed, &[2])]
 #[tokio::test(start_paused = true)]
 async fn a_new_plan_must_match_the_recorded_basis_and_any_open_request(
@@ -135,8 +145,7 @@ async fn a_new_plan_must_match_the_recorded_basis_and_any_open_request(
     servers.refuse_reads(None);
     let previous = record(&claim);
     let revised = next(first, previous.basis());
-    let accepted = Graph::new([revised.clone()], [])?.carries(&revised.address, &previous);
-    assert_eq!((execute(&claim, &servers, revised, None, false).await?, accepted), (expected, expected == Outcome::Completed), "plan acceptance must match execution");
+    assert_eq!(execute(&claim, &servers, revised, None, false).await?, expected, "plan acceptance must match execution");
     assert_eq!(servers.objects().iter().map(|found| found.observed.size).collect::<Vec<_>>(), sizes);
     Ok(())
 }
@@ -146,7 +155,7 @@ async fn a_new_plan_must_match_the_recorded_basis_and_any_open_request(
 #[case::failed_creation_with_object(Order::Create(1), |servers: &Servers| { servers.set_outcome(Progress::Failed { reason: "no capacity".to_owned() }, true); None }, Outcome::Rejected, 1, true)]
 #[case::expired_operation(Order::Create(1), |servers: &Servers| { servers.set_outcome(Progress::Expired, false); None }, Outcome::Unresolved, 1, false)]
 #[case::pending_approval(Order::Create(1), |servers: &Servers| { servers.set_outcome(Progress::Awaiting("a signature".to_owned()), false); None }, Outcome::Unfinished, 1, false)]
-#[case::resize_refused_after_creation(Order::CreateThenResize, |_: &Servers| None, Outcome::Refused(Refusal::State("stop the server before resizing")), 1, true)]
+#[case::resize_refused_after_creation(Order::CreateThenResize, |_: &Servers| None, Outcome::Refused(Refusal::State("stop the server before resizing")), 2, true)]
 #[case::unowned_server(Order::Adopt, |servers: &Servers| Some(servers.insert(Server::new(1), None)), Outcome::Completed, 1, true)]
 #[case::resize_refused_after_adoption(Order::AdoptThenResize, |servers: &Servers| Some(servers.insert(Server::new(1), None)),
     Outcome::Refused(Refusal::State("stop the server before resizing")), 1, true)]
@@ -169,7 +178,35 @@ async fn supplier_outcome_determines_the_recorded_object_and_open_request(
     let recorded = record(&claim);
     let is_open = matches!(expected, Outcome::Unresolved | Outcome::Unfinished);
     assert_eq!((outcome, servers.sent().len(), recorded.basis().is_some(), recorded.open().is_some()), (expected, sent, has_basis, is_open), "{recorded:?}");
+    let submitted = sent > 0 || matches!(order, Order::Adopt);
+    assert_eq!(recorded.requests().count(), usize::from(submitted), "{recorded:?}");
     Ok(())
+}
+
+#[tokio::test]
+async fn failed_adoption_stays_with_its_account_even_when_the_new_account_has_no_mark() -> Result<(), Box<dyn core::error::Error>> {
+    let (claim, mut servers) = (claim_state().await?, Servers::new(Replay::Mark));
+    servers.account = Some("production");
+    let server = servers.insert(Server::new(1), None);
+    let adoption = execute(&claim, &servers, plan(Order::AdoptThenResize), Some(&server), false).await?;
+    assert_eq!(adoption, Outcome::Refused(Refusal::State("stop the server before resizing")));
+    let recorded = record(&claim);
+    let held = recorded.standing.as_ref().ok_or(TestError::Fixture)?.object()?.ok_or(TestError::Fixture)?;
+    assert_eq!((&held.identity, held.account.as_deref(), held.owner), (&server.identity, servers.account, recorded.basis()));
+    let mut other = Servers::new(Replay::Mark);
+    other.account = Some("development");
+    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. };
+    let release = Change { basis: recorded.basis(), ..change("server".to_owned(), Action::Read, ()) };
+    let result = Graph::new([release], claim.state().iter())?
+        .execute(&run, async |step, ()| {
+            step.release(&other, &held).await?;
+            Ok::<_, TestError>(Outputs::default())
+        })
+        .await;
+    assert_matches!(result.failed.get("server"), Some(TestError::Supplier(Failure::Effect(error)))
+        if error.refusal() == Some(Refusal::Invalid("the login in use is not known to reach that account")), "{result:?}");
+    assert_eq!(record(&claim), recorded);
+    Ok(claim.release().await?)
 }
 
 #[rstest]

@@ -1,24 +1,26 @@
-use core::{iter, num::NonZero};
+use core::{iter, mem::discriminant, num::NonZero};
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize, de::Error};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_untagged::UntaggedEnumVisitor;
 
 use crate::app::process::{IMPLIED, Process, Trigger};
 use crate::app::source::{Base, Crate, Source};
+use crate::decoding::variables;
 use crate::errors::{Refusal, Site, grouped, repeated};
 use crate::hosting::{ResourceKind, ServiceKind};
 use crate::names::{Key, Name, VariableName};
 use crate::project::{Declaration, DeclarationIndex, Document, cycles};
 use crate::reference::{Address, Id, Kind, ResourceOptions, Segment};
+use crate::resource::Request;
+use crate::resource::connection::{Connection, Interface};
 use crate::resource::postgres::{self, Postgres, Structure};
 use crate::resource::queue::{Queue, Receive, Role};
 use crate::resource::stream::Stream;
 use crate::schema::{Annotation, builder, record};
-use crate::{resource::Request, resource::connection::Connection};
+use crate::values::{ProgramEnvironment, ProgramValue, SettingValue};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -37,6 +39,9 @@ pub struct App {
     pub resources: BTreeMap<Key, Request> = BTreeMap::new(),
     #[schemars(description = "Application settings keyed by name. Plain values can be overridden per environment.")]
     pub settings: BTreeMap<Key, Setting> = BTreeMap::new(),
+    #[schemars(description = "Environment variables for every process of this app.")]
+    #[serde(deserialize_with = "variables", skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: ProgramEnvironment = BTreeMap::new(),
     #[schemars(description = "Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process.")]
     #[schemars(transform = Annotation::Children { kind: "process", implied: IMPLIED.0.as_ref() })]
     pub processes: BTreeMap<Name, Process> = BTreeMap::new(),
@@ -45,6 +50,12 @@ pub struct App {
 }
 
 impl App {
+    pub fn environment<'app>(&'app self, process: Option<&'app Process>) -> impl Iterator<Item = (&'app VariableName, &'app ProgramValue)> {
+        let process = process.map(|process| &process.env);
+        let app = self.env.iter().filter(move |(name, _)| process.is_none_or(|env| !env.contains_key(*name)));
+        app.chain(process.into_iter().flatten())
+    }
+
     pub fn processes(&self) -> impl Iterator<Item = (&Name, &Process)> {
         let implied = self.processes.is_empty().then(|| (&IMPLIED.0, &IMPLIED.1));
         iter::chain(implied, &self.processes)
@@ -104,7 +115,7 @@ impl App {
 
     pub(crate) fn declarations(&self) -> impl Iterator<Item = Declaration<'_>> {
         let part = move |segment: Segment, list: &str, key: &str| Declaration::new(Address::from(&self.id).child(segment), Site::from(&self.id).keys(&[list, key]));
-        let processes = self.processes.keys().map(move |name| part(Segment::Process(name.clone()), "processes", name.as_ref()));
+        let processes = self.processes().map(move |(name, _)| part(Segment::Process(name.clone()), "processes", name.as_ref()));
         let settings = self.settings.keys().map(move |key| part(Segment::Setting(key.clone()), "settings", key.as_ref()));
         let requests = self.resources.iter().filter(|(_, request)| !matches!(request, Request::Process(_)));
         let requests = requests.map(|(key, request)| {
@@ -115,9 +126,9 @@ impl App {
         processes.chain(requests).chain(settings)
     }
 
-    pub(crate) fn unreadable(&self, value: &postgres::Setting) -> Option<&'static str> {
+    pub(crate) fn unreadable(&self, value: &SettingValue) -> Option<&'static str> {
         const SAFE: u64 = (1 << 53) - 1;
-        matches!(value, postgres::Setting::Integer(number) if self.source.is_javascript() && number.unsigned_abs() > SAFE)
+        matches!(value, SettingValue::Integer(number) if self.source.is_javascript() && number.unsigned_abs() > SAFE)
             .then_some("a JavaScript app reads whole numbers from -9007199254740991 to 9007199254740991. State another one as text")
     }
 
@@ -136,6 +147,9 @@ impl App {
     pub fn connections(&self) -> impl ExactSizeIterator<Item = (&Key, Connection<'_>)> { self.resources.iter().map(move |(key, request)| (key, Connection::new(key, request, &self.source))) }
 
     #[must_use]
+    pub fn connection(&self, key: &Key) -> Option<Connection<'_>> { Some(Connection::new(key, self.resources.get(key)?, &self.source)) }
+
+    #[must_use]
     pub fn fixture(&self, postgres: &Postgres) -> Postgres { Postgres { structure: self.structure(postgres), queries: None, options: ResourceOptions { .. }, ..postgres.clone() } }
 
     #[must_use]
@@ -145,40 +159,77 @@ impl App {
         Some(Structure { folder, ..structure })
     }
 
-    pub fn secrets(&self) -> impl Iterator<Item = &Key> { self.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {})).map(|(key, _)| key) }
+    pub fn secrets(&self) -> impl Iterator<Item = (&Key, Option<&VariableName>)> {
+        self.settings.iter().filter_map(|(key, setting)| match setting {
+            Setting::Secret { name } => Some((key, name.as_ref())),
+            Setting::Plain(_) | Setting::Local { .. } => None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[schemars(description = "Application setting supplied as a plain value or retrieved from the secret store.")]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Setting {
-    #[schemars(description = "Value resolved from the environment's secret store.", transform = builder(&[]))]
-    #[expect(clippy::empty_enum_variants_with_brackets, reason = "A unit variant serializes to the plain setting value \"secret\".")]
-    Secret {},
+    #[schemars(description = "Value resolved from the environment's secret store, under its stated name or the scoped app variable.", transform = builder(&["name"]))]
+    Secret {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<VariableName>,
+    },
+    #[serde(rename = "localSetting")]
+    #[schemars(description = "Plain value with a different value of the same type on the development computer.", transform = builder(&["value", "local"]))]
+    Local {
+        #[schemars(transform = Annotation::Inferred)]
+        value: SettingValue,
+        local: SettingValue,
+    },
     #[schemars(description = "Plain default value that an environment can override.")]
     #[serde(untagged)]
-    Plain(postgres::Setting),
+    Plain(SettingValue),
 }
 
 impl<T> From<T> for Setting
-where postgres::Setting: From<T>
+where SettingValue: From<T>
 {
     fn from(value: T) -> Self { Self::Plain(value.into()) }
+}
+
+impl Setting {
+    #[must_use]
+    pub const fn plain(&self, is_local: bool) -> Option<&SettingValue> {
+        match self {
+            Self::Local { local, .. } if is_local => Some(local),
+            Self::Plain(value) | Self::Local { value, .. } => Some(value),
+            Self::Secret { .. } => None,
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for Setting {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        #[serde(rename_all = "lowercase")]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
         enum Reference {
-            Secret(#[serde(deserialize_with = "valueless")] ()),
+            Secret {
+                name: Option<VariableName>,
+            },
+            #[serde(rename = "localSetting")]
+            Local {
+                value: SettingValue,
+                local: SettingValue,
+            },
         }
         UntaggedEnumVisitor::new()
-            .expecting("text, a whole number, a boolean or `{ \"secret\": {} }`. Write a fraction as text, such as `\"1.1\"`")
-            .string(|text| Ok(Self::Plain(postgres::Setting::Text(text.to_owned()))))
-            .i64(|number| Ok(Self::Plain(postgres::Setting::Integer(number))))
-            .bool(|flag| Ok(Self::Plain(postgres::Setting::Boolean(flag))))
-            .map(|reference| reference.deserialize().map(|Reference::Secret(())| Self::Secret {}))
+            .expecting("text, a whole number, a boolean, `secret` or `localSetting`. Write a fraction as text, such as `\"1.1\"`")
+            .string(|text| Ok(Self::Plain(SettingValue::Text(text.to_owned()))))
+            .i64(|number| Ok(Self::Plain(SettingValue::Integer(number))))
+            .bool(|flag| Ok(Self::Plain(SettingValue::Boolean(flag))))
+            .map(|reference| {
+                reference.deserialize().map(|reference| match reference {
+                    Reference::Secret { name } => Self::Secret { name },
+                    Reference::Local { value, local } => Self::Local { value, local },
+                })
+            })
             .deserialize(deserializer)
     }
 }
@@ -195,7 +246,7 @@ pub(crate) fn check(document: &Document, apps: &DeclarationIndex<'_, Id<{ Kind::
 }
 
 fn check_folders(apps: &[App]) -> impl Iterator<Item = Refusal> {
-    let sources = apps.iter().filter_map(|app| {
+    let sources = apps.iter().filter(|app| !matches!(app.source, Source::Dockerfile(_))).filter_map(|app| {
         let base = app.source.base();
         let binary = if let Some(Base::Rust(Crate { bin, .. })) = base { bin.as_ref() } else { None };
         Some(((base.is_some(), app.source.folder()?.normalized_path()), [(binary, Site::from(&app.id).key("source"))]))
@@ -250,26 +301,22 @@ fn check_process(app: &App, name: &Name, process: &Process) -> impl Iterator<Ite
     let (is_task, is_served) = (run.is_task(), matches!(app.source, Source::Files(_)));
     let refused = |is_refused: bool, reason: &str| is_refused.then(|| reason.to_owned());
     let unseeded = if let Trigger::Seed(database) = run { app.database(database).err() } else { None };
-    let unready = match (&keep.ready, is_task) {
-        (None, _) => None,
-        (Some(_), true) => Some("a task is ready when it exits".to_owned()),
-        (Some(ready), false) => ready.unanswered(app.serving_port(process)).map(|reason| format!("the process {reason}")),
-    };
-    Site::from(&app.id).keys(&["processes", name.as_ref()]).faults([
+    let at = Site::from(&app.id).keys(&["processes", name.as_ref()]);
+    at.faults([
         (&["entry"], refused(is_served && entry.is_some(), "a file server runs its own program")),
         (&["run"], refused(is_served && is_task, "a file server has no command to run once. Declare the task in an app with a program")),
         (&["run", "seed"], unseeded),
-        (&["port"], refused(is_task && port.is_some(), "a task listens on no port")),
-        (&["timeout"], refused(!is_task && timeout.is_some(), "only a task ends, and this process runs continuously. State `run`, or drop the limit")),
-        (&["keep", "ready"], unready),
     ])
+    .chain(keep.faults(&at, is_task, port.or_else(|| app.serving_port(process)), *timeout))
 }
 
 fn check_settings(app: &App) -> impl Iterator<Item = Refusal> {
     app.settings.iter().filter_map(move |(key, setting)| {
         let reason = match setting {
-            Setting::Secret {} => matches!(app.source, Source::Files(_)).then_some("a file server publishes every setting, so none can be a secret"),
+            Setting::Secret { .. } => matches!(app.source, Source::Files(_)).then_some("a file server publishes every setting, so none can be a secret"),
             Setting::Plain(value) => app.unreadable(value),
+            Setting::Local { value, local } if discriminant(value) == discriminant(local) => app.unreadable(value).or_else(|| app.unreadable(local)),
+            Setting::Local { .. } => Some("the local value must have the same type as the deployed value"),
         };
         Some(Site::from(&app.id).keys(&["settings", key.as_ref()]).refuse(reason?))
     })
@@ -284,20 +331,48 @@ fn check_links(document: &Document, apps: &DeclarationIndex<'_, Id<{ Kind::App }
         })
     });
     let links = links.collect_vec();
-    let calls = links.iter().filter_map(|(app, _, _, target)| match target {
-        Ok(Some(target)) if target.id != app.id && !matches!(app.source, Source::Files(_)) && matches!(apps.find(&app.id), Ok(Some(_))) => Some((&app.id, &target.id)),
+    let calls = links.iter().filter_map(|(app, _, reference, target)| match target {
+        Ok(Some(target)) if target.id != app.id && !matches!(app.source, Source::Files(_)) && matches!(apps.find(&app.id), Ok(Some(_))) =>
+            Some(((&app.id, None), *reference, Site::from(&app.id).key("resources"))),
         _ => None,
     });
-    let looped = cycles(calls);
-    let looped = document.apps.iter().filter(|app| looped.contains(&app.id)).map(|app| Site::from(&app.id).key("resources").refuse("the app waits on itself through the processes it needs"));
+    let programs = || document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| (app, name, process)));
+    let starts = programs().filter(|(_, _, process)| !process.run.is_task()).map(|(app, name, _)| ((&app.id, Some(name)), (&app.id, None)));
+    let inputs = programs().filter(|(_, _, process)| !process.run.is_deferred()).flat_map(|(app, name, process)| {
+        let caller = (&app.id, (!process.run.is_task()).then_some(name));
+        app.environment(Some(process)).flat_map(move |(variable, value)| {
+            value.connections().filter_map(move |(producer, key, field)| {
+                let producer = apps.find(producer.unwrap_or(&app.id)).ok()??;
+                let reference = producer.resources.get(key)?.try_as_process_ref()?;
+                let target = (&reference.app, Some(&reference.process));
+                (caller != target && Interface::Process.properties().contains(&field)).then(|| {
+                    let at = match process.env.get(variable) {
+                        Some(_) => Site::from(&app.id).keys(&["processes", name.as_ref()]),
+                        None => Site::from(&app.id),
+                    };
+                    (caller, reference, at.key("env").key(variable))
+                })
+            })
+        })
+    });
+    let waits = calls.chain(inputs).collect_vec();
+    let looped = cycles(starts.chain(waits.iter().map(|&(from, to, _)| (from, (&to.app, Some(&to.process))))));
+    let looped = waits
+        .into_iter()
+        .filter_map(|(from, to, at)| {
+            let group = looped.get(&from)?;
+            (looped.get(&(&to.app, Some(&to.process))) == Some(group)).then_some((at, to))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let looped = looped.into_iter().map(|(at, target)| at.refuse(format!("the app waits on itself through `{target}`")));
 
     let refused = links.iter().flat_map(|(app, key, reference, target)| {
         let denied = matches!(app.source, Source::Files(_)).then(|| "static files run no process that could reach it".to_owned());
         let reasons = match target {
             Err(reason) => vec![reason.clone()],
             Ok(None) => Vec::new(),
-            Ok(Some(target)) if target.id == app.id => match app.processes().find(|(_, process)| process.run == Trigger::Release) {
-                Some((task, _)) => vec![format!("the release task `{task}` runs before `{reference}` starts, and every process of an app needs what the app requests")],
+            Ok(Some(target)) if target.id == app.id => match app.processes().find(|(_, process)| matches!(process.run, Trigger::Release | Trigger::Seed(_))) {
+                Some((task, _)) => vec![format!("the task `{task}` runs before `{reference}` starts, and every process of an app needs what the app requests")],
                 None if app.processes().count() == 1 => vec![format!("`{reference}` is the only process of its app and would wait on itself")],
                 None => Vec::new(),
             },
@@ -313,7 +388,10 @@ fn check_links(document: &Document, apps: &DeclarationIndex<'_, Id<{ Kind::App }
 
 fn check_sharing(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let requests = apps.iter().flat_map(|app| app.resources.iter().map(move |(key, request)| (app, key, request)));
-    let shared = requests.filter_map(|(app, key, request)| Some((request.address(&app.id, key), [(app, app.request_site(key), request.sharing()?, request.queue_role())])));
+    let shared = requests.filter_map(|(app, key, request)| {
+        let terms = request.sharing()?;
+        Some((request.address(&app.id, key), [(app, app.request_site(key), terms, request.queue_role())]))
+    });
     grouped::<_, _, Vec<_>>(shared).into_iter().flat_map(|(address, rows)| {
         let differing = rows.iter().filter_map(|(_, at, sharing, _)| {
             let (earlier, held, ..) = rows.first().filter(|(_, _, stated, _)| stated != sharing)?;
@@ -324,11 +402,4 @@ fn check_sharing(apps: &[App]) -> impl Iterator<Item = Refusal> {
         let unreceived = sites(Role::Sender).next().filter(|_| sites(Role::Receiver).next().is_none());
         differing.chain(contested).chain(unreceived.map(|at| at.refuse(format!("no app of the backend receives `{address}`")))).collect_vec()
     })
-}
-
-fn valueless<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
-    match Value::deserialize(deserializer)? {
-        Value::Object(fields) if fields.is_empty() => Ok(()),
-        _ => Err(D::Error::custom("the value of a secret belongs in the secret store. Write `secret()`, which states only that the app reads one")),
-    }
 }

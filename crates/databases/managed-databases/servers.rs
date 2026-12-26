@@ -7,7 +7,8 @@ use ipnet::{IpNet, Ipv4Net};
 use jiff::Timestamp;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing, Supplier};
+use uuid::Uuid;
+use zirbana_accounts::{Observation, Operation, Provider, ProviderError, Refusal, Resource, Standing, Supplier};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -24,7 +25,7 @@ mod google;
 
 // --- [OBSERVED]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Server {
     pub engine: Software,
@@ -39,6 +40,8 @@ pub struct Server {
     pub endpoints: Vec<Endpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection_name: Option<String> = None,
+    #[serde(default)]
+    pub managed_administrator: bool = false,
 }
 
 impl Server {
@@ -58,14 +61,16 @@ impl Resource for Server {
 
     const MANAGED: &'static [&'static str] = <Change<'static> as strum::VariantNames>::VARIANTS;
 
-    fn compare(found: &Observation<Self>, change: &Change<'_>, _: Provider) -> Standing {
+    fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider) -> Standing {
         let Self { capacity, sources, state, .. } = &found.observed;
         let is_reached = match change {
             Change::Resize(wanted) => capacity.as_ref().is_some_and(|held| held.satisfies(wanted)),
             Change::Admit(wanted) => sources.as_ref() == Some(*wanted),
+            Change::ManageAdministrator => found.observed.managed_administrator,
         };
         match (is_reached, found.ready, &found.failure) {
             _ if *state == Some(State::Deleting) => Standing::Refused(Refusal::State("it is being deleted")),
+            _ if *change == Change::ManageAdministrator && provider != Provider::Aws => Standing::Refused(Refusal::Unsupported("managed administrator credentials")),
             (true, true, _) => Standing::Settled,
             (true, false, None) => Standing::Underway,
             (true, false, Some(_)) => Standing::Refused(Refusal::State("it has failed or is stopped")),
@@ -77,7 +82,7 @@ impl Resource for Server {
     fn removal(found: &Observation<Self>) -> Standing { if found.observed.state == Some(State::Deleting) { Standing::Underway } else { Standing::Differs } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum State {
     Deleting,
@@ -85,14 +90,14 @@ pub enum State {
     Native(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, derive_more::From)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, derive_more::From, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Software {
     Known(Engine),
     Other(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Engine {
     #[display("PostgreSQL")]
@@ -100,7 +105,7 @@ pub enum Engine {
     Valkey,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Capacity {
     pub size: String,
@@ -143,7 +148,7 @@ impl fmt::Display for Capacity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Role {
     Primary,
@@ -151,7 +156,7 @@ pub enum Role {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Endpoint {
     pub host: String,
@@ -161,7 +166,7 @@ pub struct Endpoint {
     pub tls: Option<bool> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Source {
     #[display("{_0}")]
@@ -211,13 +216,13 @@ pub enum Origin<'input> {
     Restored { server: &'input str, point: &'input Point },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Point {
     #[display("backup {_0}")]
     Backup(String),
     #[display("{_0}")]
-    Time(Timestamp),
+    Time(#[schemars(with = "String")] Timestamp),
 }
 
 impl Point {
@@ -230,12 +235,14 @@ impl Point {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Network {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub public: bool = false,
 }
 
 #[derive(Debug, Clone)]
@@ -251,6 +258,8 @@ pub enum Change<'input> {
     Resize(&'input Capacity),
     #[strum(serialize = "sources")]
     Admit(&'input BTreeSet<Source>),
+    #[strum(serialize = "managedAdministrator")]
+    ManageAdministrator,
 }
 
 // --- [ACCESS]
@@ -269,6 +278,10 @@ pub trait Access: Supplier<Server> {
 
     async fn sign_in(&self, _: &Observation<Server>, connection: Connection) -> Result<Connection, ProviderError> { Ok(connection) }
 
+    async fn reset_administrator(&self, server: &Observation<Server>, _: &Login, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        Err(self.provider().refuse(&server.identity.id, Refusal::Unsupported("administrator password reset")))
+    }
+
     async fn backups(&self, server: &str) -> Result<Vec<Backup>, ProviderError>;
 }
 
@@ -280,10 +293,11 @@ pub struct Connection {
     pub authority: Option<String> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Backup {
     pub id: String,
+    #[schemars(with = "Option<String>")]
     pub created_at: Option<Timestamp>,
     pub bytes: Option<u64>,
     pub ready: bool,

@@ -103,7 +103,9 @@ async fn tunnel_client() -> Result<(Client, Tunnels), ProviderError> {
     Ok((client.clone(), Tunnels::open(Account { client, id: Some(ACCOUNT.to_owned()) }).await?))
 }
 
-async fn create_tunnel(tunnels: &Tunnels, owner: Uuid) -> Outcome<Recorded> { Ok(Recorded { identity: bought::<Tunnel>(tunnels, (), owner).await?.identity, owner: Some(owner), account: None }) }
+async fn create_tunnel(tunnels: &Tunnels, owner: Uuid) -> Outcome<Recorded> {
+    Ok(Recorded { identity: bought::<Tunnel>(tunnels, (), owner).await?.identity, owner: Some(owner), account: None, scope: None })
+}
 
 fn origin(port: u16) -> String { format!("http://10.0.0.7:{port}") }
 

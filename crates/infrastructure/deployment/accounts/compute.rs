@@ -5,7 +5,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use zirbana::environment::Environment;
-use zirbana::machine::{Capacity, ServerConnection, StorageDisposition, assets};
+use zirbana::machine::{BootDisk, Capacity, ServerConnection, StorageDisposition, assets};
 use zirbana::provider::{ProviderName, aws, azure, digitalocean, google, hostinger, incus};
 use zirbana::reference::Origin;
 use zirbana_accounts::{Provider, ProviderError};
@@ -21,7 +21,7 @@ use crate::inventory::each;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::From)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::From, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum AssetDetails {
     Disk(Disk),
@@ -47,7 +47,7 @@ impl AssetDetails {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Offering {
     #[serde(flatten)]
@@ -55,6 +55,7 @@ pub struct Offering {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub quotas: Vec<Quota>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Reservation>")]
     pub reservations: Vec<Reservation>,
 }
 
@@ -82,17 +83,28 @@ impl Accounts {
     }
 
     pub(crate) async fn disk_prices<'stated>(&self, environment: &'stated Environment, at: Timestamp, bound: NonZero<usize>) -> Vec<(&'stated assets::Disk, Result<Option<Price>, AccountError>)> {
-        let ordered = environment.disks.iter().filter(|disk| !matches!(disk.origin, Origin::Existing(_)));
-        let sized = ordered.filter_map(|disk| Some((disk, disk.size?.0, &environment.machines.iter().find(|machine| machine.id == disk.on)?.capacity)));
-        each(sized, bound, async |(disk, bytes, capacity)| {
+        each(sized_disks(environment), bound, async |(disk, bytes, capacity)| {
             let price = async {
-                let account = self.scope(disk.credential.as_ref().or_else(|| capacity.credential_scope())).placed(capacity, None, None).await?;
-                Ok(account.compute().disk_price(kind(disk).as_ref(), bytes, at).await?)
+                let account = self.scope(disk.credential.as_ref().or_else(|| capacity.credential_scope())).placed(capacity, None, None, None).await?;
+                Ok(account.compute().disk_price(disk.kind.as_ref().map(kind).as_ref(), bytes, at).await?)
             };
             (disk, price.await)
         })
         .await
     }
+
+    pub(crate) async fn boot_price(&self, capacity: &Capacity, boot: &BootDisk, at: Timestamp) -> Result<Option<Price>, AccountError> {
+        match (capacity, boot.kind.as_ref().map(kind)) {
+            (Capacity::Aws(_) | Capacity::Google(_), disk) | (Capacity::Azure(_), disk @ Some(_)) =>
+                Ok(self.compute(capacity, None).await?.compute().disk_price(disk.as_ref(), boot.size.0, at).await?),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub(crate) fn sized_disks(environment: &Environment) -> impl Iterator<Item = (&assets::Disk, NonZero<u64>, &Capacity)> {
+    let ordered = environment.disks.iter().filter(|disk| !matches!(disk.origin, Origin::Existing(_)));
+    ordered.filter_map(move |disk| Some((disk, disk.size?.0, &environment.machines.iter().find(|machine| machine.id == disk.on)?.capacity)))
 }
 
 pub(crate) fn size(capacity: &Capacity) -> Option<Size> {
@@ -108,7 +120,7 @@ pub(crate) fn size(capacity: &Capacity) -> Option<Size> {
     Some(Size::Named(name.to_string()))
 }
 
-pub(crate) fn kind(disk: &assets::Disk) -> Option<DiskKind> { disk.kind.as_ref().map(|kind| DiskKind { name: kind.name.to_string(), iops: kind.iops, throughput: kind.throughput }) }
+pub(crate) fn kind(kind: &assets::DiskKind) -> DiskKind { DiskKind { name: kind.name.to_string(), iops: kind.iops, throughput: kind.throughput } }
 
 pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<Box<dyn Launch>> {
     let user = login.user.to_string();

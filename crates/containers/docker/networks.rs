@@ -1,4 +1,4 @@
-use core::net::Ipv6Addr;
+use core::net::{IpAddr, Ipv6Addr};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{
@@ -62,7 +62,7 @@ pub(crate) fn connected<'id>(spec: &ContainerSpec, held: &ContainerInspectRespon
     };
     let attached = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
     spec.body.networking_config.is_none()
-        || (spec.networks().count() == attached.map_or_default(HashMap::len)
+        || ((spec.allow_extra_networks || spec.networks().count() == attached.map_or_default(HashMap::len))
             && spec.networks().all(|(name, stated)| attached.and_then(|attached| attached.get(name)).is_some_and(|current| joins(name, stated, current))))
 }
 
@@ -107,6 +107,11 @@ impl Docker {
 // --- [ALIASES]
 
 fn endpoints(held: &ContainerInspectResponse) -> impl Iterator<Item = (&String, &EndpointSettings)> { held.network_settings.iter().flat_map(|settings| settings.networks.iter().flatten()) }
+
+pub fn addresses<'held>(held: &'held ContainerInspectResponse, network: &str) -> impl Iterator<Item = IpAddr> + use<'held> {
+    let attached = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()?.get(network));
+    attached.into_iter().flat_map(|endpoint| endpoint.ip_address.iter().chain(&endpoint.global_ipv6_address)).filter_map(|address| address.parse().ok())
+}
 
 pub(crate) fn joined(held: &ContainerInspectResponse) -> impl Iterator<Item = (String, EndpointSettings)> {
     endpoints(held).map(|(network, endpoint)| {

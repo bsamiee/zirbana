@@ -13,7 +13,7 @@ use crate::{errors::MachineError, machine::Machine};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Filesystem {
     pub device: String,
@@ -79,6 +79,8 @@ impl Filesystem {
 #[serde(rename_all = "camelCase")]
 pub struct BlockDevice {
     pub path: PathBuf,
+    #[serde(rename(deserialize = "maj:min"))]
+    pub device_number: String,
     #[serde(rename(deserialize = "type"))]
     pub kind: String,
     #[serde(rename(deserialize = "size"))]
@@ -106,9 +108,31 @@ impl BlockDevice {
         struct Report {
             blockdevices: Vec<BlockDevice>,
         }
-        const COLUMNS: &str = "PATH,TYPE,SIZE,RO,FSTYPE,UUID,PARTUUID,MOUNTPOINTS,SERIAL,WWN,HCTL";
+        const COLUMNS: &str = "PATH,MAJ:MIN,TYPE,SIZE,RO,FSTYPE,UUID,PARTUUID,MOUNTPOINTS,SERIAL,WWN,HCTL";
         let reply = machine.exec(["lsblk", "--json", "--bytes", "--tree", "--output", COLUMNS], &[], Privilege::User).await?;
         machine.decode("Linux block devices", &reply).map(|Report { blockdevices }| blockdevices)
+    }
+
+    pub(crate) async fn mounted_at(&self, machine: &Machine, path: &Path) -> Result<bool, MachineError> {
+        let table = machine.exec(["cat", "/proc/self/mountinfo"], &[], Privilege::User).await?;
+        let mounts = parse_mount_table(&table).map_err(|source| machine.malformed("mount table", Some(source.into())))?;
+        let Some(root) = mounts.get(path) else { return Ok(false) };
+        let same = |mount: &MountInfo| mount.majmin == root.majmin;
+        Ok(root.root == "/"
+            && root.majmin == self.device_number
+            && !is_read_only(root)
+            && self.mounts.iter().all(|target| mounts.get(target).is_some_and(same))
+            && mounts.values().filter(|mounted| same(mounted) && mounted.root == "/").all(|mounted| mounted.mount_point == path))
+    }
+
+    pub async fn rescan(&self, machine: &Machine) -> Result<(), MachineError> {
+        const RESCAN: &str = r#"
+            for control in "$1"/rescan "$1"/rescan_controller; do
+                test -w "$control" && { printf '1\n' > "$control"; exit "$?"; }
+            done
+            exit 0"#;
+        let device = Path::new("/sys/class/block").join(self.path.file_name().unwrap_or_default()).join("device");
+        machine.exec(shell(RESCAN, [&device]), &[], Privilege::Root).await.map(drop)
     }
 }
 

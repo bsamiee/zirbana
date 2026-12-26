@@ -1,12 +1,17 @@
+use heck::ToLowerCamelCase;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
 use crate::app::Setting;
 use crate::app::source::Source;
 use crate::hosting::{ResourceKind, ServiceKind};
 use crate::names::{Key, VariableName};
+use crate::resource::Request;
 use crate::resource::identity::Identity;
 use crate::resource::queue::Queue;
-use crate::resource::{Request, postgres};
+use crate::schema::Annotation;
+use crate::values::SettingValue;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,8 +27,14 @@ pub struct Connection<'app> {
 impl<'app> Connection<'app> {
     pub(crate) fn new(key: &Key, request: &'app Request, source: &Source) -> Self {
         let (interface, variable) = (Interface::new(request, source), VariableName::from(key));
-        let fields = interface.properties().iter().map(|&property| Field { property, variable: variable.suffixed(property), encoding: interface.encoding(property) });
-        let fields = fields.filter(|field| field.encoding != Encoding::Secret || !matches!(source, Source::Files(_))).collect();
+        let fields = interface
+            .properties()
+            .iter()
+            .filter_map(|&property| {
+                let encoding = interface.encoding(property);
+                (encoding != Encoding::Secret || !matches!(source, Source::Files(_))).then(|| Field { property, variable: variable.suffixed(property), encoding })
+            })
+            .collect();
         Self { kind: interface.kind(), interface, variable, fields, request }
     }
 }
@@ -52,6 +63,19 @@ pub enum Interface {
 }
 
 impl Interface {
+    pub(crate) fn program() -> Annotation<'static> {
+        let fields = Self::VARIANTS.iter().map(|interface| {
+            let tag = match (interface, interface.kind()) {
+                (Self::QueueReceiver, _) => "receive".to_owned(),
+                (Self::IdentityPublicClient | Self::IdentityConfidentialClient, _) => interface.to_string().to_lower_camel_case(),
+                (_, ServiceKind::Resource(kind)) => kind.to_string(),
+                (_, kind) => kind.to_string(),
+            };
+            (tag, interface.properties().iter().map(|field| field.to_string().to_lower_camel_case()))
+        });
+        Annotation::Program(crate::errors::grouped(fields))
+    }
+
     const fn new(request: &Request, source: &Source) -> Self {
         match request {
             Request::Postgres(_) => Self::RelationalDatabase,
@@ -153,16 +177,17 @@ pub enum Encoding {
 
 impl From<&Setting> for Encoding {
     fn from(value: &Setting) -> Self {
-        match value {
-            Setting::Secret {} => Self::Secret,
-            Setting::Plain(postgres::Setting::Text(_)) => Self::Text,
-            Setting::Plain(postgres::Setting::Integer(_)) => Self::Integer,
-            Setting::Plain(postgres::Setting::Boolean(_)) => Self::Flag,
+        match value.plain(false) {
+            None => Self::Secret,
+            Some(SettingValue::Text(_)) => Self::Text,
+            Some(SettingValue::Integer(_)) => Self::Integer,
+            Some(SettingValue::Boolean(_)) => Self::Flag,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display, derive_more::FromStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, derive_more::Display, derive_more::FromStr)]
+#[serde(rename_all = "camelCase")]
 #[display(rename_all = "SCREAMING_SNAKE_CASE")]
 #[from_str(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Property {

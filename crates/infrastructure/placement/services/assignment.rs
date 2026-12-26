@@ -1,12 +1,13 @@
 use itertools::{Either, Itertools};
+use nonempty_collections::NEVec;
 use validated::Validated;
 use zirbana::errors::{Refusal, Site, Subject, grouped};
 use zirbana::hosting::{self, ResourceKind, SelfHostedService, ServiceKind, Workload};
-use zirbana::{app::App, environment::Environment};
+use zirbana::{environment::Environment, names::Name};
 use zirbana::{project::Document, reference::Address};
 
 use super::names::server;
-use super::requests::{RequestedShare, connection_copies, requested};
+use super::requests::{RequestedShare, requested};
 use super::{Hosting, Instance, InstancePlacement, NativeNames, hosted_service};
 use crate::catalog::{ServiceEngine, engines, interface, major};
 use crate::placement::{Candidates, candidates};
@@ -72,23 +73,33 @@ fn select_instances<'definition>(requests: Vec<RequestedShare>, declared: &'defi
     let mut shared = grouped::<_, _, Vec<_>>(shared);
     let alone = alone.into_iter().map(|(kind, share)| {
         let name = native.instances.get(&share.owner).cloned().unwrap_or_else(|| server(kind.server(), &share.owner));
-        Instance { name, declared: None, category: kind.server(), shares: vec![share], placed: InstanceRequest { kind, stated: None } }
+        Instance::inferred(name, kind.server(), vec![share], InstanceRequest { kind, stated: None })
     });
     let named = declared.iter().map(|instance| {
         let (id, kind) = (&instance.id, ServiceKind::from(instance.service));
         let name = native.instances.get(&Address::from(id)).unwrap_or_else(|| id.name()).clone();
-        Instance { name, declared: Some(id.clone()), category: kind.server(), shares: shared.remove(id).unwrap_or_default(), placed: InstanceRequest { kind, stated: Some(instance) } }
+        Instance {
+            name,
+            declared: Some(id.clone()),
+            category: kind.server(),
+            shares: shared.remove(id).unwrap_or_default(),
+            placed: InstanceRequest { kind, stated: Some(instance) },
+            memory: instance.memory,
+            cpus: instance.cpus,
+            volume: instance.volume.clone(),
+            settings: instance.settings.clone(),
+        }
     });
     let instances = alone.chain(named).sorted_by(|left, right| (left.category, &left.declared).cmp(&(right.category, &right.declared)));
     (instances.collect(), conflicts)
 }
 
 pub(crate) fn local_instances(document: &Document, native: &NativeNames) -> (Vec<Instance>, Vec<Refusal>) {
-    let requests = requested(&document.apps, native, &[], |app| connection_copies(app.processes().map(|(_, process)| (&process.run, 1))));
+    let requests = requested(document, None, native, |_, _| 1);
     let (selected, conflicts) = select_instances(requests, &document.local.instances, native);
     let placed = selected.into_iter().map(|instance| {
         let engine = instance.engine(&document.local.self_hosted, &instance.site(&Subject::Local));
-        engine.map(|placed| Instance { placed, ..instance })
+        engine.and_then(|placed| supported(&instance, Some(placed).filter(|chosen| chosen.is_runnable()), &Subject::Local).map(|()| Instance { placed, ..instance }))
     });
     let (instances, unplaced): (Vec<_>, Vec<_>) = placed.partition_result();
     (instances, conflicts.into_iter().chain(unplaced).collect())
@@ -98,11 +109,10 @@ pub(crate) fn instances<'scope>(
     document: &'scope Document,
     environment: &'scope Environment,
     native: &NativeNames,
-    apps: impl IntoIterator<Item = &'scope App>,
-    weight: impl Fn(&App) -> usize,
+    copies: impl Fn(&Name, &Name) -> usize,
 ) -> (Vec<Instance<InstancePlacement<Candidates>>>, Vec<Refusal>) {
     let root = Site::from(&environment.id);
-    let (selected, conflicts) = select_instances(requested(apps, native, &environment.overrides, weight), &environment.instances, native);
+    let (selected, conflicts) = select_instances(requested(document, Some(environment), native, copies), &environment.instances, native);
     let hosting_overrides = |InstanceRequest { kind, stated }: InstanceRequest<'scope>| {
         let claims = environment.place.iter().filter_map(|row| {
             let claim = match &row.workload {
@@ -131,8 +141,30 @@ pub(crate) fn instances<'scope>(
             }
         };
         let major = instance.placed.stated.and_then(|stated| stated.major);
-        hosting.map(|hosting| Instance { placed: InstancePlacement { hosting, major }, ..instance }).ok()
+        hosting.ok().and_then(|hosting| {
+            let engine = match &hosting {
+                Hosting::Machine { engine, .. } => Some(*engine),
+                Hosting::Provider(_) | Hosting::Unserved(_) => None,
+            };
+            supported(&instance, engine, &root.subject).map_err(NEVec::new)?;
+            Ok(Instance { placed: InstancePlacement { hosting, major }, ..instance })
+        })
     });
     let (instances, unplaced): (Vec<_>, Vec<_>) = placed.partition_result();
     (instances, refused.into_iter().chain(unplaced.into_iter().flatten()).collect())
+}
+
+fn supported<P>(instance: &Instance<P>, engine: Option<ServiceEngine>, within: &Subject) -> Result<(), Refusal> {
+    let at = instance.site(within);
+    match engine {
+        Some(engine) => instance
+            .settings
+            .iter()
+            .find(|(name, value)| !engine.accepts(name, value))
+            .map_or(Ok(()), |(name, value)| Err(at.keys(&["settings", name]).refuse(format!("{engine} does not take `{name}` with value `{value}` in this deployment")))),
+        None => {
+            let options = instance.memory.is_some() || instance.cpus.is_some() || instance.volume.is_some() || !instance.settings.is_empty();
+            (!options).then_some(()).ok_or_else(|| at.refuse("memory, CPU, volume and startup settings require a self-hosted server"))
+        }
+    }
 }

@@ -91,14 +91,24 @@ pub(crate) struct Transaction {
 impl Transaction {
     pub(crate) fn read<'held>(project: &Project, containers: impl IntoIterator<Item = NamedContainer<'held>>) -> Vec<Self> {
         let containers = containers.into_iter().collect::<Vec<_>>();
-        let departed = |Former { id, .. }: &Former| {
-            let names = containers.iter().filter(|held| held.id == Some(id.as_str())).map(|held| held.name).collect::<Vec<_>>();
-            match names.as_slice() {
-                [] => Some(Handover::Complete),
-                names => names.contains(&retained_name(project, id).as_str()).then_some(Handover::Archive),
+        let (installed, mut staged): (Vec<_>, Vec<_>) = containers.iter().filter_map(|held| Record::read(project, *held)).partition(|(_, record)| record.stage.is_none());
+        if staged.is_empty() {
+            return Vec::new();
+        }
+        let retained = retained_name(project, "");
+        let successors = installed.iter().filter(|(_, record)| !record.name.starts_with(&retained));
+        let receipts = successors.filter_map(|(transaction, record)| Some((record.former.as_ref()?.id.as_str(), (*transaction, record.position)))).collect::<HashMap<_, _>>();
+        for (transaction, record) in staged.iter_mut().filter(|(_, record)| !record.is_candidate()) {
+            if let Some(&receipt) = receipts.get(record.id.as_str()) {
+                (*transaction, record.position) = receipt;
             }
+        }
+        let names = containers.into_iter().filter_map(|held| Some((held.id?, held.name))).into_group_map();
+        let departed = |Former { id, .. }: &Former| match names.get(id.as_str()) {
+            None => Some(Handover::Complete),
+            Some(held) => held.contains(&retained_name(project, id).as_str()).then_some(Handover::Archive),
         };
-        let read = containers.iter().filter_map(|held| Record::read(project, *held)).into_group_map();
+        let read = installed.into_iter().chain(staged).into_group_map();
         let unsettled = read.into_iter().filter(|(_, records)| records.iter().any(|record| record.stage.is_some()));
         let transactions = unsettled.map(|(id, mut records)| {
             records.sort_by_key(|record| record.position);
@@ -180,7 +190,7 @@ pub(super) fn retained_name(project: &Project, id: &str) -> String { format!("{}
 
 impl Docker {
     pub(super) async fn transactions(&self, project: &Project) -> Result<Vec<Transaction>, DockerError> {
-        project.orphans_finished().await;
+        self.orphans_finished(project).await?;
         self.read_transactions(project).await
     }
 

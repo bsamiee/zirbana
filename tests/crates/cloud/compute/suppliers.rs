@@ -279,7 +279,7 @@ fn azure_keeps_the_contract_and_lists_a_disk_declared_in_another_case_once() -> 
         let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
         let subscription = azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
         let disks: &dyn Supplier<Disk> = &subscription;
-        let declared = Declaration { id: "/subscriptions/prod/resourcegroups/SHOP/providers/microsoft.compute/disks/OTHER", changes: Vec::new() };
+        let declared = Declaration::new("/subscriptions/prod/resourcegroups/SHOP/providers/microsoft.compute/disks/OTHER", []);
         let survey = disks.survey(&Records::default(), &[declared]).await;
         assert_eq!((survey.resources.len(), survey.absent.len(), survey.failures.len()), (1, 0, 0), "{survey:?}");
         let image = machines::azure::Image::Marketplace { publisher: "Debian".to_owned(), offer: "debian-13".to_owned(), sku: "13-gen2".to_owned(), version: "latest".to_owned() };
@@ -363,7 +363,7 @@ fn a_company_these_packages_do_not_name_keeps_the_contract_and_takes_every_chang
         let (web, next) = (bought(machines, server.request(), owner).await?, bought(machines, server.request(), Uuid::new_v4()).await?);
         let [at_web, at_next] = [&web, &next].map(|machine| Placement { machine, interface: None });
         let ordered = [web.identity.clone(), bought(disks, DISK, owner).await?.identity, bought(addresses, ADDRESS, owner).await?.identity];
-        let [machine, disk, address] = ordered.map(|identity| Recorded { identity, owner: Some(owner), account: None });
+        let [machine, disk, address] = ordered.map(|identity| Recorded { identity, owner: Some(owner), account: None, scope: None });
         for change in [Change::Resize(&large), Change::Power(Power::On)] {
             machines.change(&machine, &change, owner).await?;
         }
@@ -374,7 +374,7 @@ fn a_company_these_packages_do_not_name_keeps_the_contract_and_takes_every_chang
         let (machine, disk, address) = (machines.require(&machine).await?.observed, disks.require(&disk).await?.observed, addresses.require(&address).await?.observed);
         let on = |held: &Observation<Machine>| vec![Attachment { machine: held.identity.id.clone(), interface: None }];
         assert_eq!((machine.size.as_str(), machine.power, disk.attached, address.assigned), ("large", PowerState::Running, on(&web), on(&next)));
-        let survey = disks.survey(&Records::default(), &[Declaration { id: "OTHER", changes: Vec::new() }]).await;
+        let survey = disks.survey(&Records::default(), &[Declaration::new("OTHER", [])]).await;
         assert_eq!((survey.resources.len(), survey.absent.len(), survey.failures.len()), (2, 0, 0), "{survey:?}");
         Ok(())
     })
@@ -432,7 +432,7 @@ fn an_address_is_assigned_though_another_writer_changes_the_interface_meanwhile(
         let machine = &machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
         let held = addresses.read(Lookup::Id("web")).await?.ok_or("the address is gone")?;
         let place = Placement { machine, interface: None };
-        addresses.change(&Recorded { identity: held.identity, owner: Some(OWNER), account: None }, &addresses::Change::Assign(place), Uuid::new_v4()).await?;
+        addresses.change(&Recorded { identity: held.identity, owner: Some(OWNER), account: None, scope: None }, &addresses::Change::Assign(place), Uuid::new_v4()).await?;
         let interface = subscription.client.find::<azure::Resource<azure::NetworkInterface>>(&subscription.url(azure::NETWORK_INTERFACES, "web")?).await?.ok_or("the interface is gone")?;
         let assigned = interface.properties.as_ref().and_then(|card| card.ip_configurations.first()?.properties.as_ref()?.public_ip_address.as_ref()?.id.as_deref());
         assert_eq!((assigned.map(str::to_ascii_lowercase), interface.tag("team")), (Some(format!("/{ADDRESS}")), Some("billing")), "the address and what the other writer stated");
@@ -454,7 +454,7 @@ fn a_google_machine_takes_a_reserved_ipv6_range_for_its_ephemeral_one_and_gives_
         let (machines, addresses, owner): (&dyn Supplier<Machine>, &dyn Supplier<Address>, _) = (project, project, Uuid::new_v4());
         let machine = &machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
         let range = bought(addresses, addresses::Request { family: AddressFamily::Ipv6(None), machine: Some(machine) }, owner).await?;
-        let recorded = Recorded { identity: range.identity, owner: Some(owner), account: None };
+        let recorded = Recorded { identity: range.identity, owner: Some(owner), account: None, scope: None };
         let place = Placement { machine, interface: None };
         for (change, want) in [(addresses::Change::Assign(place), vec![Some("nic0".to_owned())]), (addresses::Change::Unassign(place), Vec::new())] {
             addresses.change(&recorded, &change, Uuid::new_v4()).await?;

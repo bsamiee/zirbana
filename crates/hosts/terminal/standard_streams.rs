@@ -41,6 +41,7 @@ impl Writer {
 impl AsyncRead for Reader {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match &mut self.0 {
+            _ if output.remaining() == 0 => Poll::Ready(Ok(())),
             Descriptor::File(file) => Pin::new(file).poll_read(cx, output),
             Descriptor::Evented(stream) => loop {
                 ready!(stream.poll_read_ready(cx))?;
@@ -56,6 +57,7 @@ impl AsyncRead for Reader {
 impl AsyncWrite for Writer {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         match &mut self.0 {
+            _ if bytes.is_empty() => Poll::Ready(Ok(0)),
             Descriptor::File(file) => {
                 ready!(poll_proceed(cx)).made_progress();
                 Poll::Ready(retry_on_intr(|| write(&*file, bytes)).map_err(Into::into))

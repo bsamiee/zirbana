@@ -35,7 +35,7 @@ fn specified(fields: &str, now: Timestamp, observed: &[ContainerInspectResponse]
     let resources = resolved(&document, Os::Linux, &NativeNames::default()).map_err(|refusals| format!("{refusals:?}"))?;
     let container = resources.containers.first().ok_or("the declared container")?;
     let owner = project(&literal!(Name, "tools"), &literal!(Name, "local"));
-    Ok(declared(&owner, container, Gateway::Bridge(Ipv4Addr::LOCALHOST.into()), &PinnedImage::parse(IMAGE)?, now, (observed, records), Vec::new())?)
+    Ok(declared(&owner, container, Gateway::Bridge(Ipv4Addr::LOCALHOST.into()), &PinnedImage::parse(IMAGE)?, now, (observed, records), (Vec::new(), &BTreeMap::new()))?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

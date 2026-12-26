@@ -48,6 +48,12 @@ struct Key {
 }
 
 impl Rustfs {
+    async fn accounts(&self, user: &str) -> Result<UserIdentity, ProviderError> {
+        let keys = self.read::<Keys>("list the user's access keys", "list-service-accounts", &[("user", user)]).await?;
+        let keys = keys.into_iter().flat_map(|keys| keys.accounts).map(|key| (key.id, if matches!(key.status.as_str(), "on" | "enabled") { StatusType::Active } else { StatusType::Inactive }));
+        Ok(UserIdentity { keys: keys.collect(), policy: None })
+    }
+
     async fn read<T: DeserializeOwned>(&self, operation: &'static str, path: &str, query: &[(&str, &str)]) -> Result<Option<T>, ProviderError> {
         let Self(storage) = self;
         let request = storage.s3.get_object().bucket(ROOT).key(format!("admin/v3/{path}")).customize().map_request(admin_request(Method::GET, query));
@@ -70,12 +76,27 @@ impl Rustfs {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub async fn rotate_service_account(storage: &ObjectStorage, user: &str, key: AccessKey<'_>, retire: Option<&str>) -> Result<(), ProviderError> {
+    let server = Rustfs(storage.clone());
+    let held = server.accounts(user).await?;
+    if let Some(change) = UserIdentity::issue(Some(&held), key) {
+        server.change(user, &change).await?;
+    }
+    if let Some(change) = held.retire(key, retire) {
+        storage.configured(|request| request.credentials_provider(key.credentials())).bucket_names().await?;
+        server.change(user, &change).await?;
+    }
+    Ok(())
+}
+
 fn admin_request(method: Method, query: &[(&str, &str)]) -> impl Fn(HttpRequest) -> Result<HttpRequest, HttpError> + use<> {
-    let query = query.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect::<Vec<_>>();
+    let query = Serializer::new(String::new()).extend_pairs(query).finish();
     move |mut request| {
         request.set_method(method.as_str())?;
         request.headers_mut().remove("content-length");
-        request.set_uri(Serializer::for_suffix(request.uri().to_owned(), 0).extend_pairs(&query).finish())?;
+        let path = request.uri().split_once('?').map_or(request.uri(), |(path, _)| path);
+        let uri = if query.is_empty() { path.to_owned() } else { format!("{path}?{query}") };
+        request.set_uri(uri)?;
         Ok(request)
     }
 }
@@ -83,17 +104,11 @@ fn admin_request(method: Method, query: &[(&str, &str)]) -> impl Fn(HttpRequest)
 #[async_trait]
 impl Users for Rustfs {
     async fn identity(&self, name: &str) -> Result<Option<UserIdentity>, ProviderError> {
-        let (user, policy, keys) = join3(
-            self.read::<User>("read the user", "user-info", &[("accessKey", name)]),
-            self.read::<Policy>("read the user's policy", "info-canned-policy", &[("name", name)]),
-            self.read::<Keys>("list the user's access keys", "list-service-accounts", &[("user", name)]),
-        )
-        .await;
+        let (user, policy, keys) =
+            join3(self.read::<User>("read the user", "user-info", &[("accessKey", name)]), self.read::<Policy>("read the user's policy", "info-canned-policy", &[("name", name)]), self.accounts(name))
+                .await;
         let (user, policy, keys) = (user?, policy?, keys?);
-        Ok(user.map(|User { policy_name }| {
-            let keys = keys.into_iter().flat_map(|keys| keys.accounts).map(|key| (key.id, if key.status == "on" { StatusType::Active } else { StatusType::Inactive }));
-            UserIdentity { keys: keys.collect(), policy: policy.filter(|_| policy_name.as_deref() == Some(name)).map(|held| held.policy) }
-        }))
+        Ok(user.map(|User { policy_name }| UserIdentity { policy: policy.filter(|_| policy_name.as_deref() == Some(name)).map(|held| held.policy), ..keys }))
     }
 
     async fn change(&self, name: &str, change: &UserChange<'_>) -> Result<(), ProviderError> {

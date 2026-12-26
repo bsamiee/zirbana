@@ -1,59 +1,71 @@
 # [OBJECT_STORAGE]
 
-`bucket()` gives an app a bucket with the S3 API. SeaweedFS or RustFS serves it on one of your machines, and `selfHosted: ['rustfs']` chooses RustFS. Both keep one copy of each object in a Docker volume, so a lost disk loses the bucket. [Backups](backup-and-movement.md) leave buckets out. [Hosted buckets](../SHAPE.md#02-unsupported_choices) are unavailable.
+`bucket()` gives an app a bucket with the S3 API. SeaweedFS serves it by default. Set `selfHosted: ['rustfs']` in an environment or in `local(...)` to use RustFS.
 
 ```ts
 import { app, bucket, node } from 'zirbana';
 
-export const shop = app('shop', node('./web'), { resources: { documents: bucket({ expire: '30d' }), media: bucket('media', { lock: true }) } });
+export const shop = app('shop', node('./web'), {
+    resources: { documents: bucket({ expire: '30d' }), media: bucket('media', { lock: true }) },
+});
 ```
 
-Apps that request the same bucket receive the same access key. Each of them can replace and delete what another one wrote, unless the bucket is locked.
+Resource `documents` belongs to `shop`. An [instance](../SHAPE.md#012-environments) can place distinct buckets on one server with separate keys. Apps that request the named bucket `media` share one access key and must agree on its options. Each app can replace or delete what another wrote unless `lock` prevents it.
 
-Its endpoint speaks plain HTTP and answers inside the environment: to containers and programs of its machine, and to other machines over their private path. No [route](routes.md) can target a bucket, so a browser outside the environment reaches neither a public object nor a presigned URL. Serve objects and accept uploads through a process of your app.
+Each server keeps one copy on one machine. Its buckets share the disk without per-bucket quotas. A full or lost disk affects every bucket there. Set `volume` on the instance to choose a [declared volume](machines.md#051-volumes).
 
-No option limits the size of a bucket, which shares the disk of its machine with every other service there.
+Configure an S3 client with the generated endpoint, bucket, region, credentials, `forcePathStyle` and `requestChecksumCalculation`. The endpoint speaks HTTP on its machine and across the environment's private paths. A [route](routes.md) cannot target a bucket. Even a presigned URL needs a reachable endpoint. Serve objects and accept uploads through an app process for outside clients.
+
+[Object storage](../../crates/storage/object-storage/README.md) manages S3, R2, Spaces and B2 buckets without a deployment. `Supplier<Bucket>` reports unread settings separately. `tenants::Server` manages users and keys on SeaweedFS and RustFS. After partial failure, read the server again and apply the remaining changes.
 
 ## [01]-[OPTIONS]
 
-Apps cannot change the settings of a bucket with their key.
+Apps can list, read and write objects in their buckets. Changing bucket settings requires the administrator. [`existing`](definition.md#031-databases_and_buckets) leaves settings with the owner. Use `adopt` to manage the bucket.
 
-`public` lets anyone who reaches the endpoint read an object by its key, and nobody list them. That is nobody on the internet, and `plan` says so with a note for each public bucket.
+`public` lets anyone who reaches the endpoint read an object by its key. Anonymous clients cannot list keys. Plans report that a public bucket has no public route.
 
-`expire` deletes each object that many whole days after it was written, objects that exist already included. Adding or shortening it therefore deletes older objects after the `apply`. The plan then says `data: deleted`, and also when `lock` leaves the bucket. Uploads in parts that stay unfinished for seven days go as well.
+`expire` sets a maximum age in whole days, including objects written before the rule. Plans show `data: deleted` when adding or shortening expiry or removing `lock`. [Protection](definition.md#022-protection) leaves expiry in effect. Expiry rules also schedule cleanup of multipart uploads unfinished for seven days.
 
-`origins` lists the web origins whose pages the bucket answers, such as `['https://shop.example.com']`. Without it, the bucket answers no page of another origin.
+`origins` lists exact browser origins, for example `['https://shop.example.com']`. Supply scheme, host and any nondefault port. Wildcards are refused.
 
-- Pages of a listed origin may send GET, HEAD, PUT, POST and DELETE with any header, and read `ETag`, which an upload in parts needs
-- State each origin as the browser sends it: scheme, host, and the port unless it is the default one. Patterns with `*` are refused
-- Origins give nobody access. A page still needs a presigned URL or a public object
-- Only a browser that reaches the endpoint gains by them, as with `up` on your own computer
+- Listed origins can send GET, HEAD, PUT, POST and DELETE with any header and read the `ETag` used to complete multipart uploads
+- Cross-origin requests need a reachable endpoint and object access through a signature or public policy
 
-`lock` keeps an app from replacing an object (status 412) or deleting it (403), and from reading or writing object tags. Each object is held for `expire` from the time it was written, or for 36,500 days without `expire`. State `expire` beside `lock` if you ever want that disk space back.
+`lock` protects a visible key and retains its versions. The proxy adds `If-None-Match: *` to PUT and POST requests. Replacing a visible object returns 412. The app key loses deletion and tag access. Governance retention holds each version from its write time for `expire`. The maximum and the default without expiry are 36,500 days.
 
-- With both, an object leaves the listing at that age, and its key is free again. Its content leaves the disk after the same time again
-- Locking a bucket with objects gives them the same hold
-- Uploads in parts that began before the lock would escape it, so `apply` fails until the app has finished or aborted them
-- Raising `expire` extends present holds, and lowering it leaves them as they are
-- Unlocking lets the app replace and delete again. Holds stay until their end, and replaced content leaves the disk a day later
+- Expiry hides the current object and frees its key. The hidden version becomes eligible for deletion after the same interval and any hold
+- Enabling `lock` covers existing versions. An earlier open multipart upload blocks completion until the app finishes or aborts it
+- Extending retention lengthens existing holds. Shortening it leaves existing holds in place
+- Disabling `lock` restores replacement and deletion. Replaced versions qualify for deletion after a day and any remaining hold
 
-Locks protect against the app and not against an operator. Whoever has the administrator key of the server or root on its machine can delete the data, and so can `destroy --delete`.
+Server administrators can bypass governance retention. Root can remove the volume.
 
 ## [02]-[REMOVAL]
 
-Buckets outlast their declaration. The next `apply` stops a server that no declaration uses and keeps its volume. On an `instance` that other apps still use, it deletes the access key, ends public reads and removes the `expire` rule and the `origins`. Objects and holds stay.
+[Local sessions](development.md#02-what_stays) leave buckets and credentials with the checkout. If deployment state is lost, [recover access](backup-and-movement.md#051-databases) from the surviving server.
 
-`zirbana destroy production --apply --delete app:shop/bucket:documents` deletes the data:
-- When nothing else is on the server, the whole volume goes, locked objects included
-- When the server holds other data, the bucket goes with every object, version and unfinished upload in it, and the rest stays
-- Neither a lock nor its remaining days prevent that. The plan of `destroy` names the bucket and says that locked objects go too
+In a named environment, a complete `apply` stops an unused server and keeps its volume. On a shared server it removes an undeclared bucket's access key and managed rules for public reads, expiry and origins. Objects and holds stay. When one app leaves a named bucket, [rotate the shared key](security.md#041-rotation) to end access through the former key.
+
+After removing the request, preview deletion with `zirbana destroy production --delete app:shop/bucket:documents`. Select a named bucket by its own address, here `bucket:media`. Add `--apply` to delete the bucket, including held versions and unfinished uploads. Deleting the last bucket on a retired server can remove its implicit volume. Delete a declared volume separately.
+
+Bucket archives copy visible objects, their content headers, metadata and supported tags. They record a digest of each object's bytes and its source version ID when available. Older versions, delete markers and holds stay outside the archive.
+
+[Select an archive](backup-and-movement.md#03-failure_and_retention) and run `zirbana backup test production --resource bucket:media --archive "$ARCHIVE"`. [Rehearsal](backup-and-movement.md#04-test) needs space for a temporary bucket on the same server. Omit `--archive` for the latest copy. This skips copies of former contents saved during recovery.
+
+Pause writers during capture and recovery, including multipart uploads and tag updates. A tag or metadata change can leave the ETag unchanged. Preview recovery with [`backup restore --resource`](backup-and-movement.md#053-volumes_and_buckets). Recovery adds missing keys, replaces changed objects and removes keys absent from the archive. An interrupted restore can resume while the remaining operations and object revisions still match the plan.
+
+Changing the engine or machine requires a [data move](backup-and-movement.md#06-moves). Export objects encrypted with SeaweedFS's former `WEED_S3_SSE_KEK` through the earlier server before replacing it. The new `WEED_S3_SSE_KEY` cannot decrypt them.
 
 ## [03]-[NOT_BUILT]
 
-- `lock` means at every supplier that nobody replaces or deletes the visible object
-- Object Lock of S3 protects a version alone, as a newer version or delete marker can hide it. The app's policy also has to demand conditional writes
-- Backblaze B2 judges no conditional write, so it cannot serve a locked bucket. Bucket locks of Cloudflare R2 prevent both changes
-- Public objects are to be served through a route, and the proxy reads them with a key of its own. Their address then survives a change of supplier
-- Moves copy versions, delete markers, metadata and holds, and are refused where the target cannot represent one of them
-- Moves compare checksums. Equal ETags or sizes do not prove equal content
-- Before the switch, a move also ends open uploads and presigned URLs, which would still write to the old bucket
+Definitions accept `aws.objectStorage`, `cloudflare.objectStorage` and `digitalocean.spaces`. Deployment withholds apps that need them. Ordering, adoption, grants and removal need a recorded bucket identity at the supplier.
+
+- Give each consumer a separate grant so one app can leave a shared bucket without changing every other app's key
+- Serve public reads through a proxy with its own key. Preserve the public hostname across moves and the signed hostname on requests
+- Sign direct uploads by object and expiry. Keep the upload ID and completed parts so clients can resume after disconnection
+- Refuse `lock` when the supplier cannot prevent replacement or deletion of a visible object
+- Copy metadata, versions, delete markers and holds. Record new version IDs and refuse a move that would lose history or shorten a hold
+- Compare checksums of the bytes. Equal ETags or sizes cannot establish equal content
+- At cutover, finish or abort multipart uploads and stop writes through former keys and presigned URLs
+
+[S3 Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html) lets a new version or delete marker hide a held version. App policies must also require conditional writes and deny deletion. [R2 bucket locks](https://developers.cloudflare.com/r2/buckets/bucket-locks/) prevent both changes. Concurrent uploads through the B2 adapter can replace each other.

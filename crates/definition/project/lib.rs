@@ -1,4 +1,4 @@
-#![feature(adt_const_params, default_field_values, macro_attr, macro_metavar_expr, type_changing_struct_update)]
+#![feature(adt_const_params, default_field_values, macro_attr, macro_metavar_expr, nonpoison_mutex, sync_nonpoison, type_changing_struct_update)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -12,16 +12,22 @@ pub mod errors;
 pub mod hosting;
 pub mod local;
 pub mod machine;
+pub mod monitoring;
 pub mod names;
 pub mod network;
 pub mod project;
 pub mod provider;
 pub mod quantities;
 pub mod reference;
+mod renames;
 pub mod resource;
 pub mod route;
+pub mod schedule;
 pub mod schema;
+pub mod secrets;
 pub mod telemetry;
+pub mod values;
+pub mod volume;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

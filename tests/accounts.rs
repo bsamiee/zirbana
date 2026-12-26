@@ -11,12 +11,12 @@ use zirbana::environment::Environment;
 use zirbana::machine::Capacity;
 use zirbana_accounts::look_once;
 use zirbana_accounts_tests::{Answers, Bytes, Outcome, Request, Unplugged, connected, google_key, online};
-use zirbana_deployment::accounts::{AccountError, Accounts, BillingScope};
+use zirbana_deployment::accounts::{AccountError, Accounts, BillingScope, Secrets};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn accounts<'stated>(stated: impl IntoIterator<Item = (&'stated str, &'stated str)>, native: bool) -> Accounts {
-    Accounts::new(&stated.into_iter().map(|(name, value)| (name.to_owned(), SecretString::from(value))).collect(), native)
+    Secrets::new(stated.into_iter().map(|(name, value)| (name.to_owned(), SecretString::from(value))).collect(), native).accounts()
 }
 
 async fn bill(accounts: &Accounts, capacity: &Value, exports: &Value) -> Outcome<(usize, Vec<String>)> {

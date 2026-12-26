@@ -48,7 +48,7 @@ pub fn sdk(client: SharedHttpClient, line: &Arc<Line>) -> SharedHttpClient {
     http_client_fn(move |settings, components| SharedHttpConnector::new(FaultConnector { upstream: client.http_connector(settings, components), line: Arc::clone(&line) }))
 }
 
-pub fn http(socket: &Path, upstream: &Path, line: &Arc<Line>, is_effect: fn(&Method, &Uri) -> bool) -> io::Result<AbortOnDropHandle<io::Result<()>>> {
+pub fn http(socket: &Path, upstream: &Path, line: &Arc<Line>, is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static) -> io::Result<AbortOnDropHandle<io::Result<()>>> {
     let upstream = upstream.to_owned();
     Ok(spawn_proxy(UnixListener::bind(socket)?, move || UnixStream::connect(upstream.clone()), line, is_effect))
 }
@@ -58,7 +58,12 @@ pub async fn http_over_tcp(upstream: SocketAddr, line: &Arc<Line>, is_effect: fn
     Ok((listener.local_addr()?, spawn_proxy(listener, move || TcpStream::connect(upstream), line, is_effect)))
 }
 
-fn spawn_proxy<L, D>(mut listener: L, connect: impl Fn() -> D + Clone + Send + Sync + 'static, line: &Arc<Line>, is_effect: fn(&Method, &Uri) -> bool) -> AbortOnDropHandle<io::Result<()>>
+fn spawn_proxy<L, D>(
+    mut listener: L,
+    connect: impl Fn() -> D + Clone + Send + Sync + 'static,
+    line: &Arc<Line>,
+    is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static,
+) -> AbortOnDropHandle<io::Result<()>>
 where
     L: Listener<Io: Send + Unpin + 'static, Addr: Send> + Send + 'static,
     D: Future<Output = io::Result<L::Io>> + Send + 'static,
@@ -68,7 +73,7 @@ where
         let mut connections = JoinSet::new();
         loop {
             let (stream, _) = listener.accept().await?;
-            let (connect, line) = (connect.clone(), Arc::clone(&line));
+            let (connect, line, is_effect) = (connect.clone(), Arc::clone(&line), is_effect.clone());
             connections.spawn(async move {
                 let proxy = service_fn(async |request: Request<Incoming>| {
                     let is_counted = is_effect(request.method(), request.uri());

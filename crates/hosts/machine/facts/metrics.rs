@@ -9,8 +9,8 @@ use opentelemetry_semantic_conventions::attribute::{
     SYSTEM_MEMORY_STATE, SYSTEM_PAGING_STATE,
 };
 use opentelemetry_semantic_conventions::metric::{
-    SYSTEM_CPU_LOGICAL_COUNT, SYSTEM_CPU_TIME, SYSTEM_DISK_IO, SYSTEM_DISK_OPERATIONS, SYSTEM_FILESYSTEM_LIMIT, SYSTEM_FILESYSTEM_USAGE, SYSTEM_MEMORY_LIMIT, SYSTEM_MEMORY_LINUX_AVAILABLE,
-    SYSTEM_MEMORY_USAGE, SYSTEM_MEMORY_UTILIZATION, SYSTEM_NETWORK_ERRORS, SYSTEM_NETWORK_IO, SYSTEM_PAGING_USAGE, SYSTEM_PAGING_UTILIZATION, SYSTEM_UPTIME,
+    SYSTEM_CPU_LOGICAL_COUNT, SYSTEM_CPU_TIME, SYSTEM_DISK_IO, SYSTEM_DISK_OPERATIONS, SYSTEM_FILESYSTEM_LIMIT, SYSTEM_FILESYSTEM_USAGE, SYSTEM_FILESYSTEM_UTILIZATION, SYSTEM_MEMORY_LIMIT,
+    SYSTEM_MEMORY_LINUX_AVAILABLE, SYSTEM_MEMORY_USAGE, SYSTEM_MEMORY_UTILIZATION, SYSTEM_NETWORK_ERRORS, SYSTEM_NETWORK_IO, SYSTEM_PAGING_USAGE, SYSTEM_PAGING_UTILIZATION, SYSTEM_UPTIME,
 };
 use zirbana_telemetry::metrics::Instrument::{Counter, Gauge, UpDownCounter};
 use zirbana_telemetry::metrics::{Series, metrics, number};
@@ -71,7 +71,8 @@ impl Host {
                 let attributes = shared.iter().cloned().chain([attribute(SYSTEM_FILESYSTEM_STATE, state)]).collect();
                 (SYSTEM_FILESYSTEM_USAGE, "By", UpDownCounter, number(bytes), attributes)
             });
-            iter::once((SYSTEM_FILESYSTEM_LIMIT, "By", UpDownCounter, number(held.capacity_bytes), shared)).chain(usage)
+            let utilization = (held.capacity_bytes > 0).then(|| (SYSTEM_FILESYSTEM_UTILIZATION, "1", Gauge, ratio(used, held.capacity_bytes), shared.clone()));
+            iter::once((SYSTEM_FILESYSTEM_LIMIT, "By", UpDownCounter, number(held.capacity_bytes), shared)).chain(usage).chain(utilization)
         });
         let pressure = self.pressure.iter().flat_map(|(resource, pressure)| {
             let (some, full) = match resource {

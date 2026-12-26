@@ -10,8 +10,8 @@ Suppliers are features: `aws`, `azure`, `digitalocean` and `google`. No feature 
 [dependencies]
 ipnet = "2"
 uuid = "1"
-zirbana-accounts = { version = "0.0.0", features = ["aws"] }
-zirbana-virtual-networks = { version = "0.0.0", features = ["aws"] }
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["aws"] }
+zirbana-virtual-networks = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["aws"] }
 ```
 
 This function creates a network that answers HTTPS for everyone over IPv4 and SSH for one office. It prints each change before it makes any.

@@ -115,8 +115,27 @@ fn a_plan_leaves_the_project_and_the_home_as_they_were() -> io::Result<()> {
     let project = Project::declaring(HOSTS)?;
     let held = || [&project.folder, &project.home].into_iter().flat_map(WalkDir::new).map(|entry| Ok(entry?.into_path())).collect::<io::Result<BTreeSet<_>>>();
     let before = held()?;
-    [&["plan"][..], &["plan", "production"], &["apply", "production"]].into_iter().try_for_each(|arguments| CommandOutput::capture(&mut project.engine(arguments)).map(drop))?;
-    assert_eq!(held()?, before);
+    let local = CommandOutput::capture(&mut project.engine(&["plan"]))?;
+    let named = CommandOutput::capture(&mut project.engine(&["plan", "production"]))?;
+    assert_eq!((local.status, named.status, held()?), (Some(0), Some(69), before), "{local:?}, {named:?}");
+
+    let inspect = || CommandOutput::capture(&mut project.engine(&["state", "inspect", "production", "--json"]));
+    let state = inspect()?;
+    assert_eq!(state.status, Some(0), "{state:?}");
+    let applied = CommandOutput::capture(&mut project.engine(&["apply", "production", "--json"]))?;
+    let partial = parse_json(&applied.stdout)?;
+    let run = applied
+        .stderr
+        .strip_prefix("error: run ")
+        .and_then(|failure| failure.split_once(": "))
+        .map(|(id, _)| id)
+        .ok_or_else(|| io::Error::other(format!("expected the identity of the failed run, got {}", applied.stderr)))?;
+    let followed = CommandOutput::capture(&mut project.engine(&["run", "follow", run, "production", "--json"]))?;
+    let recorded = parse_json(&followed.stdout)?;
+    assert_eq!((applied.status, followed.status, recorded.pointer("/status/state").and_then(serde_json::Value::as_str)), (Some(69), Some(0), Some("failed")), "{applied:?}, {followed:?}");
+    assert_eq!(recorded.pointer("/status/failure/partial/kind").and_then(serde_json::Value::as_str), Some("partialPlan"));
+    assert_eq!(recorded.pointer("/status/failure/partial/value"), Some(&partial));
+    assert_eq!(inspect()?, state);
     Ok(())
 }
 

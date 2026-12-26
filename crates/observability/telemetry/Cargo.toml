@@ -49,7 +49,7 @@ export = [
     "tokio/time",
 ]
 prometheus = ["signals", "dep:hex", "dep:http-body-util", "dep:itertools", "dep:prometheus-scraper", "dep:reqwest", "tokio/rt"]
-receive = ["export", "storage", "dep:axum", "dep:prometheus-client", "dep:regex", "dep:tracing", "tokio/net", "tonic/router", "tonic/server"]
+receive = ["export", "storage", "dep:axum", "dep:prometheus-client", "dep:regex", "dep:tracing", "reqwest/query", "tokio/net", "tonic/router", "tonic/server"]
 schema = ["dep:schemars"]
 signals = [
     "dep:ciborium",
@@ -63,7 +63,7 @@ signals = [
     "dep:serde_path_to_error",
     "dep:thiserror",
 ]
-storage = ["signals", "dep:derive_more", "dep:flate2", "dep:fs-err", "dep:futures", "dep:hex", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-sqlite", "dep:tokio", "dep:uuid", "fs-err/tokio", "tokio/rt", "tokio/sync"]
+storage = ["signals", "dep:derive_more", "dep:flate2", "dep:fs-err", "dep:futures", "dep:hex", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-sqlite", "dep:tokio", "dep:uuid", "fs-err/tokio", "tokio/rt", "tokio/sync", "uuid/v7"]
 viewer = ["receive"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------

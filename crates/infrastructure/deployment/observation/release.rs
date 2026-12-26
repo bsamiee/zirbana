@@ -25,32 +25,32 @@ use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Request;
 use zirbana_state::records::Revision;
 use zirbana_telemetry::signals::{log_record, resource_logs, resource_spans, unix_nanos};
-use zirbana_telemetry::storage::{Export, Query, StoreError};
+use zirbana_telemetry::storage::{Export, Query};
 use zirbana_telemetry::{Batch, Protocol, ServiceIdentity, Signal, TelemetryStore};
 
 use crate::DeploymentError;
-use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Import<'document> {
     pub environment: &'document Name,
     pub releases: Vec<Deployment>,
     pub exported: Option<Export>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Deployment {
     pub revision: Revision,
+    #[schemars(with = "Option<String>")]
     pub ended: Option<Timestamp>,
     pub signals: Vec<StoredSignal>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct StoredSignal {
     pub signal: Signal,
     pub sequence: Option<i64>,
@@ -108,9 +108,22 @@ pub async fn import<'document>(
     environment: &'document Environment,
     host: &Host,
 ) -> Result<Import<'document>, DeploymentError> {
-    let state = Operator::open(run, document, Some(environment), host, Scope::Access).await?.state().await?;
+    let operator = Operator::connecting(run, document, Some(environment), host);
+    let state = run.bounded(async || operator.state().await).await?;
     let (name, at) = (environment.id.name(), Timestamp::now());
-    let read = stream::iter(performed(&state)).map(async |release| Ok::<_, DeploymentError>((release.stored(store, at).await?, release)));
+    let read = stream::iter(performed(&state)).map(async |release| {
+        let query = Query {
+            namespace: Some(document.backend.to_string()),
+            environment: Some(name.to_string()),
+            trace: Some(release.revision.id.simple().to_string()),
+            since: Some(Timestamp::UNIX_EPOCH),
+            until: Some(Timestamp::MAX),
+            limit: Some(NonZero::<u32>::MAX),
+            ..Query::default()
+        };
+        let stored = store.batches(&query, at).await?.records.into_iter().map(|stored| stored.batch).collect::<Vec<_>>();
+        Ok::<_, DeploymentError>((stored, release))
+    });
     let releases = read.buffered(run.parallel.get()).and_then(async |(stored, release)| {
         let Release { revision, ended, .. } = release;
         let record = async |batch: &Batch| {
@@ -146,12 +159,6 @@ fn performed(state: &Snapshot) -> Vec<Release<'_>> {
 // --- [SIGNALS]
 
 impl Release<'_> {
-    async fn stored(&self, store: &TelemetryStore, at: Timestamp) -> Result<Vec<Batch>, StoreError> {
-        let trace = Some(self.revision.id.simple().to_string());
-        let query = Query { trace, since: Some(Timestamp::UNIX_EPOCH), until: Some(Timestamp::MAX), limit: Some(NonZero::<u32>::MAX), ..Query::default() };
-        Ok(store.batches(&query, at).await?.records.into_iter().map(|stored| stored.batch).collect())
-    }
-
     fn signals(&self, backend: &Name, environment: &Name, stored: &[Batch]) -> [Batch; 2] {
         let Self { revision, ended, is_recorded, requests } = self;
         let release = revision.id;

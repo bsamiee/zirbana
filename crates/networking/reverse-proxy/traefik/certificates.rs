@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use super::configuration::{Router, Tls, host_rule, normalize_hostname};
 use super::proxy::{Host, Proxy, poll_until};
-use super::runtime::{render_revision, without_file_provider};
+use super::runtime::{render_revision, revision_service, without_file_provider};
 use super::{Administration, RouteError, Routes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -30,17 +30,24 @@ pub struct CertificateMetadata {
 
 impl CertificateMetadata {
     pub fn covering<'name>(certificates: &[Self], names: impl IntoIterator<Item = &'name str>, now: Timestamp) -> Option<BTreeMap<String, String>> {
+        Self::selected(certificates, names)
+            .map(|found| {
+                let (name, certificate) = found?;
+                (certificate.not_before..=certificate.not_after).contains(&now).then(|| (name.to_owned(), certificate.fingerprint.clone()))
+            })
+            .collect()
+    }
+
+    fn selected<'store, 'name>(certificates: &'store [Self], names: impl IntoIterator<Item = &'name str>) -> impl Iterator<Item = Option<(&'name str, &'store Self)>> {
         let store = certificates.iter().map(|certificate| (certificate.store_key(), certificate)).collect_vec();
-        let covering = |name: &'name str| {
-            let host = DnsName::try_from(normalize_hostname(name)).ok()?;
-            let server: &str = host.as_ref();
-            let wildcard = iter::once("*").chain(server.split('.').skip(1)).join(".");
-            let is_served = |key: &str| key.split(',').any(|domain| domain == server || domain.trim_end_matches('.') == wildcard);
-            let ranked = store.iter().filter(|(key, _)| is_served(key)).max_set_by_key(|&(key, _)| key);
-            let (_, certificate) = ranked.into_iter().exactly_one().ok()?;
-            certificate.is_valid_for(server, now).then(|| (name.to_owned(), certificate.fingerprint.clone()))
-        };
-        names.into_iter().map(covering).collect()
+        names.into_iter().map(move |name| {
+            let dns = DnsName::try_from(normalize_hostname(name)).ok()?;
+            let host: &str = dns.as_ref();
+            let wildcard = iter::once("*").chain(host.split('.').skip(1)).join(".");
+            let is_served = |key: &str| key.split(',').any(|domain| domain == host || domain.trim_end_matches('.') == wildcard);
+            let (_, certificate) = store.iter().filter(|(key, _)| is_served(key)).max_set_by_key(|&(key, _)| key).into_iter().exactly_one().ok()?;
+            certificate.matches(host).then_some((name, *certificate))
+        })
     }
 
     fn store_key(&self) -> String {
@@ -49,12 +56,11 @@ impl CertificateMetadata {
         common.into_iter().chain(alternative).map(|name| name.to_ascii_lowercase()).sorted_unstable().join(",")
     }
 
-    fn is_valid_for(&self, server: &str, now: Timestamp) -> bool {
-        (self.not_before..=self.not_after).contains(&now)
-            && self.sans.iter().any(|san| match (san.split_once('.'), server.split_once('.')) {
-                (Some(("*", suffix)), Some((_, parent))) => suffix.contains('.') && suffix.eq_ignore_ascii_case(parent),
-                _ => san.eq_ignore_ascii_case(server),
-            })
+    fn matches(&self, server: &str) -> bool {
+        self.sans.iter().any(|san| match (san.split_once('.'), server.split_once('.')) {
+            (Some(("*", suffix)), Some((_, parent))) => suffix.contains('.') && suffix.eq_ignore_ascii_case(parent),
+            _ => san.eq_ignore_ascii_case(server),
+        })
     }
 }
 
@@ -62,9 +68,17 @@ impl CertificateMetadata {
 
 impl<H: Host> Proxy<H> {
     pub async fn certificates(&self, names: &BTreeSet<String>) -> Result<Option<BTreeMap<String, String>>, H::Error> {
-        let certificates = self.get_json::<Vec<CertificateMetadata>>(&format!("certificates?per_page={}", i32::MAX)).await?;
+        let certificates = self.certificate_metadata().await?;
         Ok(CertificateMetadata::covering(&certificates, names.iter().map(String::as_str), Timestamp::now()))
     }
+
+    pub async fn certificate_expirations(&self, names: &BTreeSet<String>) -> Result<BTreeMap<String, Timestamp>, H::Error> {
+        let certificates = self.certificate_metadata().await?;
+        let selected = CertificateMetadata::selected(&certificates, names.iter().map(String::as_str));
+        Ok(selected.flatten().map(|(name, certificate)| (name.to_owned(), certificate.not_after)).collect())
+    }
+
+    async fn certificate_metadata(&self) -> Result<Vec<CertificateMetadata>, H::Error> { self.get_json(&format!("certificates?per_page={}", i32::MAX)).await }
 
     pub async fn certify(&self, resolver: &str, names: &BTreeSet<String>, within: Duration) -> Result<BTreeMap<String, String>, H::Error> {
         let file = format!("certificates-{}", hex::encode(Sha256::digest(names.iter().join(",").as_bytes())));
@@ -96,7 +110,7 @@ impl<H: Host> Proxy<H> {
         });
         let order_names = order_routers.keys().cloned().collect::<BTreeSet<_>>();
         let responses = Routes { routers: response_routers, ..Routes::default() };
-        let challenge_configuration = render_revision(file, &responses)?;
+        let challenge_configuration = render_revision(file, &responses, revision_service(&responses)?)?;
         let order_configuration = Routes { routers: iter::chain(order_routers, responses.routers).collect(), ..Routes::default() };
         loop {
             let installed = self.install(file, &order_configuration, left()).await;

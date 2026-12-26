@@ -11,6 +11,7 @@ use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
 use object_store::{BackoffConfig, ClientOptions, CredentialProvider, ObjectStore, RetryConfig};
 use sqlx::postgres::PgConnectOptions;
 use tokio::sync::Mutex;
+use zirbana::names::VariableName;
 use zirbana::{hosting::HostedService, provider::Store};
 use zirbana_accounts::{Location, Provider, ProviderError, Supplier, aws, aws_sdk::AccessKey, azure, google, object_store::RedactingConnector};
 use zirbana_backup::{Objects, S3};
@@ -37,11 +38,14 @@ impl Opened {
         Ok(Self { state: Some(Arc::new(state)), archives: Some(Arc::new(S3 { storage, bucket: name.to_owned() })) })
     }
 
-    fn objects<S: ObjectStore>(provider: Provider, build: impl Fn(ClientOptions, RetryConfig) -> object_store::Result<S>) -> Result<Self, StateFailure> {
+    fn objects<S: ObjectStore>(
+        build: impl Fn(ClientOptions, RetryConfig) -> object_store::Result<S>,
+        archives: impl FnOnce(Arc<dyn ObjectStore>) -> Result<Objects, ProviderError>,
+    ) -> Result<Self, DeploymentError> {
         let transfers = ClientOptions::new().with_timeout_disabled();
         let resumed = RetryConfig { retry_timeout: Duration::MAX, backoff: BackoffConfig { init_backoff: Duration::from_secs(1), ..BackoffConfig::default() }, ..RetryConfig::default() };
-        let (state, archives) = (build(ClientOptions::new(), RetryConfig::default())?, build(transfers, resumed)?);
-        Ok(Self { state: Some(Arc::new(state)), archives: Some(Arc::new(Objects { store: Arc::new(archives), provider })) })
+        let (state, transfer) = (build(ClientOptions::new(), RetryConfig::default()).map_err(StateFailure::from)?, build(transfers, resumed).map_err(StateFailure::from)?);
+        Ok(Self { state: Some(Arc::new(state)), archives: Some(Arc::new(archives(Arc::new(transfer))?)) })
     }
 }
 
@@ -106,12 +110,14 @@ impl Accounts {
                 let (endpoint, key) = accounts.r2(offering)?;
                 Some(Box::new(cloudflare::Buckets::at(accounts.cloudflare(offering)?, endpoint, key).await?))
             }
-            HostedService::AwsRds(_) | HostedService::AzurePostgres(_) | HostedService::GoogleCloudSql(_) | HostedService::DigitaloceanPostgres(_) | HostedService::DopplerProject {} => None,
+            HostedService::AwsRds(_) | HostedService::AzurePostgres(_) | HostedService::GoogleCloudSql(_) | HostedService::DigitaloceanPostgres(_) => None,
         })
     }
 
-    pub(crate) async fn open(&self, store: &Store) -> Result<Opened, DeploymentError> {
-        let accounts = self.scope(store.credential_scope());
+    pub(crate) async fn open(&self, store: &Store) -> Result<Opened, DeploymentError> { self.open_as(store, store.credential_scope()).await }
+
+    pub(crate) async fn open_as(&self, store: &Store, credential: Option<&VariableName>) -> Result<Opened, DeploymentError> {
+        let accounts = self.scope(credential);
         let name = store.name();
         let opened = match store {
             Store::Aws(spec) => {
@@ -144,16 +150,17 @@ impl Accounts {
                 Opened { state: None, archives: Some(Arc::new(S3 { storage, bucket: name.to_owned() })) }
             }
             Store::Google(_) => {
-                let credentials = accounts.issuing(Issued(accounts.google(store)?), GOOGLE, store).await?;
+                let client = accounts.google(store)?;
+                let credentials = accounts.issuing(Issued(client.clone()), GOOGLE, store).await?;
                 let bucket = GoogleCloudStorageBuilder::new().with_bucket_name(name).with_credentials(credentials);
-                Opened::objects(Provider::Google, |limits, retries| bucket.clone().with_client_options(limits).with_retry(retries).build())?
+                Opened::objects(|limits, retries| bucket.clone().with_client_options(limits).with_retry(retries).build(), |archives| Ok(Objects::google(archives, name, client)))?
             }
             Store::Azure(spec) => {
                 let client = accounts.azure(store)?;
                 let endpoint = client.blob_endpoint(&spec.account);
-                let credentials = accounts.issuing(Issued(client), AZURE, store).await?;
-                let container = MicrosoftAzureBuilder::new().with_account(spec.account.as_ref()).with_container_name(name).with_endpoint(endpoint).with_credentials(credentials);
-                Opened::objects(Provider::Azure, |limits, retries| container.clone().with_client_options(limits).with_retry(retries).build())?
+                let credentials = accounts.issuing(Issued(client.clone()), AZURE, store).await?;
+                let container = MicrosoftAzureBuilder::new().with_account(spec.account.as_ref()).with_container_name(name).with_endpoint(endpoint.clone()).with_credentials(credentials);
+                Opened::objects(|limits, retries| container.clone().with_client_options(limits).with_retry(retries).build(), |archives| Objects::azure(archives, &endpoint, name, client.credential()))?
             }
             Store::Postgres(spec) => {
                 let [password] = accounts.keys(POSTGRES, store)?;

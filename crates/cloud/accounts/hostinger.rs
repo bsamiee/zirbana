@@ -18,7 +18,7 @@ impl Client {
     pub async fn subscriptions(&self) -> Result<Vec<Subscription>, ProviderError> { self.get(["billing", "v1", "subscriptions"], &[]).await }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all(serialize = "camelCase"))]
 pub struct Subscription {
     pub id: String,
@@ -32,13 +32,16 @@ pub struct Subscription {
     #[serde(default, deserialize_with = "cents")]
     pub renewal_price: Option<Decimal>,
     pub is_auto_renewed: Option<bool>,
+    #[schemars(with = "Option<String>")]
     pub created_at: Option<Timestamp>,
+    #[schemars(with = "Option<String>")]
     pub expires_at: Option<Timestamp>,
+    #[schemars(with = "Option<String>")]
     pub next_billing_at: Option<Timestamp>,
     pub upgrade_prices: Option<Vec<UpgradePrice>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all(serialize = "camelCase"))]
 pub struct UpgradePrice {
     pub item_price_id: Option<String>,

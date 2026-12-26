@@ -24,7 +24,7 @@ use crate::ownership::labelled;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum DockerStanding {
     Absent,
@@ -33,7 +33,7 @@ pub enum DockerStanding {
     Removed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Emptying {
     pub units: BTreeSet<String>,
     pub paths: BTreeSet<PathBuf>,
@@ -137,6 +137,8 @@ impl Emptying {
             let found = Self::observe(services, project, docker, &BTreeSet::new()).await?;
             self.is_confirmed(&found).ok_or_else(changed)?;
             services.reconcile(&service_prefix(project), &[], bound).await?;
+            let settings = [zirbana::daemon::COLLECTOR, zirbana::daemon::MONITOR].map(|duty| crate::worker::settings_path(project, duty));
+            machine.place(absent(settings), Privilege::Root).await?;
             for scope in Scope::ALL {
                 let cleanup = cleanup_name(EngineHome::new(scope, &services.home));
                 OptionFuture::from(found.units.contains(&cleanup).then(|| services.reconcile(&cleanup, &[], bound))).await.transpose()?;

@@ -1,7 +1,8 @@
 use core::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
-use std::{collections::HashMap, ffi::OsStr, fs::File};
+use std::{fs::File, path::Path};
 
 use bytes::Bytes;
 use digest_io::HashWriter;
@@ -84,14 +85,10 @@ impl Layout {
     }
 
     pub fn join(layouts: Vec<Self>, name: Option<&Reference>) -> Result<Self, RegistryError> {
-        let root = ManifestDocument::join(layouts.iter().map(|layout| (&layout.root, layout.variants.as_slice())))?;
-        let blobs = Blobs(layouts.iter().flat_map(|layout| layout.blobs.0.clone()).collect());
-        Ok(Self {
-            blobs: Arc::new(blobs.with_manifest(&root)),
-            root,
-            names: name.map(Reference::whole).into_iter().collect(),
-            variants: layouts.into_iter().flat_map(|layout| layout.variants).collect(),
-        })
+        let (root, variants) = ManifestDocument::join(layouts.iter().map(|layout| (&layout.root, layout.variants.as_slice())))?;
+        let variants = variants.into_iter().cloned().collect();
+        let blobs = Blobs(layouts.into_iter().flat_map(|layout| Arc::unwrap_or_clone(layout.blobs).0).collect());
+        Ok(Self { blobs: Arc::new(blobs.with_manifest(&root)), root, names: name.map(Reference::whole).into_iter().collect(), variants })
     }
 
     pub fn archive(&self) -> Result<impl Stream<Item = Result<Bytes, RegistryError>> + Send + use<>, RegistryError> {
@@ -150,8 +147,8 @@ impl Blob {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Blobs(HashMap<String, Blob>);
+#[derive(Debug, Clone)]
+pub(crate) struct Blobs(BTreeMap<String, Blob>);
 
 impl Blobs {
     fn read_archive(archive: TempPath) -> io::Result<Self> {
@@ -159,10 +156,16 @@ impl Blobs {
         let mut listed = Archive::new(fs_err::File::open(archive.to_path_buf())?);
         let files = listed.entries_with_seek()?.map(|entry| {
             let entry = entry?;
-            let name = entry.path()?.file_name().and_then(OsStr::to_str).unwrap_or_default().to_owned();
-            Ok((name, Blob::File { archive: Arc::clone(&archive), offset: entry.raw_file_position(), size: entry.size() }))
+            let path = entry.path()?;
+            let path = path.strip_prefix(".").unwrap_or(&path);
+            let name = match path.to_str() {
+                Some(INDEX) => Some(INDEX),
+                Some(_) if path.parent() == Some(Path::new("blobs/sha256")) => path.file_name().and_then(|name| name.to_str()).filter(|name| name.parse::<Sha256Digest>().is_ok()),
+                _ => None,
+            };
+            Ok(name.map(|name| (name.to_owned(), Blob::File { archive: Arc::clone(&archive), offset: entry.raw_file_position(), size: entry.size() })))
         });
-        files.collect::<io::Result<_>>().map(Self)
+        files.filter_map(Result::transpose).collect::<io::Result<_>>().map(Self)
     }
 
     fn with_manifest(mut self, document: &ManifestDocument) -> Self {
@@ -224,7 +227,7 @@ fn pack_layer(kind: Kind, write: impl FnOnce(&mut Layer<'_>) -> io::Result<()>) 
     let layer = Blob::File { archive: Arc::new(compressed.into_temp_path()), offset: 0, size: packed.size() };
     let configuration = Bytes::from(configuration);
     let config = Descriptor::new(media_type, u64::try_from(configuration.len()).map_err(io::Error::other)?, sha256(&configuration));
-    let blobs = Blobs(HashMap::from([(packed.digest().digest().to_owned(), layer), (config.digest().digest().to_owned(), Blob::Memory(configuration))]));
+    let blobs = Blobs(BTreeMap::from([(packed.digest().digest().to_owned(), layer), (config.digest().digest().to_owned(), Blob::Memory(configuration))]));
     let manifest = ImageManifestBuilder::default().schema_version(SCHEMA_VERSION).media_type(MediaType::ImageManifest).config(config).layers(vec![packed]).build().map_err(io::Error::other)?;
     let root = ManifestDocument::encode(Manifest::Image(Box::new(manifest)))?;
     let variants = platform.map(|platform| Variant { platform, manifest: root.digest.clone() }).into_iter().collect();

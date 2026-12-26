@@ -6,6 +6,7 @@ use bollard::models::{ContainerInspectResponse, DeviceInfo, DeviceRequest, HostC
 use bollard::query_parameters::ListContainersOptions;
 use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_machine::{Machine, MachineError};
@@ -20,12 +21,12 @@ const NVIDIA: &str = "nvidia.com/gpu";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Accelerators {
     pub devices: BTreeMap<String, BTreeSet<Holder>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Holder {
     Workload(String),

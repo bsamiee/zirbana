@@ -1,4 +1,4 @@
-use core::{pin::pin, time::Duration};
+use core::{num::NonZero, pin::pin, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{sync::Arc, sync::nonpoison::Mutex};
 
@@ -12,7 +12,11 @@ use sqlx::{AssertSqlSafe, Connection};
 use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
 use uuid::Uuid;
 use zirbana_faults::{abandoned, ran, wire::served};
-use zirbana_telemetry::{Batch, OtlpExporter, Protocol, Signal, TelemetryStore, export::Destination, storage::Query};
+use zirbana_telemetry::{
+    Batch, OtlpExporter, Protocol, Signal, TelemetryStore,
+    export::Destination,
+    storage::{Query, Retention, StoreError},
+};
 
 use crate::fixtures::{Failure, RECEIVERS, at, attributes, empty_store, line, logs, temporary_store};
 
@@ -26,7 +30,7 @@ fn note(text: &str) -> Batch { logs(&[], vec![line(NOW, text), line(NOW, "beside
 fn texts(batch: &Batch) -> Vec<String> { batch.log_records().filter_map(|(_, record)| record.body.as_ref()).map(|body| format!("{body:?}")).collect() }
 
 async fn stored(store: &TelemetryStore) -> Result<Vec<Vec<String>>, Failure> {
-    let query = Query { since: Some(at(0)), until: Some(at(10 * NOW)), limit: core::num::NonZero::new(1_000), ..Query::default() };
+    let query = Query { since: Some(at(0)), until: Some(at(10 * NOW)), limit: NonZero::new(1_000), ..Query::default() };
     Ok(store.batches(&query, at(10 * NOW)).await?.records.iter().rev().map(|held| texts(&held.batch)).collect())
 }
 
@@ -54,14 +58,38 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     vec(prop_oneof![4 => record, 2 => wait, 2 => deliver, 1 => abandon], 1..12)
 }
 
-fn expire(held: &mut Vec<BatchState>, now: u64) { held.retain(|batch| batch.received + AGE >= now || !batch.owed.is_empty()); }
+fn expire(held: &mut Vec<BatchState>, now: u64) { held.retain(|batch| batch.received + AGE >= now); }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [RETENTION]
 
+#[tokio::test]
+async fn journal_progress_and_export_debt_follow_the_retained_batches() -> Result<(), Failure> {
+    let (_folder, store) = temporary_store()?;
+    let batch = note("record");
+    let write = async |position: &str, second| store.record_checkpoint(&batch, at(second), &["collector"], "journal", position).await;
+    write("first", NOW).await?;
+    let queue = async || store.exports(&Query::default(), at(NOW + 1)).await;
+    let bytes = queue().await?.records.first().ok_or("missing initial export queue")?.bytes;
+    let policy = |limit, backlog| [(Signal::Logs, Retention { age: Duration::from_secs(AGE), bytes: limit, backlog })];
+    store.apply_retention(policy(None, NonZero::new(bytes)), at(NOW)).await?;
+    write("second", NOW + 1).await?;
+    write("second", NOW + 1).await?;
+    let entries = queue().await?;
+    let debt = entries.records.first().ok_or("missing retained export queue")?;
+    assert_eq!((debt.bytes, debt.pending, debt.dropped, debt.oldest), (bytes, 1, 1, Some(at(NOW + 1))));
+    assert_eq!(stored(&store).await?, [texts(&batch), texts(&batch)]);
+    store.apply_retention(policy(NonZero::new(bytes - 1), None), at(NOW + 1)).await?;
+    core::assert_matches!(write("third", NOW + 2).await, Err(StoreError::Oversized { .. }));
+    assert_eq!(store.checkpoint("journal").await?.as_deref(), Some("second"));
+    assert_eq!(queue().await?.records.first().ok_or("missing final export queue")?.dropped, 2);
+    core::assert_matches!(stored(&store).await?.as_slice(), []);
+    Ok(())
+}
+
 #[property_test]
-fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps()] steps: Vec<Step>) {
+fn a_batch_is_stored_once_and_expires_even_while_owed(#[strategy = steps()] steps: Vec<Step>) {
     ran(async {
         let arrived = Arc::<Mutex<Vec<Batch>>>::default();
         let answer = async |State(taken): State<Arc<Mutex<Vec<Batch>>>>, body: Bytes| {
@@ -174,7 +202,7 @@ async fn a_file_of_another_schema_is_read_whole_or_names_the_column_it_lacks() -
     sqlx::raw_sql("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut file).await?;
     let changes = sqlx::query_as::<_, (String, Option<String>)>(
         "
-        WITH evidence (name) AS (VALUES ('delivery'), ('retention'), ('telemetry_batch'), ('telemetry_exception'))
+        WITH evidence (name) AS (VALUES ('retention'), ('telemetry_batch'), ('telemetry_exception'), ('telemetry_limit'), ('telemetry_delivery'), ('telemetry_queue'))
         SELECT format('DROP %s %s', type, name), NULL FROM sqlite_schema
         WHERE sql IS NOT NULL AND name NOT IN (SELECT 'sqlite_sequence' UNION ALL SELECT name FROM evidence UNION ALL SELECT name FROM pragma_table_list WHERE type = 'shadow')
         UNION ALL
@@ -198,7 +226,7 @@ async fn a_file_of_another_schema_is_read_whole_or_names_the_column_it_lacks() -
             Some(column) => {
                 let failure = read.err().map_or_default(|failure| failure.to_string());
                 assert!(failure.contains(&column) && failure.contains(&format!("{index}.sqlite")), "{change}: {failure}");
-                let left = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM delivery").fetch_one(&mut held).await?;
+                let left = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM telemetry_delivery").fetch_one(&mut held).await?;
                 assert_eq!(left, 2, "a refused file keeps its rows");
             }
         }

@@ -25,7 +25,9 @@ aws-types.workspace = true
 backon.workspace = true
 base64.workspace = true
 bollard.workspace = true
+bytes.workspace = true
 bytesize.workspace = true
+ciborium.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 derive_more = { workspace = true, features = ["add", "debug", "deref", "display", "from"] }
 erased-serde.workspace = true
@@ -57,7 +59,7 @@ semver.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-serde_with.workspace = true
+serde_with = { workspace = true, features = ["base64"] }
 sha2.workspace = true
 shlex.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
@@ -70,8 +72,8 @@ tracing.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["serde", "std", "v4", "v5", "v7"] }
 validated.workspace = true
-zirbana-accounts = { workspace = true, features = ["aws", "aws-pricing", "azure", "cloudflare", "digitalocean", "doppler", "google", "google-compute", "hostinger", "incus", "object-store"] }
-zirbana-backup.workspace = true
+zirbana-accounts = { workspace = true, features = ["aws", "aws-pricing", "aws-secrets", "azure", "azure-key-vault", "cloudflare", "digitalocean", "doppler", "google", "google-compute", "google-secrets", "hostinger", "incus", "object-store", "openbao"] }
+zirbana-backup = { workspace = true, features = ["azure", "google"] }
 zirbana-build.workspace = true
 zirbana-code-hosts.workspace = true
 zirbana-compute = { workspace = true, features = ["aws", "azure", "digitalocean", "google", "hostinger", "incus"] }
@@ -81,23 +83,23 @@ zirbana-dns = { workspace = true, features = ["aws", "azure", "cloudflare", "dig
 zirbana-docker = { workspace = true, features = ["opentelemetry"] }
 zirbana-edge.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache", "downloads"] }
-zirbana-jobs = { workspace = true, features = ["postgres"] }
+zirbana-jobs = { workspace = true, features = ["postgres", "schema", "time-zones"] }
 zirbana-leases.workspace = true
 zirbana-lima.workspace = true
 zirbana-machine = { workspace = true, features = ["opentelemetry"] }
 zirbana-managed-databases = { workspace = true, features = ["aws", "azure", "digitalocean", "google"] }
 zirbana-mesh-networks = { workspace = true, features = ["netbird", "tailscale"] }
-zirbana-monitoring = { workspace = true, features = ["opentelemetry", "storage"] }
+zirbana-monitoring = { workspace = true, features = ["opentelemetry", "schema", "storage"] }
 zirbana-object-storage = { workspace = true, features = ["tenants", "transfers"] }
 zirbana-placement.workspace = true
-zirbana-postgres = { workspace = true, features = ["docker", "opentelemetry"] }
+zirbana-postgres = { workspace = true, features = ["docker", "opentelemetry", "schema"] }
 zirbana-provisioning = { workspace = true, features = ["suppliers"] }
 zirbana-registry.workspace = true
 zirbana-reverse-proxy.workspace = true
-zirbana-service-manager = { workspace = true, features = ["manager"] }
+zirbana-service-manager = { workspace = true, features = ["manager", "schema"] }
 zirbana-ssh.workspace = true
 zirbana-state = { workspace = true, features = ["postgres"] }
-zirbana-telemetry = { workspace = true, features = ["export", "prometheus", "storage"] }
+zirbana-telemetry = { workspace = true, features = ["prometheus", "receive"] }
 zirbana-terminal.workspace = true
 zirbana-valkey = { workspace = true, features = ["docker", "opentelemetry"] }
 zirbana-virtual-networks = { workspace = true, features = ["aws", "azure", "digitalocean", "google"] }

@@ -31,7 +31,7 @@ const STARTUP: Startup<'static> = Startup { administration: ADMINISTRATION, rout
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn ready() -> (NonZero<u16>, Ready<NonZero<u16>>) { (ADMINISTRATION.port, Ready::Probe { probe: Probe::Exec(STARTUP.healthcheck()), .. }) }
+pub(super) fn ready() -> (NonZero<u16>, Ready<NonZero<u16>>) { (ADMINISTRATION.port, Ready { probe: Probe::Exec(STARTUP.healthcheck()), .. }) }
 
 pub(super) fn container() -> ServiceContainer {
     let (port, ready) = ready();
@@ -49,7 +49,7 @@ pub(super) fn listeners<'front>(fronts: impl IntoIterator<Item = (&'front Name, 
         let every = router(name, 1, "PathPrefix(`/`)".to_owned());
         let created = Router { middlewares: vec![writes.clone()], ..router(name, 2, "Method(`PUT`) || Method(`POST`)".to_owned()) };
         let create_only = Middleware::Headers { custom_request_headers: BTreeMap::from([("If-None-Match".to_owned(), "*".to_owned())]) };
-        let service = configuration::Service::LoadBalancer { servers: vec![Server { url: format!("http://{name}:{upstream}") }], servers_transport: None };
+        let service = configuration::Service::LoadBalancer { servers: vec![Server { url: format!("http://{name}:{upstream}") }], servers_transport: None, health_check: None };
         (flags, [(name.to_string(), every), (writes.clone(), created)], (writes, create_only), (name.to_string(), service))
     });
     let (flags, routers, middlewares, services): (Vec<_>, Vec<_>, _, _) = parts.multiunzip();

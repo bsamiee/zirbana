@@ -2,6 +2,8 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+#[cfg(feature = "transfers")]
+mod archives;
 pub mod buckets;
 mod objects;
 mod s3;
@@ -12,4 +14,7 @@ pub mod transfers;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
+#[cfg(feature = "transfers")]
+pub use archives::{BucketArchive, BucketChanges, BucketError, BucketRestore};
+pub use objects::Capability;
 pub use s3::{AddressingStyle, ObjectStorage};

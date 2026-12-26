@@ -4,5 +4,5 @@ namespace Zirbana;
 
 internal static class Protocol
 {
-    internal const string Spoken = "1cbd1c89";
+    internal const string Spoken = "494b7a73";
 }

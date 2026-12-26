@@ -4,10 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use async_trait::async_trait;
 use aws_sdk_route53::config::retry::{RetryConfig, RetryMode};
 use aws_sdk_route53::error::BuildError;
-use aws_sdk_route53::types::{Change, ChangeAction, ChangeBatch, DelegationSet, HostedZone, LinkedService, ResourceRecord, ResourceRecordSet, ResourceTagSet, RrType, Tag, TagResourceType};
+use aws_sdk_route53::types::{
+    AzAffinityLocationType, Change, ChangeAction, ChangeBatch, DelegationSet, HostedZone, LinkedService, ResourceRecord, ResourceRecordSet, ResourceRecordSetFailover, ResourceRecordSetRegion,
+    ResourceTagSet, RrType, Tag, TagResourceType,
+};
 use aws_sdk_route53::{Client, config::Builder};
 use futures::{Stream, StreamExt, TryStreamExt, future::join, stream, stream::TryChunksError};
 use hickory_resolver::proto::rr::Name;
+use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, items, read_error, submitted, write_error};
 use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier, aws_sdk::SafeMutationRetries, http::pages, present};
@@ -99,10 +103,33 @@ impl ZoneProvider for Account {
         let rows = list_record_sets(keys.map(record_names), 300, rows(self, id, None), async |name| rows(self, id, Some(name)).try_collect::<Vec<_>>().await).await?;
         let observe = |row: ResourceRecordSet| {
             let key = RecordKey::from_provider(&apex, row.name(), row.r#type().as_str(), PresentationFormat::OCTAL)?;
-            let is_simple = row.set_identifier().is_none() && row.alias_target().is_none() && row.traffic_policy_instance_id().is_none() && row.health_check_id().is_none();
+            let is_simple = row.set_identifier().is_none()
+                && row.alias_target().is_none()
+                && row.traffic_policy_instance_id().is_none()
+                && row.health_check_id().is_none()
+                && !row.multi_value_answer().unwrap_or_default();
             let texts = row.resource_records().iter().map(ResourceRecord::value);
             let value = is_simple.then(|| RecordSet::from_provider(&key, row.ttl(), texts.clone().map(|text| PresentationFormat::OCTAL.parse(&key, text))));
-            Ok(Record::observe(key.clone(), row.set_identifier().map(|variant| format!("{key} {variant}")), value, texts.collect()))
+            let native = match &value {
+                Some(_) => texts.collect(),
+                None => json!({
+                    "setIdentifier": row.set_identifier(), "ttl": row.ttl(), "values": texts.collect::<Vec<_>>(),
+                    "aliasTarget": row.alias_target().map(|target| json!({
+                        "dnsName": target.dns_name(), "hostedZoneId": target.hosted_zone_id(), "evaluateTargetHealth": target.evaluate_target_health(),
+                    })),
+                    "healthCheckId": row.health_check_id(), "trafficPolicyInstanceId": row.traffic_policy_instance_id(),
+                    "weight": row.weight(), "region": row.region().map(ResourceRecordSetRegion::as_str), "failover": row.failover().map(ResourceRecordSetFailover::as_str),
+                    "multiValueAnswer": row.multi_value_answer(),
+                    "geoLocation": row.geo_location().map(|geo| json!({ "continentCode": geo.continent_code(), "countryCode": geo.country_code(), "subdivisionCode": geo.subdivision_code() })),
+                    "geoProximityLocation": row.geo_proximity_location().map(|geo| json!({
+                        "awsRegion": geo.aws_region(), "localZoneGroup": geo.local_zone_group(), "bias": geo.bias(),
+                        "coordinates": geo.coordinates().map(|point| json!({ "latitude": point.latitude(), "longitude": point.longitude() })),
+                    })),
+                    "cidrRoutingConfig": row.cidr_routing_config().map(|config| json!({ "collectionId": config.collection_id(), "locationName": config.location_name() })),
+                    "azAffinity": row.az_affinity().map(|affinity| json!({ "locationType": affinity.location_type().map(AzAffinityLocationType::as_str), "locationId": affinity.location_id() })),
+                }),
+            };
+            Ok(Record::observe(key.clone(), row.set_identifier().map(|variant| format!("{key} {variant}")), value, native))
         };
         rows.into_iter().map(observe).collect()
     }

@@ -12,7 +12,7 @@ use crate::resource::Observation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(transparent)]
 pub struct Company {
     pub name: &'static str,
@@ -22,7 +22,7 @@ pub struct Company {
     pub moves_addresses: bool = false,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum Provider {
@@ -42,6 +42,8 @@ pub enum Provider {
     Incus,
     #[display("NetBird")]
     Netbird,
+    #[display("OpenBao")]
+    OpenBao,
     #[display("S3-compatible storage")]
     S3Compatible,
     Tailscale,

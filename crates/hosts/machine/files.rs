@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use shlex::bytes::try_join;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::task::spawn_blocking;
-use zirbana_filesystem::{Download, DownloadError, downloads::Artifact, replacement};
+use zirbana_filesystem::{Download, DownloadError, digest, downloads::Artifact, replacement};
 use zirbana_terminal::process::ExitStatus;
 
 use crate::commands::{Privilege, decode_base64, shell};
@@ -38,6 +38,24 @@ pub enum Entry {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [READING]
+
+pub fn assignments(bytes: &[u8]) -> io::Result<BTreeMap<String, String>> {
+    let text = str::from_utf8(bytes).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    let words = shlex::split(text).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "unclosed quote or escape in assignments"))?;
+    words
+        .into_iter()
+        .map(|word| {
+            let (name, value) = word.split_once('=').ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "expected a variable assignment"))?;
+            Ok((name.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+fn checksum(printed: &[u8]) -> Result<[u8; 32], hex::FromHexError> {
+    let mut hash = [0; 32];
+    hex::decode_to_slice(printed.get(..2 * hash.len()).unwrap_or(printed), &mut hash)?;
+    Ok(hash)
+}
 
 impl Machine {
     pub async fn read(&self, path: &Path, privilege: Privilege) -> Result<Option<Vec<u8>>, MachineError> { Ok(self.read_all([path], privilege).await?.remove(path)) }
@@ -77,12 +95,22 @@ impl Machine {
     pub async fn digests(&self, paths: impl IntoIterator<Item = &Path>, executable: bool, privilege: Privilege) -> Result<BTreeMap<PathBuf, [u8; 32]>, MachineError> {
         const FILES: &str = r#"for path do emit "$path" sha256sum; done"#;
         const PROGRAMS: &str = r#"for path do absent "$path" || case $(ls -ld -- "$path") in -rwxr-xr-x*) emit "$path" sha256sum;; esac; done"#;
-        let decode = |_: &[u8], printed: &[u8]| {
-            let mut digest = [0; 32];
-            hex::decode_to_slice(printed.get(..2 * digest.len()).unwrap_or(printed), &mut digest)?;
-            Ok(digest)
-        };
-        self.read_entries(if executable { PROGRAMS } else { FILES }, paths, decode, privilege).await
+        self.read_entries(if executable { PROGRAMS } else { FILES }, paths, |_, printed| Ok(checksum(printed)?), privilege).await
+    }
+
+    pub async fn file_fingerprints(&self, paths: impl IntoIterator<Item = &Path>, privilege: Privilege) -> Result<BTreeMap<PathBuf, (u32, [u8; 32])>, MachineError> {
+        const FILES: &str = r#"
+            case $(uname -s) in Darwin) mode='stat -f %Lp';; *) mode='stat -c %a';; esac
+            for path do
+                absent "$path" && continue
+                test -f "$path" && ! test -L "$path" || continue
+                permissions=$($mode -- "$path")
+                test -r "$path" || denied "$path"
+                printf '%s\0%s\0' "$path" "$permissions"
+                sha256sum < "$path"
+                printf '\0'
+            done"#;
+        self.read_entries(FILES, paths, |mode, printed| Ok((u32::from_str_radix(str::from_utf8(mode)?, 8)?, checksum(printed)?)), privilege).await
     }
 
     pub async fn existing(&self, paths: impl IntoIterator<Item = &Path>, privilege: Privilege) -> Result<BTreeSet<PathBuf>, MachineError> {
@@ -132,6 +160,15 @@ impl Machine {
 // --- [WRITING]
 
 impl Machine {
+    pub async fn reconcile_files(&self, files: &[(&Path, &[u8], u32)], privilege: Privilege) -> Result<(), MachineError> {
+        let held = self.file_fingerprints(files.iter().map(|&(path, ..)| path), privilege).await?;
+        let changed = files.iter().map(|&(path, bytes, mode)| {
+            let same = matches!(held.get(path), Some((prior, hash)) if *prior == mode && *hash == digest(bytes)?);
+            Ok::<_, io::Error>((!same).then(|| Placement { path: path.to_owned(), content: Content::File { bytes: bytes.to_vec(), mode } }))
+        });
+        self.place(changed.filter_map(Result::transpose).collect::<Result<_, _>>()?, privilege).await
+    }
+
     pub async fn write(&self, path: &Path, bytes: &[u8], mode: u32, privilege: Privilege) -> Result<(), MachineError> {
         self.place(vec![Placement { path: path.to_owned(), content: Content::File { bytes: bytes.to_vec(), mode } }], privilege).await
     }
@@ -170,6 +207,9 @@ impl Machine {
     }
 
     pub async fn place(&self, placements: Vec<Placement>, privilege: Privilege) -> Result<(), MachineError> {
+        if placements.is_empty() {
+            return Ok(());
+        }
         if self.has_local_privilege(privilege) {
             blocking_io(move || replacement::place(placements)).await
         } else {

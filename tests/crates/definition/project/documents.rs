@@ -42,6 +42,15 @@ fn assert_refused_at(document: &Value, places: &Places, sources: &SourceMap, pat
 // --- [SCHEMA]
 
 #[test]
+fn a_compatible_definition_keeps_its_sdk_build_identifier() -> Result<(), Box<dyn Error>> {
+    let release = Version::VERSION.split_once('+').map_or(Version::VERSION, |(version, _)| version);
+    let schema = format!("{release}+private.42");
+    let document = Document::decode(json!({ "schema": schema, "backend": "shop" }).to_string().as_bytes())?;
+    assert_eq!(document.schema.to_string(), schema);
+    Ok(())
+}
+
+#[test]
 fn schema_examples_round_trip_through_json() -> Result<(), Box<dyn Error>> {
     for stated in [true, false].into_iter().flat_map(documents) {
         let document = Document::decode(stated.to_string().as_bytes()).map_err(|error| format!("{error}: {stated}"))?;
@@ -91,6 +100,17 @@ fn excluded_values_fail_at_the_field_that_accepts_the_example() -> Result<(), Bo
 fn decoding_rejects_trailing_values_and_duplicate_keys(#[case] text: &str, #[case] place: &str) {
     let path = Document::decode(text.replace("<version>", Version::VERSION).as_bytes()).err().map(|error| error.path().to_string());
     assert_eq!(path.as_deref(), Some(place), "{text}");
+}
+
+#[rstest]
+#[case::mount(json!({"mounts":{"/cache":"disk:cache"}}), "mounts./cache: `disk:cache` is not an identity written `volume:<name>`")]
+#[case::schedule(json!({"run":{"schedule":{"cron":"75 0 * * *"}}}), "run.schedule.cron: cron expression `75 0 * * *` is refused")]
+#[case::join(json!({"env":{"NAME":{"join":{"parts":["prefix",{"join":{"parts":["value\0"]}}]}}}}),
+    "env.NAME.join.parts[1].join.parts[0]: the text holds a NUL character")]
+fn malformed_process_values_report_the_exact_source(#[case] process: Value, #[case] reason: &str) {
+    let document = json!({"schema":Version::VERSION, "backend":"shop", "apps":[{"id":"app:shop", "processes":{"worker":process}}]});
+    let refusal = Document::decode(document.to_string().as_bytes()).err().map(|error| error.to_string());
+    assert_eq!(refusal, Some(format!("apps[0].processes.worker.{reason}")));
 }
 
 #[rstest]
@@ -158,7 +178,7 @@ fn decoding_rejects_trailing_values_and_duplicate_keys(#[case] text: &str, #[cas
 #[case::value_before_a_program(r#""local":{"daemons":[{"id":"daemon:sync","command":["TOKEN=hush /srv/sync"]}]}"#, "local.daemons[0].command: the value is not a program")]
 #[case::password_of_a_probe(
     r#""local":{"containers":[{"id":"container:cache","image":"valkey","keep":{"ready":{"tcp":6379,"exec":["valkey-cli","-a","hush","ping"]}}}]}"#,
-    "local.containers[0].keep.ready: the value is not `notify`, or one probe"
+    "local.containers[0].keep.ready: the value is not one probe"
 )]
 #[case::query_of_a_probe(
     r#""local":{"containers":[{"id":"container:cache","image":"valkey","keep":{"ready":{"http":"health?token=hush"}}}]}"#,

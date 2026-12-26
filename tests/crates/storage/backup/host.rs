@@ -8,7 +8,7 @@ use aws_sdk_s3::{Client, config::retry::RetryConfig};
 use jiff::Timestamp;
 use uuid::Uuid;
 use zirbana_accounts::Refusal;
-use zirbana_backup::{Archive, Capture, Hold, Repository, RepositoryError, S3};
+use zirbana_backup::{Archive, Capture, Defect, Hold, Repository, RepositoryError, S3, Unread};
 use zirbana_backup_tests::{FORMAT, a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, contents, file, opened, subject};
 use zirbana_docker_tests::{Store, store};
 use zirbana_faults::{Fault, Line, sweep, wire};
@@ -63,6 +63,31 @@ async fn interrupted_backups_preserve_archives_and_active_uploads() -> Result<()
 }
 
 #[tokio::test]
+async fn restore_reopens_the_held_version_after_replacement_and_a_delete_marker() -> Result<(), Box<dyn Error>> {
+    let (archives, _) = create_lockable_bucket().await?;
+    let repository = Repository::new(archives.clone(), "versions/".to_owned(), FORMAT);
+    let (orders, id, original) = (subject("orders"), Uuid::new_v4(), contents(17 * 1024 * 1024));
+    let source = file(&original)?;
+    let retain_until = Some(Timestamp::now() + Duration::from_hours(24));
+    let held = repository.save(Capture { retain_until, ..capture(&orders, id, source.path()) }).await?;
+    let (s3, bucket, key) = (archives.storage.s3(), &archives.bucket, repository.key(&orders, id));
+    let metadata = s3.head_object().bucket(bucket).key(&key).send().await?;
+    assert_eq!(held.version.as_deref(), Some(metadata.version_id().ok_or("held archive version")?));
+    let replacement = s3.put_object().bucket(bucket).key(&key).body(ByteStream::from_static(b"replacement")).send().await?;
+    assert_ne!(replacement.version_id(), held.version.as_deref());
+    assert!(opened(&repository, &held).await? == original, "restored the version under a replacement");
+    let removed = s3.delete_object().bucket(bucket).key(&key).send().await?;
+    assert_eq!(removed.delete_marker(), Some(true));
+    let (versions, unread) = repository.versions(Some(&orders), NonZero::<usize>::MIN).await?;
+    assert_matches!(unread.as_slice(), [Unread { defect: Defect::Field { field: "content-type", version, .. }, .. }] if version.as_deref() == replacement.version_id(), "replacement of {id}");
+    let [described] = versions.as_array::<1>().ok_or_else(|| format!("expected one recoverable version of {id}, found {versions:?}"))?;
+    assert_eq!((described.version.as_deref(), described.bytes), (held.version.as_deref(), original.len() as u64));
+    assert!(opened(&repository, described).await? == original, "restored the version under a delete marker");
+    assert_matches!(repository.remove(&orders, id, held.version.as_deref()).await, Err(error) if matches!(error.refusal(), Some(Refusal::State(_))), "the hidden archive keeps its hold");
+    Ok(())
+}
+
+#[tokio::test]
 async fn concurrent_saves_preserve_the_first_capture_and_retries_only_extend_locks() -> Result<(), Box<dyn Error>> {
     let (archives, _) = create_lockable_bucket().await?;
     an_archive_keeps_its_first_contents("sequence/", archives.clone()).await?;
@@ -102,7 +127,7 @@ async fn concurrent_saves_preserve_the_first_capture_and_retries_only_extend_loc
     let [latest, locked]: [_; 2] = kept.try_into().map_err(|unexpected| format!("unexpected retained archives {unexpected:?}"))?;
     assert_eq!([latest.id, locked.id], [newest.id, id], "retention preserves the newest and locked archives");
     let remove = async |archive: &Archive| repository.remove(&orders, archive.id, archive.version.as_deref()).await;
-    remove(&latest).await?;
+    assert!(remove(&latest).await?.is_none());
     assert_matches!(remove(&locked).await, Err(error) if matches!(error.refusal(), Some(Refusal::State(_))), "active lock on {id}");
     Ok(())
 }

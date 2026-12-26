@@ -66,12 +66,12 @@ impl<C: Error> SharedLeases<C> {
     pub(super) fn disconnect(&mut self, connection: usize) {
         let deadline = Instant::now().checked_add(self.grace);
         self.connections -= 1;
-        self.leases.values_mut().for_each(|lease| {
-            if let Lease::Retained(Holds { holders, grace_until, .. }) = lease
-                && holders.remove(&connection)
-            {
-                *grace_until = deadline;
+        self.leases.values_mut().for_each(|lease| match lease {
+            Lease::Retained(Holds { holders, grace_until, .. }) => {
+                holders.remove(&connection).then(|| *grace_until = deadline);
             }
+            Lease::Cleanup(cleanup) => cleanup.waiters.retain(|waiter| waiter.connection != connection && waiter.responder.is_waiting()),
+            Lease::Failed { .. } => (),
         });
     }
 
@@ -86,7 +86,7 @@ impl<C: Error> SharedLeases<C> {
                 let Hold { key, ttl_ms } = protocol::fields(params)?;
                 let ttl = ttl_ms.ok_or_else(|| protocol::invalid("ttl_ms"))?;
                 match self.leases.get_mut(&key) {
-                    Some(Lease::Retained(Holds { expires_at, .. })) if *expires_at > Some(now) => *expires_at = (*expires_at).max(Some(now + Duration::from_millis(ttl.get()))),
+                    Some(Lease::Retained(Holds { expires_at: Some(expires), .. })) if *expires > now => *expires = (*expires).max(now + Duration::from_millis(ttl.get())),
                     _ => return Err(protocol::invalid("key")),
                 }
                 responder.answer(Ok(&()));
@@ -117,14 +117,20 @@ impl<C: Error> SharedLeases<C> {
     fn hold(&mut self, key: &LeaseKey, waiter: PendingHold, now: Instant) {
         let lease = self.leases.entry(key.clone()).or_insert_with(|| Lease::Retained(Holds::default()));
         match lease {
-            Lease::Retained(Holds { holders, expires_at, .. }) => {
-                let PendingHold { connection, ttl_ms, responder } = waiter;
-                holders.extend(ttl_ms.is_none().then_some(connection));
-                *expires_at = (*expires_at).max(ttl_ms.map(|ttl| now + Duration::from_millis(ttl.get())));
-                responder.answer(Ok(key));
+            Lease::Cleanup(Cleanup { waiters, .. }) => {
+                waiters.retain(|pending| pending.responder.is_waiting());
+                waiters.push(waiter);
             }
-            Lease::Cleanup(Cleanup { waiters, .. }) => waiters.push(waiter),
             Lease::Failed { attempts, .. } => *lease = Lease::Cleanup(Cleanup { scheduled_at: Some(now), attempts: *attempts, waiters: vec![waiter], ..Cleanup::default() }),
+            Lease::Retained(Holds { holders, expires_at, grace_until }) => {
+                let PendingHold { connection, ttl_ms, responder } = waiter;
+                if responder.grant(key) {
+                    holders.extend(ttl_ms.is_none().then_some(connection));
+                    *expires_at = (*expires_at).max(ttl_ms.map(|ttl| now + Duration::from_millis(ttl.get())));
+                } else if holders.is_empty() && expires_at.is_none() && grace_until.is_none() {
+                    self.leases.remove(key);
+                }
+            }
         }
     }
 

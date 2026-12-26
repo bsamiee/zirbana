@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal, present};
 use crate::provider::{Operation, PollingBackoff, Progress, Provider, Replay, Submission};
-use crate::resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded};
+use crate::resource::{Discovery, Location, Lookup, NativeScope, Observation, Owner, Recorded};
 use crate::survey::Records;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -21,7 +21,7 @@ pub const CONCURRENT_READS: usize = 16;
 
 // --- [RESOURCES]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Standing {
     #[display("stands as declared")]
@@ -47,10 +47,20 @@ pub trait Resource: Debug + Send + Sync + Sized + 'static {
 
     const MANAGED: &'static [&'static str] = &[];
 
+    #[must_use]
+    fn native_account(&self) -> Option<&str> { None }
+
     fn compare(found: &Observation<Self>, change: &Self::Change<'_>, provider: Provider) -> Standing;
 
     #[must_use]
     fn removal(_: &Observation<Self>) -> Standing { Standing::Differs }
+}
+
+impl<T: Resource> Observation<T> {
+    #[must_use]
+    pub fn in_scope(&self, provider: Provider, account: Option<&str>, scope: Option<&NativeScope>) -> bool {
+        scope.is_none_or(|scope| scope.contains(provider, &self.location)) && account.zip(self.observed.native_account()).is_none_or(|(expected, supplied)| expected == supplied)
+    }
 }
 
 // --- [ACCOUNTS]
@@ -72,15 +82,23 @@ pub trait Scope: Debug + Send + Sync {
 
     fn location(&self) -> &Location { const { &Location { region: None, zone: None } } }
 
+    fn native_scope(&self, observed: Option<&Location>) -> NativeScope {
+        let selected = self.location();
+        let region = observed.and_then(|location| location.region.as_ref()).or(selected.region.as_ref()).cloned();
+        let zone = observed.and_then(|location| location.zone.as_ref()).or(selected.zone.as_ref()).cloned();
+        NativeScope { provider: self.provider().to_string(), location: Location { region, zone } }
+    }
+
     fn region(&self) -> Result<&str, ProviderError> { self.location().region(self.provider()).ok_or_else(|| self.provider().refuse("the request", "it needs a region")) }
 
     async fn account(&self) -> Result<Option<String>, ProviderError>;
 
     async fn reaches(&self, account: &str) -> Result<bool, ProviderError> { Ok(self.account().await?.as_deref() == Some(account)) }
 
-    async fn verify_account(&self, subject: &str, account: Option<&str>) -> Result<(), ProviderError> {
+    async fn verify_scope(&self, subject: &str, account: Option<&str>, scope: Option<&NativeScope>) -> Result<(), ProviderError> {
+        scope.is_none_or(|scope| scope.contains(self.provider(), self.location())).ok_or_else(|| self.provider().refuse(subject, "it was recorded at another provider or location"))?;
         let Some(account) = account else { return Ok(()) };
-        let unknown = "the login in use is not known to reach that account, and what it does not find can still exist there";
+        let unknown = "the login in use is not known to reach that account";
         self.reaches(account).await?.ok_or_else(|| self.provider().refuse(format_args!("{subject} of account {account}"), unknown))
     }
 
@@ -136,7 +154,13 @@ impl<T: Resource> dyn Supplier<T> + '_ {
         }
     }
 
-    pub async fn record(&self, identity: Identity, owner: Option<Uuid>) -> Result<Recorded, ProviderError> { Ok(Recorded { identity, owner, account: self.account().await? }) }
+    pub async fn record(&self, found: &Observation<T>, owner: Option<Uuid>) -> Result<Recorded, ProviderError> {
+        let account = match found.observed.native_account() {
+            Some(account) => Some(account.to_owned()),
+            None => self.account().await?,
+        };
+        Ok(Recorded { identity: found.identity.clone(), owner, account, scope: Some(self.native_scope(Some(&found.location))) })
+    }
 
     pub async fn require(&self, held: &Recorded) -> Result<Observation<T>, ProviderError> { self.recorded(held).await?.ok_or_else(|| self.provider().refuse(&held.identity.id, Refusal::Absent)) }
 
@@ -148,16 +172,17 @@ impl<T: Resource> dyn Supplier<T> + '_ {
         let found = self.require(&Recorded { owner: None, ..held.clone() }).await?;
         let standing = match lost {
             Some(lost) if found.is_owned_by(lost) => Standing::Differs,
-            _ => self.holder(&found, &Records { requests: [owner].into(), ..Records::default() }).adoption(),
+            _ => self.holder(&found, &Records { requests: [owner].into(), ..Records::default() }, held.account.as_deref()).adoption(),
         };
         self.submit(held, standing, self.mark(&found, owner)).await
     }
 
-    #[must_use]
-    pub fn is_marked(&self, found: &Observation<T>, held: &Recorded) -> bool { self.marks() && found.is(self.provider(), &held.identity) && held.owner.is_some_and(|owner| found.is_owned_by(owner)) }
+    pub async fn marked(&self, held: &Recorded) -> Result<Option<Observation<T>>, ProviderError> {
+        Ok(self.lookup(held).await?.filter(|found| self.marks() && found.is(self.provider(), &held.identity) && held.owner.is_some_and(|owner| found.is_owned_by(owner))))
+    }
 
     pub async fn release(&self, held: &Recorded) -> Result<Submission, ProviderError> {
-        let found = self.read(Lookup::Id(&held.identity.id)).await?.filter(|found| self.is_marked(found, held));
+        let found = self.marked(held).await?;
         let operation = OptionFuture::from(found.as_ref().map(|found| self.mark(found, Owner::NOBODY))).await.transpose()?.flatten();
         Ok(Submission::new(&held.identity.id, operation))
     }
@@ -185,9 +210,15 @@ impl<T: Resource> dyn Supplier<T> + '_ {
         Ok(Submission::new(&held.identity.id, operation))
     }
 
+    async fn lookup(&self, held: &Recorded) -> Result<Option<Observation<T>>, ProviderError> {
+        self.verify_scope(&held.identity.id, held.account.as_deref(), held.scope.as_ref()).await?;
+        let found = self.read(Lookup::Id(&held.identity.id)).await?;
+        let matches = found.as_ref().is_none_or(|found| found.in_scope(self.provider(), held.account.as_deref(), held.scope.as_ref()));
+        matches.then_some(found).ok_or_else(|| self.provider().refuse(&held.identity.id, Refusal::Replaced))
+    }
+
     pub async fn recorded(&self, held: &Recorded) -> Result<Option<Observation<T>>, ProviderError> {
-        match self.read(Lookup::Id(&held.identity.id)).await? {
-            None => self.verify_account(&held.identity.id, held.account.as_deref()).await.map(|()| None),
+        match self.lookup(held).await? {
             Some(found) if !found.is(self.provider(), &held.identity) => Err(self.provider().refuse(&held.identity.id, Refusal::Replaced)),
             Some(found) if !self.owns(&found, held.owner) => Err(self.provider().refuse(&held.identity.id, Refusal::Foreign)),
             found => Ok(found),

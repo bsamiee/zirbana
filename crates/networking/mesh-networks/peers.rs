@@ -14,9 +14,11 @@ use zirbana_accounts::{Observation, Owner, Provider, ProviderError, Refusal, Res
 
 // --- [PEERS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Routes {
+    #[schemars(with = "BTreeSet<String>")]
     pub advertised: BTreeSet<IpNet>,
+    #[schemars(with = "BTreeSet<String>")]
     pub enabled: BTreeSet<IpNet>,
 }
 
@@ -29,12 +31,13 @@ impl Routes {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Peer {
     pub addresses: BTreeSet<IpAddr>,
     pub groups: BTreeSet<String>,
     pub connected: Option<bool>,
     pub approved: bool,
+    #[schemars(with = "Option<String>")]
     pub expires: Option<Timestamp>,
     pub routes: Option<Routes>,
 }
@@ -94,12 +97,15 @@ pub trait Peers: Supplier<Peer> {
 
     async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<IssuedKey, ProviderError> {
         let seconds = NonZero::new(spec.lifetime.as_secs()).ok_or_else(|| self.provider().refuse(spec.name(), "an enrollment key needs a lifetime of a second or more"))?;
-        self.delete_enrollment_keys(spec.request).await?;
-        self.issue_key(spec, seconds).await
+        let revoked = self.delete_enrollment_keys(spec.request).await?;
+        match self.issue_key(spec, seconds).await {
+            Err(error) if !revoked.is_empty() => Err(error.unconfirmed()),
+            result => result,
+        }
     }
 
     async fn delete_enrollment_keys(&self, request: Uuid) -> Result<Vec<EnrollmentKey>, ProviderError> {
-        let suffix = request.simple().to_string();
+        let suffix = Owner::name("", request);
         let keys = self.enrollment_keys().await?.into_iter().filter(|key| key.name.ends_with(&suffix)).collect::<Vec<_>>();
         match join_all(keys.iter().map(|key| self.revoke_key(&key.id))).await.into_iter().collect::<Result<(), _>>() {
             Ok(()) => Ok(keys),

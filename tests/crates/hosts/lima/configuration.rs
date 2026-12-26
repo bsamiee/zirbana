@@ -12,7 +12,7 @@ use zirbana_lima::{Change, Configuration, Instance};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const STARTABLE: [Status; 4] = [Status::Running, Status::Outdated, Status::Stopped, Status::Uninitialized];
+const STARTABLE: [Status; 5] = [Status::Running, Status::Degraded, Status::Outdated, Status::Stopped, Status::Uninitialized];
 
 pub(super) fn configuration() -> impl Strategy<Value = Configuration> {
     let text = || prop_oneof!["[ -~\n\té€]{0,12}", select(vec!["null", "~", "on", "0x1F", "1e3", "- a: b", "{{.Home}}"]).prop_map(str::to_owned)];
@@ -36,12 +36,12 @@ fn a_machine_lima_can_start_is_brought_to_what_is_stated_and_then_needs_no_chang
 ) {
     let later = later.unwrap_or_else(|| Configuration { images: Image::debian_13(), ..earlier.clone() });
     let template = earlier.template().into_iter().chain([("mountType".to_owned(), json!("virtiofs"))]).collect::<Map<_, _>>();
-    let (is_up, has_disk) = (matches!(status, Status::Running | Status::Outdated), status != Status::Uninitialized);
+    let (is_up, has_disk) = (matches!(status, Status::Running | Status::Degraded | Status::Outdated), status != Status::Uninitialized);
     let want = stated(template.clone().into_iter().chain(later.template().into_iter().filter(|(key, _)| key != "images" || !has_disk)));
     let is_edited = want != stated(template.clone());
     let change = later.change(Some(&Instance { status, template: template.clone() }));
     let steps = (matches!(change, Change::Restart(_)), matches!(change, Change::Edit(_) | Change::Start));
-    prop_assert_eq!(steps, (is_up && (is_edited || status == Status::Outdated), !is_up), "{:?} of a machine that is {:?}", change, status);
+    prop_assert_eq!(steps, (is_up && (is_edited || status != Status::Running), !is_up), "{:?} of a machine that is {:?}", change, status);
     let settings = if let Change::Edit(settings) | Change::Restart(settings) = change { settings } else { Map::new() };
     let edited = template.into_iter().chain(settings).collect::<Map<_, _>>();
     let kept = stated(edited.clone());

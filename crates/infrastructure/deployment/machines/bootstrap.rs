@@ -1,5 +1,5 @@
 use core::num::NonZero;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::{env, io};
 
@@ -19,14 +19,17 @@ use zirbana_service_manager::supervision::{Period, Scope, Start};
 use zirbana_service_manager::{Manager, Schedule, Service, ServiceError, ServiceId, ServiceManager, Timing};
 
 use super::daemons::{manager, service_name};
-use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 use crate::host::{Engine, Host};
 use crate::suppliers::unsupported_by;
+use crate::{DeploymentError, FailureClass};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const CURRENT: &str = "current";
+pub(crate) const CHECKSUMS: &str = "SHA256SUMS";
+const ENGINE_ASSETS: &str = "ZIRBANA_ENGINE_ASSETS";
+const LINUX: [(Arch, &str, &str); 2] = [(Arch::Amd64, "x86_64", "zirbana-linux-x64"), (Arch::ARM64, "aarch64", "zirbana-linux-arm64")];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -47,12 +50,19 @@ pub struct Installation {
 pub(crate) struct Release {
     pub(crate) version: String,
     digest: [u8; 32],
-    download: Option<String>,
+    source: Source,
+}
+
+enum Source {
+    File(PathBuf),
+    Download(String),
 }
 
 impl Release {
-    fn new(arch: &str, system: &str, abi: &str, digest: [u8; 32], download: Option<String>) -> Self {
-        Self { version: format!("{}+{arch}-{system}-{abi}.{}", Version::VERSION, hex::encode(digest)), digest, download }
+    fn new(arch: &str, system: &str, abi: &str, digest: [u8; 32], source: Source) -> Self {
+        let version = Version::VERSION;
+        let separator = if version.contains('+') { '.' } else { '+' };
+        Self { version: format!("{version}{separator}{arch}-{system}-{abi}.{}", hex::encode(digest)), digest, source }
     }
 
     async fn local(engine: &Engine) -> io::Result<Self> {
@@ -61,32 +71,76 @@ impl Release {
             target_env = "gnu" => "gnu",
             _ => env::consts::FAMILY,
         };
-        Ok(Self::new(env::consts::ARCH, env::consts::OS, abi, *engine.digest().await?, None))
+        Ok(Self::new(env::consts::ARCH, env::consts::OS, abi, engine.digest().await?, Source::File(engine.path.clone())))
+    }
+
+    pub(crate) async fn bundle(machine: &Machine, target: &Name, engine: &Engine, required: impl Fn(&str) -> bool) -> Result<BTreeMap<String, Self>, DeploymentError> {
+        let checksums = OnceCell::new();
+        let mut releases = BTreeMap::new();
+        for (architecture, _, asset) in LINUX {
+            let staged = env::var_os(ENGINE_ASSETS).map_or_else(|| engine.path.with_file_name(asset), |directory| PathBuf::from(directory).join(asset));
+            if required(asset) || fs_err::tokio::try_exists(&staged).await? {
+                releases.insert(asset.to_owned(), Self::remote(machine, target, &architecture, engine, &checksums).await?);
+            }
+        }
+        Ok(releases)
     }
 
     pub(crate) async fn remote(machine: &Machine, target: &Name, architecture: &Arch, engine: &Engine, checksums: &OnceCell<Vec<u8>>) -> Result<Self, DeploymentError> {
-        let (arch, cpu) = match architecture {
-            Arch::Amd64 => ("x86_64", "x64"),
-            Arch::ARM64 => ("aarch64", "arm64"),
-            other => return Err(unsupported_by(target, format!("no engine release for {other}"))),
+        let (arch, asset) = linux(target, architecture)?;
+        let adjacent = engine.path.with_file_name(asset);
+        let version = Version::VERSION;
+        let staged = match env::var_os(ENGINE_ASSETS) {
+            Some(directory) => Some(PathBuf::from(directory).join(asset)),
+            None if cfg!(all(target_os = "linux", target_env = "musl", target_feature = "crt-static")) && arch == env::consts::ARCH => return Self::local(engine).await.map_err(DeploymentError::from),
+            None if fs_err::tokio::try_exists(&adjacent).await? => Some(adjacent),
+            None => None,
         };
-        if cfg!(all(target_os = "linux", target_env = "musl", target_feature = "crt-static")) && arch == env::consts::ARCH {
-            return Ok(Self::new(arch, "linux", "musl", *engine.digest().await?, None));
+        if let Some(path) = staged {
+            let (sums, file) = tokio::join!(fs_err::tokio::read(path.with_file_name(CHECKSUMS)), fs_err::tokio::metadata(&path));
+            file?;
+            return Ok(Self::new(arch, "linux", "musl", asset_digest(&sums?, asset, target)?, Source::File(path)));
         }
-        (Version::VERSION != "0.0.0" && engine.version == Version::VERSION)
-            .ok_or_else(|| unsupported_by(target, format!("an engine built from source runs on another host as a static build alone, built with `--target {arch}-unknown-linux-musl`")))?;
-        let (asset, release) = (format!("zirbana-linux-{cpu}"), format!("{}/releases/download/v{}", env!("CARGO_PKG_REPOSITORY"), Version::VERSION));
+        (version != "0.0.0").ok_or_else(|| unsupported_by(target, format!("stage {asset} and {CHECKSUMS} in {ENGINE_ASSETS}, or use a static build for {arch}-unknown-linux-musl")))?;
+        let release = format!("{}/releases/download/v{version}", env!("CARGO_PKG_REPOSITORY"));
         let reading = checksums.get_or_try_init(async || {
-            let url = format!("{release}/SHA256SUMS");
+            let url = format!("{release}/{CHECKSUMS}");
             machine.exec(["curl", "--fail", "--silent", "--show-error", "--location", "--", &url], &[], Privilege::User).await
         });
-        let listed = str::from_utf8(reading.await?).unwrap_or_default().lines().filter_map(|line| line.strip_suffix(asset.as_str())?.strip_suffix("  "));
-        let digest = listed.exactly_one().ok().and_then(|value| <[u8; 32]>::from_hex(value).ok());
-        let digest = digest.ok_or_else(|| unsupported_by(target, format!("release v{} lists no SHA-256 digest for {asset}", Version::VERSION)))?;
-        Ok(Self::new(arch, "linux", "musl", digest, Some(format!("{release}/{asset}"))))
+        Ok(Self::new(arch, "linux", "musl", asset_digest(reading.await?, asset, target)?, Source::Download(format!("{release}/{asset}"))))
     }
 
     async fn is_at(&self, path: &Path, machine: &Machine, privilege: Privilege) -> Result<bool, MachineError> { Ok(machine.digests([path], true, privilege).await?.get(path) == Some(&self.digest)) }
+
+    pub(crate) const fn checksum(&self) -> [u8; 32] { self.digest }
+
+    pub(crate) async fn read(&self) -> Result<Vec<u8>, DeploymentError> {
+        let path = match &self.source {
+            Source::Download(url) => return Download { url, sha256: self.digest }.read().await.map_err(|error| DeploymentError::foreign(FailureClass::Unavailable, error)),
+            Source::File(path) => path,
+        };
+        let (path, digest) = (path.clone(), self.digest);
+        tokio::task::spawn_blocking(move || {
+            let contents = fs_err::read(&path)?;
+            (zirbana_filesystem::digest(contents.as_slice())? == digest)
+                .then_some(contents)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("`{}` changed after its checksum was read", path.display())).into())
+        })
+        .await
+        .map_err(io::Error::from)?
+    }
+
+    pub(crate) async fn place(&self, machine: &Machine, path: &Path, privilege: Privilege) -> Result<(), MachineError> {
+        match &self.source {
+            _ if self.is_at(path, machine, privilege).await? => Ok(()),
+            Source::Download(url) => machine.install(&Download { url, sha256: self.digest }, path, privilege).await,
+            Source::File(source) => {
+                machine.upload(source, path, 0o755, privilege).await?;
+                let received = self.is_at(path, machine, privilege).await?;
+                Ok(received.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("`{}` differs from its recorded SHA-256", source.display())))?)
+            }
+        }
+    }
 
     async fn observe(&self, services: &ServiceManager, scope: Scope) -> Result<Installation, NEVec<ServiceError>> {
         let home = EngineHome::new(scope, &services.home);
@@ -95,7 +149,7 @@ impl Release {
         Ok(Installation { version: self.version.clone(), scope, differs, timer: services.plan(&name, &timer, &services.observe(&name, &timer).await?)? })
     }
 
-    async fn install(&self, services: &ServiceManager, engine: &Engine, scopes: &BTreeSet<Scope>) -> Result<(), DeploymentError> {
+    async fn install(&self, services: &ServiceManager, scopes: &BTreeSet<Scope>) -> Result<(), DeploymentError> {
         let machine = &services.machine;
         for &scope in scopes {
             let (home, privilege) = (EngineHome::new(scope, &services.home), Privilege::from(scope));
@@ -104,11 +158,7 @@ impl Release {
                 let Installation { differs, timer, .. } = self.observe(services, scope).await?;
                 if differs {
                     let copy = home.path(Location::Engine { version: &self.version });
-                    match &self.download {
-                        _ if self.is_at(&copy, machine, privilege).await? => (),
-                        Some(url) => machine.install(&Download { url, sha256: self.digest }, &copy, privilege).await?,
-                        None => machine.upload(&engine.path, &copy, 0o755, privilege).await?,
-                    }
+                    self.place(machine, &copy, privilege).await?;
                     machine.link(self.version.as_ref(), &current_engine(home), privilege).await?;
                 }
                 Ok(services.apply(&timer, NonZero::<usize>::MIN).await?)
@@ -120,6 +170,15 @@ impl Release {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn asset_digest(checksums: &[u8], asset: &str, target: &Name) -> Result<[u8; 32], DeploymentError> {
+    let listed = str::from_utf8(checksums).unwrap_or_default().lines().filter_map(|line| line.strip_suffix(asset)?.strip_suffix("  "));
+    listed.exactly_one().ok().and_then(|value| <[u8; 32]>::from_hex(value).ok()).ok_or_else(|| unsupported_by(target, format!("{CHECKSUMS} lists no SHA-256 digest for {asset}")))
+}
+
+pub(crate) fn linux(target: &Name, architecture: &Arch) -> Result<(&'static str, &'static str), DeploymentError> {
+    LINUX.into_iter().find(|(supported, ..)| supported == architecture).map(|(_, arch, asset)| (arch, asset)).ok_or_else(|| unsupported_by(target, format!("no engine release for {architecture}")))
+}
 
 pub(crate) fn engine_path(home: EngineHome<'_>) -> PathBuf { home.path(Location::Engine { version: CURRENT }) }
 
@@ -164,7 +223,7 @@ pub(crate) async fn installations(host: &Host, scopes: &BTreeSet<Scope>) -> Resu
 }
 
 pub(crate) async fn install_local(host: &Host, scopes: &BTreeSet<Scope>) -> Result<(), DeploymentError> {
-    Release::local(&host.engine).await?.install(&manager(Machine::Local, &host.home), &host.engine, scopes).await
+    Release::local(&host.engine).await?.install(&manager(Machine::Local, &host.home), scopes).await
 }
 
 pub(crate) async fn install_remote(
@@ -177,7 +236,7 @@ pub(crate) async fn install_remote(
 ) -> Result<String, DeploymentError> {
     let services = manager(Machine::from(connection.clone()), home);
     let release = Release::remote(&services.machine, target, architecture, engine, checksums).await?;
-    release.install(&services, engine, scopes).await?;
+    release.install(&services, scopes).await?;
     Ok(release.version)
 }
 

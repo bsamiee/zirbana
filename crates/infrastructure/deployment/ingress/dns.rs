@@ -6,13 +6,18 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use zirbana::project::{Rename, Renames};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::{Addressed, Visibility};
 use zirbana::{environment::Environment, names::Domain, provider::DnsZone};
 use zirbana_accounts::{Identity, Recorded, Refusal};
-use zirbana_dns::records::{RecordSet, Ttl};
+use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
 use zirbana_dns::zones::{Zone, ZoneClient};
-use zirbana_dns::{DnsError, changes::RecordPlan, publications::Publication};
+use zirbana_dns::{
+    DnsError,
+    changes::{RecordPlan, RecordSets},
+    publications::Publication,
+};
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::placement::Placement;
 use zirbana_provisioning::execution::{Outputs, Step};
@@ -24,18 +29,19 @@ use super::gateway::{Entry, running_proxy};
 use super::{Ingress, edge};
 use crate::accounts::Accounts;
 use crate::changes::{ObservedState, ResourceObservation, operation_timeout};
+use crate::drift::{Difference, Field, Reading};
 use crate::state::{Claim, Snapshot, object};
-use crate::{DeploymentError, ownership, storage::refused, suppliers::obtain};
+use crate::{DeploymentError, operator::Operator, ownership, storage::refused, suppliers::obtain};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PUBLISHED: &str = "published";
+pub(crate) const PUBLISHED: &str = "published";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Published {
+pub(crate) struct Published {
     gateway: Id<{ Kind::Machine }>,
     declared: DnsZone,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,14 +51,28 @@ pub(super) struct Published {
     publication: Publication,
 }
 
+impl Rename for Published {
+    fn renamed(self, renames: &Renames) -> Self { Self { gateway: self.gateway.renamed(renames), ..self } }
+}
+
 impl Published {
     pub(super) fn outputs(&self) -> Result<Outputs, serde_json::Error> { Outputs::default().with(PUBLISHED, self) }
 
+    fn belongs_to(&self, zone: &ZoneClient, account: Option<&str>) -> bool { zone.is(&self.publication.zone) && self.account.as_deref().is_none_or(|expected| account == Some(expected)) }
+
+    pub(crate) fn claims(&self, zone: &ZoneClient, account: Option<&str>, row: &zirbana_accounts::Observation<zirbana_dns::changes::Record>) -> bool {
+        let claimed = &self.publication.desired;
+        self.belongs_to(zone, account)
+            && claimed.iter().any(|set| set.key() == &row.observed.key)
+            && match &row.owner {
+                Some(_) => row.is_owned_by(self.publication.owner),
+                None => row.observed.value.as_ref().is_some_and(|set| set.is_part_of(claimed)),
+            }
+    }
+
     fn leaves(&self, is_proxied: bool) -> bool { self.is_moving || self.publication.desired.iter().any(|records| records.is_proxied() != is_proxied) }
 
-    async fn opened(&self, accounts: &Accounts) -> Result<Option<ZoneClient>, DeploymentError> {
-        opened(accounts, &self.declared, Some(&self.publication.zone.identity.id), self.account.as_deref()).await
-    }
+    async fn opened(&self, accounts: &Accounts) -> Result<Option<ZoneClient>, DeploymentError> { opened(accounts, &self.declared, &self.publication.zone.identity.id, self.account.as_deref()).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -72,15 +92,12 @@ impl Ingress<'_> {
         let (sent, standing) = (step.receipt::<Published>()?, state.output::<Published>(address, PUBLISHED)?);
         let is_open = sent.is_some() || standing.as_ref().is_some_and(|held| held.publication.previous != held.publication.desired);
         let held = sent.or(standing);
-        if let Some(Published { publication: Publication { zone: other, .. }, .. }) = held.as_ref().filter(|held| !zone.is(&held.publication.zone)) {
+        let account = zone.account().await?;
+        if let Some(Published { publication: Publication { zone: other, .. }, .. }) = held.as_ref().filter(|held| !held.belongs_to(zone, account.as_deref())) {
             let now = &zone.zone().observed;
             return Err(refused(address, format!("has records in {}, where {now} serves it now. Leave the route out, withdraw it with `destroy` and declare it again", other.observed)));
         }
         let is_moving = held.as_ref().is_some_and(|held| held.leaves(desired.iter().any(RecordSet::is_proxied)));
-        let account = match held.as_ref().and_then(|held| held.account.clone()) {
-            None => zone.account().await?,
-            known => known,
-        };
         let owner = ownership::owner(self.gateway.project);
         let earlier = held.map_or_else(|| Publication::new(zone.zone().clone(), owner, Vec::new()), |held| held.publication);
         let is_resumed = is_open && earlier.desired == desired;
@@ -133,6 +150,8 @@ pub(super) fn addresses(environment: &Environment, host: &Domain, origins: &BTre
     RecordSet::addresses(host.as_ref(), ttl, origins.iter().copied())
 }
 
+pub(super) fn tunnel(host: &Domain, hostname: &str) -> Result<Vec<RecordSet>, DnsError> { Ok(vec![RecordSet::parse(host.as_ref(), "CNAME", Ttl::Automatic, [hostname])?.proxied()?]) }
+
 pub(crate) fn drifted(environment: &Environment, state: &Snapshot, host: &Domain, origins: Option<&BTreeSet<IpAddr>>) -> Result<Option<ResourceObservation>, DeploymentError> {
     let held = standing(state, &Segment::Route(host.clone()).into())?;
     if held.is_empty() {
@@ -144,7 +163,81 @@ pub(crate) fn drifted(environment: &Environment, state: &Snapshot, host: &Domain
         status: ObservedState::Differs(BTreeSet::from(["addresses".to_owned()])),
         effects: (Interruption::None, DataEffect::None),
         shown: json!({ "addresses": origins }),
+        ..
     }))
+}
+
+pub(crate) async fn observe(
+    environment: &Environment,
+    accounts: &Accounts,
+    state: &Snapshot,
+    address: &Address,
+    host: &Domain,
+    route: Option<&Addressed>,
+    inventory: &crate::inventory::Inventory,
+) -> Result<(Option<Difference>, Vec<DnsError>), DeploymentError> {
+    if state.record(address).and_then(Record::open).is_some() {
+        return Err(refused(address, "the DNS publication is still in progress"));
+    }
+    let recorded = state.output::<Published>(address, PUBLISHED)?;
+    let declared_zone = route.map(|route| &route.address.zone);
+    let zone = match (&recorded, declared_zone) {
+        (Some(recorded), _) if recorded.declared.managed().is_none() => Some(accounts.zone_client(&recorded.declared).await?),
+        (Some(recorded), _) => recorded.opened(accounts).await?,
+        (None, Some(zone)) => Some(accounts.zone_client(zone).await?),
+        (None, None) => None,
+    };
+    if let Some(held) = &recorded
+        && zone.as_ref().is_none_or(|zone| !zone.is(&held.publication.zone))
+    {
+        let identity = |found: &zirbana_accounts::Observation<Zone>| json!({ "identity": found.identity, "provider": found.observed.provider, "account": found.observed.account });
+        let changed = Field::compared("zone", [Reading::Unknown, identity(&held.publication.zone).into(), zone.as_ref().map(|zone| identity(zone.zone())).into()]);
+        return Ok((Difference::of(address.clone(), None, changed), Vec::new()));
+    }
+    let origins = inventory.exposure.as_ref().map(|exposed| &exposed.public);
+    let settled = recorded.as_ref().map(|recorded| recorded.publication.desired.as_slice());
+    let desired = match route {
+        None => Some(Vec::new()),
+        Some(route) if recorded.as_ref().is_some_and(|recorded| recorded.declared.id() != route.address.zone.id()) => Some(Vec::new()),
+        Some(route) if route.route.edge.is_some() =>
+            inventory.tunnels.get(&edge::tunnel_of(&route.address.zone)).and_then(Option::as_ref).map(|found| tunnel(host, &found.observed.hostname)).transpose()?,
+        Some(_) => origins.filter(|origins| !origins.is_empty()).map(|origins| addresses(environment, host, origins)).transpose()?,
+    };
+    let requested = settled.into_iter().chain(desired.as_deref()).flatten().unique_by(|set| set.key()).cloned().collect::<Vec<_>>();
+    let RecordSets { sets: observed, unread } = match zone.as_ref() {
+        Some(zone) if !requested.is_empty() => zone.record_sets(&requested).await?,
+        _ => RecordSets::default(),
+    };
+    let observations = [desired.as_deref(), settled, Some(observed.as_slice())];
+    let compare = |key: &RecordKey| {
+        let parts = observations.map(|sets| sets.map(|records| records.iter().filter(|set| set.key() == key).collect::<Vec<_>>()));
+        let [stated, held, live] = parts.try_map(|parts| parts.map(|parts| parts.into_iter().map(serde_json::to_value).collect::<Result<Vec<_>, _>>()).transpose())?;
+        let external = zone.as_ref().is_some_and(|zone| zone.zone().observed.provider.is_none());
+        let reading = |records: Option<&Vec<serde_json::Value>>, field: &str| {
+            records.map_or(Reading::Unknown, |values| match values.as_slice() {
+                [] => Reading::Absent,
+                [value] => match field {
+                    "ttl" if external && value.get(field).is_none() => Reading::Unknown,
+                    "ttl" => value.get(field).cloned().unwrap_or_else(|| json!("automatic")).into(),
+                    "proxied" => value.get(field).cloned().unwrap_or(serde_json::Value::Bool(false)).into(),
+                    _ => value.get(field).cloned().into(),
+                },
+                values => json!(values.iter().map(|value| value.get(field)).collect::<Vec<_>>()).into(),
+            })
+        };
+        Ok::<_, serde_json::Error>(
+            ["values", "ttl", "proxied"]
+                .into_iter()
+                .filter_map(|field| {
+                    let held = held.as_ref().filter(|sets| !sets.is_empty());
+                    Field::compared(format!("{key}.{field}"), [reading(stated.as_ref(), field), reading(held, field), reading(live.as_ref(), field)])
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let keys = requested.iter().chain(&observed).map(RecordSet::key).unique().filter(|key| !unread.contains_key(*key));
+    let fields = keys.map(compare).collect::<Result<Vec<_>, _>>()?;
+    Ok((Difference::of(address.clone(), None, fields.into_iter().flatten()), unread.into_values().collect()))
 }
 
 // --- [ENTRANCES]
@@ -202,9 +295,18 @@ async fn leave_edge((project, accounts): (&Project, &Accounts), claim: &Claim, z
 
 // --- [WITHDRAWAL]
 
+pub(crate) fn routed_resources(state: &Snapshot, remains: impl Fn(&Address) -> bool) -> Result<BTreeSet<Address>, DeploymentError> {
+    let routes = state.records.iter().filter(|(address, record)| address.kind() == Kind::Route && !record.is_vacant() && remains(address));
+    let records = routes.flat_map(|(_, record)| iter::chain(record.outputs().and_then(|outputs| outputs.values.get(PUBLISHED)), record.open().and_then(|open| open.receipt.as_ref())));
+    let resources = records.map(serde_path_to_error::deserialize::<_, Published>).map_ok(|held| {
+        let proxied = held.is_moving || held.publication.desired.iter().chain(&held.publication.previous).any(RecordSet::is_proxied);
+        iter::once(Address::from(held.declared.id())).chain(proxied.then(|| edge::tunnel_of(&held.declared)))
+    });
+    Ok(resources.flatten_ok().collect::<Result<_, _>>()?)
+}
+
 pub(crate) async fn withdrawn<'docker>(
-    project: &Project,
-    accounts: &Accounts,
+    operator: &Operator<'_>,
     gateway: impl Fn(&Id<{ Kind::Machine }>) -> Result<Option<&'docker Docker>, DeploymentError>,
     address: &Address,
     state: &Snapshot,
@@ -212,17 +314,16 @@ pub(crate) async fn withdrawn<'docker>(
     let Some((host, leaving)) = withdrawal(address, state)? else { return Ok(None) };
     let docker = gateway(&leaving.gateway)?;
     let planned = async {
-        let Some(zone) = leaving.opened(accounts).await? else { return Ok(BTreeSet::new()) };
+        let Some(zone) = leaving.opened(operator.supplier_accounts().await?).await? else { return Ok(BTreeSet::new()) };
         let plan = zone.plan(&leaving.publication, true).await?;
         Ok::<_, DeploymentError>(plan.changes().iter().flat_map(|change| &change.previous).cloned().collect())
     };
-    let (asked, records) = tokio::join!(unrouted(project, docker, address, host), planned);
+    let (asked, records) = tokio::join!(unrouted(&operator.project, docker, address, host), planned);
     asked.and(records.map(Some))
 }
 
 pub(crate) async fn withdraw<'docker>(
-    project: &Project,
-    accounts: &Accounts,
+    operator: &Operator<'_>,
     docker: impl Fn(&Id<{ Kind::Machine }>) -> Option<&'docker Docker>,
     claim: &Claim,
     step: &mut Step<'_, Address, DeploymentError>,
@@ -230,6 +331,7 @@ pub(crate) async fn withdraw<'docker>(
 ) -> Result<Outputs, DeploymentError> {
     let address = &step.change.address;
     let Some((host, leaving)) = withdrawal(address, state)? else { return Ok(Outputs::default()) };
+    let (project, accounts) = (&operator.project, operator.supplier_accounts().await?);
     let Some(zone) = leaving.opened(accounts).await? else { return Ok(Outputs::default()) };
     let is_sent = step.receipt::<Published>()?.is_some();
     let (plan, delegated) = tokio::join!(zone.plan(&leaving.publication, true), zone.zone().observed.is_delegated());
@@ -290,8 +392,9 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
     let bound = accounts.zone_client(&declared).await?;
     let origin = &selected(origin, &bound.zone().identity);
     let created = async |_: &mut Step<'_, Address, DeploymentError>| Err(refused(address, "is found by its domain, and nothing adopts it"));
-    let (held, _) = obtain::<Zone>(bound.managed()?, origin, state.acquired(address, origin)?, step, created).await?;
-    object(step, &Recorded { account: bound.account().await?, ..held }, origin)
+    let supplier = bound.managed()?;
+    let (held, _) = obtain::<Zone>(supplier, origin, state.acquired(address, origin, Some(supplier.provider()))?, step, created).await?;
+    object(step, &held, origin)
 }
 
 pub(crate) async fn release(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
@@ -302,9 +405,15 @@ pub(crate) async fn release(accounts: &Accounts, step: &mut Step<'_, Address, De
 }
 
 pub(crate) async fn others(accounts: &Accounts, state: &Snapshot, address: &Address) -> Result<BTreeSet<String>, DeploymentError> {
-    let Some((bound, _)) = held(accounts, state, address).await? else { return Ok(BTreeSet::new()) };
-    let published = state.standing().filter(|held| held.kind() == Kind::Route).map(|route| standing(state, route));
-    let known = published.flatten_ok().map_ok(|set| set.key().clone()).collect::<Result<_, _>>()?;
+    let Some((bound, zone)) = held(accounts, state, address).await? else { return Ok(BTreeSet::new()) };
+    let published = state.standing().filter(|held| held.kind() == Kind::Route).map(|route| state.output::<Published>(route, PUBLISHED));
+    let known = published
+        .flatten_ok()
+        .filter_ok(|held| held.belongs_to(&bound, zone.account.as_deref()))
+        .map_ok(|held| held.publication.desired)
+        .flatten_ok()
+        .map_ok(|set| set.key().clone())
+        .collect::<Result<_, _>>()?;
     Ok(bound.other_records(&known).await?.iter().map(ToString::to_string).collect())
 }
 
@@ -312,17 +421,20 @@ pub(crate) async fn held(accounts: &Accounts, state: &Snapshot, address: &Addres
     let work = state.record(address).and_then(|record| record.standing.as_ref()).map(|request| &request.work);
     let Some((work, held)) = work.zip(state.held(address)?) else { return Ok(None) };
     let declared = serde_path_to_error::deserialize::<_, DnsZone>(work)?;
-    let id = declared.managed().and_then(|(origin, _)| origin.id());
-    let Some(bound) = opened(accounts, &declared, id, held.account.as_deref()).await? else { return Ok(None) };
-    let is_same = bound.zone().is(bound.managed()?.provider(), &held.identity);
+    let Some(bound) = opened(accounts, &declared, &held.identity.id, held.account.as_deref()).await? else { return Ok(None) };
+    let is_same = held.matches(bound.managed()?.provider(), bound.account().await?.as_deref(), bound.zone());
     is_same.then_some(Some((bound, held))).ok_or_else(|| refused(address, "has a different native identity from the recorded one"))
 }
 
-async fn opened(accounts: &Accounts, declared: &DnsZone, id: Option<&str>, account: Option<&str>) -> Result<Option<ZoneClient>, DeploymentError> {
+pub(crate) async fn opened(accounts: &Accounts, declared: &DnsZone, id: &str, account: Option<&str>) -> Result<Option<ZoneClient>, DeploymentError> {
     let Some(provider) = accounts.zone_provider(declared).await? else { return Ok(None) };
     let domain = declared.id().domain().as_ref();
-    match ZoneClient::open(Arc::clone(&provider), domain, id).await {
-        Err(DnsError::Provider(gone)) if gone.refusal() == Some(Refusal::Absent) => Ok(provider.verify_account(domain, account).await.map(|()| None)?),
+    match ZoneClient::open(Arc::clone(&provider), domain, Some(id)).await {
+        Err(DnsError::Provider(gone)) if gone.refusal() == Some(Refusal::Absent) => Ok(provider.verify_scope(domain, account, None).await.map(|()| None)?),
+        Ok(bound)
+            if let Some(expected) = account
+                && bound.account().await?.as_deref() != Some(expected) =>
+            Err(provider.provider().refuse(domain, "the zone is in another account").into()),
         bound => Ok(bound.map(Some)?),
     }
 }

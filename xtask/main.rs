@@ -15,7 +15,7 @@ mod sdks;
 #[derive(Debug, Parser)]
 #[command(about)]
 enum Command {
-    #[command(about = "Regenerate the declarations, connection types and worker protocol of the SDKs")]
+    #[command(about = "Regenerate definitions, connection types, operation bindings and worker protocol")]
     Generate,
 }
 

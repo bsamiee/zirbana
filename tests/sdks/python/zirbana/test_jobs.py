@@ -11,9 +11,11 @@ import os
 from pathlib import Path
 import signal
 from typing import Any, ClassVar, Final, Literal, Never
+from unittest.mock import AsyncMock, MagicMock
+from psycopg import AsyncConnection
 import pytest
 from zirbana.engine import Engine
-from zirbana.jobs import Failed, Handler, Job, PROTOCOL, Retry, subscribe, work
+from zirbana.jobs import EffectApplied, EffectUnknown, EffectUnknownError, Failed, Handler, Job, PROTOCOL, Retry, subscribe, work
 
 # --- [FIXTURES] -------------------------------------------------------------------------
 
@@ -179,6 +181,105 @@ def test_the_worker_keeps_the_contract(tmp_path: Path, caplog: pytest.LogCapture
     assert list(map(told, answers(tmp_path))) == [told(turn) for turn in ([{"protocol": PROTOCOL, **CONTRACT["opening"]}], *(turn["worker"] for turn in row["turns"])) if turn]
     with pytest.raises(ChildProcessError):
         os.waitpid(process(tmp_path), os.WNOHANG)
+
+
+@pytest.mark.parametrize("name", ["step", "completion"])
+def test_a_lost_commit_reply_recovers_the_transaction_without_repeating_writes(tmp_path: Path, name: str) -> None:
+    """Lose the connection after submitting commit and recover via the engine."""
+    exchange = CONTRACT["transactions"][name]
+    connection = MagicMock(spec=AsyncConnection)
+    transaction = connection.transaction.return_value
+    transaction.__aenter__.return_value.savepoint_name = ""
+    transaction.__aexit__.side_effect = ConnectionError("Lost commit reply")
+    cursor = connection.cursor.return_value.__aenter__.return_value
+    cursor.execute = AsyncMock(return_value=cursor)
+    cursor.__anext__.return_value = True
+
+    async def write(tx: AsyncConnection[Any]) -> None:
+        await tx.execute("UPDATE orders")
+
+    async def reserve(tx: AsyncConnection[Any]) -> dict[str, int]:
+        await write(tx)
+        return {"reserved": 3}
+
+    async def handler(job: Job) -> None:
+        if name == "completion":
+            await job.complete_in_transaction(connection, write)
+        else:
+            assert await job.step_in_transaction("reserve", connection, reserve) == {"reserved": 3}
+
+    asyncio.run(working(scripted(tmp_path, **exchange), handler, asyncio.Event()))
+
+    connection.execute.assert_awaited_once_with("UPDATE orders")
+    assert [call.args[0].partition("(")[0] for call in cursor.execute.await_args_list] == ["SELECT jobs.open_operation", "SELECT jobs.finish_step" if name == "step" else "SELECT jobs.complete"]
+    assert answers(tmp_path)[1:] == [turn["worker"] for turn in exchange["turns"] if turn["worker"]]
+
+
+def test_a_nested_completion_cannot_acknowledge_a_savepoint(tmp_path: Path) -> None:
+    """Catch the rejection of a connection inside an outer transaction."""
+    turns = [{"engine": [DELIVERED], "worker": [None]}, {"engine": [{"recorded": {"delivery": "a1", "request": 1}}], "worker": [None]}, {"engine": ["shutdown"], "worker": []}]
+    connection = MagicMock(spec=AsyncConnection)
+    connection.transaction.return_value.__aenter__.return_value.savepoint_name = "outer"
+    write = AsyncMock()
+
+    async def handler(job: Job) -> None:
+        with pytest.raises(RuntimeError, match="idle connection"):
+            await job.complete_in_transaction(connection, write)
+
+    asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
+
+    write.assert_not_awaited()
+    assert answers(tmp_path)[-1] == [{"complete": {"id": "a", "delivery": "a1", "outcome": {"retry": {"delay": None}}}}]
+
+
+def test_an_interrupted_charge_is_looked_up_by_its_reserved_key_and_receipt(tmp_path: Path) -> None:
+    """Read the supplier outcome without dispatching a second charge."""
+    exchange = CONTRACT["external"]["recovered"]
+    charge = AsyncMock()
+    seen: list[object] = []
+
+    def lookup(key: str, receipt: str | None) -> EffectApplied[dict[str, int]]:
+        seen.append(f"{key} {receipt}")
+        return EffectApplied({"amount": 7}, receipt)
+
+    async def handler(job: Job) -> None:
+        seen.append(await job.step_external("charge", AsyncMock(side_effect=lookup), charge))
+
+    asyncio.run(working(scripted(tmp_path, **exchange), handler, asyncio.Event()))
+
+    charge.assert_not_awaited()
+    assert seen == [*exchange["effects"], *exchange["results"]]
+    assert answers(tmp_path)[1:] == [turn["worker"] for turn in exchange["turns"] if turn["worker"]]
+
+
+@pytest.mark.parametrize("outcome", [pytest.param(EffectUnknown("ch_1"), id="unknown"), pytest.param(EffectApplied(object(), "ch_1"), id="unencodable")])
+def test_an_uncertain_nested_charge_saves_its_receipt_before_failing(tmp_path: Path, outcome: EffectApplied[object] | EffectUnknown) -> None:
+    """Keep the parent and request identity when sending a receipt without a result."""
+    reservation = {"delivery": "a1", "request": 2, "step": "payment"}
+    turns = [
+        {"engine": [DELIVERED], "worker": [None]},
+        {"engine": [{"recorded": {"delivery": "a1", "request": 1}}], "worker": [None]},
+        {"engine": [{"recorded": {**reservation, "effect": {"key": "payment", "unknown": False}}}], "worker": [None]},
+        {"engine": [{"recorded": {**reservation, "effect": {"key": "payment", "unknown": True, "receipt": "ch_1"}}}], "worker": [None, None, None]},
+        {"engine": ["shutdown"], "worker": []},
+    ]
+    lookup = AsyncMock()
+    charge = AsyncMock(return_value=outcome)
+
+    async def handler(job: Job) -> Retry:
+        with pytest.raises(EffectUnknownError) as error:
+            await job.step("order", lambda: job.step_external("charge", lookup, charge))
+        assert (error.value.key, error.value.receipt) == ("payment", "ch_1")
+        return Retry()
+
+    asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
+
+    lookup.assert_not_awaited()
+    charge.assert_awaited_once_with("payment")
+    asked = {"delivery": "a1", "request": 2, "within": 1, "operation": {"kind": "step", "name": "charge"}, "external": True}
+    replies = answers(tmp_path)
+    assert replies[2:4] == [[{"ask": asked}], [{"ask": {**asked, "receipt": "ch_1"}}]]
+    assert replies[-1][-1] == {"complete": {"id": "a", "delivery": "a1", "outcome": {"retry": {"delay": None}}}}
 
 
 @pytest.mark.parametrize(

@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 use jiff::SignedDuration;
 use jiff::fmt::friendly::{Direction, SpanPrinter};
 use opentelemetry_proto::tonic::logs::v1::SeverityNumber;
-use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, HOST_NAME, SERVICE_INSTANCE_ID, SERVICE_NAME};
+use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, HOST_NAME, HTTP_ROUTE, SERVER_ADDRESS, SERVICE_INSTANCE_ID, SERVICE_NAME, SERVICE_NAMESPACE};
 use serde_json::Value;
 
 use super::errors::is_failed;
 use super::records::{hex_identifier, labels};
-use super::{ErrorGroup, Latency, LatencyChange, Page, RouteStatistics, StoredBatch, StoredSeries};
+use super::{ErrorGroup, Latency, LatencyChange, Page, QueueStatus, RouteStatistics, StoredBatch, StoredSeries};
 use crate::metrics::{Point, points};
 use crate::signals::{json, record_time, severity, timestamp};
 
@@ -74,11 +74,25 @@ impl fmt::Display for ErrorGroup {
 
 impl fmt::Display for StoredSeries {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(&joined(" · ", [joined(" ", [self.name.clone(), labelled(&self.attributes)]), origin(&self.resource)]))?;
+        let endpoint = [SERVER_ADDRESS, HTTP_ROUTE].map(|attribute| self.resource.get(attribute).and_then(Value::as_str).unwrap_or_default()).concat();
+        out.write_str(&joined(" · ", [joined(" ", [self.name.clone(), labelled(&self.attributes)]), origin(&self.resource), endpoint]))?;
         self.samples.iter().try_for_each(|sample| {
             let rate = sample.rate.map(|rate| format!("{} per second", measured(Some(format!("{rate:.5e}").parse().unwrap_or(rate)), &self.unit)));
-            write!(out, "\n    {}", joined(" · ", [sample.at.to_string(), measured(sample.value, &self.unit), rate.unwrap_or_default()]))
+            write!(out, "\n    {}", joined(" · ", [format!("{} (age {:#})", sample.at, sample.age), measured(sample.value, &self.unit), rate.unwrap_or_default()]))
         })
+    }
+}
+
+impl fmt::Display for QueueStatus {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(&joined(" · ", [
+            format!("{} {}", self.destination, self.signal),
+            format!("{} pending ({} bytes), {} dropped, {} refused", self.pending, self.bytes, self.dropped, self.refused),
+            named("oldest", self.oldest),
+            named("attempted", self.attempted),
+            named("available", self.available),
+            self.failure.clone().unwrap_or_default(),
+        ]))
     }
 }
 
@@ -93,7 +107,7 @@ impl fmt::Display for RouteStatistics {
             joined(" ", route.cloned()),
             named("deployment", service.deployment.as_ref()),
             named("version", service.version.as_ref()),
-            self.latency.map_or_else(|| "no requests".to_owned(), timing),
+            self.latency.map_or_else(|| "no measured requests".to_owned(), timing),
             named("baseline", self.baseline.map(timing)),
             change.unwrap_or_default(),
         ];
@@ -110,7 +124,10 @@ fn named(name: &str, value: Option<impl fmt::Display>) -> String { value.map_or_
 fn labelled(labels: &BTreeMap<String, Value>) -> String { joined(" ", labels.iter().map(|(key, value)| format!("{key}={value}"))) }
 
 fn origin(resource: &BTreeMap<String, Value>) -> String {
-    joined(" ", [DEPLOYMENT_ENVIRONMENT_NAME, SERVICE_NAME, SERVICE_INSTANCE_ID, HOST_NAME].into_iter().filter_map(|key| resource.get(key)?.as_str()).map(str::to_owned))
+    joined(
+        " ",
+        [SERVICE_NAMESPACE, DEPLOYMENT_ENVIRONMENT_NAME, SERVICE_NAME, SERVICE_INSTANCE_ID, HOST_NAME, DEPLOYMENT_ID].into_iter().filter_map(|key| resource.get(key)?.as_str()).map(str::to_owned),
+    )
 }
 
 fn measured(value: Option<f64>, unit: &str) -> String {

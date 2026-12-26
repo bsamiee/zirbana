@@ -4,12 +4,20 @@
 
 import { build } from "#values";
 
-/** A Doppler project named for the backend with one config per environment. */
-function project(): {
-    readonly "doppler.project": Record<string, never>;
+/** Secret values of an existing Doppler project and config. */
+function project(project: string, config: string, options?: {
+    /** Variable holding the Doppler token. Omit to read DOPPLER_TOKEN. */
+    readonly token?: string;
+}): {
+    readonly "doppler.project": {
+        readonly config: string;
+        readonly project: string;
+        /** Variable holding the Doppler token. Omit to read DOPPLER_TOKEN. */
+        readonly token?: string;
+    };
 };
 function project(...stated: unknown[]): unknown {
-    return build({"builder":"doppler.project","kind":"HostedService","tag":"doppler.project"}, stated);
+    return build({"arguments":["project","config"],"builder":"doppler.project","kind":"SecretSource","tag":"doppler.project"}, stated);
 }
 
 export const doppler = { project };

@@ -13,6 +13,8 @@ export type Delivery = {
     readonly branch?: string;
     /** Cron schedule for GitHub Actions to inspect drift and expire previews. */
     readonly drift?: Cron;
+    /** Engine release to install. By default, install the release of the engine that generated the workflow. */
+    readonly engine?: EngineRelease;
     /** Preview deployments for open pull requests and their expiration policy. */
     readonly preview?: PreviewPolicy;
     /** Environment deployed when a revision reaches the production branch. */
@@ -23,7 +25,18 @@ export type Delivery = {
     readonly runner?: string;
 };
 
+export type EngineRelease = {
+    /** GitHub repository that publishes the engine release. */
+    readonly repository: Repository;
+    /** GitHub Actions run ID with the private installation artifact. Omit to download the tagged release assets. */
+    readonly run?: number;
+    /** Exact engine version, without the release tag's `v` prefix. */
+    readonly version: string;
+};
+
 export type PreviewPolicy = {
+    /** Application secret source for previews. Keys are scoped to each preview's environment name. */
+    readonly applicationSecrets?: import("#definition").SecretSource;
     /** Named environment to use as the preview template. */
     readonly environment: import("#definition").Environment;
     /** Maximum lifetime from pull request creation. */
@@ -41,6 +54,7 @@ export type Repository = string;
 function delivery(production: import("#definition").Environment, options?: Pick<Delivery,
     | "branch"
     | "drift"
+    | "engine"
     | "preview"
     | "repository"
     | "runner"

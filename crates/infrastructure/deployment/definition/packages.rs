@@ -10,29 +10,23 @@ use crate::{DeploymentError, FailureClass, accounts::credentials::DOPPLER_TOKEN,
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn install(root: &Path, host: &Host) -> Result<OsString, DeploymentError> {
-    let present = |file: &str| fs_err::exists(root.join(file));
-    let missing = || tracing::warn!("the commit holds no lockfile, so its definition runs with the packages of this machine");
     match Language::detect(root).await? {
-        Language::TypeScript => match PackageManager::of(root)? {
-            Some(manager) => {
-                let arguments: &[&str] = match manager {
-                    PackageManager::Pnpm | PackageManager::Bun => &["install", "--frozen-lockfile"],
-                    PackageManager::Yarn => &["install", "--immutable"],
-                    PackageManager::Npm => &["ci"],
-                };
-                run(root, host, &manager.to_string(), arguments).await?;
-            }
-            None => missing(),
-        },
-        Language::Python if present("uv.lock")? => run(root, host, "uv", &["sync", "--locked"]).await?,
-        Language::Python if present("pyproject.toml")? => {
-            run(root, host, "uv", &["sync"]).await?;
-            fs_err::remove_file(root.join("uv.lock"))?;
+        Language::Python if fs_err::tokio::try_exists(root.join("uv.lock")).await? => {
+            run(root, host, "uv", &["sync", "--locked"]).await?;
+            return env::join_paths(core::iter::once(root.join(".venv/bin")).chain(env::split_paths(&host.path)))
+                .map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during("add the installed packages to PATH"));
         }
-        Language::Python => missing(),
+        Language::TypeScript if let Some(manager) = PackageManager::of(root)? => {
+            let arguments: &[&str] = match manager {
+                PackageManager::Pnpm | PackageManager::Bun => &["install", "--frozen-lockfile"],
+                PackageManager::Yarn => &["install", "--immutable"],
+                PackageManager::Npm => &["ci"],
+            };
+            run(root, host, &manager.to_string(), arguments).await?;
+        }
+        _ => tracing::warn!("no definition lockfile in the commit, using installed packages"),
     }
-    let path = env::join_paths(core::iter::once(root.join(".venv/bin")).chain(env::split_paths(&host.path)));
-    path.map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during("add the installed packages to PATH"))
+    Ok(host.path.clone())
 }
 
 async fn run(root: &Path, host: &Host, program: &str, arguments: &[&str]) -> Result<(), DeploymentError> {

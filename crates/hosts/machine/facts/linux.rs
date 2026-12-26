@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::storage::Filesystem;
 use super::{Activity, DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Pressure, PressureResource, Swap, platform};
 use crate::errors::MachineError;
+use crate::files::assignments;
 use crate::machine::Machine;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -57,7 +58,7 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
         operating_system,
         kernel,
         distribution: read(machine, release, |text| {
-            let mut stated = text.lines().filter_map(|line| line.split_once('=')).filter_map(|(name, value)| Some((name.trim_ascii(), shlex::split(value)?.join(" ")))).collect::<BTreeMap<_, _>>();
+            let mut stated = assignments(text.as_bytes())?;
             Ok(Distribution { id: stated.remove("ID"), version: stated.remove("VERSION_ID"), name: stated.remove("PRETTY_NAME") })
         }),
         boot_id: read(machine, boot, |text| Ok(Uuid::parse_str(text.trim_ascii())?)),

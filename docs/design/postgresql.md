@@ -1,164 +1,194 @@
 # [POSTGRESQL]
 
-`postgres()` gives an app a database with its own logins, a connection pool and a server to run on. Each apply changes its schema, extensions, settings and grants to what the definition states. [Backup and movement](backup-and-movement.md) covers archives and restores, and the [PostgreSQL library](../../crates/databases/postgres/README.md) works without a project.
+`postgres()` gives an app a database and its logins. Declare schema, extensions and session defaults on the request. Select a server in the environment. The [PostgreSQL library](../../crates/databases/postgres/README.md) can observe, plan and reconcile a server without a project.
 
 ## [01]-[DATABASE_AND_CONNECTIONS]
 
-Each request gets its own server: a container of PostgreSQL 19 with a volume, and PgBouncer beside it. Databases that an [`instance`](../SHAPE.md#012-environments) puts on one server keep separate logins, settings and data, and share memory, connections and restarts.
+Each request gets a PostgreSQL 19 container with a data volume and PgBouncer by default. Databases on one [`instance`](../SHAPE.md#012-environments) keep separate logins, session defaults and data. They share memory, disk, connections and restarts. The server has one copy of the data. After disk loss, [select an archive](backup-and-movement.md#03-failure_and_retention) for each database and follow [recovery](backup-and-movement.md#05-recovery).
 
-Resource `db` supplies these URLs:
+For resource `db`, [generated access](../SHAPE.md#03-app_access) reads the following URLs. [Hosted servers](#06-hosted_servers) differ in pooling and TLS.
 
 | [INDEX] | [VARIABLE]            | [REACHES]            | [USE]                                                                     |
 | :-----: | :-------------------- | :------------------- | :------------------------------------------------------------------------ |
-|  [01]   | `ZIRBANA_DB_POOL_URL` | PgBouncer            | Queries and short transactions, the default for an app                    |
+|  [01]   | `ZIRBANA_DB_POOL_URL` | PgBouncer            | Queries and short transactions                                            |
 |  [02]   | `ZIRBANA_DB_URL`      | Server               | `LISTEN`, `SET`, advisory locks, temporary tables and other session state |
 |  [03]   | `ZIRBANA_DB_READ_URL` | Server, as read-only | Code that must not write                                                  |
 
-PgBouncer lends a server connection for one transaction, so session state is gone in the next one. Statements a driver prepares through the protocol keep working. Read URLs reach the same server as the others and take no load off it.
+PgBouncer lends a connection for one transaction and supports statements prepared through the PostgreSQL protocol. The read URL reaches the primary with a reader login.
 
-Apply divides the connections of a server among its databases. Both logins of a database get one direct connection for each running copy of the app's processes, one for each copy a release starts beside them, and `limits.reservedConnections` more, which is 1 unless stated. Pools share the rest by number of copies. Apps that open more direct sessions take them from their own pool, and PostgreSQL refuses a session past the login's total. When a database has no pooled connection left, apply refuses it. Raise `max_connections` or give the database another server.
+Writer and reader each get one direct session per running copy and `limits.reservedConnections` extra, one by default. The engine divides capacity in proportion to each database's copy count plus one. Direct writer sessions can consume the pool's share. PostgreSQL refuses sessions above a login's limit. If no pooled connection fits, `apply` refuses the database. Raise `max_connections` or give it a separate server.
 
-When the server has too few direct connections for the copies a release starts, the plan counts those copies under `release` and names the `max_connections` that serves all. The release still starts them, and one that connects directly can fail. Copies that use the pool are not affected.
+Releases reserve direct sessions for extra copies where capacity permits. The plan counts copies short of a direct session and reports the required `max_connections` when known. Those copies can start and then fail when they connect.
 
 ## [02]-[LOGINS]
 
-App `shop` with resource `db` gets the database `shop_db` and these logins:
+App `shop` with resource `db` gets database `shop_db`. Run `zirbana connect app:shop/database:db production` to open `psql` as the app. [Credential rotation](security.md#041-rotation) changes the login that assumes a role. Use the generated URLs to follow it.
 
-| [INDEX] | [LOGIN]         | [EXISTS]               | [RIGHTS]                                                                                     |
-| :-----: | :-------------- | :--------------------- | :------------------------------------------------------------------------------------------- |
-|  [01]   | `shop_db`       | Always                 | Read and write rows, use sequences, call functions, refresh materialized views               |
-|  [02]   | `shop_db_read`  | Always                 | Read tables and sequences, call `STABLE` or `IMMUTABLE` functions, except `SECURITY DEFINER` |
-|  [03]   | `shop_db_owner` | With `structure`       | Own the database and its objects, for apply alone                                            |
-|  [04]   | `shop_db_mover` | With queues or streams | Deliver [messages](jobs-and-streams.md) from the schema `jobs`                               |
+| [INDEX] | [ROLE]          | [EXISTS]          | [RIGHTS]                                                                                    |
+| :-----: | :-------------- | :---------------- | :------------------------------------------------------------------------------------------ |
+|  [01]   | `shop_db`       | Always            | Read and write rows, use sequences, call functions, refresh materialized views              |
+|  [02]   | `shop_db_read`  | Always            | Read tables and sequences, call `STABLE` or `IMMUTABLE` functions unless `SECURITY DEFINER` |
+|  [03]   | `shop_db_owner` | `structure`       | Own the database and its objects for schema changes                                         |
+|  [04]   | `shop_db_mover` | Queues or streams | Deliver [messages](jobs-and-streams.md) from the schema `jobs`                              |
 
-Without `structure`, `shop_db` owns the database. Apps can then create their own tables, and a migration tool can run as a [`release` task](processes.md). With `structure`, the app can neither create a table nor `TRUNCATE` one. Row security policies then bind it, while an owner bypasses its own policies by default.
+Without `structure`, the writer owns the database, can create tables and normally bypasses row security on its own tables. With `structure`, policies bind the writer, which can create temporary tables but cannot create permanent tables or `TRUNCATE` them. [`existing`](definition.md#031-databases_and_buckets) grants access to another owner's tables. Use `adopt` to take ownership.
 
-Each apply restores the grants and passwords of these logins, so grants added to them by hand are gone afterwards. When the definition no longer names a database on a machine, an apply of the whole environment disables its logins and ends their sessions. Its data stays, and naming the database again enables them. [Definition](definition.md) covers `existing`, `adopt` and deletion.
+`apply` restores managed grants and passwords. [Local sessions](development.md#02-what_stays) leave credentials and data with the checkout. If deployment state is lost, [recover access](backup-and-movement.md#051-databases) from the surviving server.
+
+In a named environment, removing a request and applying the whole definition retires its logins and ends their sessions on a shared server. An unused self-hosted server stops and retains its volume. Restoring the request reopens the database.
+
+Preview deletion with `zirbana destroy production --delete app:shop/database:db`. Add `--apply` to delete the database. Deleting the last database on a retired server can remove its implicit volume. Delete a [declared volume](machines.md#051-volumes) separately.
 
 ## [03]-[DECLARATIVE_SCHEMA]
 
-`structure` names a folder of SQL files that describe the whole schema. To change the schema, edit the files. Plans show the statements that lead there, and apply runs them.
+`structure` names a folder of SQL declarations for the desired catalog. Edit the files to change it. The engine compares catalogs and runs the resulting DDL in dependency order on the app database.
 
 ```ts
 import { app, backend, node, postgres } from 'zirbana';
 
 const shop = app('shop', node('./shop'), {
-    resources: { db: postgres({ structure: { folder: './sql', allow: ['drop-column'], lockTimeout: '10s' } }) },
+    resources: { db: postgres({ structure: { folder: './sql', lockTimeout: '10s' } }) },
 });
 
 export default backend('store', shop);
 ```
 
-Choose `structure` before the database holds objects. Apply refuses to add it once the app created tables, and to remove it from a database that has it. `adopt` applies it to a database that Zirbana did not create.
+Choose `structure` before the app creates objects. Only adoption can bring an existing unmanaged schema under `structure`. Removing it from a managed database fails.
+
+`zirbana up` [watches the folder](development.md#011-edits), including files Git ignores. `zirbana exec app:shop -- <command>` applies the schema before running the local command. For a named environment, use `zirbana plan production` and `zirbana apply production`.
 
 ### [03.1]-[FOLDER]
 
-Files at the top of the folder run in the order of their names, one statement after the other, on a temporary server with the same settings, collation and extensions. Zirbana compares the resulting objects with the live database.
+`folder` is relative to the app's source directory. Capture follows links and includes SQL files that Git ignores. Nested SQL files and suffixes such as `.SQL` cause a refusal. Keep declarations at the top level with the suffix `.sql`. A [named run](releases.md#03-interruption) uses the files captured at submission. Submit a new run after fixing a file.
 
-- Statements that write rows, or change grants or settings, are refused by file. On a server that does not exist yet, the first apply refuses them
-- Fill a new database with a [`seed` task](processes.md), and change the rows of a live one with a `release` task
-- `CREATE EXTENSION` is refused. State the extension under `extensions`
-- [Some kinds](../../crates/databases/postgres/README.md#03-declared_schemas), such as publications, are refused. Ones created by hand stay
+Schema evaluation runs files in filename order as the schema owner on a temporary server.
+
+- Schema evaluation refuses detected row writes and changes to grants or settings and names the file
+- Declare sequence settings in the schema. After each file, the engine flags owner sequences marked called or away from their declared starts
+- Use a [`seed` task](processes.md) for initial data and a `release` task for changes to rows or sequence positions
+- Declare extensions under `extensions`. The engine refuses `CREATE EXTENSION` in the folder
+- [Unsupported declarations](../../crates/databases/postgres/README.md#03-declared_schemas) like publications fail. Existing ones stay
 
 ### [03.2]-[PLAN]
 
-To find the tables a change locks, Zirbana runs it on the temporary server against a copy of the live schema:
+For a new server, the schema plan lists only filenames. The engine evaluates the SQL once `apply` starts the server. A failed read of an existing server or database appears separately.
 
-| [INDEX] | [INTERRUPTION] | [CONDITION]                                                                  |
-| :-----: | :------------- | :--------------------------------------------------------------------------- |
-|  [01]   | `none`         | No statement blocks reads or writes                                          |
-|  [02]   | `queries`      | Reads wait for a brief lock at most, or writes alone wait                    |
-|  [03]   | `service`      | Table is rewritten or read through under a lock that stops reads             |
-|  [04]   | `unknown`      | Server does not run, replay failed, or an updated extension's script decides |
+For a new database on a running server, the engine reads `template1`. It reproduces the template catalog on a temporary server with the running image, locale, settings and extensions. It creates the requested roles there and applies pending database settings and extension changes. If the catalog differs or the SQL fails, the engine refuses the request before creating the real roles and database.
 
-That copy has no rows, so some failures show only in the apply: a `NOT NULL` column without a default on a table with rows, a value the new type cannot hold, or duplicates under a new unique index. For a new database, the plan lists the files and does not run them.
+Plans show the first schema changes and hazards. A saved plan fixes those steps and the target catalog. If a database disappears, a saved plan to update it cannot recreate it.
+
+For an existing database, the engine compares the live catalog with the objects the files declare under the requested settings and extensions. It can skip the temporary server when the SQL filenames and bytes, live definitions and server inputs match the last successful apply and no setting or extension change is pending.
+
+Lock rehearsal runs only for changes to an existing, nonempty schema. The engine uses a copy without rows and the extensions the running image can resolve. A new image can change the result.
+
+| [INDEX] | [INTERRUPTION] | [CONDITION]                                                                |
+| :-----: | :------------- | :------------------------------------------------------------------------- |
+|  [01]   | `none`         | No reported lock blocks reads or writes                                    |
+|  [02]   | `queries`      | Lock blocks writes alone or blocks reads during a definition change        |
+|  [03]   | `service`      | Scan or rewrite holds a lock that stops reads                              |
+|  [04]   | `unknown`      | Comparison or lock rehearsal failed, or an installed extension will update |
+
+Unresolved schema comparisons or lock rehearsals prevent saving an executable plan. Rehearsal cannot expose failures that depend on stored rows. A populated table can reject a new `NOT NULL` column without a default, values can fail a cast and duplicates can prevent a unique index.
 
 ### [03.3]-[EXECUTION]
 
-1. New enum values are added and unusable indexes dropped, one by one
-2. Everything else that needs no scan runs in one transaction. A change that only adds new objects, as the first one does, commits every 64 statements
-3. Indexes build and constraints validate one by one, while reads and writes continue
+After preparing the database, `apply` reads the live catalog again to determine the remaining work.
 
-Some work cannot run beside writes and stays in the transaction: exclusion constraints, indexes on partitioned tables, column types that rewrite the table, and materialized views, which are built again when their query changes.
+1. Add enum values and remove obsolete invalid indexes in separate statements
+2. Apply dependent schema changes in a transaction. Additions confined to new top-level objects commit in groups of up to 64 statements
+3. Build eligible indexes concurrently and validate eligible constraints separately
 
-PostgreSQL holds a lock on each new table until its transaction commits, and 2,000 tables in one can exceed `max_locks_per_transaction`. Commits in between let a folder of thousands of tables through without a change of that setting. Nothing uses the new objects yet, and they are created in the order they need each other, so a stopped change continues with the next apply. A change that also alters or drops something stays whole. If it exceeds the setting, PostgreSQL names it and nothing has changed. Add the new tables in an apply of their own then.
+After executing changes, the engine compares the catalog again and asks PgBouncer to reconnect. It does not wait for active transactions to release their connections. On success the engine records the declaration digest and a separate catalog fingerprint in the database. The digest covers SQL filenames and bytes.
 
-`lockTimeout` bounds how long each statement waits for a lock that blocks the app, 3 seconds unless stated. Other queries on the table queue behind that wait. When it runs out, the apply fails and you repeat it. Index builds and validations block nobody, so they wait for the transactions that were open when they began, without that limit.
+Exclusion constraints, indexes on partitioned tables, table rewrites and rebuilt materialized views can block queries. Their lock effects appear in the rehearsal.
+
+PostgreSQL holds object locks until commit. A transaction that exceeds the lock table's capacity rolls back. Apply large additions separately from changes that alter or drop existing objects.
+
+`lockTimeout` limits each lock wait in a transaction group to 3 seconds by default. Queries can queue behind that wait. Concurrent index operations and separate constraint validations run without that limit.
 
 ### [03.4]-[LOSSES]
 
-Apply refuses a change that loses data, or shows rows to more readers, until `allow` names its kind. That refusal names each kind and object, as in `requires approval of drop-column at public.orders.note`.
+Schema plans identify refused losses and increases in row access by kind and object, for example `drop-column at public.orders.note`. Adding `'drop-column'` to `structure.allow` permits every matching change in the database on every apply until you remove it. [Protection](definition.md#022-protection) does not override that choice.
 
-- Allowed kinds cover every object of the database, at every apply, until you remove them from `allow`
-- Renamed tables and columns count as a drop and a new, empty object. Allowing the drop deletes the values
-- `alter-column-type` casts every value of a column. Casts cut values without an error: `varchar(10)` keeps 10 characters, and `date` loses the time
-- `restart-sequence` restarts a sequence when its position lies outside its new limits
-- `expose-rows` shows rows to more readers, through row security, `security_invoker` of a view, a policy or a function that policies call
-- Tables that stop inheriting drop what they had from that parent, unless their own statement names it. Columns need `drop-column`
-- Indexes, constraints, views, functions, triggers and permissive policies that the folder lacks are dropped without `allow`, those made by hand too
-- Some changes stay refused whatever `allow` says, such as removing an enum value while a column uses the type
+- Renaming a table or column in a declaration creates an empty replacement and drops the former object if allowed
+- Dropping or replacing an ordinary or stored generated column on a retained table requires `drop-column`
+- Virtual columns store no values. Conversion to an ordinary column creates a replacement without copying computed values
+- `alter-column-type` casts the values. A cast to `varchar(10)` can silently keep only 10 characters. A cast to `date` loses the time
+- `restart-sequence` covers a position outside new bounds, even after `setval` with `false` moves the next value away from the start
+- Tables that stop inheriting lose inherited definitions absent from their own declaration
+- Indexes, constraints, views, functions, triggers and permissive policies absent from the desired catalog can be dropped without `allow`
+- `allow` cannot enable unsupported changes like removing an enum value while a column uses the type
 
-To rename a column, deploy the new one with code that writes both. In the next release, copy the former values in a `release` task and read the new column. Drop the old one once no running version uses it.
+Remove the declared expression to convert a stored generated column to an ordinary one. [`DROP EXPRESSION`](https://www.postgresql.org/docs/19/sql-altertable.html) keeps existing values and stops computing new ones.
+
+`expose-rows` covers disabling row security or removing `FORCE ROW LEVEL SECURITY`. On a table with row security, the engine compares the roles and `USING` conditions of `SELECT` and `ALL` policies. It flags a new permissive condition, the loss of a restrictive one or a change to a routine an existing policy directly references. The plan lists the writer and reader roles under `schema.select`. This comparison cannot determine which rows a user will see.
+
+PostgreSQL normally applies the [view owner's policies](https://www.postgresql.org/docs/19/sql-createview.html). A new or changed view using its owner's rights requires `expose-rows` when it directly references a table with row security. This includes materialized views and unchanged views that gain their first such dependency. Use `security_invoker` on an ordinary view for the caller's rights. Removing `security_invoker` or `security_barrier` also requires `expose-rows`.
 
 ### [03.5]-[ORDER_AND_FAILURE]
 
-Schemas change before the new version of an app starts. Its former version runs on the new schema until it is replaced, or for longer when the rollout fails. After a schema change, [rollback](releases.md#05-rollback) refuses the releases before it.
+Schemas change before new copies start. Former copies use the changed schema during rollout and after a failed release. [Rollback](releases.md#05-rollback) leaves committed schema and data changes in place. It can still change database settings and extensions.
 
-Add what new code needs in the same apply. Drop a column in an apply of its own, after the code that used it is gone.
+Rollback uses the applied schema independently of the checkout's SQL files. For a returning app, the release's declaration digest must match the deployment record and the database's recorded digest. Even a deployed change to a SQL comment can block rollback.
 
-| [INDEX] | [APPLY_STOPPED]                  | [DATABASE_HOLDS]                                                            |
-| :-----: | :------------------------------- | :-------------------------------------------------------------------------- |
-|  [01]   | Before the transaction committed | Former schema, with new enum values at most. A first one holds some tables  |
-|  [02]   | While an index was built         | New schema with an invalid index. Unique ones can already refuse duplicates |
-|  [03]   | While a constraint was validated | New schema with a constraint that binds new rows and not the old ones       |
+Live catalogs must also match the fingerprint recorded in the database. A missing fingerprint, a manual change to a table definition or a partially committed schema change can block rollback. The fingerprint excludes row data and current sequence positions. To run earlier declarations again, apply them as a new release.
 
-All schema changes of one server have 45 minutes together, after which the apply fails. In each case the new version of the app does not start. Correct the rows or the files, then repeat the apply. It compares again and does what is left, which includes building an invalid index anew.
+To rename a column, add the new column and deploy code that writes both. Once every writer does, copy missing values in a `release` task and switch reads. Drop the old column after all code that uses it has retired.
+
+| [INDEX] | [APPLY_STOPPED]                 | [DATABASE_HOLDS]                                                      |
+| :-----: | :------------------------------ | :-------------------------------------------------------------------- |
+|  [01]   | Before a transaction commits    | Earlier commits, including separate enum additions and index removals |
+|  [02]   | During a concurrent index build | Earlier commits and possibly an invalid index                         |
+|  [03]   | During constraint validation    | Constraint applies to new writes. Existing rows await validation      |
+
+If a DDL statement fails, the engine reports the statement and its error. A fresh comparison lists the remaining SQL, confirms a match or explains why the remaining work is unknown. The [library](../../crates/databases/postgres/README.md#03-declared_schemas) exposes this result in `PostgresError::SchemaApply`. A failure between statements can identify only the planned changes. A PgBouncer reconnect error appears alongside the original failure.
+
+Execution or reconnect errors prevent recording the new fingerprint and starting the new app version, even when the catalog matches. A [worker interruption](releases.md#031-results) can prevent the comparison or its report. Earlier commits remain. An [invalid unique index](https://www.postgresql.org/docs/19/sql-createindex.html) can already reject duplicates. Correct the cause and rerun `apply`. It rereads the catalog and can rebuild the index.
+
+To resume a saved plan for a live schema, the remaining groups must match the end of the reviewed sequence. The engine compares the target catalog and the recorded definitions of objects at risk. New hazards, new locks or a change in lock order require another plan. If the first remaining step builds an index, it can discard a matching invalid index before retrying.
 
 ## [04]-[SERVER]
 
 ### [04.1]-[MEMORY]
 
-On a named machine, a server gets 512 MiB and an equal share of the memory that no workload claims. `shared_buffers` takes 25% of that, `effective_cache_size` 75% and `maintenance_work_mem` 6%. Processes without `memory` claim nothing, so state it for those beside a database, or both compete for it. Memory that other projects or programs of the machine hold is not taken off, as each change of it would restart the server. State `shared_buffers` where projects share a machine.
+Placement reserves 512 MiB for a PostgreSQL instance without a memory declaration. On a named machine, those instances divide the memory left after declared workloads. Processes without a declared limit, other projects and host programs can compete for the same memory.
 
-Shares change when a workload or server joins or leaves the machine. They are rounded down in steps of 6 to 12%, so most small changes restart nothing. Settings you state take precedence. Local servers keep PostgreSQL's own defaults.
+Set `memory` and `cpus` on an instance to limit its server container. The engine rounds the budget down to avoid restarts for small changes. It sets `shared_buffers` to 25%, `effective_cache_size` to 75% and `maintenance_work_mem` to one sixteenth of the budget, bounded between 64 MiB and 2 GiB. Explicit settings take precedence. Local servers without a memory budget keep PostgreSQL's defaults.
 
 ### [04.2]-[SETTINGS]
 
-`postgres` in the options of an environment or of `local` holds settings for all of its servers. `settings` on a database holds defaults for its sessions, and refuses settings that belong to the server.
+`postgres` in environment options or in `local(...)` sets startup defaults. Instance `settings` override them. Set `volume` on the instance to mount its data directory on a declared volume. Use `settings` on the database request for session defaults. The engine reserves settings needed to start and manage the server.
 
-- `idle_in_transaction_session_timeout` ends a session after one idle minute in a transaction. Both levels accept another value, or `0` for none
-- Temporary files of all databases share half of the free disk, divided among their sessions. Queries past their part fail
-- `limits.tempFilePercent` gives one database its own percentage of the free disk
-- Changed database settings reach pooled connections with the apply, and direct sessions once they reconnect
+- `idle_in_transaction_session_timeout` defaults to one minute. Set it to `0` to allow an idle transaction to continue
+- By default the engine divides half the measured free disk among sessions for temporary files
+- `limits.tempFilePercent` gives one database its own percentage to divide. Queries over their session's limit fail
+- Apply reconnects pooled sessions to change their defaults. Direct sessions take the changes on reconnect
 
 ### [04.3]-[RESTARTS]
 
-Restarts end the sessions of every database on the server. Plans state the interruption `service` and name the settings, as in `restart for shared_buffers`. These changes cause one:
-- Another step of the memory share
-- Server settings PostgreSQL reads at its start, such as `max_connections`
-- First use of an extension that loads at the start, such as `pg_stat_statements`, `pg_cron`, `pg_textsearch` or `vchord`
-- First use of a spatial extension, which needs the image with PostGIS
-- Engine releases with another PostgreSQL image
+Restarts end sessions for every database on the instance. Plans report `interruption: service`. A new image or startup setting can trigger one. Examples include changed `shared_buffers` or `max_connections`, the first preload of `pg_stat_statements`, `pg_textsearch` or `vchord`, and a switch to the image with PostGIS.
 
 ## [05]-[EXTENSIONS]
 
-This [image](../../images/postgres/image.nix) shows the extensions a server on a machine holds. Dependencies come with the extension you list. `timescaledb`, `pg_repack` and `pg_squeeze` are not in it and are refused.
+List extension names under `extensions`, or use `{ name, version }` to pin a version. The [bundled images](../../images/postgres/image.nix) supply PostgreSQL 19 and standard or spatial extensions. The server catalog resolves versions, update paths and dependencies. The images omit `timescaledb`, `pg_repack` and `pg_squeeze`.
 
-- Extensions without a version follow the server's default. Newer images update them, and the plan calls the interruption `unknown`
-- After such an update, indexes and stored values that the extension computed stay as they were. Plans list the indexes under `outdatedIndexes`
-- `zirbana reindex production` rebuilds the listed indexes beside reads and writes. `--instance` and `--database` select one database
-- Read the release notes of the extension for whether its indexes need that
-- PostGIS is at 3.7.1 in the image. Its [notes](https://github.com/postgis/postgis/blob/3.7.1/NEWS) ask to `REINDEX` some `geography` indexes
-- Lines and areas with a vertex at ±180° or a pole need `UPDATE t SET g = g::geometry::geography` before that `REINDEX`
-- Generated columns and materialized views can hold values from before the update. No list shows them, so write or refresh them yourself
-- `pg_cron` and `pg_net` work in one database of a server. Another database is refused, also after the first one stopped asking
-- Extensions you no longer list stay installed with their data and libraries
-- When a new image sorts text differently, apply rebuilds the affected indexes beside reads and writes
-- Rebuilding the index of an exclusion constraint blocks its table
+- Unpinned extensions follow the default in the server catalog. Plans report an extension update's interruption as `unknown`
+- Plans can list indexes that depend on an updated extension under `outdatedIndexes`
+- `zirbana reindex` rebuilds outdated indexes locally. Use `zirbana reindex production` for a deployment on your machines
+- Pass `--instance` and `--database` together to select one database
+- Reindexing an exclusion constraint can block its table
+- Extension updates leave generated values and materialized views as stored. Follow the extension's release notes for rewrites and refreshes
+- `pg_cron` and `pg_net` each bind to one database per server. That binding stays with a retained database
+- Extensions left out of later definitions remain installed with their data and libraries
+- Collation version changes make `apply` rebuild affected indexes
+
+For [PostGIS 3.7.1](https://github.com/postgis/postgis/blob/3.7.1/NEWS), recast stored non-point `geography` values with a vertex at longitude ±180° or a pole before reindexing. Use `UPDATE t SET g = g::geometry::geography` on the affected rows.
+
+In the library, `Server::repack` runs PostgreSQL 19's native [`REPACK`](https://www.postgresql.org/docs/19/sql-repack.html) concurrently. `Server::vacuum_priorities` reads autovacuum scores.
 
 ## [06]-[HOSTED_SERVERS]
 
-`hosted` on an environment or an instance orders a server at a supplier. It has one node and the newest major version offered, unless the instance states `major`. Logins, grants, extensions and database settings work as above.
+`hosted` on a backend, environment or instance selects a managed PostgreSQL supplier. New orders use one node and the newest major in the offer unless the instance states `major`. The offer can differ from the bundled PostgreSQL 19. The engine keeps the recorded major and manages logins, grants and session defaults per database.
 
 | [INDEX] | [CHOICE]                                                                    | [SERVER]           | [POOL_URL_REACHES]       |
 | :-----: | :-------------------------------------------------------------------------- | :----------------- | :----------------------- |
@@ -167,61 +197,66 @@ This [image](../../images/postgres/image.nix) shows the extensions a server on a
 |  [03]   | `google.cloudSql({ project, region, tier })`                                | Cloud SQL          | Server                   |
 |  [04]   | `azure.flexibleServer({ subscription, region, resourceGroup, tier, size })` | Flexible Server    | Server                   |
 
-Suppliers without a pool leave pooling to the driver of the app, and PostgreSQL refuses a session past the share of its login. No order was ever sent to a real account of AWS, Google Cloud or Azure, so try one before you depend on it.
+Where `poolUrl` reaches the server, pool connections in the app. The [managed databases library](../../crates/databases/managed-databases/README.md) exposes offers, server changes, backup lookup and restore without a project.
 
-DigitalOcean and RDS name the login of the administrator. For Cloud SQL and Azure, the engine draws its password before the order and keeps it in the state. Servers it did not order are refused there under `existing` and `adopt`, as nobody tells their password.
+DigitalOcean supplies an administrator login. RDS supplies one when it manages the password. For Cloud SQL and Azure, the engine records the [administrator password](security.md#042-service_credentials) before ordering. It refuses `existing` and `adopt` without that record.
 
 ### [06.1]-[ADMISSION]
 
-Machines of the environment that run an app of the server can connect to it, and nobody else. The engine admits them itself: a Droplet by its ID at DigitalOcean, any other machine by its public IPv4 addresses. Those of releases it can still return to stay admitted, so an app that moves keeps its connection.
+For suppliers with `admits`, the engine admits machines of the apps and releases kept for rollback. DigitalOcean accepts Droplet IDs in the same account. Other machines use public IPv4 addresses.
 
-`admits: ['203.0.113.0/24', 'runner']` adds IPv4 ranges, and the public address of the computer that applies.
+`admits: ['203.0.113.0/24', 'runner']` adds a range and keeps the applying computer's public address between runs.
 
-- Changes show in the plan as `accepts` and `closes`, also after somebody edited the rules at the supplier. The next apply undoes such edits
-- Each run, and `destroy` while it plans, admits its own address and withdraws it afterwards. It asks `checkip.amazonaws.com` for that address
-- After a killed run, that address stays until the next apply closes it, which the plan shows
-- `runner` keeps the address admitted between runs, as for `psql` on your computer. Every apply replaces it with the present one
-- Machines without a public IPv4 address are refused until `admits` states a range. State the address they connect from, such as that of their gateway
-- DigitalOcean opens a cluster without rules to everybody. The engine leaves its own address as a rule where no other would be left
-- `0.0.0.0/0` admits every address, and the plan notes that passwords and TLS alone protect the server then
-- `adopt` closes everything else that could connect, and the plan names it
-- `existing` changes no rule, and refuses a range of `admits` that the server shuts out
+- Plans report source changes as `accepts` and `closes`. Adoption can remove sources at the supplier outside the declared set
+- Database work can admit the operator temporarily, even during a deletion plan. Interrupted cleanup can leave that address until the next apply
+- For a machine without public IPv4, declare the range it connects from, for example its gateway's address
+- DigitalOcean lists keep one source to prevent an empty list from opening the server to everyone
+- `0.0.0.0/0` opens the server to every IPv4 address and appears in the plan
+- `existing` leaves access rules in place and refuses a declared range they exclude
 
-RDS admits by security group and has no `admits`. `securityGroups: ['sg-0a1b']` names groups you made, and one of them has to admit the machines and the computer that applies. Without it, the server joins the default group of the VPC, which admits its own members alone.
+RDS uses `securityGroups`. Supply groups that grant access to the apps' machines and to the operator. Omitting the field uses the default group of the VPC.
 
 ### [06.2]-[CONNECTION]
 
-Apps connect through the public address. Their containers hold the certificate authority of the server as `/etc/ssl/<instance>.pem`, and each URL ends in `sslmode=verify-full&sslrootcert=` with that path. Cloud SQL is reached by an IP address, which its certificate does not name. Its URLs state `verify-ca`, and the authority belongs to that server alone. For Azure the engine has no authority, so its URLs state `require`, which encrypts and does not verify the server. Drivers that ignore both, such as `tokio-postgres`, need the file in their own TLS settings.
+Apps reach the public endpoint over TLS. When the supplier returns a certificate authority, the engine supplies its file at `/etc/ssl/<instance>.pem`. URLs use `verify-full` with a hostname and `verify-ca` with an IP address. Without a supplier authority, Azure URLs use `require`, which encrypts the connection without authenticating the server. Drivers that do not load the authority from the URL need it in their TLS configuration.
 
 | [INDEX] | [REQUEST]                                | [RESULT]                                                                            |
 | :-----: | :--------------------------------------- | :---------------------------------------------------------------------------------- |
-|  [01]   | `structure`, queues or streams           | Refused. App or migration tool creates the tables                                   |
-|  [02]   | Extension on a server not yet ordered    | Refused before the purchase. Apply without it, then add it                          |
-|  [03]   | Another size                             | Resizes the server, which interrupts connections. Nodes stay                        |
+|  [01]   | `structure`, queues or streams           | Refused. Apps can create tables in a database they own                              |
+|  [02]   | Extension on a server not yet ordered    | Refused before purchase. Use a server with a known extension catalog                |
+|  [03]   | Another size                             | Resizes the server and interrupts connections. Node count stays the same            |
 |  [04]   | Another supplier, region, account, major | Refused, as is a move to or from a machine                                          |
-|  [05]   | `postgres` settings of the environment   | Not applied                                                                         |
-|  [06]   | Deletion of the server                   | Deletes the backups at DigitalOcean. The others keep a last copy                    |
+|  [05]   | `postgres` settings of the environment   | Self-hosted servers only                                                            |
+|  [06]   | Deletion of the server                   | DigitalOcean deletes its backups. Other suppliers can retain copies                 |
 |  [07]   | Return to a backup or a time             | [`backup restore`](backup-and-movement.md#052-hosted_databases) orders a new server |
 
-Plans do not read databases on a hosted server, so a change to one has the interruption `unknown`.
+Planning reads the supplier's server and access rules. Individual database changes report an unknown interruption as the planner does not read hosted catalogs.
+
+Deletion requests a final RDS snapshot for a primary and a final Cloud SQL backup. RDS can retain automated backups on failure. Azure offers recovery for five days after removal. [Retained copies](../../crates/databases/managed-databases/README.md#02-suppliers) can incur charges.
 
 ## [07]-[NAMED_QUERIES]
 
-[Named queries](../SHAPE.md#03-app_access) get their types from PostgreSQL. Generation parses each statement and does not run it, so missing rights and refused values show only when the app runs the query.
+Set `queries` to a folder in a Node or Python app and run `zirbana generate`. PostgreSQL prepares each [named query](../SHAPE.md#03-app_access) as the app login in a temporary database with the declared schema and extensions. Preparation describes parameters and columns. Privilege and data errors can first emerge when the app runs the query.
 
-- Transforms of a Postgres.js client do not apply, and columns keep their SQL names
-- Dates of `infinity` arrive in Node as the number `Infinity`, which the type `Date` leaves out
-- Psycopg cursors with `row_factory=class_row(queries.db.SearchRow)`, and `class_row` from `psycopg.rows`, return rows with typed columns
+- Node query functions use a Postgres.js client or transaction. Columns keep SQL names and bypass client name transforms
+- Give duplicate result columns distinct SQL aliases. Rename Python query files that generate the same row name
+- For typed rows, import `class_row` from `psycopg.rows` and give `RawCursor` a `row_factory=class_row(queries.db.SearchRow)` for `db.search`
+- Descriptions map domains to their base types. Custom types rely on driver codecs, and Node's `Date` annotation omits the `Infinity` value
 
 ## [08]-[NOT_BUILT]
 
-Nothing runs a standby, fails over, streams changes or upgrades a server to another major version.
+- Inspect an existing schema before adoption. Record exclusions so omitted objects do not become accidental drops
+- Declare renames by former and new identity, including signatures of overloaded routines. Similar names cannot establish where data belongs
+- Online backfills need a stable key order and progress committed with the rows. Keep both representations through the rollback window
+- Record the objects and types each release needs so a compatible schema addition can permit rollback
+- Retire partitions by declared age. Finish an interrupted concurrent detach before starting another
+- Query generators need enum labels, array elements and other catalog types to match the values that drivers return
+- Resolve PostgreSQL 19 and required extensions per offer before ordering. Distinguish unknown availability from an unsupported choice
+- Hosted schema plans need a temporary database on the selected server to match its extensions, settings and collation
+- Give change streams a snapshot and matching WAL position. Acknowledge commits after the consumer stores them
+- Bound slot retention to protect the primary's disk. A lost slot requires a new snapshot
+- Major upgrades need the [movement protocol](backup-and-movement.md#07-not_built), including a retained source and an explicit cutover
 
-- Renames are stated as a mapping from the former name. Guesses from similar columns can put values under the wrong name
-- Schemas on hosted servers are compared in a scratch database on the same server, which the engine creates for the plan and drops after it
-- Versions, extensions and collations match there. A server started elsewhere lacks the supplier's extensions, and can sort text differently
-- Standbys are promoted only after the former primary can no longer write. Neither an expired claim nor a lost connection proves that
-- Read URLs move to a replica only where the definition accepts its lag. Readers of their own writes wait for them or use the primary
-- Change streams acknowledge a commit after the consumer stored it. After a lost slot they start again from a snapshot
-- Replication slots limit the log they retain, as a stopped consumer otherwise fills the primary's disk
-- Major upgrades keep the former server, and go back as a [move](backup-and-movement.md#07-not_built) does
+Place standbys where they can survive loss of the primary. For acknowledged writes that must survive, wait for a [synchronous flush](https://www.postgresql.org/docs/19/warm-standby.html) there. Promotion requires proof that the former primary cannot write. After asynchronous replication, compare durable replica positions with known commits and report any uncertain loss.
+
+Route reads to a replica only when the app accepts its lag. Capture a WAL position after the write commits. On a physical standby of the same system and timeline, use PostgreSQL 19's [`WAIT FOR LSN`](https://www.postgresql.org/docs/19/sql-wait.html) in `standby_replay` mode before taking the read snapshot. Use the primary on timeout or a change of timeline.

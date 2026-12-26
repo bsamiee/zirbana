@@ -31,7 +31,7 @@ fn edited(running: bool, settings: &[(&str, Value)]) -> Change {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::decimal_units_fall_to_a_whole_mebibyte(docker(Some(const { NonZero::new(4).unwrap() }), Some(const { NonZero::new(6_000_000_000).unwrap() })), Some(4), "5999951872")]
+#[case::decimal_units_round_up_to_a_whole_mebibyte(docker(Some(const { NonZero::new(4).unwrap() }), Some(const { NonZero::new(6_000_000_000).unwrap() })), Some(4), "6001000448")]
 #[case::under_a_mebibyte_takes_one(docker(None, Some(const { NonZero::new(1_000).unwrap() })), None, "1048576")]
 fn guest_size_is_stated_in_whole_mebibytes(#[case] stated: Docker, #[case] cpus: Option<u64>, #[case] memory: &str) {
     let written = configuration(&stated).template();

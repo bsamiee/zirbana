@@ -45,12 +45,6 @@ const SOCKET: &str = "sock/docker.sock";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Default)]
-pub struct Needed {
-    pub needs_tools: bool,
-    pub change: Option<Change>,
-}
-
 pub(super) struct Guest<'run> {
     pub(super) asked: zirbana::local::Docker,
     home: PathBuf,
@@ -72,10 +66,11 @@ fn endpoint(home: EngineHome<'_>) -> Result<Option<PathBuf>, DockerError> {
 }
 
 pub fn host(home: EngineHome<'_>) -> Result<Host, DockerError> {
+    let local = |path: PathBuf| fs_err::canonicalize(&path).unwrap_or(path);
     Ok(match (endpoint(home)?, SYSTEM) {
-        (Some(socket), _) => Host::socket(&socket),
-        (None, Os::Linux) => Host::socket(SYSTEM_SOCKET.as_ref()),
-        (None, Os::Macos) => Host::VirtualMachine(home.path(Location::Guest).join(SOCKET).into()),
+        (Some(socket), _) => Host::Socket(local(socket).into()),
+        (None, Os::Linux) => Host::Socket(local(PathBuf::from(SYSTEM_SOCKET)).into()),
+        (None, Os::Macos) => Host::VirtualMachine(local(home.path(Location::Guest).join(SOCKET)).into()),
     })
 }
 
@@ -149,13 +144,11 @@ fn waits() -> ExponentialBuilder {
 // --- [VIRTUAL_MACHINE]
 
 #[must_use]
-pub fn largest(asked: &[zirbana::local::Docker]) -> zirbana::local::Docker {
+pub fn largest(asked: &[zirbana::local::Docker], host_cpus: u32, host_memory: u64) -> zirbana::local::Docker {
     fn most<T: Copy + Ord>(asked: impl Iterator<Item = Option<T>>, default: Option<T>) -> Option<T> { asked.max_by_key(|size| (size.or(default), size.is_none())).flatten() }
-    zirbana::local::Docker {
-        cpus: most(asked.iter().map(|held| held.cpus), DEFAULT_CPUS),
-        memory: most(asked.iter().map(|held| held.memory), DEFAULT_MEMORY.map(Size)),
-        start: asked.iter().find_map(|held| held.start),
-    }
+    let cpus = DEFAULT_CPUS.and_then(|cap| NonZero::new(cap.get().min(u16::try_from(host_cpus).unwrap_or(u16::MAX))));
+    let memory = DEFAULT_MEMORY.and_then(|cap| NonZero::new(cap.get().min(host_memory / 2))).map(Size);
+    zirbana::local::Docker { cpus: most(asked.iter().map(|held| held.cpus), cpus), memory: most(asked.iter().map(|held| held.memory), memory), start: asked.iter().find_map(|held| held.start) }
 }
 
 #[must_use]
@@ -228,54 +221,62 @@ impl<'run> Guest<'run> {
         Lima::new(home.path(Location::Limactl), home.path(Location::Directory(Directory::Lima)), path)
     }
 
-    async fn shared(&self) -> Result<zirbana::local::Docker, DeploymentError> {
-        let others = checkouts::recorded(EngineHome::User(&self.home)).await?.into_iter().filter(|(project, _)| *project != self.project.name);
-        let asked = others.map(async |(_, held)| {
-            let is_gone = held.is_gone().await.unwrap_or(false);
-            held.guest.filter(|_| !is_gone)
+    async fn shared(&self) -> Result<(zirbana::local::Docker, Vec<(PathBuf, zirbana::local::Docker)>), DeploymentError> {
+        let checkouts = checkouts::recorded(EngineHome::User(&self.home)).await?;
+        let remaining = checkouts.into_iter().filter(|(project, _)| *project != self.project.name).map(async |(_, held)| {
+            let settings = held.guest?;
+            (!held.is_gone().await.unwrap_or(false)).then(|| (PathBuf::from(held.folder), settings))
         });
-        Ok(largest(&iter::chain([self.asked], join_all(asked).await.into_iter().flatten()).collect::<Vec<_>>()))
+        let others = join_all(remaining).await.into_iter().flatten().collect::<Vec<_>>();
+        let asked = iter::chain([self.asked], others.iter().map(|(_, requested)| *requested)).collect::<Vec<_>>();
+        let mixed = asked.iter().any(|held| held.cpus.is_some() != self.asked.cpus.is_some() || held.memory.is_some() != self.asked.memory.is_some());
+        let host = OptionFuture::from(mixed.then(async || zirbana_machine::facts::Host::observe(&Machine::Local).await)).await.transpose()?;
+        let cpus = host.as_ref().and_then(|host| host.cpus.0.as_ref().ok()).map_or(0, |cpus| cpus.get());
+        let memory = host.and_then(|host| host.memory.0.ok()).map_or(0, |memory| memory.total.get());
+        Ok((largest(&asked, cpus, memory), others))
     }
 
     pub(super) async fn effects(&self) -> Result<Vec<Effect>, DeploymentError> {
-        let settings = self.shared().await?;
+        let (settings, others) = self.shared().await?;
         let changing = async {
-            let needed = self.needed(&settings).await?;
-            let alone = OptionFuture::from((settings != self.asked).then(|| self.needed(&self.asked))).await.transpose()?;
-            let stopped = OptionFuture::from(needed.change.as_ref().map(|change| self.stopped(change))).await.transpose()?;
-            Ok::<_, DeploymentError>(local::guest(&needed, &stopped.unwrap_or_default(), alone.is_some_and(|alone| alone.change != needed.change)))
+            let home = EngineHome::User(&self.home).path(Location::LimaRelease);
+            let (installed, change) = tokio::join!(Lima::is_installed(&home), self.change(&settings));
+            let change = change?;
+            let stopped = OptionFuture::from(change.as_ref().map(|change| self.stopped(change))).await.transpose()?;
+            let shared = others
+                .iter()
+                .flat_map(|(folder, request)| {
+                    let cpus =
+                        (request.cpus == settings.cpus && settings.cpus != self.asked.cpus).then(|| settings.cpus.map_or_else(|| "default CPU count".to_owned(), |count| format!("{count} CPUs")));
+                    let memory = (request.memory == settings.memory && settings.memory != self.asked.memory)
+                        .then(|| settings.memory.map_or_else(|| "default memory".to_owned(), |Size(size)| format!("{} of memory", bytesize::ByteSize(size.get()))));
+                    [cpus, memory].into_iter().flatten().map(move |size| format!("{size} for `{}`", folder.display()))
+                })
+                .collect::<Vec<_>>();
+            Ok::<_, DeploymentError>(local::guest(!installed?, change.as_ref(), &stopped.unwrap_or_default(), &shared))
         };
         let (changing, agent) = tokio::join!(changing, self.login(settings.start));
         let (changing, agent) = both(changing, agent)?;
         Ok(changing.into_iter().chain(local::supervised("daemon", &agent)).collect())
     }
 
-    async fn needed(&self, settings: &zirbana::local::Docker) -> Result<Needed, DeploymentError> {
+    async fn change(&self, settings: &zirbana::local::Docker) -> Result<Option<Change>, DeploymentError> {
         let lima = self.lima(self.path)?;
-        let change = match (|| lima.instance(LIMA_INSTANCE)).retry(waits()).when(|failure| matches!(failure, LimaError::Busy { .. })).await {
-            Err(LimaError::NotInstalled { .. }) => None,
-            Ok(None) => Some(Change::Create),
-            Ok(held) => Some(provisioned(settings, held.as_ref()).await?.change(held.as_ref())).filter(|change| !matches!(change, Change::Unchanged)),
-            Err(unread) => return Err(unread.into()),
-        };
-        Ok(Needed { needs_tools: !fs_err::tokio::try_exists(EngineHome::User(&self.home).path(Location::Limactl)).await?, change })
+        match (|| lima.instance(LIMA_INSTANCE)).retry(waits()).when(|failure| matches!(failure, LimaError::Busy { .. })).await {
+            Err(LimaError::NotInstalled { .. }) => Ok(None),
+            Ok(None) => Ok(Some(Change::Create)),
+            Ok(held) => Ok(Some(provisioned(settings, held.as_ref()).await?.change(held.as_ref())).filter(|change| !matches!(change, Change::Unchanged))),
+            Err(unread) => Err(unread.into()),
+        }
     }
 
     pub(super) async fn converge(&self, bound: NonZero<usize>) -> Result<(), DeploymentError> {
         let (home, services) = (EngineHome::User(&self.home), manager(Machine::Local, &self.home));
         let _starting = Lock::acquire_async(home.path(Location::GuestLock), Access::Exclusive).await?;
         services.recover(&service_name("lima"), bound).await?;
-        let settings = self.shared().await?;
-        let found = self.needed(&settings).await?;
-        if found.needs_tools || found.change.is_some() {
-            services.apply(&self.login(None).await?, bound).await?;
-            Lima::install(&home.path(Location::LimaRelease)).await?;
-        }
-        let change = match found {
-            Needed { needs_tools: true, change: None } => self.needed(&settings).await?.change,
-            Needed { change, .. } => change,
-        };
-        if let Some(change) = change {
+        let (settings, _) = self.shared().await?;
+        Lima::install(&home.path(Location::LimaRelease)).await?;
+        if let Some(change) = self.change(&settings).await? {
             let configuration = match change {
                 Change::Create => provisioned(&settings, None).await?,
                 _ => configuration(&settings),

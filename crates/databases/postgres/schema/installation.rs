@@ -95,8 +95,8 @@ impl SchemaObjects<'_> {
         let recorded = sqlx::query_scalar::<_, Option<String>>("SELECT obj_description(oid, 'pg_namespace') FROM pg_catalog.pg_namespace WHERE nspname = $1").bind(self.name);
         let Some(recorded) = recorded.fetch_optional(&mut *connection).await? else { return Ok(None) };
         let live = self.catalog(connection).await?;
-        let is_owned = self.identity_column.is_none_or(|IdentityColumn { table, name, data_type }| live.columns(table).any(|held| held == (name, data_type)));
-        let receipt = recorded.and_then(|text| PostgresError::decode::<Receipt>("comment", text.as_bytes()).ok()).filter(|receipt| is_owned && receipt.schema == self.name);
+        let is_owned = self.identity_column.is_none_or(|IdentityColumn { table, name, data_type }| live.columns(self.name, table).any(|held| held == (name, data_type)));
+        let receipt = recorded.and_then(|text| PostgresError::decode::<Receipt>("comment", serde_json::Deserializer::from_str(&text)).ok()).filter(|receipt| is_owned && receipt.schema == self.name);
         let receipt = receipt.ok_or_else(|| PostgresError::UnmanagedSchema { schema: self.name.to_owned() })?;
         let live = live.installed(&receipt.objects).map_err(Self::foreign)?;
         let is_current = receipt.signature == self.signature(&live) && self.exposed().fetch_optional(connection).await?.is_none();

@@ -1,5 +1,5 @@
 use core::{error::Error, fmt, marker::PhantomData, num::NonZero, ops::Deref, str::FromStr};
-use std::{env, ffi::OsString};
+use std::{borrow::Cow, env, ffi::OsString};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -11,19 +11,19 @@ pub trait Value: Sized {
 
 #[macro_export]
 macro_rules! record {
-    ($($(#[$record_attr:meta])* pub struct $name:ident {
-        $($(#[$field_attr:meta])* $field:ident: $ty:ty = $suffix:literal,)*
+    ($($(#[$record_attr:meta])* $visibility:vis struct $name:ident {
+        $($(#[$field_attr:meta])* $field:ident: $ty:ty = $suffix:literal),* $(,)?
     })*) => {$(
         $(#[$record_attr])*
         #[derive(Debug, Clone, PartialEq, Eq)]
-        pub struct $name {
-            $($(#[$field_attr])* pub $field: $ty,)*
+        $visibility struct $name {
+            $($(#[$field_attr])* $visibility $field: $ty,)*
         }
 
         impl Value for $name {
-            fn read(variables: &mut Variables<'_>) -> Option<Self> {
+            fn read(variables: &mut Variables<'_>) -> ::core::option::Option<Self> {
                 $(let $field = variables.property($suffix);)*
-                Some(Self { $($field: $field?,)* })
+                ::core::option::Option::Some(Self { $($field: $field?,)* })
             }
         }
     )*};
@@ -56,35 +56,36 @@ impl<T: Value> Resource<T> {
 
     pub fn read_from<S: Into<OsString>>(
         &self,
-        source: impl Fn(&str) -> Option<S>,
+        mut source: impl FnMut(&str) -> Option<S>,
     ) -> Result<T, Unset> {
-        let mut faults = Vec::new();
-        T::read(&mut Variables {
-            source: &|name| source(name).map(Into::into),
-            name: self.variable,
-            faults: &mut faults,
-        })
-        .ok_or(Unset {
+        let mut variables = Variables {
+            source: &mut |name| source(name).map(Into::into),
+            name: Cow::Borrowed(self.variable),
+            faults: Vec::new(),
+        };
+        T::read(&mut variables).ok_or(Unset {
             app: self.app,
-            faults,
+            faults: variables.faults,
             is_environment: false,
         })
     }
 }
 
 pub struct Variables<'read> {
-    source: &'read dyn Fn(&str) -> Option<OsString>,
-    name: &'read str,
-    faults: &'read mut Vec<Fault>,
+    source: &'read mut dyn FnMut(&str) -> Option<OsString>,
+    name: Cow<'read, str>,
+    faults: Vec<Fault>,
 }
 
 impl Variables<'_> {
     pub fn property<T: Value>(&mut self, suffix: &str) -> Option<T> {
-        T::read(&mut Variables {
-            source: self.source,
-            name: &format!("{}_{suffix}", self.name),
-            faults: self.faults,
-        })
+        let prefix = self.name.len();
+        let name = self.name.to_mut();
+        name.push('_');
+        name.push_str(suffix);
+        let value = T::read(self);
+        self.name.to_mut().truncate(prefix);
+        value
     }
 
     pub fn parsed<T>(
@@ -98,7 +99,7 @@ impl Variables<'_> {
 
     fn reject<T>(&mut self, reason: Reason) -> Option<T> {
         self.faults.push(Fault {
-            variable: self.name.to_owned(),
+            variable: self.name.to_string(),
             reason,
         });
         None
@@ -166,8 +167,8 @@ impl fmt::Display for Unset {
                     ": start it with `zirbana exec app:{app} -- <command>`"
                 )
             })
-            .transpose()?;
-        Ok(())
+            .transpose()
+            .map(drop)
     }
 }
 
@@ -214,7 +215,7 @@ impl Value for Secret {
 
 impl Value for String {
     fn read(variables: &mut Variables<'_>) -> Option<Self> {
-        match (variables.source)(variables.name).map(OsString::into_string) {
+        match (variables.source)(&variables.name).map(OsString::into_string) {
             Some(Ok(text)) => Some(text),
             Some(Err(_)) => variables.reject(Reason::NotUnicode),
             None => variables.reject(Reason::Missing),

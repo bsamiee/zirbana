@@ -13,6 +13,7 @@ use crate::{connection::pauses, errors::PostgresError, installation::REVISION};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SettingChanges {
     pub reload: BTreeSet<String>,
     pub restart: BTreeSet<String>,

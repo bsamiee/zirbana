@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
+
 use zirbana::app::App;
+use zirbana::errors::grouped;
 use zirbana_postgres::statements::{Description, Type};
 
 use crate::{Target, python, typescript, variables::Variables};
@@ -12,7 +15,9 @@ pub struct Query<'app> {
     pub description: Description,
 }
 
-impl Query<'_> {
+impl<'app> Query<'app> {
+    pub(crate) fn databases(queries: &[Self]) -> BTreeMap<&'app str, Vec<&Self>> { grouped(queries.iter().map(|query| (query.resource, [query]))) }
+
     pub(crate) fn refused(&self, reason: String) -> QueryError { QueryError { resource: self.resource.to_owned(), query: self.description.name.clone(), reason } }
 }
 
@@ -61,8 +66,8 @@ impl From<&Type> for QueryTypes {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Target {
-    pub fn render_with_queries(&self, app: &App, statements: &[Query<'_>]) -> Result<String, QueryError> {
-        let is_typescript = *self == Self::TypeScript;
+    pub fn render_with_queries(self, app: &App, statements: &[Query<'_>]) -> Result<String, QueryError> {
+        let is_typescript = self == Self::TypeScript;
         match (self, statements) {
             (_, []) => Ok(self.render(app)),
             (Self::TypeScript | Self::JavaScript, _) => Ok(typescript::render(&Variables::from(app), is_typescript, Some(typescript::queries::render(statements, is_typescript)?))),

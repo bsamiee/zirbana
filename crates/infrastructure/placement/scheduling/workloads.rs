@@ -2,18 +2,19 @@ use core::{iter, num::NonZero, ops::RangeInclusive};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
-use zirbana::app::process::{Cpus, Trigger};
+use zirbana::app::process::Trigger;
 use zirbana::errors::grouped;
 use zirbana::hosting::{Replicas, ServiceKind};
-use zirbana::quantities::Size;
+use zirbana::quantities::{Cpus, Size};
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_service_manager::supervision::Logs;
 
 use super::inventory::{Compute, Evidence, Limits, Resource};
 use crate::catalog::{Routing, ServiceEngine, interface, ports, service_memory};
-use crate::dependencies::Relation;
+use crate::dependencies::{Link, Relation};
+use crate::errors::PlacementConflict;
 use crate::placement::{Candidates, Intent};
-use crate::services::{Hosting, Instance};
+use crate::services::{Hosting, Instance, ServicePlacement, Share};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -25,17 +26,26 @@ pub(crate) struct Demand {
     pub compute: Compute = Compute { .. },
     pub stated: Compute = Compute { .. },
     pub ports: BTreeSet<NonZero<u16>> = BTreeSet::new(),
-    pub elastic: bool = false,
+    pub requirements: BTreeSet<Address> = BTreeSet::new(),
+    pub proxy_bytes: u64 = 0,
+    pub elastic: Option<Size> = None,
 }
 
 impl Demand {
     pub(super) fn pinned(workload: Address, machine: &Id<{ Kind::Machine }>) -> Self { Self { workload, copies: 1, machines: BTreeMap::from([(machine.clone(), 1..=1)]), .. } }
 
-    pub(super) fn server(workload: Address, category: ServiceKind, engine: ServiceEngine) -> Self {
+    pub(super) fn server(workload: Address, category: ServiceKind, engine: ServiceEngine, stated: Compute) -> Self {
         let front = service_memory(ServiceKind::ReverseProxy, ServiceEngine::Traefik).filter(|_| interface(category).routing == Routing::Proxied);
-        let memory = service_memory(category, engine).into_iter().chain(front).map(|Size(bytes)| bytes).reduce(|own, front| own.saturating_add(front.get())).map(Size);
-        let compute = Compute { memory, disk_bytes: ports(engine).iter().map(|_| log_bytes(Logs::default())).sum(), .. };
-        Self { workload, compute, elastic: !matches!(engine, ServiceEngine::Valkey | ServiceEngine::Redis), .. }
+        let memory = stated.memory.or_else(|| service_memory(category, engine));
+        let compute = Compute { memory, disk_bytes: log_bytes(Logs::default()).saturating_mul(ports(engine).len() as u64), ..stated };
+        Self {
+            workload,
+            compute,
+            stated,
+            proxy_bytes: front.map_or(0, |Size(bytes)| bytes.get()),
+            elastic: memory.filter(|_| stated.memory.is_none() && !matches!(engine, ServiceEngine::Valkey | ServiceEngine::Redis)),
+            ..
+        }
     }
 
     pub(super) fn assigned(self, hosts: impl IntoIterator<Item = (Id<{ Kind::Machine }>, usize)>) -> Self {
@@ -43,11 +53,25 @@ impl Demand {
         Self { copies: machines.values().map(RangeInclusive::end).sum(), machines, ..self }
     }
 
-    pub(super) fn observed(self, evidence: &Evidence) -> Self {
-        let observed = Self { compute: self.compute.reserve(evidence.compute.get(&self.workload).copied().unwrap_or_default()), ..self };
-        match evidence.reviewed.get(&observed.workload) {
-            Some(hosts) => observed.assigned(hosts.clone()),
-            None => observed,
+    pub(super) fn observed(self, evidence: &Evidence) -> Self { Self { compute: self.compute.reserve(evidence.compute.get(&self.workload).copied().unwrap_or_default()), ..self } }
+
+    pub(super) fn reviewed(self, evidence: &Evidence) -> Result<Self, PlacementConflict> {
+        match evidence.reviewed.get(&self.workload) {
+            None => Ok(self),
+            Some(hosts) => {
+                let chosen = hosts.iter().filter(|(_, count)| **count > 0);
+                let outside = chosen.clone().map(|(machine, _)| machine).chain(self.machines.keys()).find(|machine| {
+                    let copies = hosts.get(*machine).copied().unwrap_or_default();
+                    self.machines.get(*machine).is_none_or(|bounds| !bounds.contains(&copies))
+                });
+                let assigned = hosts.values().copied().fold(0, usize::saturating_add);
+                match outside {
+                    Some(machine) =>
+                        Err(PlacementConflict::Unsuitable { workload: self.workload, machine: machine.name().clone(), reason: "reviewed copies conflict with current placement".to_owned() }),
+                    None if assigned != self.copies => Err(PlacementConflict::Count { workload: self.workload, copies: self.copies, assigned }),
+                    None => Ok(self.assigned(chosen.map(|(machine, &count)| (machine.clone(), count)))),
+                }
+            }
         }
     }
 
@@ -84,16 +108,21 @@ impl Workloads {
 
     pub(crate) fn memory_on(&self, machine: &Id<{ Kind::Machine }>) -> u64 {
         let here = self.requested.values().chain(self.held.values()).filter_map(|demand| Some((demand, *demand.machines.get(machine)?.start())));
-        here.map(|(demand, copies)| demand.compute.amount(Resource::Memory).saturating_mul(copies as u64)).fold(0, u64::saturating_add)
+        here.filter_map(|(demand, copies)| Some(demand.elastic.or(demand.compute.memory)?.0.get().saturating_mul(copies as u64))).fold(0, u64::saturating_add)
     }
 
     pub(super) fn apportion_memory(mut self, evidence: &Evidence, running: &BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>>) -> Self {
         let staying = self.held.values().flat_map(|demand| demand.hosts().map(move |(machine, copies)| (demand, machine, copies)));
-        let changing = self.requested.values().flat_map(|demand| running.get(&demand.workload).into_iter().flatten().map(move |(machine, &copies)| (demand, machine, copies)));
+        let changing = self.requested.values().flat_map(|demand| {
+            let current = running.get(&demand.workload).into_iter().flatten().filter(move |(machine, _)| demand.machines.contains_key(*machine));
+            current.map(move |(machine, &copies)| (demand, machine, copies))
+        });
         let here = staying.chain(changing).map(|(demand, machine, copies)| (machine, [(demand, u128::from(demand.compute.amount(Resource::Memory)) * copies as u128)]));
         let yielded = grouped::<_, _, Vec<_>>(here).into_iter().filter_map(|(machine, held)| {
             let capacity = evidence.machines.get(machine.name())?.capacity(Resource::Memory)?;
-            let (elastic, fixed): (Vec<_>, Vec<_>) = held.into_iter().partition(|(demand, _)| demand.elastic);
+            let capacity = capacity.saturating_sub(held.iter().map(|(demand, _)| demand.proxy_bytes).max().unwrap_or_default());
+            let (elastic, fixed): (Vec<_>, Vec<_>) =
+                held.into_iter().partition(|(demand, _)| demand.elastic.is_some() && (demand.machines.len() == 1 || evidence.retained.contains_key(&demand.workload)));
             let left = u128::from(capacity).saturating_sub(fixed.iter().map(|(_, bytes)| bytes).sum());
             let wanted = elastic.iter().map(|(_, bytes)| bytes).sum::<u128>();
             let shares = elastic.into_iter().filter(move |_| wanted > left);
@@ -125,7 +154,7 @@ impl Workloads {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Intent {
-    pub(super) fn demands(&self) -> impl Iterator<Item = Demand> {
+    pub(super) fn demands(&self, kept: impl Fn(&Address) -> bool) -> impl Iterator<Item = Demand> {
         let spread = |workload: Address, on: &Candidates, compute: Compute| {
             let bounds = match on.replicas {
                 Replicas::Each => 1..=1,
@@ -139,24 +168,49 @@ impl Intent {
             let stated = Compute { cpus: run.cpus, memory: run.memory, gpus: run.gpus, .. };
             Demand { stated, ports, ..spread(workload, &run.on, Compute { disk_bytes: log_bytes(Logs::default()), ..stated }) }
         });
-        let containers = self.resources.containers.iter().map(move |container| spread((&container.id).into(), &container.on, Compute { disk_bytes: log_bytes(container.logs), .. }));
+        let containers = self.resources.containers.iter().map(move |container| {
+            let stated = Compute { cpus: container.cpus, memory: container.memory, .. };
+            Demand { stated, ..spread((&container.id).into(), &container.on, Compute { disk_bytes: log_bytes(container.logs), ..stated }) }
+        });
         let daemons = self.resources.daemons.iter().map(move |daemon| {
             let stated = Compute { cpus: daemon.limits.cpus.map(Cpus::from), memory: daemon.limits.memory, .. };
             Demand { stated, ..spread((&daemon.id).into(), &daemon.on, stated) }
         });
+        let supplied = self
+            .resources
+            .instances
+            .iter()
+            .filter(|instance| instance.placed.provider().is_some())
+            .flat_map(|instance| instance.shares.iter().flat_map(Share::sources).map(move |source| (source, instance.address())))
+            .collect::<BTreeMap<_, _>>();
+        let uses = self.dependencies.connections().filter_map(|(program, resource)| Some((program, [resource.clone(), supplied.get(resource)?.clone()])));
+        let clients = grouped::<_, _, BTreeSet<_>>(uses);
+        let programs = processes.chain(containers).chain(daemons).map(move |demand| {
+            let direct = clients.get(&demand.workload);
+            let inherited = demand.workload.parent().and_then(|app| clients.get(&app));
+            let requirements = iter::chain(direct, inherited).flatten().cloned().collect();
+            Demand { requirements, ..demand }
+        });
         let instances = self.resources.instances.iter().filter_map(move |instance| match &instance.placed.hosting {
             Hosting::Machine { engine, on } => {
-                let Demand { workload, compute, elastic, .. } = Demand::server(instance.address(), instance.category, *engine);
-                Some(Demand { elastic, ..spread(workload, on, compute) })
+                let stated = Compute { cpus: instance.cpus, memory: instance.memory, .. };
+                let Demand { workload, compute, elastic, proxy_bytes, .. } = Demand::server(instance.address(), instance.category, *engine, stated);
+                let requirements = instance.shares.iter().flat_map(Share::sources).filter(|source| kept(source)).cloned().collect();
+                Some(Demand { stated, requirements, proxy_bytes, elastic, ..spread(workload, on, compute) })
             }
             Hosting::Provider(_) | Hosting::Unserved(_) => None,
         });
-        processes.chain(containers).chain(daemons).chain(instances)
+        let volumes = self.resources.volumes.iter().map(move |volume| spread((&volume.id).into(), &volume.on, Compute::default()));
+        programs.chain(instances).chain(volumes)
     }
 
-    pub(super) fn prerequisites(&self, kept: impl Fn(&Address) -> bool, brings: impl Fn(&Address) -> bool) -> BTreeSet<Prerequisite> {
-        let links = self.dependencies.links().iter().filter(|link| matches!(link.relation, Relation::Needs | Relation::Uses));
-        let homes = links.clone().filter(|link| link.relation == Relation::Needs && link.from.kind() != Kind::App).map(|link| (&link.from, &link.to)).collect::<BTreeMap<_, _>>();
+    pub(super) fn prerequisites(&self, kept: impl Fn(&Address) -> bool, brings: impl Fn(&Address) -> bool, omitted: &BTreeSet<Link>) -> BTreeSet<Prerequisite> {
+        let links = self.dependencies.links().difference(omitted).filter(|link| matches!(link.relation, Relation::Needs | Relation::Uses));
+        let homes = links
+            .clone()
+            .filter(|link| link.relation == Relation::Needs && link.from.kind() != Kind::App && link.to.kind() != Kind::Volume)
+            .map(|link| (&link.from, &link.to))
+            .collect::<BTreeMap<_, _>>();
         let host = |address| iter::successors(Some(address), |address| homes.get(address).copied()).last().unwrap_or(address);
         let runs = grouped::<_, _, Vec<_>>(self.processes.iter().map(|run| (Address::from(&run.process.app), [run])));
         let edges = links.filter(|link| kept(&link.from)).flat_map(|link| {
@@ -166,7 +220,15 @@ impl Intent {
                     let seeds = matches!(&run.trigger, Trigger::Seed(database) if link.to == link.from.child(Segment::Database(database.clone())));
                     Prerequisite { workload: (&run.process).into(), target: target.clone(), private: target.kind() == Kind::Instance && !seeds, is_new }
                 })),
-                _ => Either::Right(iter::once(Prerequisite { workload: host(&link.from).clone(), target: target.clone(), private: false, is_new })),
+                _ => Either::Right(
+                    (target.kind() != Kind::Machine)
+                        .then(|| {
+                            let workload = host(&link.from);
+                            let private = target.kind() == Kind::Instance && matches!(workload.kind(), Kind::Process | Kind::Container | Kind::Daemon);
+                            Prerequisite { workload: workload.clone(), target: target.clone(), private, is_new }
+                        })
+                        .into_iter(),
+                ),
             }
         });
         let entries = self.routes.iter().filter_map(|routed| {

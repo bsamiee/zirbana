@@ -1,13 +1,14 @@
 use core::{net::IpAddr, num::NonZero, ops::Not};
 
 use ipnet::IpNet;
+use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::{commands::Privilege, errors::MachineError, machine::Machine};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Interface {
     #[serde(rename(deserialize = "ifindex"))]
     pub index: NonZero<u32>,
@@ -22,13 +23,13 @@ pub struct Interface {
     pub link: Option<Link>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Link {
     #[serde(rename(deserialize = "info_kind"), skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum LinkState {
     Up,
@@ -42,7 +43,7 @@ pub enum LinkState {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     Global,
@@ -53,9 +54,10 @@ pub enum Scope {
     Other,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Address {
     #[serde(flatten, deserialize_with = "deserialize_prefix", serialize_with = "serialize_network")]
+    #[schemars(with = "Prefix<'static>")]
     pub network: IpNet,
     pub scope: Option<Scope>,
     #[serde(default, skip_serializing_if = "Not::not")]
@@ -66,7 +68,7 @@ pub struct Address {
     pub duplicate_detection: DuplicateDetection,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DuplicateDetection {
     #[serde(default, skip_serializing_if = "Not::not")]
     pub tentative: bool,
@@ -95,7 +97,7 @@ impl Interface {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Route {
     #[serde(rename(deserialize = "dst"))]
@@ -128,7 +130,12 @@ impl Route {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn serialize_network<S: Serializer>(network: &IpNet, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_map([("network", network)]) }
+#[derive(Serialize, JsonSchema)]
+struct Prefix<'network> {
+    network: &'network IpNet,
+}
+
+fn serialize_network<S: Serializer>(network: &IpNet, serializer: S) -> Result<S::Ok, S::Error> { Prefix { network }.serialize(serializer) }
 
 fn deserialize_prefix<'de, D: Deserializer<'de>>(deserializer: D) -> Result<IpNet, D::Error> {
     #[derive(Deserialize)]

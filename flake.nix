@@ -36,7 +36,7 @@
 
           devEnvs = {
             release = sdk // {
-              packages = [ pkgs.local.uv ];
+              packages = [ pkgs.local.uv pkgs.unzip pkgs.gnutar pkgs.gzip ];
             };
             engine = {
               python.sync = false;

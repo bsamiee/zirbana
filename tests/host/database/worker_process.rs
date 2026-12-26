@@ -1,3 +1,4 @@
+use core::cell::Cell;
 use core::error::Error;
 use core::future::ready;
 use core::num::NonZero;
@@ -16,9 +17,11 @@ use sysexits::ExitCode;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use zirbana_jobs::bindings::protocol;
 use zirbana_jobs::postgres::schema::Schema;
-use zirbana_jobs::{DeadLetterCause, NewJob, WorkerConfig};
+use zirbana_jobs::{DeadLetterCause, EffectOutcome, JobsError, NewJob, Outcome, PositiveDuration, StepError, WorkerConfig};
 
 use super::queue::{installed, local};
 use crate::support::shared;
@@ -54,7 +57,27 @@ enum Event {
         lease: Lease,
         reason: String,
     },
+    Recorded {
+        effect: Option<Reservation>,
+        result: Option<Uuid>,
+    },
     Shutdown,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct Reservation {
+    key: Uuid,
+    unknown: bool,
+    receipt: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ChargeStage {
+    Reserved,
+    CancelledDuringLookup,
+    Accepted,
+    ReceiptSaved,
+    ResultSaved,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,7 +98,18 @@ async fn write(child: &mut Child, message: &Value) -> io::Result<()> {
     input.write_all(format!("{message}\n").as_bytes()).await
 }
 
+async fn read(output: &mut BufReader<ChildStdout>) -> Result<Event, Box<dyn Error>> {
+    let mut line = String::new();
+    timeout(ANSWER, output.read_line(&mut line)).await??;
+    Ok(decoded(&line)?)
+}
+
 impl Worker {
+    async fn ask(&mut self, fields: &Value) -> Result<Event, Box<dyn Error>> {
+        write(&mut self.child, &json!({ "ask": fields })).await?;
+        read(&mut self.output).await
+    }
+
     async fn complete(&mut self) -> io::Result<()> { write(&mut self.child, &json!({ "complete": { "id": self.lease.id, "delivery": self.lease.delivery, "outcome": "completed" } })).await }
 
     async fn interrupt(&mut self, interruption: Interruption) -> io::Result<()> {
@@ -130,9 +164,7 @@ impl<'pool> Job<'pool> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_zirbana")).args(["internal", "work"]).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
         let mut output = BufReader::new(child.stdout.take().ok_or_else(|| io::Error::other("worker has no stdout"))?);
         write(&mut child, self.options).await?;
-        let mut line = String::new();
-        timeout(ANSWER, output.read_line(&mut line)).await??;
-        let event = decoded::<Event>(&line)?;
+        let event = read(&mut output).await?;
         let (state, count, delivery) = self.state().await?;
         assert_eq!((state.as_str(), count), ("waiting", attempt), "PostgreSQL lease for {event:?}");
         let lease = Lease { id: self.id.clone(), delivery: delivery.ok_or_else(|| io::Error::other(format!("no delivery for {event:?}")))?, attempt };
@@ -175,12 +207,16 @@ impl<'pool> Job<'pool> {
     }
 }
 
+fn options(pool: &PgPool, attempts: u32, grace: &str) -> Value {
+    let mut url = pool.connect_options().to_url_lossy();
+    url.query_pairs_mut().append_pair("application_name", PROCESS);
+    json!({ "protocol": protocol(), "source": { "url": url.as_str(), "name": QUEUE }, "worker": { "retry": { "attempts": attempts }, "grace_period": grace } })
+}
+
 async fn queued(case: &str, attempts: u32, grace: &str, run: impl AsyncFnOnce(&Job<'_>, Worker) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let server = shared::postgres().await?;
     let pool = &installed(&server, case, &[local(QUEUE)]).await?;
-    let mut url = pool.connect_options().to_url_lossy();
-    url.query_pairs_mut().append_pair("application_name", PROCESS);
-    let options = json!({ "protocol": protocol(), "source": { "url": url.as_str(), "name": QUEUE }, "worker": { "retry": { "attempts": attempts }, "grace_period": grace } });
+    let options = options(pool, attempts, grace);
     let job = Job::send(pool, &options, 17).await?;
     run(&job, job.worker(1).await?).await?;
     Ok(server.dropped(pool).await?)
@@ -195,6 +231,89 @@ fn decoded<'text, T: Deserialize<'text>>(text: &'text str) -> Result<T, serde_pa
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[tokio::test]
+async fn a_replacement_worker_finds_an_accepted_charge_before_sending_again(
+    #[values(ChargeStage::Reserved, ChargeStage::CancelledDuringLookup, ChargeStage::Accepted, ChargeStage::ReceiptSaved, ChargeStage::ResultSaved)] stage: ChargeStage,
+) -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let (pool, supplier) = (installed(&server, "effects", &[local(QUEUE)]).await?, server.pool("supplier").await?);
+    sqlx::raw_sql("CREATE TABLE charge (key uuid, receipt uuid DEFAULT uuidv7())").execute(&supplier).await?;
+    let charge = async |key: Uuid| {
+        let mut transaction = supplier.begin().await?;
+        let receipt = sqlx::query_scalar::<_, Uuid>("INSERT INTO charge (key) VALUES ($1) RETURNING receipt").bind(key).fetch_one(&mut *transaction).await?;
+        transaction.commit().await?;
+        Ok::<_, sqlx::Error>(receipt)
+    };
+    let options = options(&pool, 2, "8s");
+    let job = Job::send(&pool, &options, 17).await?;
+    let mut first = job.worker(1).await?;
+    let mut ask = json!({ "delivery": first.lease.delivery, "request": 1, "operation": { "kind": "step", "name": "charge" }, "external": true });
+    let key = match first.ask(&ask).await? {
+        Event::Recorded { effect: Some(Reservation { key, unknown: false, receipt: None }), result: None } => Ok(key),
+        other => Err(format!("expected a new reservation, got {other:?}")),
+    }?;
+    let expected = match stage {
+        ChargeStage::Reserved | ChargeStage::CancelledDuringLookup => Some((key, None)),
+        ChargeStage::Accepted => {
+            charge(key).await?;
+            Some((key, None))
+        }
+        ChargeStage::ReceiptSaved => {
+            let receipt = charge(key).await?;
+            drop(ask.as_object_mut().ok_or("reservation call is not an object")?.insert("receipt".to_owned(), json!(receipt)));
+            let reservation = Reservation { key, unknown: true, receipt: Some(receipt) };
+            assert_eq!(first.ask(&ask).await?, Event::Recorded { effect: Some(reservation), result: None });
+            Some((key, Some(receipt.to_string())))
+        }
+        ChargeStage::ResultSaved => {
+            let receipt = charge(key).await?;
+            drop(ask.as_object_mut().ok_or("reservation call is not an object")?.insert("result".to_owned(), json!(receipt)));
+            assert_eq!(first.ask(&ask).await?, Event::Recorded { effect: None, result: Some(receipt) });
+            None
+        }
+    };
+    first.child.kill().await?;
+    let expired = sqlx::query("UPDATE jobs.job SET visible_at = jobs.now() WHERE delivery = $1::uuid").bind(&first.lease.delivery).execute(&pool).await?;
+    assert_eq!(expired.rows_affected(), 1, "the killed worker left an active lease");
+    let (observed, returned, stop) = (Cell::new(None), Cell::new(None), CancellationToken::new());
+    let schema = Schema::default();
+    let config = WorkerConfig { lease: const { PositiveDuration::new(Duration::from_secs(4)).unwrap() }, ..WorkerConfig::default() };
+    let worker = zirbana_jobs::Postgres::new(pool.clone(), schema.clone()).queue(QUEUE.to_owned(), config);
+    let run = worker.run(NonZero::<u16>::MIN, stop.cancelled(), async |delivery| {
+        let lookup = async |reserved: Uuid, receipt: Option<&str>| {
+            observed.set(Some((reserved, receipt.map(str::to_owned))));
+            let saved = sqlx::query_scalar::<_, Uuid>("SELECT receipt FROM charge WHERE key = $1").bind(reserved).fetch_optional(&supplier).await?;
+            if matches!(stage, ChargeStage::CancelledDuringLookup) {
+                schema.cancel(&pool, QUEUE, delivery.envelope().lease.id).await?;
+                delivery.cancelled().await;
+            }
+            Ok::<_, JobsError>(saved.map_or(EffectOutcome::Absent, |result| EffectOutcome::Applied { result, receipt: Some(result.to_string()) }))
+        };
+        let dispatch = async |reserved| Ok(EffectOutcome::Applied { result: charge(reserved).await?, receipt: None });
+        returned.set(Some(delivery.step_external("charge", lookup, dispatch).await));
+        stop.cancel();
+        Outcome::Completed
+    });
+    timeout(ANSWER, run).await??;
+    let charges = sqlx::query_as::<_, (Uuid, Uuid)>("SELECT key, receipt FROM charge").fetch_all(&supplier).await?;
+    let result = returned.into_inner().ok_or("no replacement delivery")?;
+    assert_eq!(observed.into_inner(), expected, "{stage:?}");
+    let outcome = match stage {
+        ChargeStage::CancelledDuringLookup => {
+            assert!(matches!(result, Err(StepError::Worker(JobsError::LeaseLost { .. }))) && charges.is_empty(), "charge after cancellation: {charges:?}, {result:?}");
+            "cancelled"
+        }
+        _ => {
+            assert_eq!(charges, [(key, result?)], "{stage:?}");
+            "done"
+        }
+    };
+    assert_eq!(job.state().await?, (outcome.to_owned(), 2, None));
+    server.dropped(&supplier).await?;
+    Ok(server.dropped(&pool).await?)
+}
 
 #[tokio::test]
 async fn parent_loss_exhausts_the_job_and_the_queue_advances() -> Result<(), Box<dyn Error>> {
@@ -239,10 +358,25 @@ async fn shutdown_returns_the_last_attempt(#[values(Interruption::Request, Inter
 #[tokio::test]
 async fn finishing_during_grace_stops_before_the_next_job() -> Result<(), Box<dyn Error>> {
     queued("grace", 1, "10m", async |job, mut worker| {
+        let (schema, id) = (Schema::default(), job.id.parse::<Uuid>()?);
+        let reported = async |handling: &[Uuid], settling: &[Uuid]| {
+            let snapshots = stream::repeat(()).then(|()| schema.statistics_for(job.pool, QUEUE));
+            let observed = snapshots.try_any(|report| {
+                ready(matches!(report.draining_workers.as_slice(), [drain] if
+                    drain.queue == QUEUE && drain.handling == handling && drain.settling == settling &&
+                    drain.handling_remaining.is_positive() && drain.shutdown_remaining > drain.handling_remaining
+                ))
+            });
+            Ok::<_, Box<dyn Error>>(timeout(ANSWER, observed).await??)
+        };
         let next = Job::send(job.pool, job.options, 29).await?;
         worker.interrupt(Interruption::Request).await?;
-        worker.complete().await?;
+        assert!(reported(&[id], &[]).await?);
+        let blocker = job.block(&mut worker).await?;
+        assert!(reported(&[], &[id]).await?);
+        blocker.rollback().await?;
         assert_eq!(worker.exit().await?, (vec![Event::Shutdown], ExitCode::Ok), "completion ends a ten minute grace early");
+        assert!(schema.statistics_for(job.pool, QUEUE).await?.draining_workers.is_empty(), "the settled worker left the queue");
         assert_eq!(job.state().await?, ("done".to_owned(), 1, None), "work returned during grace completes");
         assert_eq!(next.state().await?, ("waiting".to_owned(), 0, None), "shutdown leaves queued work untouched");
         assert_eq!(settlements(job.pool).await?, BTreeSet::from([worker.lease.receipt("done")]), "only the original delivery settles");

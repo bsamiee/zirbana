@@ -10,7 +10,7 @@ use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_jobs::postgres::schema::{Contents, Installed, QueueDefinition, QueueLocation, Schema, StoredQueue, StreamStorage};
 use zirbana_jobs::postgres::{OutboxRelay, Postgres};
 use zirbana_jobs::{JobsError, PositiveDuration};
-use zirbana_placement::catalog::{Generated, ServiceEngine};
+use zirbana_placement::catalog::Generated;
 use zirbana_placement::connection::Bindings;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{DeliveryMode, MessageBinding, Share, resource_name};
@@ -25,6 +25,10 @@ use crate::DeploymentError;
 use crate::continuity::Database;
 use crate::record::Instance;
 use crate::worker::Transfers;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub(crate) mod operator;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -57,7 +61,7 @@ impl QueueWork<'_> {
 // --- [DECLARATION]
 
 impl QueueRequest {
-    pub(crate) fn resolve(database: &str, queues: &BTreeSet<MessageBinding>, streams: &BTreeSet<MessageBinding>, bindings: &Bindings<'_, ServiceEngine>) -> Result<Self, DeploymentError> {
+    pub(crate) fn resolve<P>(database: &str, queues: &BTreeSet<MessageBinding>, streams: &BTreeSet<MessageBinding>, bindings: &Bindings<'_, P>) -> Result<Self, DeploymentError> {
         let definitions = queues.iter().map(|work| (work, false)).chain(streams.iter().map(|work| (work, true))).map(|(work @ MessageBinding { name, native_name, delivery }, is_stream)| {
             let (senders, location) = match delivery {
                 DeliveryMode::Stored { retention, partition, size, .. } => {
@@ -74,7 +78,7 @@ impl QueueRequest {
                     (vec![database.to_owned()], QueueLocation::Remote { app: app.name().to_string(), database: Some(home.to_string()), is_stream })
                 }
             };
-            Ok(QueueDefinition { name: native_name.clone(), senders, location })
+            Ok(QueueDefinition { name: native_name.clone(), address: Some(name.to_string()), senders, location })
         });
         Ok(Self { definitions: definitions.collect::<Result<_, DeploymentError>>()?, producers: producers(queues.iter().chain(streams)).collect() })
     }

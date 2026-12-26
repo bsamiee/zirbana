@@ -16,7 +16,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let web: App = serde_json::from_str(r#"{"id":"app:web","source":{"node":{"path":"./web"}},"resources":{"db":{"postgres":{}}}}"#)?;
     let tree = SourceTree { root: Path::new("."), .. };
     let mut files = Vec::new();
-    for (app, file) in tree.locate([&web]).await? {
+    for (app, file) in tree.locate([&web], |_| None).await? {
         let file = file?;
         files.push((app.id.name(), file.path, file.target.render(app)));
     }
@@ -30,7 +30,11 @@ Code in `web` then imports `getDb` from `zirbana/resources.ts`. [App access](../
 
 ## [01]-[SOURCES]
 
-`locate` runs the tools of the app to find its folder. It returns one result for each app, so a fault in one leaves the others alone. Apps that are images are left out.
+`locate` returns each app's result in input order. `SourceTree::bound` limits concurrent app discovery and compiler processes. Apps with an existing image or Dockerfile read environment variables directly and have no generated file.
+
+Python discovery reads Hatch wheel and build packages, explicit Poetry package paths and uv module names and roots before searching for package folders.
+
+For a C# app with a private project SDK, supply its named build secrets through the second argument to `locate`. MSBuild receives each as an environment variable. A missing value affects only the app that requests it.
 
 These programs have to be installed:
 - Node 26 and TypeScript 7.1 or later, for Node apps with a `tsconfig.json` or `jsconfig.json`
@@ -42,9 +46,9 @@ These programs have to be installed:
 
 `write` replaces a file it wrote before, with any change somebody made in it. In a folder that holds other code of the app, it returns `Taken` and writes no file at all. If a later file fails, earlier ones are already new, so repeat the call.
 
-`write` also adds a `.gitignore`, which keeps the file out of the repository. Delete it to check the file in, and it stays deleted.
+`write` adds a `.gitignore` beside each reader. Switching between JavaScript and TypeScript in one folder keeps that rule. Delete it to commit the reader. Regeneration preserves that choice.
 
-`write` records the path and digest of each file in `.zirbana/generated.json` under `root`, also out of the repository. Pass every app of the definition with the files you write now, as a recorded file goes once its app is gone, is an image or has its file elsewhere. Files of the other apps stay.
+`write` records each file's path and digest in `.zirbana/generated.json` under `root`, also out of the repository. Pass every app of the definition with the files you write now. A recorded file goes when its app disappears, switches to a Dockerfile or existing image, or moves its file elsewhere. Files of the other apps stay.
 
 `Written::removed` lists the files that went. `Written::kept` lists a file whose text somebody changed, and a folder that holds other files. They stay, and the record forgets them. After an error, call `write` again to finish the removal. Runs that write in one `root` at once wait for each other.
 
@@ -57,7 +61,7 @@ These programs have to be installed:
 |  [03]   | Rust                   | `resources::DB.read()` | `resources::RESOURCES.read()` |
 |  [04]   | C#                     | `Resources.Db.Read()`  | `Resources.Load()`            |
 
-Importing the file reads nothing. Each call reads the variables of that moment, and its error names all that are missing or malformed. Read all of them at the start of a process that must not run with a part. Rust apps declare `mod resources;` in the root file of their target.
+Importing the file reads nothing. Each call reads the variables of that moment, and its error names all that are missing or malformed. Read all of them at the start of a process that must not run with a part. Rust apps declare `mod resources;` in the root file of their target. In .NET, only C# projects receive generated source. F# and Visual Basic apps can use the [.NET SDK](../../../sdks/dotnet/Zirbana/README.md) directly.
 
 Declare each credential as a secret. Records and errors show the value of any other setting, and can end in a log.
 
@@ -84,4 +88,4 @@ When a queue or stream states a `message`, the file declares its type and a conn
 
 ## [05]-[SQL_QUERIES]
 
-With the `postgres` feature, `Target::render_with_queries` adds a typed function for each SQL statement of a Node or Python app. It takes the statement and its [description](../../databases/postgres/README.md#051-statement_description), which a real PostgreSQL server supplies. The functions work with [Postgres.js and Psycopg](../../../docs/SHAPE.md#03-app_access). Rust and C# apps cannot have queries.
+With the `postgres` feature, `Target::render_with_queries` groups statements by resource in any input order and adds a typed function for each SQL statement of a Node or Python app. Pass each statement with its [description](../../databases/postgres/README.md#051-statement_description) from PostgreSQL. The functions work with [Postgres.js and Psycopg](../../../docs/SHAPE.md#03-app_access). Rust and C# apps cannot have queries.

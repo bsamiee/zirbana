@@ -72,14 +72,14 @@ async fn a_batch_over_ssh_ends_and_reads_back_as_it_does_here_and_a_hidden_file_
         let held = async |machine: &Machine, login| {
             plant(machine, &roots, login).await?;
             let placed = join_all(iter::zip(&roots, &drawn).map(|(root, batch)| machine.place(rooted(root, batch), login))).await;
-            let ends = iter::zip(placed.iter().map(Result::is_ok), listed(machine, &roots, login).await?).collect::<Vec<_>>();
+            let ends = iter::zip(placed, listed(machine, &roots, login).await?).collect::<Vec<_>>();
             let entries = machine.read_folders(roots.iter().map(PathBuf::as_path), "", login).await?;
             let programs = machine.digests(entries.keys().map(PathBuf::as_path), true, login).await?;
             Ok::<_, MachineError>((ends, (entries, programs)))
         };
         let ((want, known), (got, read)) = (held(&Machine::Local, Privilege::User).await?, held(&there, privilege).await?);
-        for (batch, ends) in iter::zip(&drawn, iter::zip(&got, &want)) {
-            assert_eq!(ends.0, ends.1, "{privilege:?} placing {batch:?}");
+        for (batch, ((remote, actual), (local, expected))) in iter::zip(&drawn, iter::zip(got, want)) {
+            assert_eq!((remote.is_ok(), actual), (local.is_ok(), expected), "{privilege:?} placing {batch:?} over SSH {remote:?}, locally {local:?}");
         }
         assert_eq!(read, known, "{privilege:?} reading");
     }

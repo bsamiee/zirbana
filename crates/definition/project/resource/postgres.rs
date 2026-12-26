@@ -15,6 +15,7 @@ use crate::names::{Folder, VariableName, text};
 use crate::quantities::Duration;
 use crate::reference::ResourceOptions;
 use crate::schema::record;
+use crate::values::SettingValue;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -28,7 +29,7 @@ pub struct Postgres {
     #[schemars(description = "PostgreSQL extensions to install. List each extension once, by its name or with one version.")]
     pub extensions: BTreeSet<Extension> = BTreeSet::new(),
     #[schemars(description = "Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.")]
-    pub settings: BTreeMap<String, Setting> = BTreeMap::new(),
+    pub settings: BTreeMap<String, SettingValue> = BTreeMap::new(),
     #[schemars(description = "Desired schema, specified by a SQL folder path or a schema configuration with allowed changes.", with = "Option<Either<Folder, Structure>>")]
     #[serde_as(deserialize_as = "Option<FolderOrStructure>")]
     pub structure: Option<Structure> = None,
@@ -110,19 +111,6 @@ impl Extension {
     }
 }
 
-#[record(PartialOrd, Ord, strum::IntoStaticStr, derive_more::Display, derive_more::From)]
-#[schemars(rename = "SettingValue", description = "Text, a whole number or a boolean.")]
-#[serde(untagged, expecting = "expected text, a whole number or a boolean. Write a fraction as text, such as `\"1.1\"`")]
-pub enum Setting {
-    #[from(&str, String)]
-    #[strum(serialize = "text")]
-    Text(String),
-    #[strum(serialize = "a whole number")]
-    Integer(i64),
-    #[strum(serialize = "a boolean")]
-    Boolean(bool),
-}
-
 #[record(PartialOrd, Ord)]
 #[schemars(description = "SQL schema directory and reconciliation options.")]
 pub struct Structure {
@@ -156,7 +144,7 @@ impl<'de> DeserializeAs<'de, Structure> for FolderOrStructure {
 
 pub(crate) fn reserves_login(login: &str) -> bool { login == ADMINISTRATOR || login.starts_with("pg_") }
 
-pub(crate) fn check_settings(at: Site, settings: &BTreeMap<String, Setting>) -> impl Iterator<Item = Refusal> {
+pub(crate) fn check_settings(at: Site, settings: &BTreeMap<String, SettingValue>) -> impl Iterator<Item = Refusal> {
     let spellings = grouped::<_, _, Vec<_>>(settings.keys().map(|name| (name.to_ascii_lowercase(), [name.as_str()])));
     spellings.into_iter().flat_map(move |(setting, names)| {
         let reason = match names.as_slice() {

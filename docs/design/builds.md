@@ -1,136 +1,150 @@
 # [BUILDS]
 
-`up`, and `apply` to a named environment, build the image of each app from the files of your checkout. A definition names the project, and the engine derives the build steps from its lockfile and manifests. It reads no Dockerfile.
+`zirbana up` builds apps on the [local Docker engine](development.md#06-docker) that runs them. For a named environment, `zirbana plan production` selects inputs and `zirbana apply production` builds on machines that run the apps. Use `image(...)` with a digest to run an image built elsewhere.
 
 ```ts
-import { app, backend, environment, files, image, machine, node, python, ssh } from 'zirbana';
+import { app, backend, dockerfile, environment, files, machine, node, ssh } from 'zirbana';
 
-const web = app('web', node('./apps/web', { env: { PUBLIC_API: 'https://api.acme.dev' } }));
-const docs = app('docs', files('dist', node('./apps/docs')));
-const ingest = app('ingest', python('./services/ingest'), { processes: { serve: { entry: ['ingest'] } } });
-const mail = app('mail', image('ghcr.io/acme/mail@sha256:ccf2d666ffe5f8ef2ec96bc40f07757605998c04b78f7d8fdb98a584dd4f5717'));
-
+const api = app('api', dockerfile('api/Dockerfile', { context: '.', target: 'server' }));
+const docs = app('docs', files('dist', node('apps/docs')));
+const web = app('web', node('apps/web', { includeWorkspaceRoot: true, secrets: ['NPM_TOKEN'] }));
 const production = environment('production', machine('one', ssh({ host: '203.0.113.7' })));
 
-export default backend('shop', web, docs, ingest, mail, production, { registry: 'ghcr.io/acme/shop' });
+export default backend('shop', api, docs, web, production, { registry: 'ghcr.io/acme/shop' });
 ```
 
-[zirbana-build](../../crates/containers/build/README.md) and [zirbana-registry](../../crates/containers/registry/README.md) offer the same operations to Rust programs without a Zirbana project.
+[zirbana-build](../../crates/containers/build/README.md) and [zirbana-registry](../../crates/containers/registry/README.md) expose capture, build and publication to Rust callers without a project definition.
 
 ## [01]-[SOURCES]
 
-Paths start at the folder of the definition, which has to hold the lockfile too. The nearest lockfile at or above the project decides the workspace and the package manager.
+Paths start at the definition's folder. For a generated recipe, name a project folder or, for .NET, a project file. Workspace discovery walks up from that project to the nearest marker. Keep markers inside the definition's tree. Competing lockfiles for one language in the same folder make its package manager ambiguous.
 
-| [INDEX] | [SOURCE] | [LOCKFILE]                                                       | [VERSION]                            |
-| :-----: | :------- | :--------------------------------------------------------------- | :----------------------------------- |
-|  [01]   | `node`   | `pnpm-lock.yaml`, `bun.lock`, `yarn.lock` or `package-lock.json` | `engines.node`, `devEngines.runtime` |
-|  [02]   | `python` | `uv.lock`                                                        | `.python-version`, `pyproject.toml`  |
-|  [03]   | `dotnet` | `packages.lock.json`, optional                                   | `global.json`                        |
-|  [04]   | `rust`   | `Cargo.lock`                                                     | `rust-toolchain.toml`                |
+If an app imports a Zirbana SDK, keep its packages from the [private bundle](../../README.md#01-start) in the captured project. The [TypeScript](../../sdks/typescript/zirbana/README.md), [Python](../../sdks/python/zirbana/README.md) and [.NET](../../sdks/dotnet/Zirbana.Engine/README.md) guides use local tarballs, wheels and NuGet packages. Include the Linux packages for each deployment architecture even when developing on macOS.
 
-Node and .NET SDK versions come from the [images pinned in the engine](../../crates/containers/build/images.toml), and a range that none of them satisfies is refused. State another range, or build elsewhere and use `image(...)`. Without a range the newest one is taken, which can be a prerelease, so state `engines.node`. The engine installs the Python version and the Rust toolchain a project asks for. pnpm, Bun from 1.4 and Yarn need their exact version in `packageManager`. Yarn 1 is refused, and Yarn's Plug'n'Play becomes a `node_modules` folder.
+| [INDEX] | [SOURCE] | [WORKSPACE_MARKER]                                               | [DEFAULT_BUILD]                  |
+| :-----: | :------- | :--------------------------------------------------------------- | :------------------------------- |
+|  [01]   | `node`   | `pnpm-lock.yaml`, `bun.lock`, `yarn.lock` or `package-lock.json` | Run available `build` scripts    |
+|  [02]   | `python` | `uv.lock`, `poetry.lock`, `pylock.toml` or `requirements.txt`    | Install in a virtual environment |
+|  [03]   | `dotnet` | `global.json`, optional                                          | Self-contained `dotnet publish`  |
+|  [04]   | `rust`   | `Cargo.lock`                                                     | `cargo install --locked`         |
 
-`includeWorkspaceRoot` of `node` installs the dependencies of a pnpm workspace's root into the build too. It is off by default, as in pnpm, so an app does not download the linters of a monorepo. State it when the build runs a tool declared at the root, such as `tsc` or `turbo`. Without it, such a build fails, as the command is not found. npm, Yarn and Bun always install the root.
+Node and .NET select from the engine's [pinned images](../../crates/containers/build/images.toml). With no version requirement they take the newest available release, which can be a prerelease. If none satisfies a request, change it or supply your own images.
 
-By default, the build runs the `build` script of a Node project and of each workspace package it uses, `uv sync`, `dotnet publish` or `cargo install`. On top of a pinned base image, the app's image holds:
+Node reads `engines.node` or `devEngines.runtime` from the app and falls back to the workspace root. Pin pnpm, Bun or Yarn in the root's `packageManager`. When present, `devEngines.packageManager` takes precedence and needs an exact version or a matching release recorded by pnpm in its lockfile. npm can use the builder's version. Use Bun 1.4 or later for `bun prune --production`. The engine refuses Yarn 1 lockfiles and uses `node_modules` even for Plug'n'Play projects.
 
-| [INDEX] | [SOURCE]                 | [IMAGE]                                                              |
-| :-----: | :----------------------- | :------------------------------------------------------------------- |
-|  [01]   | `node` with pnpm         | Files of the package and its production dependencies in `/app`       |
-|  [02]   | `node` with npm or other | Captured part of the workspace in `/app`, production dependencies    |
-|  [03]   | `python`                 | Virtual environment, and the project in `/app` if it is no package   |
-|  [04]   | `dotnet`                 | Published output in `/app` with its own runtime                      |
-|  [05]   | `rust`                   | Executables of the crate in `/usr/local/bin`, or the one `bin` names |
-|  [06]   | `files`                  | Served folder alone                                                  |
+Node builds run available `build` scripts in the app and local dependencies. For a pnpm member, set `includeWorkspaceRoot: true` when a build uses tools declared at the root, such as `tsc`. This installs root dependencies and builds their local packages before the app. An app at the root already includes them. npm, Bun and Yarn install root dependencies by default.
 
-System packages beyond those of the base image cannot be added. An app that needs some, such as `ffmpeg`, is built elsewhere and named with `image(...)`.
+Keep the app and local dependencies in the workspace lockfile. A missing or malformed member manifest blocks discovery for apps that need it. Other members can still build if the root manifest is usable.
 
-`build` replaces the default build command. It is a list of words without a shell, so wrap a script in `['sh', '-c', '...']`. It runs in the folder of the lockfile, for .NET in that of `global.json`. For .NET and Rust, the project folder then becomes `/app`, so leave the result there. The .NET image holds no runtime, so publish with `--self-contained`.
+Python recipes use uv to select and install an interpreter. State the version in `.python-version` or a project requirement in `pyproject.toml`. A `pylock.toml` can also supply `requires-python`. In each folder, discovery considers `requirements.txt` only when no recognized Python lockfile is there. Supply hashes for those requirements.
+
+`uv.lock` selects the app and its local dependencies for `uv sync`. Poetry syncs the main group. pip installs from `pylock.toml` or hashed requirements, then installs the app itself if `pyproject.toml` declares `[build-system]`. Poetry and pip capture the lockfile's folder and local paths in their lockfiles.
+
+.NET reads `sdk.version` and `rollForward` from `global.json`. A version without a policy allows patches in its feature band. Without `global.json`, the build runs from the definition's folder. MSBuild identifies referenced projects, imports, linked files and Native AOT builds. Use `packages.lock.json` to record NuGet dependency versions.
+
+Rust uses the builder's toolchain unless `rust-toolchain.toml` or `rust-toolchain` selects one. Cargo metadata and the lockfile identify workspace members and local dependencies. Set `bin` to install a single executable. Omit it to install all binaries and state an `entry` for each process.
+
+### [01.1]-[IMAGE_CONTENTS]
+
+| [INDEX] | [SOURCE]                   | [FILES_IN_THE_IMAGE]                                           | [DEFAULT_PROCESS_ENTRY]  |
+| :-----: | :------------------------- | :------------------------------------------------------------- | :----------------------- |
+|  [01]   | Node with pnpm             | Package and production dependencies in its folder under `/app` | `npm start`              |
+|  [02]   | Node with npm, Bun or Yarn | Workspace files and production dependencies under `/app`       | `npm start`              |
+|  [03]   | Python with uv             | Python and `/venv`, plus an unpackaged project in `/app`       | Supply `entry`           |
+|  [04]   | Poetry or pip              | Python, `/venv` and sources under `/repo`                      | Supply `entry`           |
+|  [05]   | .NET                       | Published program with its runtime in `/app`                   | `./Api` for `Api.csproj` |
+|  [06]   | Rust                       | Installed executables in `/usr/local/bin`                      | Selected `bin`           |
+|  [07]   | `files`                    | Served folder in `/public`                                     | File server              |
+
+`files('public')` serves every captured file in `public`. Keep the definition and private packages outside that folder. [`zirbana init --app public`](development.md#031-initialization) discovers it when it contains `index.html` and no Dockerfile.
+
+`files('dist', node('apps/docs'))` builds first and serves `apps/docs/dist`. Output paths start at the source project, or at the publish output for a default .NET build. File servers use their image command and serve on port 8787 by default. See [app access](definition.md#06-app_access) for values they publish at runtime.
+
+### [01.2]-[BUILD_OPTIONS]
+
+`build` replaces the build command and runs at the workspace root. Supply an argument list, such as `build: ['pnpm', 'run', 'bundle']`. Use `['sh', '-c', '<script>']` for shell syntax. The recipe keeps its dependency discovery, install and packaging steps.
+
+For a custom Rust or .NET command, leave output in the crate or project folder, which becomes `/app`, and set each process's `entry`. Use `dotnet publish --self-contained` when the runtime image supplies only native dependencies.
+
+Use `images: { builder, runtime }` to replace both base images with images pinned by digest. Supply tools the recipe invokes in the builder and libraries the program needs in its runtime. For `files`, a custom runtime must itself serve `/public`.
+
+`packages.builder` and `packages.runtime` install Debian packages in their respective stages. For example, `packages: { runtime: ['ffmpeg'] }` adds `ffmpeg` to the app image. Each selected base needs `apt-get` and permission to install packages. A static site with runtime packages needs a custom Debian-based file server.
+
+### [01.3]-[DOCKERFILE]
+
+`dockerfile(path, { context, target, env, secrets })` uses an existing recipe. Context defaults to the Dockerfile's folder and target to its final stage. In the opening example, `COPY` sees the project root and BuildKit builds the `server` stage. `env` supplies values for declared `ARG` instructions. Without a process `entry`, the image command runs. Apps from a Dockerfile or an existing image read connection variables directly.
 
 ## [02]-[CAPTURE]
 
-Builds read a capture, a copy of the files taken once per command. Edits made while `apply` runs do not reach it, and your branch, index and files stay as they are.
+Capture reads the project working tree once. Edits during `apply` wait for another capture. In Git, capture leaves the branch and index alone and includes staged changes, unstaged changes and untracked files allowed by ignore rules. An unignored `.env` can reach both capture and image. Jujutsu checkouts use `jj` and its Git store. Folders outside version control work too.
 
-- Uncommitted changes and untracked files are included. An untracked `.env` ends in the capture and often in the image, unless an ignore rule names it
-- Ignored files are absent, except the [generated readers](definition.md#06-app_access), which the engine adds
-- Jujutsu checkouts and folders outside version control work too
+Generated recipes take project files, reachable workspace sources, manifests and build configuration. Changing code in a Rust crate used only by tests leaves the app capture unchanged. A custom `build` captures the whole project so a script can read shared assets outside inferred inputs. Every change in that tree can then cause a rebuild. The engine adds [generated readers](definition.md#06-app_access) even when Git ignores them.
 
-Captures hold the project, the workspace packages it depends on, and the manifests and configuration at the workspace root. Another file, such as one in a shared `assets` folder at the root, is missing during the build. State `build` to capture the whole checkout, after which every change in the repository builds the app again.
+Dockerfile builds take the recipe and filtered context. An adjacent `<Dockerfile>.dockerignore` replaces `.dockerignore` in the context root. These rules can remove files from the working tree selection before hashing and publication. They cannot restore files absent from it.
 
-Each capture has a [digest](../../crates/containers/build/README.md#011-digest) that names its build, and `plan` prints it. Another commit with the same files builds nothing. Beside the build options of the source, these changes build again:
-- Edits in the project or in a package it uses, and new keys in `resources` or `settings`. New values of settings build nothing
-- Machines that add a platform to the app
-- Engine releases with other base images or steps
+Resolve conflicts, fetch Git LFS contents and initialize submodules the capture needs. Uncommitted edits inside a selected submodule can prevent capture. Capture reports an input read failure for the app that owns the inputs. Failure to open the shared working tree can affect more than one app.
 
-Without `packages.lock.json`, repeated builds of one .NET capture can restore different package versions, as the digest covers the files alone.
+### [02.1]-[IDENTITY]
 
-.NET and Rust projects are read by their own tools while planning, in a temporary container on a machine of the environment. When no machine answers, the Docker of this computer does the work. Without either, the plan binds the app to the whole checkout. Any edit then makes a saved plan stale, and a runner needs the same files to apply it.
+[Capture digests](../../crates/containers/build/README.md#011-digest) identify inputs across commits and checkouts. The digest covers selected files, generated recipe or Dockerfile, target stage, public arguments, secret names, labels and platforms. New resource or setting keys can change a generated reader. Changing a runtime value alone leaves that reader unchanged. Different engine releases can select different base images or steps.
 
-After 30 seconds of reading, the engine reports that it still waits, and after 10 minutes the command ends with an error. Crates that a Rust app uses in tests alone are no source of it, so an edit of their code builds nothing.
+One capture can produce different image digests when a build downloads unpinned packages, uses mutable base tags or invokes a frontend by tag in `# syntax`. To keep a particular result, retain its published image.
+
+### [02.2]-[PLANNING]
+
+Cargo and MSBuild read projects in temporary containers during planning. The engine chooses an available Docker on an environment machine or uses local Docker. It warns after 30 seconds and allows 10 minutes by default. If Docker is stopped or a target platform is unknown, a plan can bind an app to the whole working tree. Another runner then needs those same files, and an unrelated edit can invalidate that plan.
 
 ## [03]-[BUILD]
 
-Each platform is built on a machine that runs the app and has that platform, the first one by name. Nothing is emulated, and no other builder can be selected. Builds use the BuildKit inside the machine's Docker, and take processor time and memory from the apps running there. To keep that load away, build the image elsewhere and declare it with `image(...)`.
+Deployment uses BuildKit in Docker on machines that run the app. Builds share CPU and memory with serving processes. For each target platform, the engine prefers a builder that offers it. Plain static files and .NET builds without Native AOT also allow a builder on another platform. Use `-v` to follow build output.
 
-`env` gives variables to the build command. The installation of dependencies before it and the running app do not get them. State secrets in `secrets` instead, as the capture in the registry shows each value of `env` to its readers. `BUILDPLATFORM`, `TARGETARCH` and `TARGETPLATFORM` are refused, as BuildKit sets them.
+`env` in a generated recipe supplies public arguments to its build command after dependency installation. Use app settings for values that vary by environment. The build receives no other variables from your shell unless you declare them.
 
-Tokens of private package registries go into `secrets`, as names of variables:
+Name private inputs in `secrets`. The engine reads their values from the [application secret source](security.md#01-secrets). Generated recipes mount them as environment variables for dependency and build steps. A Dockerfile can use `RUN --mount=type=secret,id=NPM_TOKEN` to read `/run/secrets/NPM_TOKEN`.
 
-```ts
-const web = app('web', node('./apps/web', { secrets: ['NPM_TOKEN'] }));
-```
-
-`NPM_TOKEN` comes from where the engine reads [app secrets](security.md#01-secrets), under this same name, and `plan` names it when it is missing. The installation and every later build step read it as a variable. The configuration of the package manager refers to it, as `.npmrc` does here:
+In the example, `web` receives `NPM_TOKEN`. The pnpm recipe designates the workspace root's `.npmrc` as its authentication file.
 
 ```ini
 @acme:registry=https://npm.acme.dev/
 //npm.acme.dev/:_authToken=${NPM_TOKEN}
 ```
 
-pnpm ignores such references in the `.npmrc` of a repository. The build names the file at the workspace root as one to trust, and holds no other secret than those you state.
+.NET evaluation also receives the named secrets so MSBuild can obtain a project SDK from a private feed. The evaluator skips its persistent cache for that reading. `generate` and [`exec`](development.md#04-commands) read build secrets only for MSBuild project discovery.
 
-Capture, image and state hold the name alone, unless a build step writes the value into a file. Steps that print it show it in the output of the build. Another value builds nothing again. A name that `env` states too is refused, as is one that BuildKit sets. No other variable of your shell reaches the build. Tokens committed in `.npmrc` or `NuGet.Config` are part of the capture, which a `registry` publishes. Planning reads .NET projects without the secrets, so an MSBuild project SDK cannot come from a private feed.
+Capture stores secret names. Changing a value alone triggers no rebuild. A command can still print a value or copy it into an output. Literal values in `.npmrc` or `NuGet.Config` travel as source. Keep `env` and `secrets` names distinct. The engine reserves `BUILDPLATFORM`, `TARGETARCH`, `TARGETPLATFORM` and `SOURCE_DATE_EPOCH`.
 
-`cache` keeps folders between builds of the app, such as `apps/web/.next/cache`, with one build at a time writing to them. On one Docker, all environments and checkouts of a backend share them. Their content is not part of the image, so never name the output folder. Zirbana never clears the build cache of Docker, which removes old entries by its own rules.
-
-Add `-v` to a command to follow the output of every build step.
+`cache` names folders relative to the definition, such as `apps/web/.next/cache`. On one Docker engine, matching builds of the same backend can share them across checkouts and environments. One build writes each folder at a time. Contents stay outside the image, so keep outputs elsewhere. Docker controls eviction.
 
 ## [04]-[DELIVERY]
 
-`registry` on the backend or an environment names one repository for the images of all apps. Sign in with `docker login`, or put the content of a Docker `config.json` into `DOCKER_AUTH_CONFIG`. Machines pull with the credential of the runner and do not store it. They reach the registry under the same name as the runner, over HTTPS unless it is a loopback address.
+`registry` names one repository for app images. An environment can override the backend's repository. Machines must reach the same registry name as the runner.
 
-Registries on your own network can use HTTP, or a certificate of your own authority. State each in `registries` of the backend, by the host that images name:
+[Registry reads](../../crates/containers/registry/README.md#03-sign_in) start anonymously. The client looks for a login when the registry denies or rate-limits a read, and before publishing. A registry can hide a private repository behind a 404 response and make an image appear absent.
 
-```ts
-import { readFileSync } from 'node:fs';
+With inherited credentials, use `docker login` or supply Docker's `config.json` as `DOCKER_AUTH_CONFIG`. A declared supplier secret source can provide `DOCKER_AUTH_CONFIG`. Machines use the runner's credentials for private pulls.
 
-const registries = {
-  'registry.internal:5000': 'http',
-  'images.acme.test': { authority: readFileSync('authority.pem', 'utf8') },
-} as const;
+Registry connections use HTTPS by default except on localhost and IPv4 loopback. Configure `registries` on the backend by host, including a port when the image name uses one. State `'http'` for plain HTTP or `{ authority: pem }` for a private authority on that host. `plan` names affected machines and `apply` [configures their Docker](machines.md#03-host_changes). Removing a declaration leaves the machine setting in place. Configure local Docker separately.
 
-export default backend('shop', web, production, { registry: 'images.acme.test/shop', registries });
-```
+| [INDEX] | [TAG]                  | [CONTENT]                          |
+| :-----: | :--------------------- | :--------------------------------- |
+|  [01]   | `<digest>-capture`     | Source files, recipe and arguments |
+|  [02]   | `<digest>-linux-amd64` | Image for the indicated platform   |
+|  [03]   | `<digest>`             | App image index with provenance    |
 
-It holds for every image from that host, in all environments. `plan` names each machine whose Docker lacks it, and `apply` [sets it there](machines.md#03-host_changes) without a restart of Docker, after which root alone reads `/etc/docker/daemon.json`. HTTP sends images and the sign-in unencrypted, so nothing is reached that way unless you state it. The authority counts for that host alone. On the computer that runs `up`, set its Docker yourself. Taking a host out of `registries` leaves the setting on the machines, as other programs there can use it.
+Anyone who can pull from the repository can read captured source and public arguments. Saving a [plan](releases.md#01-plans) with `--out` can publish a capture before any build. Another runner can use `apply --plan` without the author's app files when the registry holds that capture or its image. It still needs the reviewed definition, schema inputs, engine version, state and credentials.
 
-| [INDEX] | [TAG]                  | [CONTENT]                                                  |
-| :-----: | :--------------------- | :--------------------------------------------------------- |
-|  [01]   | `<digest>`             | Image for every platform of the app, with its provenance   |
-|  [02]   | `<digest>-linux-amd64` | Image of one platform, under the digest for it alone       |
-|  [03]   | `<digest>-capture`     | Captured source files, build steps and the values of `env` |
+Platform tags use the digest for that platform alone. In one repository, production on amd64 can reuse the amd64 image from staging on amd64 and arm64. The engine publishes the final index after all platforms succeed. Retry an interrupted build to reuse completed platforms. To republish unchanged inputs, remove the index and relevant platform tags. Docker can still reuse cached steps.
 
-`<digest>` is that of the capture for the platforms of the tag. Whoever can pull the image can also read the source it was built from, so keep the repository private for closed code. `plan --out` uploads the captures before anyone approves the plan. Another runner then applies it without your source files, and builds the images that do not exist yet.
+Zirbana leaves registry retention to you. Keep images needed for [rollback](releases.md#05-rollback) and captures for outstanding plans.
 
-Images that the repository holds are not built again. Environments with one repository share the image of each platform they both have, so production on amd64 gets the image that staging ran on amd64 and arm64. After a change of `registry`, or when someone deleted the image, the next `apply` publishes it again. To build an unchanged app anew, delete its tags.
+Without a registry, Docker retains the image on its builder. Other machines receive it through a temporary archive on the runner. SSH forwarding lets them fetch only missing layers. Otherwise they receive the full archive. Local `up` keeps builds in Docker under the [session lifecycle](development.md#02-what_stays).
 
-Zirbana deletes nothing from a registry. Cleanup rules there must keep the images of the releases you want to go back to.
-
-Without `registry`, the image stays in the Docker of the machine that built it. For other machines of that platform it passes through a temporary file of the runner, and each one fetches the layers it lacks over SSH. Machines that refuse port forwarding receive the whole image each time.
-
-On your computer, images last [as long as their session](development.md#02-what_stays).
+Rust callers can connect an independent BuildKit with `Builder::connect` and set `Build.cache` to share completed steps through a registry. That cache can contain source files too.
 
 ## [05]-[NOT_BUILT]
 
-- Separate builders stay out of the digest, so that changing one builds no app again
-- Hosted compute pulls from the declared `registry`. Selecting a compute supplier selects no registry, as teams choose both independently
+- Select builders independently of serving machines to reserve capacity for apps. Keep builder identity out of the digest to preserve reuse
+- Let hosted compute pull from a separately selected registry so changing suppliers leaves image storage with its owner
+- Promote a tested image by digest with its provenance so another registry can serve it through rollback regardless of cache eviction
+- Record external inputs in saved plans so replay can identify changes in remote files, base tags and Dockerfile frontends
+- Bind additional contexts by declared input identity so a build that consumes another app's output can replay the same files

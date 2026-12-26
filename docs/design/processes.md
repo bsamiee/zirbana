@@ -1,6 +1,6 @@
 # [PROCESSES]
 
-Apps run processes, which serve until a release replaces them, and tasks, which run once and end. Both are containers of Docker Engine, on your computer and on the machines of an environment. Daemons are programs that systemd or launchd runs on the host itself.
+App processes share a Docker image and release. A standalone `container` runs an existing image independently of an app. A `daemon` runs a host program under systemd or launchd.
 
 ## [01]-[DECLARATIONS]
 
@@ -14,6 +14,8 @@ const api = app('api', node('./api'), {
         receipts: { entry: ['node', 'receipts.ts'], keep: { stop: { within: '2m' } } },
         reindex: { entry: ['node', 'reindex.ts'], run: 'release' },
         examples: { entry: ['node', 'examples.ts'], run: { seed: 'db' } },
+        settle: { entry: ['node', 'settle.ts'], run: { schedule: { cron: '0 2 * * * [Europe/Vienna]' } } },
+        export: { entry: ['node', 'export.ts'], run: 'manual', timeout: '10m' },
     },
 });
 
@@ -22,151 +24,149 @@ const host = machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }));
 export default backend('shop', api, environment('production', host, place(api.processes.web, { replicas: 2 })));
 ```
 
-| [INDEX] | [FIELD]                  | [DEFAULT]                  | [EFFECT]                                               |
-| :-----: | :----------------------- | :------------------------- | :----------------------------------------------------- |
-|  [01]   | `entry`                  | Command of source, image   | Program and its arguments                              |
-|  [02]   | `port`                   | 8787 for `files`           | Port to listen on, which the program reads from `PORT` |
-|  [03]   | `keep.ready`             | [Readiness](#02-readiness) | Check that decides when a new copy gets requests       |
-|  [04]   | `keep.stop.signal`       | Signal of image or `TERM`  | First signal when a copy has to stop                   |
-|  [05]   | `keep.stop.within`       | 10 seconds                 | Time for connections to end, and again for the program |
-|  [06]   | `run`                    | `continuous`               | `release` and `{ seed: 'db' }` make it a task          |
-|  [07]   | `memory`, `cpus`, `gpus` | None                       | Limit of each copy, which placement reserves           |
-|  [08]   | `timeout`                | No limit                   | Time for one run of a [task](#04-tasks)                |
+Omitting `processes` gives an app one continuous process named `web`. An explicit process `entry` replaces the image entry point. A standalone container's `command` replaces the default arguments and keeps the image entry point.
 
-`cpus` takes fractions down to a thousandth, such as `0.5`. `memory`, `cpus` and `gpus` in a `place` rule replace those of the process in that environment.
+| [INDEX] | [PROCESS_FIELD]          | [DEFAULT]                          | [EFFECT]                          |
+| :-----: | :----------------------- | :--------------------------------- | :-------------------------------- |
+|  [01]   | `entry`                  | Source or image command            | Program and arguments             |
+|  [02]   | `env`                    | App environment                    | Replace values by variable name   |
+|  [03]   | `port`                   | 8787 for `files`                   | Listening port and default `PORT` |
+|  [04]   | `memory`, `cpus`, `gpus` | No request                         | Capacity per replica              |
+|  [05]   | `keep.ready`             | [Image or port](#02-readiness)     | Startup probe and deadline        |
+|  [06]   | `keep.stop`              | Image signal or `TERM`, 10 seconds | Shutdown signal and grace         |
+|  [07]   | `run`                    | `continuous`                       | When the process runs             |
+|  [08]   | `timeout`                | No limit                           | Deadline for one task             |
 
-One copy runs unless `place` states `replicas`. `replicas: 'each'` runs one copy on every machine the rule allows.
+Only continuous app processes take replicas. `place` selects one copy by default, a count or `replicas: 'each'` for one on every eligible machine. It can override resources for a process in one environment. `cpus` accepts up to 3 decimal places from 0.01. Tasks accept neither a port nor a readiness probe. File servers supply their own program and run continuously.
 
-With a route, requests from outside come through the proxy alone. Without one, a process that states a `port` is reached at `127.0.0.1:<port>` on its machine, where its first copy answers.
+First copies on each machine publish an explicit app port at `127.0.0.1:<port>` unless routed or in a preview. Other copies and routed processes get assigned loopback ports. Use [ingress](routes.md) for outside callers. A standalone container's `port` serves readiness and routing without publishing a loopback port.
 
-In a named environment, a path that the image declares as `VOLUME` is kept in a Docker volume for each copy. The state records which copy owns which volume on which machine, as it does for [declared containers](#06-restarts_and_reboots) and for the servers of databases, buckets and key-value stores:
-- New versions of that copy find the files again, also after a rename of its app through `aliases`
-- Copies that were taken away and come back to their machine find them too
-- Processes under another name start with empty volumes, also under a name that a renamed app had before
-- Volumes of a copy that is placed nowhere stay, and each `plan` names them with their owner
-- `plan` refuses to move a copy to another machine, as its files stay behind. To start empty there, `apply` once without that copy first
-- `plan` refuses a copy whose volume is gone from its machine. After one `apply` without that copy, it starts empty
-- `docker volume rm` on the machine deletes a volume that nothing uses, and the next `apply` forgets it
-- `aliases` cannot rename to an address that still has volumes of its own. Commands refuse that definition and change nothing
+### [01.1]-[VOLUMES]
+
+Use `mounts` to map absolute container paths to [declared volumes](machines.md#051-volumes). An explicit mount at an image `VOLUME` path supplies that storage. Named environments keep other image volumes per continuous app replica. Stable continuous containers also keep theirs. Use explicit mounts for files a task needs on its next run.
+
+State records each retained volume's owner, machine and native identity. Removing a workload or replica retains its image volumes. Restoring the declaration on the same machine reopens them, including after a rename declared through `aliases`. A conflicting volume at the destination blocks the rename. A workload declared later at the former name starts empty.
+
+Plans list unused image volumes and refuse to move their owner to another machine or start it over missing storage. To accept an empty replacement, apply once without that workload or replica, then declare it again. Use `destroy --delete` with a process, replica or container address for [unused data](machines.md#051-volumes). Locally, `up` and `apply` warn about a missing container volume and can start empty at once.
+
+For a temporary container, `lifetime: expiring('2h', { renew: true })` extends its deadline on new outside connections. Omit `renew` for a fixed deadline. Renaming a running container keeps the remaining time. Expiry removes its temporary image volumes and records the expired lifetime. Applying that same lifetime leaves it expired. Volumes retained before adding a deadline stay.
 
 ## [02]-[READINESS]
 
-| [INDEX] | [READY]                    | [PASSES]                                  |
-| :-----: | :------------------------- | :---------------------------------------- |
-|  [01]   | `{ http: '/health' }`      | Request to `port` gets a status below 400 |
-|  [02]   | `{ tcp: 8080 }`            | Port accepts a connection                 |
-|  [03]   | `{ exec: ['./ready.sh'] }` | Command in the container exits with 0     |
-|  [04]   | Nothing, image has a check | Check of the image passes                 |
-|  [05]   | Nothing, with a `port`     | Port accepts a connection                 |
-|  [06]   | Nothing, without a `port`  | Program started                           |
+`keep.ready` selects one probe and overrides the image check. Otherwise the engine uses rows 4 through 6 in order.
 
-State `ready` for each process that has to load something before it can answer. With a `port` alone, a copy gets requests as soon as that port accepts a connection. A worker without a port counts as ready once it runs, also when it ends right after. To ask on another port, write it before the path, as in `:9100/health`. Requests and connections reach the container through its network address, which a program that listens on `127.0.0.1` alone does not answer. A copy that starts beside its predecessor can get another address once it is ready, and its program runs on, so let it listen on every address and never on the one it read at its start.
+| [INDEX] | [PROBE]                    | [PASSES]                  |
+| :-----: | :------------------------- | :------------------------ |
+|  [01]   | `{ http: '/health' }`      | HTTP status below 400     |
+|  [02]   | `{ tcp: 8080 }`            | Port accepts a connection |
+|  [03]   | `{ exec: ['./ready.sh'] }` | Command exits with zero   |
+|  [04]   | Image health check         | Health command succeeds   |
+|  [05]   | Declared port              | Port accepts a connection |
+|  [06]   | Program without a probe    | Container is running      |
 
-Copies have 60 seconds to become ready, or what `ready` states as `within`. When a copy starts beside its predecessor, its first exit ends the attempt. Where no older copy runs beside it, Docker restarts the program until the time is over.
+HTTP probes default to the workload port. Use `:9100/health` to probe another port. Listen on all container interfaces. A loopback listener cannot answer a network probe, and attaching network names during replacement can change the container's address.
 
-Readiness decides about the start alone. Nobody repeats HTTP and TCP checks after the release, and a command that Docker repeats restarts nothing when it fails. Copies that hang later stay in the route. Let a program that cannot continue exit, as [an exit is what restarts it](#06-restarts_and_reboots).
+Startup has a 60-second deadline by default. Change it with `keep.ready.within`. A copy starting beside its predecessor has restart disabled until it passes readiness, so its first exit can fail the update. Elsewhere, a restarting container can still pass within that deadline. Docker can repeat a command health check after startup. A failed check alone leaves the program running.
+
+### [02.1]-[LIVENESS]
+
+Machines with routed workloads run a liveness daemon. After the startup grace, it sends HTTP requests directly to the container's serving port every five seconds. It sets `Host` to each route's hostname. If HTTP readiness uses that port, the daemon requests the readiness path. Otherwise it requests the route prefix or `/`.
+
+Each request has a 2-second deadline. The daemon restarts a still-running container after 3 consecutive post-connect timeouts for the same hostname and path if its start time remains the same. A refused connection, a connection timeout or an HTTP error status breaks the streak.
+
+Ingress hosts and machines with disk-backed volumes also run the daemon. It retries startup after Docker reports a network setup failure for a routed or ingress container, or a managed mount failure for a container with automatic restart. [Traefik](routes.md#04-new_versions) decides separately which backends receive requests.
 
 ## [03]-[HANDOVER]
 
-Releases start all new copies of an app at the same time, each beside the one it replaces, so the machine needs memory for both.
+After release and seed tasks finish, the engine starts new copies. Each overlapping pair needs memory and database connections for both versions. Both can take jobs and must work with the same data and callers. A process can call a peer on its own machine by name, and that name can reach a ready replacement before public routes switch.
 
-1. Tasks of the app run to their end, then new copies start
-2. Once every process is ready, the proxy checks that it reaches the new copies and sends them all new requests
-3. Old copies finish requests under way. The proxy waits for their connections, for `keep.stop.within` at most
-4. Connections of other processes have `keep.stop.within` to end. Each old copy then gives up its names in the network
-5. Each old copy gets the stop signal, and is killed if it still runs after `keep.stop.within`
-6. Stopped containers stay on their machine for a [rollback](releases.md#05-rollback)
+1. Wait for readiness, then confirm that the proxy can connect to every backend it will serve
+2. Record the prior routing configuration, install the new routes and wait for Traefik to load them
+3. Wait for proxy connections to old backends, then for connections on each old copy's listening ports
+4. Send the old copies their stop signal. Docker can force them to exit after the shutdown grace
+5. Retain stopped app containers for [rollback](releases.md#05-rollback) and remove superseded standalone containers
 
-Each wait ends early when nothing is connected. With the default of 10 seconds, a slow request has 20 seconds before the signal and 30 before the kill. Set `within` to the longest request or job that has to finish. Workers without a port get the signal as soon as the release is complete, and have that time for the job they hold. In a container, Linux ignores `TERM` for a program that does not handle it, and only the kill ends it.
+Proxy draining uses the longest `keep.stop.within` among its targets. Each old container gets its own drain interval and another shutdown interval. At the default of ten seconds each, a connection can see up to twenty seconds before the stop signal and ten more before forced exit. Waits end early when connections close. Handle the signal in the container's main program so a worker can finish its current job.
 
-Both versions work at the same time, and have to accept the same data, jobs and calls. Queue workers of both take jobs. When another process calls this one by its name on the machine, it reaches the new copy as soon as that is ready, before the release is complete. A process runs only on machines where each process it calls has a copy.
+Replacements that need the same fixed port, GPU or writable volume stop their predecessors first, without waiting for connections to finish. Plans estimate interruption from observed ports, devices and storage. Docker can update CPU or memory limits in place. Removing a limit replaces the container.
 
-When both versions need the same thing, the old copy stops first, and the process is away until the new one is ready:
-- `port` without a route, as one program at a time can listen on `127.0.0.1:<port>`
-- GPU that the new copy needs
-- Volume that the image declares
+For a routed standalone container, a replacement that needs the same writable volume interrupts service by default. The plan reports `interruption: service`. Set `keepRunning: true` on the container to refuse a replacement that cannot start beside the running copy. This applies while the route is declared or still published. The setting cannot prevent an outage of the proxy or machine.
 
-Old copies then get their stop signal at once, and nobody waits for their connections.
-
-`plan` does not tell these cases apart. It prints `interruption: service` for each new version of a process that states `port` or `gpus`, also when its route keeps it reachable. For any other it prints `connections`, also when a volume of the image stops the old copy. New values of `memory` and `cpus` go to the running container. Removing one of them replaces the copy.
-
-When a task fails, or a copy does not become ready or cannot be reached by the proxy, the app returns to its previous version. Its routes lead to the old copies again, the new ones are removed, and an old copy that had to stop is started. Other apps complete their release, except those that call this one. First versions have nothing to return to, and their ready copies run on until the next `apply` continues.
+On failure, the engine tries to restore previous routes and containers, including copies it stopped first. Unreachable hosts can delay recovery until another `apply`. Schema changes and completed tasks stay. Independent apps can finish their releases. On a first release, ready copies can remain for the next `apply`.
 
 ## [04]-[TASKS]
 
-Tasks run in the new image, after the [schema](postgresql.md#03-declarative_schema) is applied and while the previous version serves. All tasks of an app run one after another in the order of their names, seeds included.
+After applying the [schema](postgresql.md#03-declarative_schema), the engine runs release and seed tasks in the new image while earlier copies can still serve. Tasks of one app run one at a time in process name order. Design them to tolerate repetition.
 
-`release` tasks run once for each release of their app. Whatever changes the app makes a new release, also a rotated secret, a changed route or machine, and the return to an earlier definition. The task also runs again once a database, bucket or key-value store of the app was deleted and created again, as the new one is empty. If a task failed and you return to the definition before it, the finished task of that definition does not run again. Write the task to do no harm when it repeats. In `up`, it runs again when its image, declaration, settings or one of its databases changed.
+`run: 'release'` runs once for new app contents. A changed image, schema, route, placement, setting or app secret can trigger it. It also repeats when an attached database, bucket or key-value store changes identity. Returning to the last successful contents after a failed release can reuse the earlier success. [Local sessions](development.md) retry failed tasks and track each release task's own inputs.
 
-`seed` tasks run once, after Zirbana created the database they name. A database under `existing` or `adopt` is never seeded, nor is one that was there before the seed was declared. If a database is deleted and created again, the seed runs again.
+`run: { seed: 'db' }` runs when the engine creates or recreates that database. An existing database, including one under `existing` or `adopt`, gets no seed when you add the declaration. A failed seed holds later releases even after you correct its command. Repeat it explicitly or remove its declaration to load the rows yourself.
 
-Tasks that run longer than their `timeout` are killed and count as failed. Without one they have no limit. When you stop `apply`, or its `--timeout` ends it, the task runs on in its container, and its time goes on.
+Task records include the container and machine before startup. The engine kills a task that exceeds its `timeout` while waiting for it. Interrupting `apply` can leave it running. A later `apply` looks on the original machine even after a move and counts time since startup against the deadline.
 
-| [INDEX] | [EARLIER_TASK]    | [NEXT_APPLY]                                                                   |
-| :-----: | :---------------- | :----------------------------------------------------------------------------- |
-|  [01]   | Runs              | Waits for its end and takes the result. A newer release then runs its own task |
-|  [02]   | Failed            | Reports the same failure and runs nothing. A newer release runs its own task   |
-|  [03]   | Container is gone | Refuses, as nobody knows what the task did                                     |
+| [INDEX] | [ATTEMPT]         | [NEXT_APPLY]                                                              |
+| :-----: | :---------------- | :------------------------------------------------------------------------ |
+|  [01]   | Running           | Wait for its exit before starting a newer release task                    |
+|  [02]   | Succeeded         | Reuse the result for matching inputs                                      |
+|  [03]   | Failed            | Report the failure again unless a newer release runs its own release task |
+|  [04]   | Container missing | Stop because earlier effects are unknown                                  |
 
-`apply` does not repeat a failed task, which can have done half of its work. Its container stays with its output until the app's next release. After a success, both are removed at once. [`repeat`](../../cli/README.md#041-apply_stopped) shows when the failed task started, on which machine, how it ended and the last 100 lines it printed. With `--apply` it runs the task again from its beginning, as the definition states it now, and releases the app. It takes a task that failed or lost its container. One that is due, runs or ended with success is refused, as a second run could do the same work twice.
+Success removes the task container. Failure leaves it for inspection. `zirbana repeat app:api/process:reindex production` shows the machine, attempt and up to 100 output lines when available. Add `--apply` to run the task from the beginning with the current definition and release the app. Earlier effects remain. `--out` saves the repetition for `apply --plan` without the output. A later attempt or release of that task invalidates the plan. Only failed or lost attempts qualify.
 
-`repeat --out` saves that decision for `apply --plan`, without the output, which can hold credentials. The file is refused once the task ran again.
+Restore access to an unreachable machine before repeating a task with an unknown outcome. If the machine is gone and the task can no longer run there, [settle its request](../../cli/README.md#043-order_without_answer) with `--absent`. Settle an outstanding failure before turning the task into a continuous process.
 
-Failed seeds hold back every release of their app, also after you corrected them. `repeat` runs the seed as it is declared then. To load the rows yourself, take the seed out of the definition. The next `up` runs a failed task or seed again by itself. To turn a failed task into a process that serves, [settle its request](../../cli/README.md#043-order_without_answer) first.
+### [04.1]-[SCHEDULED_AND_REQUESTED_RUNS]
 
-When the app moved to another machine, `apply` looks for the earlier task on the machine where it started, and waits there if it still runs. If that machine does not answer and nobody knows how the task ended, `apply` and `repeat` refuse, as it can still run. Once that machine is gone for good, [settle the request](../../cli/README.md#043-order_without_answer) with `--absent`. The next `apply` then runs the task and waits for no earlier one.
+Use `run.schedule` on an app process or `schedule` on a daemon. Calendars take five cron fields and default to UTC. The [example](#01-declarations) schedules `settle` for 02:00 in Vienna. The engine considers times after registration and remembers the last time it processed. Changing the cron expression starts a new calendar.
+
+1. `missed` selects the newest due time by default. `all` considers every missed time and `skip` considers only the current minute
+2. `overlap` defaults to `skip` when a run is queued or active. `queue` waits in time order and `allow` permits concurrent runs
+
+To run every missed time in order, combine `missed: 'all'` and `overlap: 'queue'`. Each invocation gets a fresh container or service unit with its recorded configuration. A container uses a pinned image. For a scheduled daemon, the engine links the uploaded binary to the invocation when it queues the work. A host-supplied program can still change at its installed path.
+
+Set `timeout` for one invocation. A worker on the container's machine starts it and can kill it at the deadline even when the caller disconnects. For daemons, systemd enforces a runtime limit. On macOS, launchd starts a supervisor that sends `SIGKILL` to the child at expiry and exits by `SIGALRM`. The engine treats that signal as a timeout. It also asks an overdue invocation to stop when it observes one.
+
+Set `run: 'manual'` on an app process or standalone container to register a command without starting it. Omit the port, readiness probe and any expiry policy. An app registration becomes active with its release. Use these commands to start the example export and read its history.
+
+```sh
+zirbana workload run app:api/process:export production --id <uuid>
+zirbana workload runs app:api/process:export production --limit 20
+```
+
+`workload run` records the invocation before trying to start it. It also accepts a scheduled app process for an extra run subject to its overlap policy. With an enrolled controller or an active local workload service, a new request normally returns a queued receipt. Otherwise the caller waits for the outcome when possible. A failure to follow the run can return its earlier receipt.
+
+Choose a UUID once for each intended invocation. After an error or lost reply, repeat the same command with the same `--id`, workload and environment. The engine resumes following an active request or returns its recorded outcome. Omitting `--id` generates a new UUID and can repeat earlier effects. If you lost the ID, inspect `workload runs` first. History includes active runs and defaults to the ten most recent.
+
+[Controllers](releases.md#041-controllers) advance named workloads in the background after a whole-environment release. Locally, `up` advances app schedules during its session. A user service handles scheduled daemons and requested standalone containers. Without an active caller or background service, queued work, result collection and cleanup can stall.
+
+Each receipt gives the workload, invocation ID, request time, scheduled time when applicable, machine and status. A run can show `queued`, `starting` while awaiting confirmation, `running` and `exited`. Before removing a finished container or unit, the journal records exit code or signal, timeout and bounded output when available.
+
+[Data recovery](backup-and-movement.md#05-recovery) can stop active writers, skip queued work and refuse new requests while their data is unavailable. A `skipped` receipt distinguishes missed times, overlaps, recovery and removed registrations. A missing machine record or lost exit status can leave the outcome `unknown`.
 
 ## [05]-[HOST_SUPERVISORS]
 
-Declare a `daemon` for a program that needs the host itself. Machines of an environment and Linux computers run it under systemd, and a Mac runs it under launchd.
+`daemon` runs one `command` on one host. Name an installed program or give `binary` a project file to upload under the command's name. Named Linux environments default to system scope and `root` unless `user` selects another login. On your computer a daemon defaults to your user and starts at login. User scope on Linux depends on a systemd user session. Without a reachable user manager locally, the engine can install files and report that it could not start them.
 
-Definitions are refused when they ask for what the supervisor cannot do:
-- On a Mac: `keep.ready: 'notify'`, `keep.attempts`, `after` and a stop signal other than `TERM`
-- On a Mac: `limits.memory`, `limits.cpus`, and `limits.files` in system scope
-- On Linux: `logs`, as the journal keeps them
+- `launchd` refuses `keep.ready: 'notify'`, finite `keep.attempts`, `after` and stop signals other than `TERM`
+- `launchd` refuses `limits.memory` and `limits.cpus` in either scope and `limits.files` in system scope
+- `systemd` uses the journal and refuses `logs`
 
-One daemon runs on one machine. In a named environment it runs as `root`, unless `user` names another, and starts at boot. On your computer it runs as you and starts at login. Keep the system scope on servers. There, a daemon with `scope: 'user'` stops with the last session of its user and does not start at boot.
+Updates stop the previous daemon first. If startup fails, the engine tries to restore its previous unit and program. During apply, a failure can block daemons that name it in `after`. At boot, systemd gets `After` and `Wants` for those units. Apps do not wait for daemon readiness. HTTP readiness uses `localhost` with an explicit port, as in `:7000/health`.
 
-On a Linux computer without a systemd of the user, as in most containers, `apply` installs your daemons, warns and starts none. The same happens under another `HOME` than the one of that systemd.
+Plans name files that override the engine's units and leave those daemons to their owners. Use `daemon restart` after updating a host-supplied program. Removing a daemon removes its unit and uploaded program and keeps files it wrote.
 
-Daemons have no second copy during a change. A new unit, variable or uploaded program stops the running one and starts the new one, and `plan` prints `interruption: service`. When the new one does not start or become ready in time, the previous unit and program return and start again. Daemons named in `after` start first, and one that fails holds back those that name it. Apps do not wait for daemons. HTTP checks of a daemon state their port, as in `:7000/health`, and ask `localhost`.
-
-When files of others override a unit, as `systemctl edit` writes them, the plan names those files and `apply` leaves that daemon alone. After you update a program that the host itself supplies, run [`daemon restart`](../../cli/README.md), as no plan notices the update.
-
-Named environments reserve the names `outbox-relay` and `backup` for the outbox relay and the backup timer of a machine. `daemon status` takes them too.
-
-When nothing declares a daemon any more, `apply` removes it with its uploaded program. Files it wrote stay.
+`workloads` is reserved locally and in named environments. Named environments also reserve `backup`, `backup-prune`, `outbox-relay`, `liveness`, `collector` and `monitor` for host duties.
 
 ## [06]-[RESTARTS_AND_REBOOTS]
 
-| [INDEX] | [WORKLOAD]        | [AFTER_EXIT]                                         | [AFTER_REBOOT]                              |
-| :-----: | :---------------- | :--------------------------------------------------- | :------------------------------------------ |
-|  [01]   | Process           | Starts again after 100 ms, doubling up to one minute | Starts with Docker                          |
-|  [02]   | Task              | Stays ended                                          | Stays ended                                 |
-|  [03]   | Container         | Like a process                                       | Starts with Docker                          |
-|  [04]   | Daemon, `systemd` | After a failure, 1 second doubling up to 32          | Starts at boot, or at login in user scope   |
-|  [05]   | Daemon, `launchd` | After a failure, every 10 seconds at most            | Starts at login, or at boot in system scope |
+Docker restarts continuous processes and containers after exits under `unless-stopped`. It starts them after a reboot if they were running. Tasks stay ended. Apps must retry service connections or exit because Docker can start them before their dependencies.
 
-Processes start again after every exit, also a successful one, and without limit. Daemons that end with success stay ended until the next boot or login, unless `keep.restart` is `always`. `keep.attempts` counts every start since the last boot or `daemon restart`, however far apart the crashes are.
-
-When a machine restarts, Docker starts everything at once. No task runs, no check is asked and no process waits for its database. Each one has to retry its connections or exit.
-
-Routes lead to the address each copy had when it was released. When a container starts again, Docker can give it another address, or another port if the proxy is on a different machine. If a route fails after a crash or a reboot, run `apply`, which reads the addresses again. `plan` does not show the difference.
-
-Declared containers are replaced like processes, but their old version is removed. Everything declared runs from the end of `apply` or the start of `up`, until its declaration goes or its `lifetime` ends.
-
-What the image of a declared container keeps under `VOLUME` belongs to that container:
-- New versions find the files again, and so does the container after a rename through `aliases`
-- Without its declaration, the volumes stay on the machine. Declare it again to get them back
-- In a named environment, each `plan` names volumes that no declaration uses, with their owner
-- Containers under a name that a renamed one had before start with empty volumes
-- `plan` refuses to move a container with volumes to another machine. To start empty there, `apply` once without it, or give it another name
-- `plan` refuses a container whose volume is gone from its machine. After one `apply` without it, the container starts empty
-- On your computer, `up` and `apply` warn about a volume that is gone, and the container starts empty at once
-- With a `lifetime`, the volumes go with the container, and a rename keeps the time that is left
-- Volumes from before a container had a `lifetime` stay, as they do without its declaration
+Continuous daemons restart after failure by default. systemd backs off from one second to 32 seconds. launchd throttles starts to one every ten seconds. `keep.restart: 'always'` includes successful exits. A finite `keep.attempts` limits starts under systemd without a reset interval. System daemons normally start at boot and user daemons at login. Set `keep.start: 'manual'` for manual start. Scheduled daemons omit readiness and run once per invocation.
 
 ## [07]-[NOT_BUILT]
 
-- Kubernetes and hosted compute take the same declaration. Plans refuse a setting they cannot enforce, as nobody would notice its loss
-- Sandboxes for untrusted code hold no host credential or engine socket. Each request gets a fresh one or a clean snapshot, never a used one
+- Declare independent liveness for processes that can serve through dependency failures or workers that need probes without HTTP routes
+- Drain a routed copy before stopping it for exclusive storage so callers can finish requests before the interruption
+- Retain scheduled and requested runs under an explicit history policy so an active schedule cannot grow its journal without bound
+- Kubernetes and hosted compute use the same declarations only where each setting has a corresponding capability
+- Isolate untrusted code in a fresh sandbox without host credentials or Docker access, so one request cannot affect another

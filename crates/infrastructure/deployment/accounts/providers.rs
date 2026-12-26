@@ -57,7 +57,7 @@ impl<'declared> Place<'declared> {
             HostedService::AzurePostgres(spec) => Some(Self::Azure { subscription: &spec.subscription, group: Some(&spec.resource_group), region: Some(&spec.region), zone: None }),
             HostedService::GoogleCloudSql(spec) => Some(Self::Google { project: &spec.project, region: Some(&spec.region), zone: None }),
             HostedService::DigitaloceanPostgres(spec) => Some(Self::Digitalocean { region: Some(&spec.region) }),
-            HostedService::DigitaloceanSpaces(_) | HostedService::CloudflareR2 {} | HostedService::DopplerProject {} => None,
+            HostedService::DigitaloceanSpaces(_) | HostedService::CloudflareR2 {} => None,
         }
     }
 
@@ -68,6 +68,17 @@ impl<'declared> Place<'declared> {
             DnsZone::Azure(place) => Some(Self::Azure { subscription: &place.at.subscription, group: Some(&place.at.resource_group), region: None, zone: None }),
             DnsZone::Digitalocean(_) => Some(Self::Digitalocean { region: None }),
             DnsZone::Google(place) => Some(Self::Google { project: &place.at.project, region: None, zone: None }),
+        }
+    }
+
+    pub(crate) const fn follows_server(self) -> bool { matches!(self, Self::Aws { zone: None, .. } | Self::Azure { zone: None, .. } | Self::Digitalocean { region: None }) }
+
+    fn located(self, observed: &'declared Location) -> Self {
+        match self {
+            Self::Aws { region, zone: None } => Self::Aws { region, zone: observed.zone.as_deref() },
+            Self::Azure { subscription, group, region, zone: None } => Self::Azure { subscription, group, region, zone: observed.zone.as_deref() },
+            Self::Digitalocean { region: None } => Self::Digitalocean { region: observed.region.as_deref() },
+            _ => self,
         }
     }
 
@@ -157,11 +168,12 @@ impl Accounts {
         })
     }
 
-    pub(crate) async fn compute(&self, capacity: &Capacity, id: Option<&str>) -> Result<Account, AccountError> { self.scope(capacity.credential_scope()).placed(capacity, id, None).await }
+    pub(crate) async fn compute(&self, capacity: &Capacity, id: Option<&str>) -> Result<Account, AccountError> { self.scope(capacity.credential_scope()).placed(capacity, id, None, None).await }
 
-    pub(crate) async fn placed(&self, capacity: &Capacity, id: Option<&str>, placement: Option<DiskPlacement>) -> Result<Account, AccountError> {
+    pub(crate) async fn placed(&self, capacity: &Capacity, id: Option<&str>, placement: Option<&DiskPlacement>, location: Option<&Location>) -> Result<Account, AccountError> {
         let place = Place::of_capacity(capacity, id).ok_or_else(|| AccountError::Unavailable { target: capacity.to_string(), missing: "provider account" })?;
-        Ok(Account(match place.within(placement.as_ref()) {
+        let place = location.map_or(place, |location| place.located(location));
+        Ok(Account(match place.within(placement) {
             Place::Hostinger { data_center } => Arc::new(hostinger::Account::new(self.hostinger(capacity)?, data_center)),
             Place::Incus { machine, pool } => Arc::new(incus::Project::new(self.incus(machine)?, pool.map(str::to_owned))),
             place => self.cloud(place, capacity).await?,
@@ -199,7 +211,7 @@ impl Accounts {
                 Arc::new(netbird::Client::connect(endpoint.as_ref().clone(), token)?)
             }
             network::Mesh::Tailscale(network::Tailnet { tailnet, .. }) => {
-                let client = account.client(&account.clients.tailscale, TAILSCALE, mesh, |_, values| match *values {
+                let client = account.client(&account.clients().tailscale, TAILSCALE, mesh, |_, values| match *values {
                     [token] => Some(tailscale::Client::connect(tailscale::Credential::AccessToken(token))),
                     [id, secret] => Some(tailscale::Client::connect(tailscale::Credential::OauthClient { id, secret })),
                     _ => None,

@@ -10,8 +10,8 @@ What a Zirbana deployment does with records is in [routes](../../../docs/design/
 [dependencies]
 serde_json = "1"
 uuid = "1"
-zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
-zirbana-dns = { version = "0.0.0", features = ["digitalocean"] }
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
+zirbana-dns = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
 ```
 
 This function points `www.example.com` at an address, and a later call moves it.
@@ -65,7 +65,7 @@ Each provider is a feature, and none is on by default.
 |  [01]   | `aws`          | `aws::Account`        | Hosted zone ID                | Route 53 actions below      |                        |
 |  [02]   | `azure`        | `azure::Subscription` | Resource ID, or name in group | Role `DNS Zone Contributor` | `HTTPS`, `SVCB`        |
 |  [03]   | `cloudflare`   | `cloudflare::Account` | Zone ID                       | `Zone Read`, `DNS Edit`     |                        |
-|  [04]   | `digitalocean` | `digitalocean::Team`  | Domain                        | Scopes `domain:*`           | `HTTPS`, `SVCB`, `PTR` |
+|  [04]   | `digitalocean` | `digitalocean::Team`  | Domain                        | `domain:*`, `account:read`  | `HTTPS`, `SVCB`, `PTR` |
 |  [05]   | `google`       | `google::Project`     | Name of the managed zone      | Role `roles/dns.admin`      |                        |
 
 Account types are in [`zirbana-accounts`](../../cloud/accounts/README.md). Without an ID, `cloudflare::Account` covers every zone the token reads. With one, it refuses a zone of another account. Records at Route 53 need `ListHostedZonesByName`, `GetHostedZone`, `ListTagsForResources`, `ListResourceRecordSets`, `ChangeResourceRecordSets` and `GetChange`.
@@ -96,14 +96,14 @@ If you lower the TTL before a move, wait until the old, longer one has passed. A
 
 ## [05]-[FAILURES]
 
-If `rejected()` is true, nothing was written. After any other error, some records can be written, so plan again with `resumed`:
+If `is_rejected()` is true, nothing was written. After any other error, some records can be written, so plan again with `resumed`:
 - `Unconfirmed` names the servers that do not serve the change yet. The records stay
 - `Partial` names in `standing` the records that are written
 - `Stale` means that a record changed after `plan`. Read the new plan before you send it
 
 Changing a name between `CNAME` and another type leaves it empty for a moment at Azure and DigitalOcean. If the program dies then, the name stays empty until you call again.
 
-Call `settle` right after `plan`, as it overwrites edits made in between at Cloudflare and DigitalOcean. When a person approves the plan first, store it as JSON and send it with `apply`, which fails with `Stale` if a record changed. Then repeat `confirm` until it succeeds.
+Before writing, `apply`, `publish` and `settle` reread the planned records and report `Stale` on a change. Azure DNS also compares revisions during writes. Route 53 and Cloud DNS require exact deletions. At Cloudflare and DigitalOcean, another writer can change a row between read and write.
 
 To delete a stored change that is unfinished, plan its `withdrawn()` with `resumed`. It takes away the earlier and the new records, whichever stand.
 
@@ -123,4 +123,6 @@ If the reply to `create` is lost, call it again with the same owner at AWS, Azur
 
 - `settle` cannot confirm a private zone. Open it by its ID, write with `apply`, and check with `private_resolution`
 - `ZoneClient::external` waits for records you write by hand at another provider
-- `present_challenge` and `clean_up_challenge` plan the `TXT` record a certificate authority asks for
+- `present_challenge` adds proof values beside existing `TXT` values. Confirmation accepts other values at that name
+- Call `clean_up_challenge` with the same proof. Confirmation waits for its absence even when a previous attempt deleted it
+- Resume a stored challenge with `plan`. It reads current sibling values before adding or removing proof values

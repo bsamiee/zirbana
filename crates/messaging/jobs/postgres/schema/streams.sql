@@ -100,21 +100,27 @@ end $$;
 
 create or replace function jobs.move_group(stream text, group_name text, target bigint) returns text language plpgsql set enable_seqscan = off as $$
 declare
-    idle uuid[];
+    idle bigint;
 begin
     perform jobs.require_local_queue(move_group.stream, true);
     perform from jobs.consumer_group g where g.stream = move_group.stream and g.name = move_group.group_name for update;
     if not found then
         return 'absent';
     end if;
-    idle := array(select j.id from jobs.job j where j.queue = move_group.stream and j.stream_group = move_group.group_name and j.finished_at is null
-                     and (j.delivery is null or j.visible_at <= jobs.now()) for update skip locked);
-    if cardinality(idle) < (select count(*) from jobs.job j where j.queue = move_group.stream and j.stream_group = move_group.group_name and j.finished_at is null) then
+    perform from jobs.job j where j.queue = move_group.stream and j.stream_group = move_group.group_name and j.finished_at is null
+        and (j.delivery is null or j.visible_at <= jobs.now()) for update skip locked;
+    get diagnostics idle = row_count;
+    if (select count(*) <> idle or bool_or(exists (select from jobs.pending_effects(j.id))) from jobs.job j
+        where j.queue = move_group.stream and j.stream_group = move_group.group_name and j.finished_at is null) then
         return 'busy';
     end if;
-    delete from jobs.job j where j.id = any(idle);
-    delete from jobs.job j where j.queue = move_group.stream and j.stream_group = move_group.group_name and (j.outcome < 'failed' or j.outcome >= 'failed')
-                             and j.stream_position >= coalesce(move_group.target, 0);
+    if exists (select from jobs.job j where j.queue = move_group.stream and j.stream_group = move_group.group_name
+                 and j.outcome >= 'cancelled' and (j.outcome >= 'failed' and j.dead_letter_released_at is null or exists (select from jobs.pending_effects(j.id)))
+                 and j.stream_position >= coalesce(move_group.target, 0)) then
+        return 'held_dead_letters';
+    end if;
+    delete from jobs.job j where j.queue = move_group.stream and j.stream_group = move_group.group_name
+                             and (j.finished_at is null or j.stream_position >= coalesce(move_group.target, 0));
     update jobs.consumer_group g set position = move_group.target, unfinished_from = move_group.target where g.stream = move_group.stream and g.name = move_group.group_name and move_group.target is not null;
     delete from jobs.consumer_group g where g.stream = move_group.stream and g.name = move_group.group_name and move_group.target is null;
     perform jobs.notify_workers(move_group.stream);

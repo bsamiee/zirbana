@@ -13,12 +13,13 @@ Programs that use it need nightly Rust and a Tokio runtime with I/O and time ena
 |  [03]   | `process::Group::capture` | Pipes, copied to writers of the caller   | `TERM` to its process group, `KILL` after `grace` |
 |  [04]   | `console::Console`        | User's terminal, for a remote program    | Decided by the transport                          |
 
-Use `Group::capture` for a program that needs time to clean up. When a program ends by itself, the processes it left behind run on.
+Use `Group::capture` for a program that needs time to clean up. It copies both output streams while supplying input. If either writer fails, capture stops the group and returns the error. On interruption, it drains output until the program exits or `grace` expires and kills any remaining group members. When a program ends by itself, the processes it left behind run on.
 
-`run` and `Group::capture` also end the program when your own process is killed with `SIGKILL`. A shell they start beside it then sends `TERM` to the processes of the table, and `KILL` after `grace`. This needs `sh`, and for `run` on macOS also `ps`.
+If `SIGKILL` ends the caller, a watchdog sends `TERM` to the processes it tracks and `KILL` after `grace`. Both watchdogs need `sh`. On macOS, `run` also needs `ps`.
 
-- `run` tells that shell the ID of the program once it has started. A kill in the instant before leaves the program running
-- Nothing stops the programs of `Process` and `Group::spawn` after such a kill
+- `run` registers the child's PID immediately after launch. If the caller dies between launch and registration, the child can survive
+- `Group::capture` starts the command in the watchdog's process group
+- `Process` and `Group::spawn` have no watchdog
 
 ## [02]-[RUN_ON_A_TERMINAL]
 
@@ -73,7 +74,7 @@ async fn revision() -> io::Result<Vec<u8>> {
 
 `Console::stdio` takes the terminal of the user, and `Client::attach` of `zirbana-ssh` joins it to a remote shell. `Console::interact` does the same for a transport of your own.
 
-While a session runs, the terminal is in raw mode. It gets its settings back when the session ends, fails, panics or is dropped. After `SIGKILL` it stays in raw mode, and `reset` in the shell repairs it. `raw_mode::Terminal::raw` sets raw mode without a console. End its guards in reverse order.
+While a session runs, the terminal is in raw mode. The console restores its settings when the session ends, fails, panics or is dropped. A successful session returns any error restoring the settings. A failed session keeps its original error. After `SIGKILL` the terminal stays in raw mode, and `reset` in the shell repairs it. `raw_mode::Terminal::raw` sets raw mode without a console. End its guards in reverse order.
 
 ## [05]-[STREAMS]
 

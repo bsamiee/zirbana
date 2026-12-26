@@ -9,6 +9,7 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde_json::{Value, json};
 use zirbana::names::Name;
+use zirbana::values::ProgramValue;
 use zirbana_deployment::containers::declared;
 use zirbana_deployment::host::SYSTEM;
 use zirbana_deployment::ownership::project;
@@ -59,7 +60,18 @@ impl Trial {
         let (seen, daemon) = tokio::join!(self.docker.observe_project(&self.project, BOUND), self.docker.daemon());
         let (seen, gateway) = (seen.map_err(|errors| format!("observe project: {errors:?}"))?, daemon?.gateway);
         let (now, image, deadlines) = (Timestamp::now(), PinnedImage::parse(BASE)?, BTreeMap::new());
-        let desired = resources.containers.iter().map(|row| declared(&self.project, row, gateway, &image, now, (&seen.containers, &deadlines), Vec::new())).collect::<Result<Vec<_>, _>>()?;
+        let desired = resources
+            .containers
+            .iter()
+            .map(|row| {
+                let variables = row.env.iter().map(|(key, value)| match value {
+                    ProgramValue::Text(text) => Ok((key.clone(), text.clone().into())),
+                    _ => Err(format!("expected literal text for {key}")),
+                });
+                let environment = variables.collect::<Result<_, _>>()?;
+                Ok(declared(&self.project, row, gateway, &image, now, (&seen.containers, &deadlines), (Vec::new(), &environment))?)
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
         Ok(Plan::new(&self.project, &desired, &[], &seen)?)
     }
 

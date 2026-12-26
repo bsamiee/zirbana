@@ -58,7 +58,7 @@ impl dyn Catalog + '_ {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Offer {
     pub engine: Engine,
@@ -76,10 +76,12 @@ pub struct Offer {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String> = Vec::new(),
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub price_warnings: Vec<String> = Vec::new(),
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub restrictions: Vec<Restriction> = Vec::new(),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Restriction {
     #[display("no version of the engine is available")]
@@ -109,6 +111,7 @@ impl fmt::Display for Offer {
         self.extensions.iter().try_for_each(|extensions| write!(formatter, ", {} extensions", extensions.len()))?;
         self.prices.iter().try_for_each(|price| write!(formatter, ", {price}"))?;
         self.notes.iter().try_for_each(|note| write!(formatter, "\n  note: {note}"))?;
+        self.price_warnings.iter().try_for_each(|warning| write!(formatter, "\n  pricing: {warning}"))?;
         self.restrictions.iter().try_for_each(|restriction| write!(formatter, "\n  restriction: {restriction}"))
     }
 }

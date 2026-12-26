@@ -2,18 +2,20 @@ use core::num::NonZero;
 
 use serde::Serialize;
 
+use self::upkeep::Upkeep;
 use crate::environment::Scope;
 use crate::errors::{Refusal, Site, prefixed};
 use crate::names::{Host, UserName, VariableName, text};
 use crate::project::cycles;
 use crate::provider::{ProviderName, aws, azure, digitalocean, google, hostinger, incus};
-use crate::quantities::Duration;
+use crate::quantities::{Duration, Size};
 use crate::reference::{Id, Kind, Origin, ResourceOptions};
 use crate::schema::{builder, record, words};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod assets;
+pub mod upkeep;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -25,10 +27,22 @@ pub struct Machine {
     pub capacity: Capacity,
     #[schemars(description = "SSH login, authentication, host verification, routing, and connection settings.")]
     pub connection: Connection = Connection { .. },
+    #[serde(skip_serializing_if = "Upkeep::is_empty")]
+    pub upkeep: Upkeep = Upkeep { .. },
+    #[schemars(description = "Boot disk for a new AWS, Azure, Google Cloud or Incus machine.")]
+    pub boot: Option<BootDisk> = None,
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
+}
+
+#[record]
+#[schemars(description = "Capacity and optional provider disk type for the boot disk of a new machine.")]
+pub struct BootDisk {
+    pub size: Size,
+    #[schemars(description = "Provider disk type. Incus uses the type of its storage pool. Azure boot disks take no provisioned IOPS or throughput.")]
+    pub kind: Option<assets::DiskKind> = None,
 }
 
 impl Machine {
@@ -49,7 +63,7 @@ impl Machine {
     #[must_use]
     pub fn server(&self) -> Option<ServerConnection> { if let Reach::Created(login) | Reach::Found(login) = self.reach() { Some(login) } else { None } }
 
-    pub(crate) fn check(&self, at: &Site, scope: &Scope<'_>) -> impl Iterator<Item = Refusal> + use<> {
+    pub(crate) fn check<'machine>(&'machine self, at: &Site, scope: &Scope<'_>) -> impl Iterator<Item = Refusal> + use<'machine> {
         let Self { id, capacity, connection: Connection { user, port, private, .. }, origin, .. } = self;
         let (is_direct, exists) = (matches!(capacity, Capacity::Ssh(_)), origin.id().is_some());
         let launched = capacity.offering().filter(|offering| offering.launches);
@@ -68,7 +82,25 @@ impl Machine {
         let unnamed = created.and_then(|offering| offering.login.refused(user.as_ref())).map(|reason| format!("`{id}` {reason}"));
         let is_closed = created.is_some_and(|offering| offering.login == Login::Root) && port.is_some_and(|port| port != Ssh::default_port());
         let closed = is_closed.then(|| format!("`{id}` launches with SSH on port {} alone. Another port needs a post-install script in the order that sets it", Ssh::default_port()));
+        let boot = self.boot.as_ref().and_then(|boot| match capacity {
+            Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_) | Capacity::Incus(_) if created.is_none() => Some("state a launch image to size a new boot disk"),
+            Capacity::Incus(_) if boot.kind.is_some() => Some("the Incus storage pool fixes the boot disk type"),
+            Capacity::Azure(_) if boot.kind.as_ref().is_some_and(|kind| kind.iops.is_some() || kind.throughput.is_some()) => Some("Azure fixes the IOPS and throughput of a boot disk from its type"),
+            Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_) | Capacity::Incus(_) => None,
+            Capacity::Digitalocean(_) | Capacity::Hostinger(_) => Some("the provider fixes the boot disk from the machine size"),
+            Capacity::Ssh(_) => Some("an SSH machine already has a boot disk"),
+        });
 
+        let ssh = match self.reach() {
+            Reach::Direct(_, login) | Reach::Created(login) | Reach::Found(login) => Some(login),
+            Reach::Priced => None,
+        };
+        let networks = scope.environment.subnets_for(id).map(|(network, _)| network).collect::<Vec<_>>();
+        let sources = networks.iter().copied().map(Some).chain(networks.is_empty().then_some(None)).any(|network| !scope.environment.operator_ranges(network).is_empty());
+        let missing = (self.upkeep.firewall && ssh.as_ref().is_some_and(|login| login.private != Some(true) || networks.is_empty()) && !sources)
+            .then(|| format!("`{id}` needs SSH source ranges in `operators` of its network or environment"));
+        let files = at.keys(&["upkeep", "files"]);
+        let modes = self.upkeep.files.iter().filter(|(_, file)| file.mode > 0o777).map(move |(path, _)| files.keys(&[path.as_ref(), "mode"]).refuse("state the file mode from 0 to 511"));
         at.faults([
             (&["capacity"], issued),
             (&["capacity"], relaunched),
@@ -78,7 +110,10 @@ impl Machine {
             (&["connection"], doubled),
             (&["connection", "user"], unnamed),
             (&["connection", "port"], closed),
+            (&["boot"], boot.map(|reason| format!("`{id}`: {reason}"))),
+            (&["upkeep", "firewall"], missing),
         ])
+        .chain(modes)
     }
 }
 
@@ -401,7 +436,7 @@ pub(crate) fn check_jumps(scope: &Scope<'_>) -> impl Iterator<Item = Refusal> {
     let jumps = || scope.environment.machines.iter().filter_map(|machine| Some((&machine.id, machine.connection.jump.as_ref()?)));
     let looped = cycles(jumps());
     jumps().filter_map(move |(id, jump)| {
-        let circular = || looped.contains(&id).then(|| format!("`{id}` is reached through itself, over the machines its `jump` leads to"));
+        let circular = || looped.contains_key(id).then(|| format!("`{id}` is reached through itself, over the machines its `jump` leads to"));
         Some(Site::from(id).keys(&["connection", "jump"]).refuse(scope.absent(jump).or_else(circular)?))
     })
 }

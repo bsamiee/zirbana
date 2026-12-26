@@ -2,14 +2,14 @@
 
 `zirbana-monitoring` checks whether addresses answer, compares the results with a service level objective, and tells a receiver when an alert starts and ends.
 
-It needs a nightly Rust toolchain and a Tokio runtime. Checks, evaluations and deliveries happen when you call them, and nothing runs in the background. [Observability](../../../docs/design/observability.md#04-probes_and_alerts) describes what the `zirbana` commands do with it.
+It needs a nightly Rust toolchain and a Tokio runtime. Call its operations on the cadence your program needs. [Observability](../../../docs/design/observability.md#04-probes_and_alerts) describes how the engine uses them.
 
 ```toml
 [dependencies]
 futures = "0.3"
 jiff = "1"
 reqwest = "0.13"
-zirbana-monitoring = { version = "0.0.0", features = ["storage"] }
+zirbana-monitoring = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["storage"] }
 ```
 
 This function checks a shop each minute, stores the result and sends alerts to a webhook. When you start it again, it continues where it stopped.
@@ -23,8 +23,10 @@ use std::time::Duration;
 use futures::StreamExt;
 use jiff::Timestamp;
 use reqwest::Url;
+use zirbana_monitoring::alerts::Severity;
 use zirbana_monitoring::probes::{ProbeIdentity, Target};
-use zirbana_monitoring::storage::{Definition, Webhook};
+use zirbana_monitoring::storage::lifecycle::{Evaluation, Observation};
+use zirbana_monitoring::storage::{Destination, Receiver};
 use zirbana_monitoring::{MonitoringStore, Probe, ServiceLevelObjective};
 
 pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Error>> {
@@ -33,19 +35,24 @@ pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Erro
     let probe = Probe::new(identity, Target::try_from(endpoint)?, &[], minute)?.timeout(limit);
     let objective = ServiceLevelObjective::new("pages".to_owned(), "0.999".parse()?, 30 * 24 * 60 * minute, minute, ["page=0.02:5m:1h".parse()?])?;
     let store = MonitoringStore::new(Path::new("observations.sqlite3"));
-    let webhook = Webhook::new(receiver, limit)?;
+    let destinations = [Destination {
+        name: "oncall",
+        receiver: Receiver::webhook(receiver, Default::default(), limit)?,
+        minimum: Severity::Error,
+        limit: const { std::num::NonZeroU32::new(32).unwrap() },
+    }];
 
     let mut checks = pin!(probe.checks());
     while let Some(check) = checks.next().await {
         store.record_check(&check).await?;
         let now = Timestamp::now();
         let report = store.evaluate(identity, &objective, now, now).await?;
-        let (definition, rules) = (report.definition(), report.rules().collect::<Vec<_>>());
-        let stated = Definition { name: &definition, rules: &rules, destinations: &["oncall"] };
-        store.record_alerts(&stated, report.alerts(), report.through).await?;
-        let deliveries = store.deliver("oncall", &webhook).await?;
-        for (alert, error) in deliveries.refused.iter().chain(&deliveries.failures) {
-            eprintln!("{}: {error}", alert.rule);
+        let rules = report.rules().map(str::to_owned).collect();
+        let observations = report.alerts().map(|alert| Observation::from_alert(alert, Severity::Critical)).collect::<Result<_, _>>()?;
+        store.observe(&report.definition(), Evaluation { rules, observations, ..Evaluation::default() }, report.through, &destinations).await?;
+        let deliveries = store.deliver_to(&report.definition(), &destinations, Timestamp::now()).await?;
+        for failure in deliveries.failures {
+            eprintln!("{failure}");
         }
     }
     Ok(())
@@ -56,12 +63,12 @@ pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Erro
 - `0.999` over 30 days with a check each minute allows 43 failed minutes, the error budget
 - Rule `page=0.02:5m:1h` fires when the last hour spent over 2% of the error budget and the last 5 minutes fail at that rate too
 
-No feature is on by default. Probes, objectives and rules work without one on results you keep yourself.
-
 | [INDEX] | [FEATURE]       | [ADDS]                                                                           |
 | :-----: | :-------------- | :------------------------------------------------------------------------------- |
-|  [01]   | `storage`       | `MonitoringStore` in SQLite, webhooks and thresholds on series                   |
-|  [02]   | `opentelemetry` | `Check::to_batch`, a check as log record for [telemetry](../telemetry/README.md) |
+|  [01]   | `probes`        | Network probes and objectives, enabled by default                                |
+|  [02]   | `storage`       | SQLite observations, alert history and notification delivery                     |
+|  [03]   | `opentelemetry` | `Check::to_batch`, a check as log record for [telemetry](../telemetry/README.md) |
+|  [04]   | `schema`        | JSON schemas for alerts, objectives, probe results and delivery status           |
 
 ## [01]-[PROBES]
 
@@ -87,15 +94,13 @@ Each check is one attempt over a new connection, without a retry. It passes when
 
 ## [03]-[ALERTS]
 
-Alerts start and end only when you call `record_alerts`. When checks or measurements stop, the rule is undecided: no alert starts, and one that fires keeps firing. A probe that died is therefore silent, so watch it by other means.
+Call `observe` with the rules of a definition, the complete rules whose missing subjects have recovered, and the observations that were available. An undetermined observation keeps its current alert state. Each firing starts one occurrence that keeps its identity until it recovers.
 
-`Definition` names a group of rules, and must list all of them each time:
-- `record_alerts` ends the alerts of rules you left out
-- Objectives with different names, such as `pages` and `tickets`, give one probe separate rules and receivers
-- Programs that share one definition name and state different rules end each other's alerts
-- When you stop evaluating a probe or a series, its alert keeps firing until `end_subject` ends it
+Use one definition name per group of rules. When an evaluation omits a rule, its active occurrences recover. A complete rule also recovers when its subject disappears. `end_observation_subject` recovers and forgets subjects that match a set of attributes. `occurrences` reads the history. `retain_alerts` removes older recoveries once their pending deliveries have settled.
 
-`end_subject` takes the attributes of the subject that is gone, such as `name` and `location` of a probe. It ends each alert of the definition whose subject holds all of them, whatever the rule, and queues the recovery. An empty subject ends them all. The number it returns also counts alerts that did not fire, so 0 means that no subject matched.
+For a large scan of one rule, call `observe_page` with `EvaluationPage::Observed` for each page. Give every source the same definition, rule and `through` timestamp. The first committed observation of each subject wins across pages. Send `EvaluationPage::Complete` after every source finishes. It closes missing subjects in batches and ignores later pages at that timestamp. Repeat `Complete` to resume interrupted cleanup. A newer evaluation supersedes the scan.
+
+Use `silence` to delay firing notifications for matching rules or subjects until a stated time. Use `acknowledge_alert` to record an operator's acknowledgement of one occurrence. Receiver acceptance has its own record.
 
 ```rust
 use std::collections::BTreeMap;
@@ -104,9 +109,9 @@ use jiff::Timestamp;
 use zirbana_monitoring::MonitoringStore;
 use zirbana_monitoring::storage::StoreError;
 
-pub async fn forget_location(store: &MonitoringStore, definition: &str, location: &str) -> Result<u64, StoreError> {
+pub async fn forget_location(store: &MonitoringStore, definition: &str, location: &str) -> Result<(), StoreError> {
     let subject = BTreeMap::from([("location".to_owned(), location.to_owned())]);
-    store.end_subject(definition, &subject, Timestamp::now()).await
+    store.end_observation_subject(definition, &subject, Timestamp::now()).await
 }
 ```
 
@@ -120,8 +125,8 @@ use std::path::Path;
 
 use jiff::Timestamp;
 use zirbana_monitoring::MonitoringStore;
-use zirbana_monitoring::alerts::ThresholdRule;
-use zirbana_monitoring::storage::Definition;
+use zirbana_monitoring::alerts::{Severity, ThresholdRule};
+use zirbana_monitoring::storage::lifecycle::{Evaluation, Observation};
 use zirbana_telemetry::TelemetryStore;
 use zirbana_telemetry::storage::Query;
 
@@ -130,10 +135,11 @@ pub async fn judge_queue(file: &Path) -> Result<(), Box<dyn Error>> {
     let rule = "queue-depth=above:1000:10m:3m".parse::<ThresholdRule>()?;
     let query = Query { metric: Some("queue.depth".to_owned()), since: Some(now.checked_sub(rule.period())?), step: Some("1m".parse()?), ..Query::default() };
     let measured = TelemetryStore::new(file).series(&query, now).await?;
-    let stated = Definition { name: "queue", rules: &[&rule.name], destinations: &["oncall"] };
     let store = MonitoringStore::new(file);
-    let alerts = store.evaluate_series(stated.name, &rule, &measured.records, |sample| sample.value, now).await?;
-    store.record_alerts(&stated, alerts, now).await?;
+    let alerts = store.thresholds("queue", &rule, &measured.records, |sample| sample.value, now).await?;
+    let observations = alerts.into_iter().map(|alert| Observation::from_alert(alert, Severity::Warning)).collect::<Result<_, _>>()?;
+    let evaluation = Evaluation { rules: [rule.name].into(), observations, ..Evaluation::default() };
+    store.observe("queue", evaluation, now, &[]).await?;
     Ok(())
 }
 ```
@@ -148,23 +154,30 @@ Rules have a text form, which `Display` writes and `FromStr` reads:
 
 Some settings leave a rule silent or an alert without end:
 - Read samples over `ThresholdRule::period`, which is `held` and `fresh_for` together, and with a `step`
-- State a `fresh_for` longer than the time between measurements
+- Set `fresh_for` longer than the sample interval. Longer gaps restart the hold, and missing samples leave a firing limit undetermined
 - Set `Query::limit` above the number of series, since the others are not judged, and `Bound::Absent` fires for them
-- `Bound::Absent` knows only series that `record_alerts` stored before, so one that never reported raises nothing
-- Call `end_subject` for a series that is gone for good, once its samples left the time you query. `Bound::Absent` otherwise fires for it without end
+- `Bound::Absent` knows the series that `observe` has stored
+- Call `end_observation_subject` for a retired series once its samples leave the time you query
 - Attributes identify a series, except `deployment.id`, `service.version` and `container.id`, so a new release continues its alert
 
 ### [03.2]-[DELIVERY]
 
-`deliver` posts notifications as JSON in order. They are stored with the alert, so a program that stops in between sends them with its next `deliver`. Chat services expect a body of their own and need a receiver in between.
+`observe` records each transition and queues a notification per destination that meets its minimum severity. Recovery goes to the destinations selected during firing. `deliver_to` sends due notifications for a definition and its slash-delimited descendants. Each pass starts up to `Destination::limit` attempts per receiver and stops starting attempts once its timeout elapses.
 
-| [INDEX] | [ANSWER]                       | [NOTIFICATION]                           |
-| :-----: | :----------------------------- | :--------------------------------------- |
-|  [01]   | 2xx                            | Done                                     |
-|  [02]   | 400, 413, 422                  | In `refused`, never sent again           |
-|  [03]   | No answer, or any other status | Waits with all others of the destination |
-|  [04]   | 409, 500                       | Waits with the later ones of its alert   |
+Keep a receiver's name and endpoint to resume outstanding deliveries. An endpoint change starts a separate queue. Webhooks and Slack use their URLs, PagerDuty uses its URL and routing key, and mail uses sender and recipient. Restoring a previous endpoint resumes its queue.
 
-- Receivers can get a notification again, for example after a lost answer. Its header `Idempotency-Key` stays the same
-- Notifications wait without an age limit. After a week away, a receiver gets all of that week
-- To send them by mail, or to drop them, read them with `pending` and settle each with `acknowledge`
+| [INDEX] | [RECEIVER] | [DELIVERY]                                                             |
+| :-----: | :--------- | :--------------------------------------------------------------------- |
+|  [01]   | Webhook    | JSON POST with a stable `Idempotency-Key`                              |
+|  [02]   | PagerDuty  | Events API v2 trigger and resolve with the occurrence as `dedup_key`   |
+|  [03]   | Slack      | Summary, times, evidence and occurrence ID through an incoming webhook |
+|  [04]   | Mail       | Firing and recovery messages through SMTP with stable `Message-ID`     |
+
+Slack messages split at 4,000 characters, with the occurrence ID on every part. `deliver_to` records each confirmation before sending the next part. After an interruption it resumes at the first part without a stored confirmation. Only acceptance of every part completes delivery.
+
+- `DeliveryReport::failures` names each failure. Permanent refusals have no retry time
+- Lost replies can cause repeats. Recovery follows an accepted or uncertain firing attempt
+- `delivery_status` lists deliveries by definition and `deliveries` lists them by occurrence. `endpoint_id` holds the endpoint fingerprint
+- `attempts` lists provider receipts, failures and unanswered attempts for one delivery
+- `accepted` returns alert identities with a firing receipt in retained history
+- Pending notifications retain their occurrences until acceptance, refusal or suppression

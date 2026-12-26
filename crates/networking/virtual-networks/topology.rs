@@ -5,6 +5,7 @@ use std::{sync::Arc, sync::nonpoison::Mutex};
 use async_trait::async_trait;
 use derive_more::{Deref, DerefMut};
 use futures::future::{join, join_all};
+use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::IpNet;
 use itertools::Itertools;
 use jiff::SignedDuration;
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zirbana_accounts::{Lookup, Observation, Owner, ProviderError, Refusal, Standing, Submission, Supplier};
+use zirbana_accounts::{CONCURRENT_READS, Lookup, Observation, Owner, ProviderError, Refusal, Standing, Submission, Supplier};
 use zirbana_provisioning::execution::{Failure, Outputs, Run, Step};
 use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
 
@@ -83,7 +84,7 @@ pub struct NatSpec {
 
 // --- [RESOURCES]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[display("{part} of {network}")]
 pub struct ResourceKey {
     pub part: Part,
@@ -103,7 +104,7 @@ impl ResourceKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, strum::EnumTryAs)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, strum::EnumTryAs, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Part {
     #[display("network")]
@@ -125,8 +126,9 @@ pub enum Part {
 }
 
 #[serde_as]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Deref, DerefMut)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Deref, DerefMut, schemars::JsonSchema)]
 #[serde(transparent)]
+#[schemars(with = "Vec<(ResourceKey, Observation<Resource>)>")]
 pub struct Observed(#[serde_as(as = "Vec<(_, _)>")] pub(crate) BTreeMap<ResourceKey, Observation<Resource>>);
 
 #[derive(Debug, Clone)]
@@ -165,7 +167,10 @@ struct PlannedResource<'topology, T, Request> {
 impl<T: TryFrom<Resource>, Request> PlannedResource<'_, T, Request> {
     fn resolved_request(&self) -> Option<&Request> { self.request.as_ref().filter(|_| self.is_whole) }
 
-    fn typed(found: Option<&Observation<Resource>>) -> Option<Observation<T>> { found.and_then(|found| T::try_from(found.observed.clone()).ok().map(|observed| found.clone().map(|_| observed))) }
+    fn typed(found: Option<&Observation<Resource>>) -> Option<Observation<T>> {
+        let found = found?.clone();
+        Some(Observation { observed: T::try_from(found.observed).ok()?, ..found })
+    }
 }
 
 #[async_trait]
@@ -208,10 +213,11 @@ where
         let standing = self.request.as_ref().map_or(Standing::Differs, |request| T::compare(&found, request, provider));
         match (standing, self.source) {
             _ if let Some(reason) = &found.failure => Err(ProviderError::sdk(provider, "provide a network resource")(format!("{}: {reason}", self.key))),
+            (Standing::Refused(refusal), _) => refused(refusal),
             (_, Source::Adopt(_)) if found.owner.is_none() => Ok(Some(Action::Adopt)),
             (_, Source::Read(_)) if self.supplier.marks() && found.is_owned_by(self.owner) => Ok(Some(Action::Read)),
             (Standing::Differs, _) if self.key.part == Part::Firewall && found.owner.is_none() => Ok(Some(Action::Create)),
-            (Standing::Refused(refusal), _) => refused(refusal),
+            (_, Source::Create) if matches!(self.key.part, Part::Network | Part::Subnet(_) | Part::NatGateway(_)) && !found.is_owned_by(self.owner) => refused(Refusal::Foreign),
             (standing, Source::Create | Source::Adopt(_)) if !(found.is_owned_by(self.owner) || standing == Standing::Settled && found.owner.is_none()) => refused(Refusal::Foreign),
             _ if self.resolved_request().is_none() => Ok(Some(Action::Update)),
             (Standing::Settled, _) => Ok(None),
@@ -338,18 +344,26 @@ impl Topology {
     pub async fn observe(&self, keys: impl IntoIterator<Item = ResourceKey>) -> Result<Observed, ProviderError> { self.observe_with_cache(Observed::default(), keys).await }
 
     pub(crate) async fn observe_with_cache(&self, mut observed: Observed, keys: impl IntoIterator<Item = ResourceKey>) -> Result<Observed, ProviderError> {
-        let (mut waiting, mut asked) = (BTreeSet::new(), keys.into_iter().collect_vec());
-        while let Some(key) = asked.pop() {
-            let is_read = |needed: &ResourceKey| !waiting.contains(needed) && if needed.part == Part::Firewall { key.part == Part::Ingress } else { !observed.contains_key(needed) };
-            asked.extend(self.dependencies(&key).into_iter().filter(is_read));
-            waiting.insert(key);
+        let (mut waiting, mut asked) = (BTreeMap::new(), keys.into_iter().collect::<BTreeSet<_>>());
+        while let Some(key) = asked.pop_first() {
+            let needs = self.dependencies(&key);
+            let is_read = |needed: &&ResourceKey| !waiting.contains_key(*needed) && if needed.part == Part::Firewall { key.part == Part::Ingress } else { !observed.contains_key(*needed) };
+            asked.extend(needs.iter().filter(is_read).cloned());
+            waiting.insert(key, needs);
         }
-        observed.retain(|key, _| !waiting.contains(key));
+        observed.retain(|key, _| !waiting.contains_key(key));
         while !waiting.is_empty() {
-            let (rank, later) = waiting.iter().cloned().partition::<BTreeSet<_>, _>(|key| self.dependencies(key).is_disjoint(&waiting));
-            let found = join_all(rank.iter().map(async |key| self.read(key, &observed).await)).await.into_iter().collect::<Result<Vec<_>, ProviderError>>()?;
-            observed.extend(iter::zip(rank, found).filter_map(|(key, found)| Some((key, found?))));
-            waiting = later;
+            let rank = waiting.iter().filter(|(_, needs)| !needs.iter().any(|key| waiting.contains_key(key))).map(|(key, _)| key.clone()).collect_vec();
+            let known = &observed;
+            let reads = stream::iter(rank).map(async move |key| {
+                let found = self.read(&key, known).await?;
+                Ok::<_, ProviderError>((key, found))
+            });
+            let found = reads.buffered(CONCURRENT_READS).try_collect::<Vec<_>>().await?;
+            observed.extend(found.into_iter().filter_map(|(key, found)| {
+                waiting.remove(&key);
+                Some((key, found?))
+            }));
         }
         Ok(observed)
     }

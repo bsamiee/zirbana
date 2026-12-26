@@ -1,9 +1,11 @@
 use core::{fmt, iter};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 
 use heck::AsShoutySnakeCase;
 use itertools::{Either, Itertools};
+use secrecy::ExposeSecret;
 use zirbana::hosting::HostedService;
 use zirbana::machine::Capacity;
 use zirbana::names::{Key, VariableName};
@@ -11,6 +13,7 @@ use zirbana::network::{Mesh, Provider};
 use zirbana::provider::{DnsZone, Store, incus};
 use zirbana::reference::{Id, Kind};
 
+use super::Secrets;
 use super::providers::Place;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -36,8 +39,13 @@ const AZURE_CLIENT: &str = "AZURE_CLIENT_ID";
 const AZURE_TENANT: &str = "AZURE_TENANT_ID";
 pub(super) const AZURE_SECRET: &[&str] = &[AZURE_TENANT, AZURE_CLIENT, "AZURE_CLIENT_SECRET"];
 pub(super) const AZURE_TOKEN: &[&str] = &["AZURE_ACCESS_TOKEN"];
-pub(super) const AZURE: CredentialSets =
-    CredentialSets { any: &[AZURE_TOKEN, AZURE_SECRET, &[AZURE_TENANT, AZURE_CLIENT, "AZURE_FEDERATED_TOKEN_FILE"], &[AZURE_CLIENT]], beside: Some("AZURE_AUTHORITY_HOST"), ambient: true };
+pub(super) const AZURE_GITHUB: &[&str] = &["AZURE_GITHUB_TENANT_ID", "AZURE_GITHUB_CLIENT_ID"];
+pub(super) const AZURE_AUDIENCE: &str = "AZURE_OIDC_AUDIENCE";
+pub(super) const AZURE: CredentialSets = CredentialSets {
+    any: &[AZURE_TOKEN, AZURE_SECRET, &[AZURE_TENANT, AZURE_CLIENT, "AZURE_FEDERATED_TOKEN_FILE"], AZURE_GITHUB, &[AZURE_CLIENT]],
+    beside: Some("AZURE_AUTHORITY_HOST"),
+    ambient: true,
+};
 
 pub(super) const GOOGLE_KEY: &[&str] = &["GOOGLE_SERVICE_ACCOUNT_JSON"];
 pub(super) const GOOGLE: CredentialSets = CredentialSets { any: &[GOOGLE_KEY, &["GOOGLE_EXTERNAL_ACCOUNT_JSON"]], ambient: true, .. };
@@ -52,7 +60,6 @@ const R2_BUCKETS: CredentialSets = CredentialSets { any: &[&[CLOUDFLARE_TOKEN, R
 
 pub(super) const BACKBLAZE: CredentialSets = CredentialSets { any: &[&["B2_APPLICATION_KEY_ID", "B2_APPLICATION_KEY"]], .. };
 pub(super) const DIGITALOCEAN: CredentialSets = CredentialSets { any: &[&["DIGITALOCEAN_TOKEN"], &["DIGITALOCEAN_ACCESS_TOKEN"]], .. };
-pub(super) const DOPPLER: CredentialSets = CredentialSets { any: &[&[DOPPLER_TOKEN]], .. };
 pub(super) const HOSTINGER: CredentialSets = CredentialSets { any: &[&["HOSTINGER_API_TOKEN"]], .. };
 pub(super) const INCUS: CredentialSets = CredentialSets { any: &[&["INCUS_CLIENT_IDENTITY"]], beside: Some("INCUS_SERVER_CA"), .. };
 pub(super) const NETBIRD: CredentialSets = CredentialSets { any: &[&["NETBIRD_TOKEN"]], .. };
@@ -76,7 +83,7 @@ pub enum Secret {
 impl Secret {
     pub(super) fn credential(scope: Option<&VariableName>, sets: CredentialSets) -> Self { Self::Credential { scope: scope.cloned(), sets } }
 
-    pub(super) fn of_capacity(capacity: &Capacity, scope: Option<&VariableName>) -> Option<Self> {
+    pub(crate) fn of_capacity(capacity: &Capacity, scope: Option<&VariableName>) -> Option<Self> {
         let place = Place::of_capacity(capacity, None).filter(|_| !matches!(capacity, Capacity::Incus(incus::Machine { endpoint: incus::Endpoint::Unix(_), .. })))?;
         Some(Self::credential(scope.or_else(|| capacity.credential_scope()), place.supplier().1))
     }
@@ -89,20 +96,47 @@ impl Secret {
     pub fn variables(&self) -> impl Iterator<Item = Cow<'_, str>> {
         match self {
             Self::Named(name) => Either::Left(iter::once(Cow::Borrowed(name.as_ref()))),
-            Self::Credential { scope, sets } => Either::Right(sets.any.iter().copied().flatten().chain(&sets.beside).map(move |name| credential_variable(scope.as_ref(), name))),
+            Self::Credential { scope, sets } => {
+                let names = sets.any.iter().copied().flatten().copied().chain(sets.beside).chain((*sets == AZURE).then_some(AZURE_AUDIENCE));
+                Either::Right(names.map(move |name| credential_variable(scope.as_ref(), name)))
+            }
         }
     }
 
-    pub(super) fn is_supplied(&self, held: impl Fn(&str) -> bool, allows_login: bool) -> bool {
+    pub(crate) fn supplied(&self, held: &Secrets) -> Option<BTreeMap<String, String>> {
+        let value = |name: Cow<'_, str>| Some((name.to_string(), held.names.get(name.as_ref())?.expose_secret().to_owned()));
+        match self {
+            Self::Named(_) => Some(self.variables().filter_map(value).collect()),
+            Self::Credential { scope, sets } => {
+                let read = |name| value(credential_variable(scope.as_ref(), name));
+                let Some((names, required)) = sets.first_complete(read, held.is_ambient() && scope.is_none()) else { return Some(BTreeMap::new()) };
+                let beside = sets.beside.filter(|_| *sets != AWS || names == AWS_KEY);
+                let optional = beside.into_iter().chain((names == AZURE_GITHUB).then_some(AZURE_AUDIENCE)).filter_map(read);
+                (!names.is_empty()).then(|| required.into_iter().chain(optional).collect())
+            }
+        }
+    }
+
+    pub(crate) fn is_supplied(&self, held: impl Fn(&str) -> bool, allows_login: bool) -> bool {
         match self {
             Self::Named(name) => held(name.as_ref()),
             Self::Credential { scope, sets } => sets.first_complete(|name| held(&credential_variable(scope.as_ref(), name)).then_some(()), allows_login && scope.is_none()).is_some(),
         }
     }
+
+    pub(crate) fn shares_login(&self, held: &Secrets, other: &VariableName) -> bool {
+        let Self::Credential { scope, sets } = self else { return false };
+        let login = |prefix: Option<&VariableName>| sets.first_complete(|name| held.names.get(credential_variable(prefix, name).as_ref()).map(ExposeSecret::expose_secret), false);
+        login(scope.as_ref()).zip(login(Some(other))).is_some_and(|(writer, deletion)| writer == deletion)
+    }
 }
 
 impl From<&Store> for Secret {
-    fn from(store: &Store) -> Self {
+    fn from(store: &Store) -> Self { Self::for_store(store, store.credential_scope()) }
+}
+
+impl Secret {
+    pub(crate) fn for_store(store: &Store, scope: Option<&VariableName>) -> Self {
         let sets = match store {
             Store::Aws(_) => AWS,
             Store::Azure(_) => AZURE,
@@ -112,7 +146,7 @@ impl From<&Store> for Secret {
             Store::Google(_) => GOOGLE,
             Store::Postgres(_) => POSTGRES,
         };
-        Self::credential(store.credential_scope(), sets)
+        Self::credential(scope, sets)
     }
 }
 
@@ -125,7 +159,6 @@ impl From<&HostedService> for Secret {
             HostedService::DigitaloceanPostgres(_) => DIGITALOCEAN,
             HostedService::DigitaloceanSpaces(_) => SPACES,
             HostedService::CloudflareR2 {} => R2_BUCKETS,
-            HostedService::DopplerProject {} => DOPPLER,
         };
         Self::credential(offering.terms().credential, sets)
     }
@@ -163,8 +196,8 @@ pub(super) fn credential_variable<'variable>(scope: Option<&VariableName>, name:
     scope.map_or(Cow::Borrowed(name), |scope| Cow::Owned(format!("{scope}_{name}")))
 }
 
-pub(crate) fn app_variable(app: &Id<{ Kind::App }>, key: &Key) -> VariableName {
-    variable(format!("{APP_VARIABLE_PREFIX}{}__{}", AsShoutySnakeCase(app.name().as_ref()), AsShoutySnakeCase(key.as_ref())))
+pub(crate) fn app_secret(app: &Id<{ Kind::App }>, key: &Key, name: Option<&VariableName>) -> VariableName {
+    name.cloned().unwrap_or_else(|| variable(format!("{APP_VARIABLE_PREFIX}{}__{}", AsShoutySnakeCase(app.name().as_ref()), AsShoutySnakeCase(key.as_ref()))))
 }
 
 pub(crate) fn is_app_variable(name: &OsStr) -> bool { name.as_encoded_bytes().starts_with(APP_VARIABLE_PREFIX.as_bytes()) }

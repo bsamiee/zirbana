@@ -6,8 +6,8 @@ use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::resource::postgres::Setting;
 use crate::schema::{record, words};
+use crate::values::SettingValue;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,7 +38,7 @@ pub enum Form {
     Null,
     #[serde(untagged)]
     Constant {
-        r#enum: NEVec<Setting>,
+        r#enum: NEVec<SettingValue>,
     },
     #[serde(untagged)]
     Union {
@@ -84,10 +84,10 @@ struct Keywords {
     required: BTreeSet<String> = BTreeSet::new(),
     #[schemars(description = "Type of each item of an array.")]
     items: Option<Box<Message>> = None,
-    #[schemars(description = "Every value it can have.", with = "Option<Vec<Setting>>", length(min = 1))]
-    r#enum: Option<NEVec<Setting>> = None,
+    #[schemars(description = "Every value it can have.", with = "Option<Vec<SettingValue>>", length(min = 1))]
+    r#enum: Option<NEVec<SettingValue>> = None,
     #[schemars(description = "The one value it can have.")]
-    r#const: Option<Setting> = None,
+    r#const: Option<SettingValue> = None,
     #[schemars(description = "Types it can have.", with = "Option<Vec<Message>>", length(min = 1))]
     any_of: Option<NEVec<Message>> = None,
     #[schemars(description = "Types it can have, exactly one at a time.", with = "Option<Vec<Message>>", length(min = 1))]
@@ -110,8 +110,9 @@ impl JsonType {
     fn admits(self, form: &Form) -> bool {
         match (self, form) {
             (Self::Object, Form::Object { .. }) | (Self::Array, Form::Array { .. }) => true,
-            (_, Form::Constant { r#enum }) =>
-                r#enum.iter().all(|value| matches!((self, value), (Self::String, Setting::Text(_)) | (Self::Number | Self::Integer, Setting::Integer(_)) | (Self::Boolean, Setting::Boolean(_)))),
+            (_, Form::Constant { r#enum }) => r#enum
+                .iter()
+                .all(|value| matches!((self, value), (Self::String, SettingValue::Text(_)) | (Self::Number | Self::Integer, SettingValue::Integer(_)) | (Self::Boolean, SettingValue::Boolean(_)))),
             _ => false,
         }
     }

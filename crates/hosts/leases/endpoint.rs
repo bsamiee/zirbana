@@ -30,10 +30,10 @@ impl Endpoint {
     }
 
     pub fn try_reclaim(&self) -> Result<Option<[Lock; 2]>, LeaseError> {
-        let Some(socket) = try_lock(&self.socket_lock)? else { return Ok(None) };
-        let Some(session) = try_lock(&self.session_lock)? else { return Ok(None) };
-        unlink_socket(&self.socket)?;
-        Ok(Some([socket, session]))
+        match try_lock(&self.socket_lock)? {
+            Some(socket) => try_lock(&self.session_lock)?.map(|session| unlink_socket(&self.socket).map(|()| [socket, session])).transpose(),
+            None => Ok(None),
+        }
     }
 
     pub async fn connect(&self) -> Result<Option<Client<UnixStream>>, LeaseError> {
@@ -59,11 +59,13 @@ impl Endpoint {
 
     async fn try_hold(&self, key: &LeaseKey) -> Result<Option<Client<UnixStream>>, LeaseError> {
         let _shared = Lock::acquire_async(&self.socket_lock, Access::Shared).await.map_err(at(&self.socket_lock))?;
-        let Some(mut client) = self.connect().await? else { return Ok(None) };
-        match client.hold(key, None).await {
-            Ok(()) => Ok(Some(client)),
-            Err(LeaseError::Closed | LeaseError::Io(_)) => Ok(None),
-            Err(refused) => Err(LeaseError::Admission(Box::new(refused))),
+        match self.connect().await? {
+            Some(mut client) if Lock::is_held(&self.session_lock).map_err(at(&self.session_lock))? => match client.hold(key, None).await {
+                Ok(()) => Ok(Some(client)),
+                Err(LeaseError::Closed | LeaseError::Io(_)) => Ok(None),
+                Err(refused) => Err(LeaseError::Admission(Box::new(refused))),
+            },
+            _ => Ok(None),
         }
     }
 
@@ -83,16 +85,10 @@ impl Endpoint {
         }
         .await;
         match started {
-            Ok(client) => {
-                drop(DropGuard::dismiss(child));
-                Ok(client)
-            }
+            Ok(client) => Ok(client).inspect(|_| drop(DropGuard::dismiss(child))),
             Err(failure) => {
-                let ended = async {
-                    child.start_kill()?;
-                    child.wait().await
-                };
-                Err(match (failure, ended.await) {
+                drop(child.start_kill());
+                Err(match (failure, child.wait().await) {
                     (LeaseError::Closed, Ok(status)) => LeaseError::Start(io::Error::other(format!("it reported nothing and ended with {status}"))),
                     (failure, _) => failure,
                 })

@@ -14,7 +14,7 @@ use zirbana::network::{INTERNET, Subnet, Vpc};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Route;
 use zirbana::{environment::Environment, machine::assets::Asset};
-use zirbana_accounts::Recorded;
+use zirbana_accounts::{Provider, Recorded, is_same};
 use zirbana_code_hosts::Commit;
 use zirbana_docker::{Project, projects::Observation};
 use zirbana_placement::services::{NativeNames, reverse_proxy};
@@ -30,10 +30,13 @@ use crate::{DeploymentError, development::checkouts::Checkout, disclosure::Discl
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod claims;
+pub(crate) mod renames;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const OBJECT: &str = "object";
+
+pub(crate) const CONTAINERS: &str = "containers";
 
 const ORIGIN: &str = "origin";
 
@@ -46,23 +49,35 @@ pub(crate) const VOLUME: &str = "volume";
 // --- [RELEASES]
 
 #[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentIdentity {
     pub revision: Revision,
     pub fingerprint: Fingerprint,
+    #[schemars(with = "Option<String>")]
     pub source: Option<Commit>,
     pub restores: Option<Uuid>,
+    pub reviewed: Option<ReviewedRelease> = None,
+    pub publication: Option<Uuid> = None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedRelease {
+    pub fingerprint: Fingerprint,
+    pub scope: Scope,
 }
 
 #[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[display("{}, covering {}", release.revision, covers.iter().format_with(", ", |app, out| out(&format_args!("app:{app}"))))]
 pub struct Committed {
     pub release: DeploymentIdentity,
+    #[schemars(with = "String")]
     pub at: Timestamp,
     #[serde_as(as = "BTreeSet<TryFromInto<Id<{ Kind::App }>>>")]
+    #[schemars(with = "BTreeSet<Id<{ Kind::App }>>")]
     pub covers: BTreeSet<Name>,
     #[serde_as(as = "BTreeMap<TryFromInto<Id<{ Kind::App }>>, _>")]
     pub apps: BTreeMap<Name, Uuid>,
@@ -82,27 +97,44 @@ pub(crate) enum Progress<'state> {
 #[serde_as]
 #[serde_with::apply(BTreeMap => #[serde(skip_serializing_if = "BTreeMap::is_empty")])]
 #[skip_serializing_none]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Snapshot {
     pub records: BTreeMap<Address, Record<Address>>,
     #[serde_as(as = "BTreeMap<TryFromInto<Id<{ Kind::Machine }>>, _>")]
     pub hosts: BTreeMap<Name, String>,
+    #[serde_as(as = "BTreeMap<TryFromInto<Id<{ Kind::Machine }>>, _>")]
+    #[schemars(skip)]
+    pub(crate) ssh_keys: BTreeMap<Name, crate::rotation::ManagedKey>,
     #[serde(skip_serializing_if = "record::Volumes::is_empty")]
     pub volumes: record::Volumes,
+    pub(crate) archive_owners: BTreeMap<Address, Address>,
     #[serde(skip_serializing_if = "record::Record::is_empty")]
     pub services: record::Record,
     pub declared: Option<Box<Environment>>,
     pub checkout: Option<Checkout>,
+    pub(crate) rollback_hold: Option<Uuid>,
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    stopped: bool,
     pending: BTreeMap<Address, DeploymentIdentity>,
     releases: BTreeMap<Address, Arc<[Committed]>>,
+    changed_by: BTreeMap<Address, Fingerprint>,
     pub(crate) last_runs: BTreeMap<Address, TaskRun>,
+    #[schemars(skip)]
+    pub(crate) rotation: Option<Box<crate::rotation::Rotation>>,
+    #[schemars(skip)]
+    pub(crate) upkeep: Option<Box<crate::upkeep::Progress>>,
+    #[schemars(skip)]
+    workload_renames: Option<claims::WorkloadRenames>,
     #[serde_as(serialize_as = "Option<Exposed>")]
+    #[schemars(with = "Option<String>")]
     release_key: Option<SecretString>,
     #[serde(skip)]
     released: BTreeMap<Address, Vec<Arc<Self>>>,
     #[serde(skip)]
     pub(crate) moving: BTreeMap<Address, Address>,
+    #[serde(skip)]
+    pub(crate) journal: Vec<zirbana::project::Renames>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -113,30 +145,46 @@ impl Committed {
 
 impl Disclose for Snapshot {
     fn disclosed(self) -> Self {
-        let instances = self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), ..held }));
+        let instances =
+            self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), credentials: record::Credentials::default(), ..held }));
         let (services, records) = (record::Record { instances: instances.collect() }, self.records.disclosed());
         let releases = self.releases.into_iter().map(|(holder, held)| (holder, held.iter().map(Committed::without_basis).collect())).collect();
-        Self { records, services, declared: self.declared.disclosed(), releases, release_key: None, ..self }
+        Self { records, ssh_keys: BTreeMap::new(), services, declared: self.declared.disclosed(), releases, rotation: None, upkeep: None, workload_renames: None, release_key: None, ..self }
     }
 }
 
 impl Snapshot {
     // --- [RECORDS]
 
+    pub(crate) fn from_storage(services: record::Record, volumes: record::Volumes) -> Self { Self { volumes, services, ..Self::default() } }
+
     #[must_use]
     pub fn record(&self, address: &Address) -> Option<&Record<Address>> { self.records.get(address) }
 
-    pub(crate) fn home(&self, instance: &Name) -> Option<&Name> { self.volumes.of(&self.services.address(instance)).next()?.0.replica.machine.as_ref() }
+    pub(crate) fn container_id(&self, address: &Address, machine: &Name, name: &str) -> Option<&str> {
+        self.record(address)?.outputs()?.values.get(CONTAINERS)?.get(machine.as_ref())?.get(name)?.as_str()
+    }
+
+    pub(crate) fn service_volume(&self, instance: &Name) -> Option<(&record::MountPoint, &record::Retained)> {
+        let named = self.services.instances.get(instance)?.volume.as_deref();
+        match named {
+            Some(name) => self.volumes.0.iter().find(|(point, held)| point.replica.owner.kind() == Kind::Volume && held.volume == name),
+            None => self.volumes.of(&self.services.address(instance)).next(),
+        }
+    }
+
+    pub(crate) fn home(&self, instance: &Name) -> Option<&Name> { self.service_volume(instance)?.0.replica.machine.as_ref() }
 
     pub(crate) fn stored(&self) -> impl Iterator<Item = (&Name, &Name)> { self.services.instances.keys().filter_map(|name| Some((name, self.home(name)?))) }
 
     pub(crate) fn forget_machine(&mut self, name: &Name) {
         self.hosts.remove(name);
-        self.volumes.0.retain(|record::MountPoint { replica, .. }, _| replica.machine.as_ref() != Some(name) || self.services.server(&replica.owner).is_some());
+        self.ssh_keys.remove(name);
+        self.volumes.0.retain(|record::MountPoint { replica, .. }, _| replica.machine.as_ref() != Some(name) || replica.owner.kind() == Kind::Volume || self.services.server(&replica.owner).is_some());
     }
 
     pub(crate) fn forget_gone(&mut self, observed: &Observation, is_forgotten: impl Fn(&record::Replica) -> bool) -> Vec<String> {
-        let gone = self.volumes.0.extract_if(.., |point, held| is_forgotten(&point.replica) && observed.lacks_volume(&held.volume)).collect::<Vec<_>>();
+        let gone = self.volumes.0.extract_if(.., |point, held| point.replica.owner.kind() != Kind::Volume && is_forgotten(&point.replica) && observed.lacks_volume(&held.volume)).collect::<Vec<_>>();
         let emptied = self.services.instances.iter_mut().filter(|(name, server)| gone.iter().any(|(point, _)| point.replica.owner == server.address(name)));
         emptied.for_each(|(_, server)| *server = record::Instance { ports: core::mem::take(&mut server.ports), ..record::Instance::default() });
         gone.into_iter().filter(|(_, held)| held.created.is_some()).map(|(_, held)| held.volume).collect()
@@ -166,15 +214,19 @@ impl Snapshot {
 
     pub(crate) fn is_borrowed(&self, address: &Address) -> bool { self.held(address).is_ok_and(|held| held.is_some_and(|held| held.owner.is_none())) }
 
-    pub(crate) fn acquired(&self, address: &Address, origin: &Origin) -> Result<Option<Recorded>, DeploymentError> {
+    pub(crate) fn acquired(&self, address: &Address, origin: &Origin, provider: Option<Provider>) -> Result<Option<Recorded>, DeploymentError> {
         let Some(held) = self.held(address)? else { return Ok(None) };
+        let matches_provider = held.scope.as_ref().zip(provider).is_none_or(|(scope, provider)| scope.provider == provider.to_string());
+        let matches_id = |id: &str| [&held.identity.id, &held.identity.immutable].into_iter().any(|native| provider.map_or(native == id, |provider| is_same(provider, native, id)));
         let stated = self.output::<Origin>(address, ORIGIN)?.unwrap_or_default();
-        match (origin.id(), held.owner) {
+        match (matches_provider, origin.id(), held.owner) {
+            (false, _, Some(_)) => Err(refused(address, format!("holds {}, which this environment manages at another provider. Remove the recorded object first", held.identity.id))),
+            (false, _, None) => Ok(None),
             _ if *origin == stated => Ok(Some(held)),
-            (None, owner) => Ok(owner.map(|_| held)),
-            (_, None) => Ok(None),
-            (Some(id), Some(_)) if [&held.identity.id, &held.identity.immutable].into_iter().any(|native| native.eq_ignore_ascii_case(id)) => Ok(matches!(origin, Origin::Adopt(_)).then_some(held)),
-            (Some(id), Some(_)) => Err(refused(address, format!("holds {}, which this environment manages, where the declaration states {id}. Remove the recorded object first", held.identity.id))),
+            (_, None, owner) => Ok(owner.map(|_| held)),
+            (_, _, None) => Ok(None),
+            (_, Some(id), Some(_)) if matches_id(id) => Ok(matches!(origin, Origin::Adopt(_)).then_some(held)),
+            (_, Some(id), Some(_)) => Err(refused(address, format!("holds {}, which this environment manages, where the declaration states {id}. Remove the recorded object first", held.identity.id))),
         }
     }
 
@@ -215,14 +267,15 @@ impl Snapshot {
             networks: with_kept(&networks, &prior.networks, |network| live(&(&network.id).into()) && networks.iter().all(|stated| stated.id != network.id)),
             machines: with_kept(&current.machines, &prior.machines, |machine| is_needed(&machine.id) && current.machines.iter().all(|stated| stated.id != machine.id)),
             disks: with_kept(&current.disks, &prior.disks, |disk| held(Asset::Disk(disk))),
+            volumes: with_kept(&current.volumes, &prior.volumes, |volume| live(&(&volume.id).into()) && current.volumes.iter().all(|stated| stated.id != volume.id)),
             snapshots: with_kept(&current.snapshots, &prior.snapshots, |snapshot| held(Asset::Snapshot(snapshot))),
             addresses: with_kept(&current.addresses, &prior.addresses, |address| held(Asset::Address(address))),
             images: with_kept(&current.images, &prior.images, |image| held(Asset::Image(image))),
             routes: with_kept(&routes, &prior.routes, |route| is_published && routes.iter().all(|stated| (&stated.zone, &stated.edge) != (&route.zone, &route.edge))),
             zone: current.zone.clone().or_else(|| prior.zone.clone().filter(|zone| live(&zone.id().into()))),
-            retire_machines: current.retire_machines.clone(),
-            id: current.id.clone(),
-            ..
+            preview: false,
+            preview_routes: BTreeMap::new(),
+            ..crate::release::without_apps(current, |_| true)
         }
     }
 
@@ -258,23 +311,36 @@ impl Snapshot {
     }
 
     pub(crate) fn vacate(&mut self, address: &Address, record: Record<Address>) {
-        self.records.retain(|held, _| !address.contains(held));
+        if let [.., Segment::Order(order)] = address.segments()
+            && let Some(parent) = address.parent()
+        {
+            self.forget_order(&parent, *order);
+            self.records.insert(address.clone(), record);
+            return;
+        }
+        let data = self.volumes.selected(address).flat_map(|(_, held)| self.services.occupants(&held.volume)).collect::<BTreeSet<_>>();
         if let [Segment::Machine(name)] = address.segments() {
             self.forget_machine(name);
         }
         let share = self.services.home(address).map(|(instance, share)| (instance.clone(), share.to_owned()));
         share.into_iter().for_each(|(instance, share)| self.services.instances.get_mut(&instance).into_iter().for_each(|held| held.release(&share)));
         let volume = record.removed().and_then(|outputs| outputs.values.get(VOLUME)?.as_str());
-        let is_gone = |name: &Name, held: &record::Instance| match self.home(name) {
-            Some(_) => volume == Some(name.as_ref()) && !held.is_shared(),
-            None => *address == held.address(name).child(Segment::Runtime),
+        let is_gone = |name: &Name, held: &record::Instance| {
+            data.contains(&held.address(name))
+                || match self.home(name) {
+                    Some(_) => held.volume.is_none() && volume == Some(name.as_ref()) && !held.is_shared(),
+                    None => *address == held.address(name).child(Segment::Runtime),
+                }
         };
         let gone = self.services.instances.iter().filter(|(name, held)| is_gone(name, held)).map(|(name, held)| (name.clone(), held.address(name))).collect::<BTreeMap<_, _>>();
-        self.records.retain(|held, _| !gone.values().any(|instance| instance.contains(held)));
-        self.volumes.0.retain(|point, _| gone.values().all(|instance| *instance != point.replica.owner));
+        let owners = iter::once(address).chain(&data).chain(gone.values());
+        self.records.retain(|held, part| !part.left.is_empty() || matches!(held.kind(), Kind::Backup | Kind::Order) || !owners.clone().any(|owner| owner.contains(held)));
+        self.volumes.0.retain(|point, _| !point.replica.selected(address) && gone.values().all(|instance| *instance != point.replica.owner));
         self.services.instances.retain(|name, _| !gone.contains_key(name));
         self.records.insert(address.clone(), record);
     }
+
+    pub(crate) fn forget_order(&mut self, address: &Address, order: Uuid) { self.records.get_mut(address).into_iter().for_each(|record| record.left.retain(|request| request.id != order)); }
 
     pub(crate) fn forget(&mut self, is_declared: impl Fn(&Address) -> bool) {
         let proxies = self.proxies(|address| self.protection(address).is_some());
@@ -286,7 +352,9 @@ impl Snapshot {
         self.services.instances.retain(|name, _| kept.contains(name));
         let is_workload = |address: &Address| matches!(Kind::from(address.root()), Kind::App | Kind::Bucket | Kind::Container | Kind::Daemon | Kind::Queue | Kind::Stream);
         let services = &self.services;
-        self.records.retain(|address, record| record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.stored_in(address).is_some());
+        self.records.retain(|address, record| {
+            record.open().is_some() || !record.left.is_empty() || record.is_protected() || !is_workload(address) || is_declared(address) || services.stored_in(address).is_some()
+        });
     }
 
     pub(crate) fn former<'state>(&'state self, named: &'state Environment) -> impl Iterator<Item = &'state Machine> {
@@ -300,7 +368,13 @@ impl Snapshot {
 
     pub(crate) fn departed(&self, named: &Environment) -> impl Iterator<Item = Address> {
         let stated = named.machines.iter().map(|machine| &machine.id).chain(named.retire_machines.iter().map(|request| &request.machine)).map(Address::from);
-        let needed = stated.chain(self.former(named).map(|held| Address::from(&held.id))).chain(self.stored().map(|(_, on)| machine_address(on, None))).collect::<BTreeSet<_>>();
+        let direct = self.declared.iter().flat_map(|held| &held.machines).filter(|machine| matches!(machine.reach(), Reach::Direct(..))).map(|machine| machine.id.name()).collect::<BTreeSet<_>>();
+        let storage = self.volumes.0.keys().filter_map(|point| {
+            let (on, owner) = (point.replica.machine.as_ref()?, &point.replica.owner);
+            let retained = !direct.contains(on) || owner.kind() == Kind::Volume || self.services.server(owner).is_some() || self.protection(owner).is_some();
+            retained.then(|| machine_address(on, None))
+        });
+        let needed = stated.chain(self.former(named).map(|held| Address::from(&held.id))).chain(storage).collect::<BTreeSet<_>>();
         let recorded = self.records.keys().filter(|address| address.kind() == Kind::Machine && self.is_borrowed(address)).cloned();
         let known = self.hosts.keys().map(|name| machine_address(name, None)).chain(recorded).unique();
         known.filter(move |address| !needed.contains(address) && (self.is_borrowed(address) || self.record(address).is_none_or(Record::is_vacant)))
@@ -315,10 +389,25 @@ impl Snapshot {
 
     pub fn basis(&self) -> Result<Fingerprint, StateFailure> { Ok(Fingerprint::of(self)?) }
 
+    pub(crate) fn require_basis(&self, name: &Name, scope: &Scope, whole: Option<Fingerprint>, parts: &BTreeMap<Address, Fingerprint>, moves: &BTreeMap<Address, Address>) -> Result<(), StateFailure> {
+        let (basis, current) = (whole.map(|_| self.basis()).transpose()?, self.parts(scope)?);
+        let root = environment();
+        let changed = (basis != whole).then_some(&root).or_else(|| self.unreviewed_move(moves)).or_else(|| differing(&current, parts, PartialEq::eq).next());
+        changed.map_or(Ok(()), |address| Err(StateFailure::Changed { environment: name.to_string(), address: address.to_string() }))
+    }
+
+    pub(crate) fn unreviewed_move(&self, moves: &BTreeMap<Address, Address>) -> Option<&Address> {
+        self.moving.iter().find_map(|(former, current)| (moves.get(former) != Some(current)).then_some(former))
+    }
+
+    pub(crate) const fn renaming(&self) -> bool { !self.moving.is_empty() || !self.journal.is_empty() }
+
     pub(crate) fn parts(&self, scope: &Scope) -> Result<BTreeMap<Address, Fingerprint>, StateFailure> {
         let parts = self.objects(|address| scope.covers(address)).into_iter().map(|(address, part)| Ok((address, Fingerprint::of(&part)?)));
         Ok(parts.collect::<Result<_, serde_json::Error>>()?)
     }
+
+    pub(crate) fn changed_by(&self, address: &Address) -> Option<Fingerprint> { self.changed_by.get(address).copied() }
 
     pub(crate) fn parts_of(&self, covered: &BTreeSet<Address>) -> Result<BTreeMap<Address, Fingerprint>, StateFailure> {
         let parts = self.parts(&if covered.contains(&environment()) { Scope::everything() } else { Scope::write(covered) })?;
@@ -346,20 +435,48 @@ impl Snapshot {
     pub(crate) fn unsettled(&self, scope: &Scope) -> Option<&DeploymentIdentity> { self.pending.iter().find(|(address, _)| scope.covers(address)).map(|(_, release)| release) }
 
     #[must_use]
-    pub fn applied(&self) -> Option<&DeploymentIdentity> { self.releases.values().filter_map(|held| held.last()).max_by_key(|committed| committed.at).map(|committed| &committed.release) }
+    pub fn applied(&self) -> Option<&DeploymentIdentity> { self.committed().map(|committed| &committed.release) }
+
+    pub(crate) fn committed(&self) -> Option<&Committed> { self.releases.values().filter_map(|held| held.last()).max_by_key(|committed| committed.at) }
+
+    #[must_use]
+    pub fn is_operated(&self) -> bool { !self.stopped && self.whole_release().is_some() }
+
+    pub(crate) const fn is_stopped(&self) -> bool { self.stopped }
+
+    pub(crate) fn whole_release(&self) -> Option<&DeploymentIdentity> { self.releases.get(&environment())?.last().map(|committed| &committed.release) }
+
+    pub(crate) fn published(&self, source: Commit, publication: Uuid) -> bool {
+        self.releases.get(&environment()).is_some_and(|held| held.iter().any(|committed| committed.release.source == Some(source) && committed.release.publication == Some(publication)))
+    }
 
     pub(crate) fn release(&self, revision: Revision) -> Option<&DeploymentIdentity> {
         self.pending.values().chain(self.releases.values().flat_map(|held| held.iter()).map(|committed| &committed.release)).find(|held| held.revision == revision)
     }
 
     pub(crate) fn progress(&self, revision: Revision) -> Progress<'_> {
-        let last = self.releases.values().filter_map(|held| held.last()).find(|last| last.release.revision == revision);
-        let is_pending = || self.pending.values().any(|held| held.revision == revision);
-        last.map_or_else(|| if is_pending() { Progress::Pending } else { Progress::Unstarted }, Progress::Applied)
+        if self.pending.values().any(|held| held.revision == revision) {
+            Progress::Pending
+        } else {
+            self.releases.values().filter_map(|held| held.last()).find(|last| last.release.revision == revision).map_or(Progress::Unstarted, Progress::Applied)
+        }
     }
 
     pub(crate) fn resumed(&self, covered: &BTreeSet<Address>) -> Option<&DeploymentIdentity> {
-        covered.iter().map(|holder| self.pending.get(holder)).all_equal_value().ok().flatten().or_else(|| self.applied())
+        let root = environment();
+        let whole = covered.contains(&root);
+        let overlaps = |holder: &Address| whole || *holder == root || covered.contains(holder);
+        match self.pending.iter().find(|(holder, _)| overlaps(holder)) {
+            Some((_, release)) => self.pending.iter().filter(|(_, held)| *held == release).map(|(holder, _)| holder).eq(covered).then_some(release),
+            None => {
+                let last = self.releases.iter().filter(|(holder, _)| overlaps(holder)).filter_map(|(_, held)| held.last()).max_by_key(|held| held.at)?;
+                let owners = self
+                    .releases
+                    .iter()
+                    .filter(|(_, held)| held.binary_search_by_key(&last.at, |entry| entry.at).ok().and_then(|index| held.get(index)).is_some_and(|entry| entry.release == last.release));
+                owners.map(|(holder, _)| holder).eq(covered).then_some(&last.release)
+            }
+        }
     }
 
     pub(crate) fn released(&self) -> impl Iterator<Item = (&Address, &Request<Address>)> {
@@ -382,7 +499,13 @@ impl Snapshot {
     fn timeline(&self) -> Vec<(&Address, &Committed, BTreeMap<&Name, &Uuid>)> {
         let committed = self.releases.iter().flat_map(|(holder, held)| held.iter().map(move |committed| (holder, committed)));
         let running = committed.sorted_by_key(|(holder, committed)| (committed.at, **holder != environment())).scan(BTreeMap::<&Name, &Uuid>::new(), |running, (holder, committed)| {
-            running.retain(|_, _| *holder != environment());
+            match holder.segments() {
+                [Segment::Release] => running.clear(),
+                [Segment::App(app)] => {
+                    _ = running.remove(app);
+                }
+                _ => (),
+            }
             running.extend(committed.apps.iter());
             Some((holder, committed, running.clone()))
         });
@@ -426,7 +549,10 @@ impl Snapshot {
 
     pub(crate) fn holders(&self) -> impl Iterator<Item = &Address> { self.pending.keys() }
 
-    pub(crate) fn abandon_release(&mut self) { self.pending.clear(); }
+    pub(crate) fn abandon_release(&mut self) {
+        self.pending.clear();
+        self.stopped = true;
+    }
 
     pub fn begin_release(&mut self, identity: &DeploymentIdentity, covered: &BTreeSet<Address>) -> Result<(), StateFailure> {
         let revision = identity.revision;
@@ -438,17 +564,16 @@ impl Snapshot {
     }
 
     pub fn commit_release(&mut self, covered: &BTreeSet<Address>) -> Result<DeploymentIdentity, StateFailure> {
-        let pending = covered.iter().map(|holder| self.pending.remove(holder)).collect::<Option<Vec<_>>>();
-        let identity = pending.and_then(|pending| pending.into_iter().all_equal_value().ok()).ok_or_else(|| StateFailure::conflict(&"the release", "requires a pending deployment"))?;
+        let identity =
+            covered.iter().map(|holder| self.pending.get(holder)).all_equal_value().ok().flatten().cloned().ok_or_else(|| StateFailure::conflict(&"the release", "requires a pending deployment"))?;
+        self.pending.retain(|holder, _| !covered.contains(holder));
+        self.stopped = self.stopped && !covered.contains(&environment());
         let apps = self.running().into_iter().filter(|(app, _)| covers(covered, &Segment::App(app.clone()).into())).collect::<BTreeMap<_, _>>();
-        let is_known = |last: &Committed| {
-            last.release == identity && apps.iter().all(|(app, request)| last.apps.get(app) == Some(request)) && (!covered.contains(&environment()) || last.apps.len() == apps.len())
-        };
-        let last = self.history().next();
-        if !last.as_ref().is_some_and(is_known) {
-            let (now, following) = (Timestamp::now(), last.and_then(|last| last.at.checked_add(SignedDuration::from_nanos(1)).ok()));
-            let committed =
-                Committed { release: identity.clone(), at: following.map_or(now, |following| following.max(now)), covers: apps.keys().cloned().collect(), apps, basis: self.parts_of(covered)? };
+        let is_known = |holder: &Address| self.releases.get(holder).and_then(|held| held.last()).is_some_and(|last| last.release == identity && last.apps == apps);
+        if !covered.iter().all(is_known) {
+            let (now, following) = (Timestamp::now(), self.committed().and_then(|last| last.at.checked_add(SignedDuration::from_nanos(1)).ok()));
+            let basis = identity.reviewed.as_ref().map_or_else(|| self.parts_of(covered), |reviewed| self.parts(&reviewed.scope))?;
+            let committed = Committed { release: identity.clone(), at: following.map_or(now, |following| following.max(now)), covers: apps.keys().cloned().collect(), apps, basis };
             covered.iter().for_each(|holder| {
                 let held = self.releases.entry(holder.clone()).or_default();
                 let earlier = held.split_last().filter(|(latest, _)| latest.release == committed.release).map_or(&**held, |(_, earlier)| earlier);
@@ -465,41 +590,60 @@ impl Snapshot {
         let services =
             instances.flat_map(|name| [base, self].map(|held| held.services.address(name))).chain(differing(&base.volumes.0, &self.volumes.0, PartialEq::eq).map(|point| point.replica.owner.clone()));
         let hosts = differing(&base.hosts, &self.hosts, PartialEq::eq).map(|name| Address::from(Segment::Machine(name.clone())));
+        let keys = differing(&base.ssh_keys, &self.ssh_keys, PartialEq::eq).map(|name| Segment::Machine(name.clone()).into());
         let releases = differing(&base.pending, &self.pending, PartialEq::eq).chain(differing(&base.releases, &self.releases, PartialEq::eq));
-        let [held, next] = [base, self].map(|held| (&held.declared, &held.checkout, held.release_key.as_ref().map(ExposeSecret::expose_secret)));
+        let [held, next] = [base, self].map(|held| (&held.declared, &held.checkout, held.release_key.as_ref().map(ExposeSecret::expose_secret), held.rollback_hold, held.stopped, &held.upkeep));
         let records = differing(&base.records, &self.records, PartialEq::eq).chain(differing(&base.last_runs, &self.last_runs, PartialEq::eq));
-        let records = records.chain(releases).cloned();
-        records.chain(hosts).chain(services).chain((held != next).then(environment)).collect()
+        let records = records.chain(releases).chain(differing(&base.archive_owners, &self.archive_owners, PartialEq::eq)).cloned();
+        let rotation = base.rotation.as_ref().map(|run| (run.id, run.phase)) != self.rotation.as_ref().map(|run| (run.id, run.phase));
+        records.chain(hosts).chain(keys).chain(services).chain((held != next || rotation).then(environment)).collect()
     }
 
     fn objects(&self, is_included: impl Fn(&Address) -> bool) -> BTreeMap<Address, Self> {
         let records = entries(&self.records, &is_included, |address, _| address.clone(), |records| Self { records, ..Self::default() });
         let hosts = entries(&self.hosts, &is_included, |name, _| Segment::Machine(name.clone()).into(), |hosts| Self { hosts, ..Self::default() });
+        let keys = entries(&self.ssh_keys, &is_included, |name, _| Segment::Machine(name.clone()).into(), |ssh_keys| Self { ssh_keys, ..Self::default() });
         let volumes = entries(&self.volumes.0, &is_included, |point, _| point.replica.owner.clone(), |volumes| Self { volumes: record::Volumes(volumes), ..Self::default() });
+        let archives = entries(&self.archive_owners, &is_included, |owner, _| owner.clone(), |archive_owners| Self { archive_owners, ..Self::default() });
         let services = entries(&self.services.instances, &is_included, |name, held| held.address(name), |instances| Self { services: record::Record { instances }, ..Self::default() });
         let last_runs = entries(&self.last_runs, &is_included, |task, _| task.clone(), |last_runs| Self { last_runs, ..Self::default() });
-        records.chain(hosts).chain(volumes).chain(services).chain(last_runs).fold(BTreeMap::new(), placed)
+        let hold = ((self.rollback_hold.is_some() || self.stopped || self.release_key.is_some()) && is_included(&environment()))
+            .then(|| (environment(), Self { rollback_hold: self.rollback_hold, stopped: self.stopped, release_key: self.key(), ..Self::default() }));
+        records.chain(hosts).chain(keys).chain(volumes).chain(archives).chain(services).chain(last_runs).chain(hold).fold(BTreeMap::new(), placed)
     }
 
     fn split(&self, is_included: impl Fn(&Address) -> bool) -> BTreeMap<Address, Self> {
         let pending = entries(&self.pending, &is_included, |holder, _| holder.clone(), |pending| Self { pending, ..Self::default() });
         let releases = entries(&self.releases, &is_included, |holder, _| holder.clone(), |releases| Self { releases, ..Self::default() });
-        let is_stated = self.declared.is_some() || self.checkout.is_some() || self.release_key.is_some();
-        let own = is_stated.then(|| (environment(), Self { declared: self.declared.clone(), checkout: self.checkout.clone(), release_key: self.release_key.clone(), ..Self::default() }));
+        let is_stated = self.declared.is_some() || self.checkout.is_some() || self.rotation.is_some() || self.upkeep.is_some();
+        let own = is_stated
+            .then(|| (environment(), Self { declared: self.declared.clone(), checkout: self.checkout.clone(), rotation: self.rotation.clone(), upkeep: self.upkeep.clone(), ..Self::default() }));
         pending.chain(releases).chain(own.filter(|(address, _)| is_included(address))).fold(self.objects(&is_included), placed)
     }
 
-    fn join(&mut self, Self { records, hosts, volumes, services, declared, checkout, pending, releases, last_runs, release_key, released: _, moving: _ }: Self) {
+    fn join(
+        &mut self,
+        Self {
+            records, hosts, ssh_keys, volumes, archive_owners, services, declared, checkout, rollback_hold, stopped, pending, releases, changed_by, last_runs, release_key, rotation, upkeep, ..
+        }: Self,
+    ) {
         self.records.extend(records);
         self.hosts.extend(hosts);
+        self.ssh_keys.extend(ssh_keys);
         self.volumes.0.extend(volumes.0);
+        self.archive_owners.extend(archive_owners);
         self.services.instances.extend(services.instances);
         self.declared = declared.or_else(|| self.declared.take());
         self.checkout = checkout.or_else(|| self.checkout.take());
+        self.rollback_hold = rollback_hold.or(self.rollback_hold);
+        self.stopped |= stopped;
         self.pending.extend(pending);
         self.releases.extend(releases);
+        self.changed_by.extend(changed_by);
         self.last_runs.extend(last_runs);
         self.release_key = release_key.or_else(|| self.release_key.take());
+        self.rotation = rotation.or_else(|| self.rotation.take());
+        self.upkeep = upkeep.or_else(|| self.upkeep.take());
     }
 }
 
@@ -556,5 +700,5 @@ fn sustained(recorded: Option<Origin>, stated: &Origin) -> Origin { recorded.fil
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub(crate) use claims::state_key;
 pub use claims::{Claim, ClaimStore};
+pub(crate) use claims::{Review, state_key};

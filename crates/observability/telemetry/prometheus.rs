@@ -121,6 +121,9 @@ pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_byte
     })
 }
 
+#[must_use]
+pub fn parse(exposition: &[u8], received: Timestamp, resource: &Resource) -> Scrape { convert_exposition(exposition, None, unix_nanos(received), resource) }
+
 fn convert_exposition(exposition: &[u8], announced: Option<Format>, received: u64, resource: &Resource) -> Scrape {
     let format = announced.unwrap_or_else(|| Format::Text(if exposition.trim_ascii_end().ends_with(b"# EOF") { TextFormat::OpenMetrics } else { TextFormat::Prometheus }));
     let typed = if let Format::Text(dialect) = format { declare_untyped_families(exposition, dialect) } else { exposition.into() };

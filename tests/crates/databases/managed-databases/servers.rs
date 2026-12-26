@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+#![feature(default_field_values)]
 
 use std::sync::mpsc::{Sender, channel};
 
@@ -71,7 +72,7 @@ fn team() -> Result<digitalocean::Team, ProviderError> { Ok(digitalocean::Team::
 
 fn observed_server(failure: Option<&str>, state: Option<State>) -> Observation<Server> {
     let (capacity, sources) = (Some(capacity("large", Some(2), Some(100))), Some([Source::SecurityGroup("sg-1".to_owned())].into()));
-    let server = Server { engine: Engine::Postgres.into(), version: None, capacity, state, role: Role::Primary, zone: None, network: None, sources, endpoints: Vec::new(), connection_name: None };
+    let server = Server { engine: Engine::Postgres.into(), version: None, capacity, state, role: Role::Primary, network: None, sources, endpoints: Vec::new(), .. };
     Observation { failure: failure.map(str::to_owned), ..Observation::new("orders", "orders", None, false, server) }
 }
 
@@ -173,7 +174,7 @@ fn rds_is_asked_for_a_final_snapshot_wherever_it_can_take_one() -> Outcome {
         for (states, removal) in [(WITHOUT_FINAL_SNAPSHOT, [None, Some("true"), Some("false")]), (WITH_FINAL_SNAPSHOT, [Some(copy.as_str()), None, None]), (&[REPLICA], [None, Some("true"), None])] {
             for state in states {
                 let identity = Identity { id: (*state).to_owned(), immutable: format!("db-{state}") };
-                servers.remove(&Recorded { identity, owner: Some(OWNER), account: None }, REMOVAL).await?;
+                servers.remove(&Recorded { identity, owner: Some(OWNER), account: None, scope: None }, REMOVAL).await?;
                 assert_eq!(removals.try_recv()?, removal.map(|field| field.map(str::to_owned)), "{state}: the copy, no copy, and whether automated backups go");
             }
         }
@@ -189,7 +190,7 @@ fn a_survey_distinguishes_project_servers() -> Outcome {
         let (owner, larger, team) = (Uuid::new_v4(), capacity("db-s-2vcpu-4gb", None, None), &team()?);
         let servers: &dyn Supplier<Server> = team;
         let id = bought(servers, Order::new("db-s-1vcpu-1gb", None).request(), owner).await?.identity.id;
-        let survey = servers.survey(&Records { requests: [owner].into(), ..Records::default() }, &[Declaration { id: &id, changes: vec![Change::Resize(&larger)] }]).await;
+        let survey = servers.survey(&Records { requests: [owner].into(), ..Records::default() }, &[Declaration::new(&id, [Change::Resize(&larger)])]).await;
         let found = survey.resources.iter().map(|held| (held.found.observed.engine.clone(), held.holder.clone(), held.declared.clone())).collect::<Vec<_>>();
         let resized = vec![("owner", Standing::Settled), ("capacity", Standing::Differs)];
         assert_eq!(found, [(Engine::Postgres.into(), Holder::Project, resized), (Software::Other("mysql".to_owned()), Holder::Nobody, Vec::new())]);

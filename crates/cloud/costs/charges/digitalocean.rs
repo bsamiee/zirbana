@@ -2,7 +2,10 @@ use core::ops::Range;
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt, future::join3, stream};
-use jiff::{Timestamp, ToSpan, civil::Date};
+use jiff::{
+    Timestamp, ToSpan,
+    civil::{Date, date},
+};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
@@ -13,6 +16,7 @@ use super::{Balance, Billing, Charge, Statement};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const CURRENCY: &str = "USD";
+const FIRST_INSIGHT: Date = date(2025, 12, 1);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -57,15 +61,21 @@ impl Billing for Client {
             })
             .collect();
         let (account, team_failure) = team.map_or_else(|error| (None, Some(error)), |id| (Some(id), None));
-        let charges = charges.into_iter().chain([team_failure, reported_balance.err()].into_iter().flatten().map(Err));
+        let missing =
+            (period.start < FIRST_INSIGHT && !period.is_empty()).then(|| Provider::Digitalocean.refuse(format_args!("charges before {FIRST_INSIGHT}"), "Billing Insights has no data for those dates"));
+        let charges = charges.into_iter().chain([missing, team_failure, reported_balance.err()].into_iter().flatten().map(Err));
         Ok(Statement { balances, ..Statement::new(Provider::Digitalocean, account, period, charges) })
     }
 }
 
 fn charges(client: &Client, period: Range<Date>) -> impl Stream<Item = Result<Charge, ProviderError>> + '_ {
     let last = period.end.saturating_sub(1.day());
-    let starts = period.start.series(31.days()).take_while(move |start| *start <= last);
-    stream::select_all(starts.map(|start| pages(Provider::Digitalocean, 1, move |page| insights(client, start, start.saturating_add(30.days()).min(last), page)).boxed()))
+    let starts = period.start.max(FIRST_INSIGHT).series(31.days()).take_while(move |start| *start < period.end);
+    stream::iter(starts)
+        .flat_map(move |start| {
+            let end = start.saturating_add(30.days()).min(last);
+            pages(Provider::Digitalocean, 1, move |page| insights(client, start, end, page))
+        })
         .map(|row| row.and_then(charge))
 }
 

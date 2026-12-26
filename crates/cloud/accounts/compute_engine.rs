@@ -196,8 +196,8 @@ implement_resources! {
     Instance labels instance of Instances instances (Zone zone) {
         Location::Zone(zone) => Instances instances (Zone zone) (InstancesSetLabelsRequest on instance) [
             add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest, resume ResumeRequest,
-            set_disk_auto_delete SetDiskAutoDeleteRequest, set_labels SetLabelsRequest, set_machine_type SetMachineTypeRequest, set_tags SetTagsRequest, start StartRequest, stop StopRequest,
-            update UpdateRequest, update_network_interface UpdateNetworkInterfaceRequest
+            set_disk_auto_delete SetDiskAutoDeleteRequest, set_labels SetLabelsRequest, set_machine_type SetMachineTypeRequest, set_metadata SetMetadataRequest,
+            set_tags SetTagsRequest, start StartRequest, stop StopRequest, update UpdateRequest, update_network_interface UpdateNetworkInterfaceRequest
         ];
     }
     Network description network of Networks networks () { Location::Global => Networks networks (Global) () [add_peering AddPeeringRequest, remove_peering RemovePeeringRequest]; }

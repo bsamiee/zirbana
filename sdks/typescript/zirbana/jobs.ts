@@ -1,10 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { format, inspect } from 'node:util';
 import type { Duration } from '#definition';
 import { Engine } from '#engine';
-import { exchange } from '#exchange';
+import { encodeNumber, exchange } from '#exchange';
 import { protocol } from '#protocol';
+import { type BeginTransaction, CommitUnknownError, selected, type Transaction } from '#transaction';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,17 +43,13 @@ export interface Stream<Message = Payload> {
 
 // --- [SENDS]
 
-/** The app's open transaction, as Postgres.js (`unsafe`) or as node-postgres and PGlite (`query`) hand it out. Other clients fit with a `query` of one line. */
-export type Transaction =
-    | { unsafe(text: string, parameters: (string | null)[]): PromiseLike<readonly object[]> }
-    | { query(text: string, parameters: (string | null)[]): PromiseLike<{ readonly rows: readonly object[] }> };
-
 /** What JSON can hold, with `bigint` for integers outside the safe `number` range. */
 export type Payload = object | string | number | bigint | boolean | null;
 
 export interface SendOptions {
-    /** Sends with the key of an unfinished job add nothing and return that job. Records of a stream with one key are handled in order. */
+    /** The receiving queue keeps one job per key until it ends and any keyRetention elapses. A stream orders records of one key. */
     readonly key?: string | undefined;
+    readonly keyRetention?: Duration | undefined;
     /** How long the job waits before a worker takes it, such as `1h 30m`, and at least `0s`. A stream takes none. */
     readonly delay?: Duration | undefined;
     /** Text handed to the handler beside the payload. A header stated here replaces the one of the current trace. */
@@ -74,6 +72,22 @@ export type Recorded<Value> =
     : Value extends object ? { [Key in keyof Value]: Recorded<Exclude<Value[Key], undefined>> | Extract<Value[Key], undefined> }
     : Value;
 
+export type EffectOutcome<Result> =
+    | { readonly result: Result; readonly receipt?: string | undefined }
+    | { readonly unknown: true; readonly receipt?: string | undefined };
+
+export class EffectUnknownError extends Error {
+    readonly key: string;
+    readonly receipt: string | undefined;
+
+    constructor(key: string, receipt?: string, options?: ErrorOptions) {
+        super(`The outcome of effect ${key} is unknown${receipt === undefined ? '' : `, receipt ${receipt}`}`, options);
+        this.name = 'EffectUnknownError';
+        this.key = key;
+        this.receipt = receipt;
+    }
+}
+
 /** One attempt at a job of a queue or a record of a stream. Its log form leaves out the headers and the payload. */
 export interface Job<Message = Payload> {
     /** Stays the same on every attempt, so it can make an outside effect safe to repeat. */
@@ -88,8 +102,12 @@ export interface Job<Message = Payload> {
     /** What the sender stated, and `schedule` with the name of the schedule that sent the job. */
     readonly headers: Readonly<Record<string, string>>;
     readonly payload: Message;
+    idempotencyKey(name: string): string;
     /** Run the effect and record its result, which every later attempt gets back without running it. An attempt lost before the record runs the effect again. A job cannot pass a step whose effect threw, so return a failure you expect. Steps run side by side under `Promise.all`, and an effect can take steps of its own. */
     step<Result>(name: string, effect: () => Result | PromiseLike<Result>): Promise<Recorded<Result>>;
+    stepExternal<Result>(name: string, lookup: (key: string, receipt?: string) => EffectOutcome<Result> | 'absent' | PromiseLike<EffectOutcome<Result> | 'absent'>, effect: (key: string) => EffectOutcome<Result> | PromiseLike<EffectOutcome<Result>>): Promise<Recorded<Result>>;
+    stepInTransaction<Result, Connection extends Transaction>(name: string, begin: BeginTransaction<Connection>, effect: (transaction: Connection) => Result | PromiseLike<Result>): Promise<Recorded<Result>>;
+    completeInTransaction<Connection extends Transaction>(begin: BeginTransaction<Connection>, effect: (transaction: Connection) => void | PromiseLike<unknown>): Promise<void>;
     /** Suspend the job and free its slot, once the steps called before are recorded. The handler runs again from its start after the duration and then passes this call. The effect of a step can neither sleep nor wait. */
     sleep(duration: Duration): Promise<void>;
     /** Suspend the job as `sleep` does, until `signal` sends this name to its queue, before or after this call, or until the timeout. */
@@ -163,6 +181,8 @@ interface Answer {
     readonly delivery: string;
     readonly request: number;
     readonly result?: unknown;
+    readonly step?: string;
+    readonly effect?: { readonly key: string; readonly unknown: boolean; readonly receipt?: string };
     readonly reason?: string;
 }
 
@@ -177,15 +197,13 @@ interface WorkerMessage<Message> {
 
 // --- [ENCODING]
 
-const encodeNumber = (_key: string, value: unknown): unknown => {
-    if (typeof value === 'number' && (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER)) {
-        throw new RangeError(`JSON cannot hold ${value} exactly. State a finite number, and a bigint outside the safe integers`);
-    }
-    return typeof value === 'bigint' ? JSON.rawJSON(String(value)) : value;
-};
-
 const encodeResult = (value: unknown): unknown =>
     (JSON.parse(JSON.stringify([value], encodeNumber), (_key, held: unknown, { source = '' }) => (typeof held === 'number' ? JSON.rawJSON(source) : held)) as [unknown])[0];
+
+const idempotencyKey = (id: string, name: string): string => {
+    const digest = createHash('md5').update(`${id}/key:${name}`).digest('hex');
+    return [digest.slice(0, 8), digest.slice(8, 12), digest.slice(12, 16), digest.slice(16, 20), digest.slice(20)].join('-');
+};
 
 const explained = (error: unknown): string => {
     const causes = new Set([error]);
@@ -221,24 +239,19 @@ const traced = async <Message>(handler: Handler<Message>): Promise<Handler<Messa
 
 // --- [SENDS]
 
-const selected = async (transaction: Transaction, text: string, parameters: (string | null)[]): Promise<unknown> => {
-    const [row = {}] = 'unsafe' in transaction ? await transaction.unsafe(text, parameters) : (await transaction.query(text, parameters)).rows;
-    return Object.values(row)[0];
-};
-
 /** Send a job to a queue or a record to a stream in the transaction that records the change, so both commit or neither does. */
 export const send = async <Message extends Payload = Payload>(
     transaction: Transaction,
     queue: QueueProducer<Message> | Stream<Message>,
     payload: NoInfer<Message>,
-    { key, delay, headers }: SendOptions = {},
+    { key, keyRetention, delay, headers }: SendOptions = {},
 ): Promise<SendReceipt> => {
     const message = JSON.stringify(payload, encodeNumber);
     const trace = {};
     const found = await telemetry();
     found?.propagation.inject(found.context.active(), trace);
-    const id = await selected(transaction, 'SELECT jobs.send($1, $2::text::json, $3, $4::interval, $5::text::jsonb)::text', [
-        queue.name, message, key ?? null, delay ?? null, JSON.stringify({ ...trace, ...headers }),
+    const id = await selected(transaction, 'SELECT jobs.send($1, $2::text::json, $3, $4::interval, $5::text::jsonb, $6::interval)::text', [
+        queue.name, message, key ?? null, delay ?? null, JSON.stringify({ ...trace, ...headers }), keyRetention ?? null,
     ]);
     return { id: String(id) };
 };
@@ -248,6 +261,8 @@ export const signal = async (transaction: Transaction, queue: QueueProducer<neve
     Number(await selected(transaction, 'SELECT jobs.signal($1, $2, $3::text::json)', [queue.name, name, JSON.stringify(payload, encodeNumber)]));
 
 // --- [ATTEMPTS]
+
+const parentStep = new AsyncLocalStorage<{ delivery: string; request: number }>();
 
 const settlement = (answer: unknown) => {
     const { failed, retry }: { failed?: { reason?: string }; retry?: { delay?: Duration; reason?: string } } = answer === 'failed' ? { failed: {} } : { ...answer as object };
@@ -260,36 +275,150 @@ const startAttempt = <Message>(queue: string, delivered: Delivery<Message>, hand
     const { headers, payload, ...entry } = { ...delivered, enqueued: new Date(delivered.enqueued) };
     const { id, delivery, attempt } = entry;
     const controller = new AbortController();
-    const parentStep = new AsyncLocalStorage<number>();
     const pending = new Map<number, PromiseWithResolvers<Answer>>();
-    const calls: Promise<unknown>[] = [];
+    const calls = new Set<Promise<boolean>>();
+    const alreadyCompleted = new Error(`Job ${id} already completed`);
+    let completion: 'pending' | 'completed' | 'diverged' | undefined;
+    let nextRequest = 0;
 
-    const call = (kind: 'step' | 'sleep' | 'wait', name: string, { delay, effect }: { delay?: Duration; effect?: () => unknown }): Promise<unknown> => {
-        const request = calls.length + 1;
-        const within = parentStep.getStore();
-        const ask = async (result?: unknown): Promise<Answer> => {
-            controller.signal.throwIfAborted();
-            const reply = Promise.withResolvers<Answer>();
-            pending.set(request, reply);
-            write({ ask: { delivery, request, within, operation: { kind, name }, delay, result } });
+    const ask = async (kind: 'ask' | 'check' | 'completed', request: number, fields: object = {}): Promise<Answer> => {
+        controller.signal.throwIfAborted();
+        const reply = Promise.withResolvers<Answer>();
+        pending.set(request, reply);
+        try {
+            write({ [kind]: { delivery, request, ...fields } });
             const answer = await reply.promise;
-            pending.delete(request);
+            controller.signal.throwIfAborted();
             if (answer.reason !== undefined) throw new Error(answer.reason);
             return answer;
-        };
-        const result = ask().then(async (recorded) =>
-            'result' in recorded || effect === undefined ? recorded.result : (await ask(encodeResult(await parentStep.run(request, effect)))).result,
-        ).catch((error: unknown) => {
-            if (!controller.signal.aborted) write({ failed: { delivery, request, reason: explained(error).toWellFormed() } });
-            throw error;
-        });
-        calls.push(result.then(() => null, () => null));
+        } finally {
+            pending.delete(request);
+        }
+    };
+
+    const track = <Result>(result: Promise<Result>): Promise<Result> => {
+        const discard = (): boolean => calls.delete(joined);
+        const joined = result.then(discard, discard);
+        calls.add(joined);
         return result;
     };
-    const methods = {
-        step: <Result>(name: string, effect: () => Result | PromiseLike<Result>) => call('step', name, { effect }) as Promise<Recorded<Result>>,
-        sleep: async (duration: Duration) => { await call('sleep', 'sleep', { delay: duration }); },
-        wait: (name: string, { timeout }: { readonly timeout: Duration }) => call('wait', name, { delay: timeout }) as ReturnType<Job['wait']>,
+
+    const transact = async <Connection extends Transaction>(
+        begin: BeginTransaction<Connection>, effect: (transaction: Connection) => unknown, step?: { id: string; request: number; follow: () => Promise<Answer> },
+    ): Promise<Pick<Answer, 'result'>> => {
+        const state = { committing: false };
+        let failure: { error: unknown } | undefined;
+        try {
+            const running = begin(async (transaction) => {
+                const execute = (text: string, ...values: string[]) => selected(transaction, text, [id, delivery, ...values], controller.signal);
+                await execute('SELECT jobs.open_operation($1::uuid, $2::uuid)');
+                controller.signal.throwIfAborted();
+                const result = await effect(transaction);
+                try {
+                    if (step) {
+                        await ask('check', ++nextRequest, { within: step.request });
+                        await execute('SELECT jobs.finish_step($1::uuid, $2::uuid, $3::uuid, $4::text::jsonb) IS NOT NULL', step.id, JSON.stringify(result ?? null, encodeNumber));
+                    } else {
+                        const applied = await execute('SELECT jobs.complete($1::uuid, $2::uuid)');
+                        if (applied !== true) throw applied === false ? alreadyCompleted : new Error(`No completion result for job ${id}`);
+                    }
+                } catch (error) {
+                    if (Error.isError(error) && 'code' in error && error.code === 'JB004') completion = 'diverged';
+                    throw error;
+                }
+                controller.signal.throwIfAborted();
+                state.committing = true;
+            });
+            running.signal?.(controller.signal);
+            await running;
+        } catch (error) {
+            if (error === alreadyCompleted) return {};
+            failure = { error };
+        }
+        if (!state.committing) throw failure === undefined ? new Error(`Transaction of job ${id} rolled back`) : failure.error;
+        if (step === undefined && failure === undefined) return {};
+        const answer = await (step?.follow() ?? ask('completed', ++nextRequest)).catch((cause: unknown) => {
+            throw failure === undefined ? cause : new CommitUnknownError(id, delivery, { cause: new AggregateError([failure.error, cause]) });
+        });
+        if (step === undefined ? answer.result === true : 'result' in answer) return answer;
+        throw failure === undefined ? new CommitUnknownError(id, delivery) : failure.error;
+    };
+
+    const call = <Result>(kind: 'step' | 'sleep' | 'wait', name: string, {
+        delay, external, effect,
+    }: {
+        delay?: Duration;
+        external?: true;
+        effect?: (opened: Answer, follow: (fields?: { result?: unknown; receipt?: string | undefined }) => Promise<Answer>) => Promise<unknown>;
+    } = {}): Promise<Result> => {
+        if (completion !== undefined) return Promise.reject(new Error(`Job ${id} already requested completion`));
+        const request = ++nextRequest;
+        const parent = parentStep.getStore();
+        const terms = { within: parent?.delivery === delivery ? parent.request : undefined, operation: { kind, name }, delay, external };
+        const follow = (fields = {}) => ask('ask', request, { ...terms, ...fields });
+        return track(follow().then((recorded) => {
+            controller.signal.throwIfAborted();
+            return 'result' in recorded || effect === undefined ? recorded.result : parentStep.run({ delivery, request }, effect, recorded, follow);
+        }).catch((error: unknown) => {
+            if (!controller.signal.aborted) write({ failed: { delivery, request, reason: explained(error).toWellFormed() } });
+            throw error;
+        }) as Promise<Result>);
+    };
+    const methods: Pick<Job, 'idempotencyKey' | 'step' | 'stepExternal' | 'stepInTransaction' | 'completeInTransaction' | 'sleep' | 'wait'> & {
+        toJSON(): typeof entry;
+        [inspect.custom](): typeof entry;
+    } = {
+        idempotencyKey: (name) => idempotencyKey(id, name),
+        step: (name, effect) => call('step', name, {
+            effect: async (_opened, follow) => (await follow({ result: encodeResult(await effect()) })).result,
+        }),
+        stepExternal: (name, lookup, effect) => call('step', name, {
+            external: true,
+            effect: async ({ effect: opened }, follow) => {
+                if (opened === undefined) throw new Error(`No reservation for step ${name}`);
+                const { key } = opened;
+                let { receipt } = opened;
+                try {
+                    const found = opened.unknown ? await lookup(key, receipt) : 'absent';
+                    controller.signal.throwIfAborted();
+                    const result = found === 'absent' ? await effect(key) : found;
+                    receipt = result.receipt ?? receipt;
+                    const save = () => result.receipt === undefined || result.receipt === opened.receipt ? undefined : follow({ receipt: result.receipt });
+                    if ('result' in result) {
+                        let value: unknown;
+                        try {
+                            value = encodeResult(result.result);
+                        } catch (error) {
+                            await save();
+                            throw error;
+                        }
+                        return (await follow({ result: value, receipt: result.receipt })).result;
+                    }
+                    await save();
+                } catch (cause) {
+                    controller.signal.throwIfAborted();
+                    throw new EffectUnknownError(key, receipt, { cause });
+                }
+                throw new EffectUnknownError(key, receipt);
+            },
+        }),
+        stepInTransaction: (name, begin, effect) => call('step', name, {
+            effect: async ({ step, request }, follow) => {
+                if (step === undefined) throw new Error(`No transaction identity for step ${name}`);
+                return (await transact(begin, effect, { id: step, request, follow })).result;
+            },
+        }),
+        completeInTransaction: (begin, effect) => {
+            if (completion !== undefined) return Promise.reject(new Error(`Job ${id} already requested completion`));
+            completion = 'pending';
+            return track(Promise.try(async () => {
+                await ask('check', ++nextRequest);
+                await transact(begin, effect);
+                completion = 'completed';
+            }));
+        },
+        sleep: async (duration) => { await call('sleep', 'sleep', { delay: duration }); },
+        wait: (name, { timeout }) => call('wait', name, { delay: timeout }),
         toJSON: () => entry,
         [inspect.custom]: () => entry,
     };
@@ -301,8 +430,12 @@ const startAttempt = <Message>(queue: string, delivered: Delivery<Message>, hand
             console.error(`Job ${id} attempt ${attempt} of ${queue} failed:`, error);
             return settlement({ retry: { reason: explained(error) } });
         });
-        await Promise.all(calls);
-        write({ complete: { id, delivery, outcome: stated ?? (controller.signal.aborted ? settlement({ retry: {} }) : 'completed') } });
+        const drain = (): Promise<void> => calls.size === 0 ? Promise.resolve() : Promise.all(calls).then(drain);
+        await drain();
+        const outcome = completion === 'completed' || completion === 'diverged' ? completion
+            : stated ?? (controller.signal.aborted || completion === 'pending' ? settlement({ retry: {} }) : 'completed');
+        completion = 'completed';
+        write({ complete: { id, delivery, outcome } });
     };
     return {
         settled: settle(),
@@ -391,3 +524,7 @@ export const work = <Message = Payload>(queue: QueueReceiver<Message>, handler: 
 /** Run the handler for each record of a stream, as `work` does for a queue. Workers of one name share the records, and each name gets all of them. */
 export const subscribe = <Message = Payload>(stream: Stream<Message>, name: string, handler: Handler<NoInfer<Message>>, { from, ...options }: SubscribeOptions = {}): Promise<void> =>
     run(stream, handler, options, { name: `${stream.app}/${name}`, from: typeof from === 'number' ? { at: from } : from });
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+export { type BeginTransaction, CommitUnknownError, type Transaction };

@@ -1,36 +1,35 @@
 use core::{fmt, future::ready, iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::FutureExt;
 use futures::future::{BoxFuture, join};
+use futures::{FutureExt, StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
 use uuid::Uuid;
 use zirbana::errors::grouped;
-use zirbana::hosting::{HostedService, Instance};
+use zirbana::hosting::HostedService;
 use zirbana::machine::assets::Asset;
 use zirbana::machine::{Machine, ProviderScope};
 use zirbana::network::{self, Vpc};
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
-use zirbana_accounts::{Declaration, Holder, Location, Observation, Provider, ProviderError, Records, Scope, Standing, Supplier, Survey, Surveyed};
+use zirbana_accounts::{Declaration, Holder, Location, Observation, Provider, ProviderError, Recorded, Records, Resource, Scope, Standing, Supplier, Survey, Surveyed};
 use zirbana_compute::disks::Attachment;
 use zirbana_compute::inventory::{AttachmentDeclaration, Declared};
 use zirbana_dns::zones::Zone;
 use zirbana_managed_databases::servers::Server;
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::{execution::ChangeError, record::Record};
 use zirbana_virtual_networks::resources::{self, Network};
 use zirbana_virtual_networks::topology::{NetworkSpec, Source};
 
-use super::each;
 use crate::{DeploymentError, hosted, ingress::dns, network::Topology, plan::Planner, state::Snapshot, storage::refused};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [HOLDINGS]
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Held {
     Compute(Box<zirbana_compute::inventory::Inventory>),
@@ -39,7 +38,7 @@ pub enum Held {
     Zones(Survey<Zone>),
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Holdings {
     pub provider: Provider,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,25 +46,35 @@ pub struct Holdings {
     pub location: Location,
     #[serde(flatten)]
     pub held: Held,
+    #[serde(skip)]
+    pub(crate) declarations: Vec<(Address, String)>,
 }
 
 impl Held {
-    fn unreachable(&self) -> Option<ProviderError> {
-        let failures = match self {
-            Self::Compute(stock) => &stock.machines.failures,
-            Self::Networks { networks, .. } => &networks.failures,
-            Self::Databases(servers) => &servers.failures,
-            Self::Zones(zones) => &zones.failures,
-        };
-        failures.iter().find_map(|failure| ProviderError::unreachable(failure))
+    fn failures_mut(&mut self) -> &mut Vec<ProviderError> {
+        match self {
+            Self::Compute(stock) => &mut stock.machines.failures,
+            Self::Networks { networks, .. } => &mut networks.failures,
+            Self::Databases(servers) => &mut servers.failures,
+            Self::Zones(zones) => &mut zones.failures,
+        }
     }
 }
 
-impl Holdings {
-    async fn of<D: Sync>(scope: &dyn Scope, claims: &NEVec<Claim<'_, D>>, survey: impl Future<Output = Held> + Send) -> Reading {
-        let (account, held) = join(scope.account(), survey).await;
-        held.unreachable().map_or(Ok(()), |failure| Err(DeploymentError::from(failure)))?;
-        let holdings = Self { provider: scope.provider(), account: account.ok().flatten(), location: scope.location().clone(), held };
+impl Surveying<'_> {
+    async fn holdings<D: Sync>(&self, scope: &dyn Scope, claims: &NEVec<Claim<'_, D>>, survey: impl Future<Output = Held> + Send) -> Reading {
+        let (account, mut held) = join(scope.account(), survey).await;
+        let account = match account {
+            Err(error) if self.all => {
+                held.failures_mut().push(error);
+                None
+            }
+            result => result?,
+        };
+        let failure = held.failures_mut().iter().find_map(|error| ProviderError::unreachable(error)).filter(|_| !self.all);
+        failure.map_or(Ok(()), Err)?;
+        let declarations = claims.iter().filter_map(|claim| Some((claim.address.clone(), claim.id.clone()?))).collect();
+        let holdings = Holdings { provider: scope.provider(), account, location: scope.location().clone(), held, declarations };
         let stated = claims.iter().filter_map(|claim| Some((&claim.address, claim.adopted()?))).collect::<Vec<_>>();
         let adoptions = match &holdings.held {
             Held::Compute(stock) => vec![
@@ -82,16 +91,22 @@ impl Holdings {
         let adoptions = adoptions.into_iter().flatten().collect();
         Ok((holdings, adoptions))
     }
+}
 
-    fn adoptions<T>(&self, kind: Kind, survey: Option<&Survey<T>>, stated: &[(&Address, &str)]) -> Vec<Adoption> {
+impl Holdings {
+    fn adoptions<T: Resource>(&self, kind: Kind, survey: Option<&Survey<T>>, stated: &[(&Address, &str)]) -> Vec<Adoption> {
         survey.map_or_default(|survey| {
-            let is_unread = |id: &str| survey.failures.iter().any(|failure| matches!(failure, ProviderError::Unread { location, .. } if location == id));
-            let answered = stated.iter().filter(|(address, id)| address.kind() == kind && !is_unread(id) && !survey.absent.iter().any(|absent| absent == id));
-            let adoptions = iter::zip(answered, &survey.resources).map(|((address, _), Surveyed { found, holder, .. })| Adoption {
-                address: Address::clone(address),
-                provider: self.provider,
-                found: Observation::new(&found.identity.id, &found.identity.immutable, found.owner.clone(), found.ready, ()),
-                holder: holder.clone(),
+            let answered = stated.iter().filter(|(address, _)| address.kind() == kind);
+            let adoptions = answered.filter_map(|(address, id)| {
+                let Surveyed { found, holder, .. } = survey.resources.iter().find(|resource| resource.requested.as_deref() == Some(*id))?;
+                let location = if found.location == Location::default() { &self.location } else { &found.location };
+                Some(Adoption {
+                    address: Address::clone(address),
+                    provider: self.provider,
+                    account: found.observed.native_account().or(self.account.as_deref()).map(str::to_owned),
+                    found: Observation { location: location.clone(), ..Observation::new(&found.identity.id, &found.identity.immutable, found.owner.clone(), found.ready, ()) },
+                    holder: holder.clone(),
+                })
             });
             adoptions.collect()
         })
@@ -119,6 +134,7 @@ struct Claim<'plan, D> {
     address: Address,
     origin: &'plan Origin,
     declared: D,
+    id: Option<String>,
 }
 
 impl<'plan, D> Claim<'plan, D> {
@@ -140,6 +156,7 @@ struct Part<'plan> {
 struct Adoption {
     address: Address,
     provider: Provider,
+    account: Option<String>,
     found: Observation<()>,
     holder: Holder,
 }
@@ -149,6 +166,7 @@ pub(crate) struct Surveying<'plan> {
     pub topology: Topology<'plan>,
     pub state: &'plan Snapshot,
     pub databases: Vec<(Address, &'plan HostedService)>,
+    pub all: bool = false,
 }
 
 type Reading = Result<(Holdings, Vec<Adoption>), DeploymentError>;
@@ -157,73 +175,101 @@ type Reading = Result<(Holdings, Vec<Adoption>), DeploymentError>;
 
 impl<'plan> Surveying<'plan> {
     pub(crate) async fn read(&self) -> (Vec<Holdings>, Vec<DeploymentError>) {
-        let (records, named) = (&self.records(), self.planner.named);
-        let machines = named.machines.iter().filter_map(|machine| Some((machine.capacity.provider_scope()?, [self.claim((&machine.id).into(), &machine.origin, Station { machine, .. })?])));
+        let readings =
+            self.state.records.keys().filter_map(|address| self.state.held(address).map(|object| object.map(|object| (address, object))).map_err(|error| error.at(address.clone())).transpose());
+        let (objects, unread): (BTreeMap<&Address, Recorded>, Vec<_>) = readings.partition_result();
+        let objects = &objects;
+        let requests = self.state.records.values().flat_map(Record::requests).map(|request| request.id);
+        let lost = self.planner.operator.document.declarations(Some(self.planner.named)).into_iter().filter_map(|declared| declared.origin.mark());
+        let records = &Records { objects: objects.values().cloned().collect(), requests: requests.chain(self.topology.owners()).chain(lost).collect() };
+        let named = self.planner.named;
+        let machines = named.machines.iter().filter_map(|machine| Some((machine.capacity.provider_scope()?, [self.claim(objects, (&machine.id).into(), &machine.origin, Station { machine, .. })?])));
         let assets = named.assets().filter_map(|asset| {
-            let (scope, station) = self.station(asset)?;
-            Some((scope, [self.claim(asset.address(), asset.origin(), station)?]))
+            let (scope, station) = self.station(objects, asset)?;
+            Some((scope, [self.claim(objects, asset.address(), asset.origin(), station)?]))
         });
         let stock = grouped::<_, _, Vec<_>>(machines.chain(assets));
         let provided = self.topology.provided().filter_map(|network| Some((network.provider.as_ref()?, network))).collect::<Vec<_>>();
         let networks = grouped::<_, _, Vec<_>>(provided.iter().flat_map(|&(provider, network)| {
             let (address, account) = (Address::from(&network.id), provided.iter().position(|(held, _)| *held == provider));
             let subnets = network.subnets.iter();
-            let subnets = subnets.map(|subnet| self.claim(address.child(Segment::Subnet(subnet.cidr)), &subnet.origin, Part { provider, network, subnet: Some(subnet) })).collect::<Vec<_>>();
-            iter::once(self.claim(address, &network.origin, Part { provider, network, .. })).chain(subnets).flatten().map(move |claim| (account, [claim]))
+            let subnets = subnets.map(|subnet| self.claim(objects, address.child(Segment::Subnet(subnet.cidr)), &subnet.origin, Part { provider, network, subnet: Some(subnet) })).collect::<Vec<_>>();
+            iter::once(self.claim(objects, address, &network.origin, Part { provider, network, .. })).chain(subnets).flatten().map(move |claim| (account, [claim]))
         }));
         let databases = self.databases.iter().filter_map(|(address, provider)| {
-            let instance = named.instances.iter().find(|instance| Address::from(&instance.id) == *address)?;
-            self.claim(address.child(Segment::Runtime), &instance.origin, (instance, *provider))
+            let origin = named.instances.iter().find(|instance| Address::from(&instance.id) == *address).map_or(const { &Origin::Create }, |instance| &instance.origin);
+            self.claim(objects, address.child(Segment::Runtime), origin, *provider)
         });
-        let zones = dns::adopted(named).unique_by(|(address, ..)| address.clone()).filter_map(|(address, zone, origin)| self.claim(address, origin, zone));
+        let zones = dns::declared(named).unique_by(|(address, ..)| address.clone()).filter_map(|(address, zone, origin)| self.claim(objects, address, origin, zone));
         let stock = stock.into_iter().filter_map(|(scope, claims)| Some((scope, NEVec::try_from_vec(claims)?)));
         let stock = stock.map(|(scope, claims)| (claims.first().address.clone(), self.stock(records, scope, claims).boxed()));
         let networks = networks.into_values().filter_map(NEVec::try_from_vec).map(|claims| (claims.first().address.clone(), self.networks(records, claims).boxed()));
         let databases = databases.map(NEVec::new).map(|claims| (claims.first().address.clone(), self.database(records, claims).boxed()));
         let zones = zones.map(NEVec::new).map(|claims| (claims.first().address.clone(), self.zone(records, claims).boxed()));
         let surveys = stock.chain(networks).chain(databases).chain(zones).collect::<Vec<(Address, BoxFuture<'_, Reading>)>>();
-        let read = each(surveys, self.planner.bound, async |(address, survey)| survey.await.map_err(|error| error.at(address))).await;
+        let reading = stream::iter(surveys).map(|(address, survey)| survey.map(move |result| result.map_err(|error| error.at(address))));
+        let read = reading.buffered(self.planner.bound.get()).collect::<Vec<_>>().await;
         let (read, unopened): (Vec<_>, Vec<_>) = read.into_iter().partition_result();
         let (holdings, adoptions): (Vec<_>, Vec<_>) = read.into_iter().unzip();
         let adoptions = adoptions.into_iter().flatten().collect::<Vec<_>>();
-        (holdings, adoptions.iter().filter_map(|adoption| self.conflict(adoption, &adoptions)).chain(unopened).collect())
+        let conflicts = adoptions.iter().filter_map(|adoption| self.conflict(adoption, &adoptions, objects).unwrap_or_else(Some));
+        (holdings, conflicts.chain(unopened).chain(unread).collect())
     }
 
-    fn records(&self) -> Records {
-        let requests = self.state.records.values().flat_map(Record::requests).map(|request| request.id);
-        let lost = self.planner.operator.document.declarations(Some(self.planner.named)).into_iter().filter_map(|declared| declared.origin.mark());
-        Records { objects: self.state.records.keys().filter_map(|address| self.state.held(address).ok()?).collect(), requests: requests.chain(self.topology.owners()).chain(lost).collect() }
+    fn claim<D>(&self, objects: &BTreeMap<&Address, Recorded>, address: Address, origin: &'plan Origin, declared: D) -> Option<Claim<'plan, D>> {
+        let unacquired = || origin.id().is_some() && matches!(self.state.acquired(&address, origin, None), Ok(None));
+        (self.all || unacquired()).then(|| {
+            let id = objects.get(&address).map(|held| held.identity.id.clone()).or_else(|| origin.id().map(str::to_owned));
+            Claim { address, origin, declared, id }
+        })
     }
 
-    fn claim<D>(&self, address: Address, origin: &'plan Origin, declared: D) -> Option<Claim<'plan, D>> {
-        (origin.id().is_some() && matches!(self.state.acquired(&address, origin), Ok(None))).then_some(Claim { address, origin, declared })
-    }
-
-    fn conflict(&self, Adoption { address, provider, found, holder }: &Adoption, beside: &[Adoption]) -> Option<DeploymentError> {
-        let holds = |(other, record): &(&Address, &Record<Address>)| {
-            let is_sent = record.requests().any(|request| found.is_owned_by(request.id));
-            let held = self.state.held(other).ok().flatten().filter(|held| held.owner.is_some() && other.kind() == address.kind());
-            is_sent || held.is_some_and(|held| found.is(*provider, &held.identity))
+    fn conflict(
+        &self,
+        Adoption { address, provider, account, found, holder }: &Adoption,
+        beside: &[Adoption],
+        objects: &BTreeMap<&Address, Recorded>,
+    ) -> Result<Option<DeploymentError>, DeploymentError> {
+        let competes = |other: &Address| other != address && other.kind() == address.kind();
+        let recorded = objects.iter().find_map(|(&other, held)| (competes(other) && held.owner.is_some() && held.matches(*provider, account.as_deref(), found)).then_some(other));
+        let submitted = || {
+            self.state
+                .records
+                .iter()
+                .filter(|(other, _)| competes(other))
+                .find_map(|(other, record)| {
+                    let request = record.live().find(|request| found.is_owned_by(request.id))?;
+                    request
+                        .claims_supplier(*provider, account.as_deref(), found)
+                        .map(|claims| claims.then_some(other))
+                        .map_err(|fault| DeploymentError::from(ChangeError { address: other.clone(), request: Some(request.id), fault }))
+                        .transpose()
+                })
+                .transpose()
         };
-        let recorded = self.state.records.iter().filter(holds).map(|(other, _)| other);
-        let declared = beside.iter().filter(|other| (other.provider, other.address.kind()) == (*provider, address.kind()) && found.is(*provider, &other.found.identity));
-        let other = recorded.chain(declared.map(|other| &other.address)).find(|other| *other != address);
+        let declared = beside.iter().find(|other| {
+            competes(&other.address)
+                && (other.provider, &other.account) == (*provider, account)
+                && found.location.contains(*provider, &other.found.location)
+                && found.is(*provider, &other.found.identity)
+        });
+        let other = recorded.map_or_else(submitted, |other| Ok(Some(other)))?.or(declared.map(|other| &other.address));
         let reason = match (other, holder.adoption()) {
             (Some(other), _) => Some(format!("`{other}` holds it")),
             (None, Standing::Refused(refusal)) => Some(format!("{refusal}: {holder}")),
             (None, _) => None,
         };
-        reason.map(|reason| refused(address, format!("cannot be adopted, as {reason}")).at(address.clone()))
+        Ok(reason.map(|reason| refused(address, format!("cannot be adopted, as {reason}")).at(address.clone())))
     }
 
-    fn station(&self, asset: Asset<'plan>) -> Option<(ProviderScope<'plan>, Station<'plan>)> {
+    fn station(&self, objects: &BTreeMap<&Address, Recorded>, asset: Asset<'plan>) -> Option<(ProviderScope<'plan>, Station<'plan>)> {
         let named = self.planner.named;
         let on = |id: &Id<{ Kind::Machine }>| named.machines.iter().find(|machine| machine.id == *id);
         let placed = asset.machine().map(|_| asset).or_else(|| named.assets().find(|source| Some(source.address()) == asset.dependency()))?;
         let machine = on(placed.machine()?)?;
         let scope = machine.capacity.provider_scope()?;
         let attachment = asset.attachment().and_then(on).and_then(|target| {
-            let held = self.state.held(&(&target.id).into()).ok().flatten().map(|held| held.identity.id);
+            let held = objects.get(&Address::from(&target.id)).map(|held| held.identity.id.clone());
             Some(Attachment { machine: held.or_else(|| target.origin.id().map(str::to_owned))?, interface: None })
         });
         let bytes = if let Asset::Disk(disk) = asset { disk.size.map(|size| size.0) } else { None };
@@ -232,20 +278,20 @@ impl<'plan> Surveying<'plan> {
 
     async fn stock(&self, records: &Records, scope: ProviderScope<'plan>, claims: NEVec<Claim<'plan, Station<'plan>>>) -> Reading {
         let machine = claims.first().declared.machine;
-        let account = self.planner.operator.accounts.scope(scope.credential).placed(&machine.capacity, machine.origin.id(), None).await?;
+        let account = self.planner.operator.accounts.scope(scope.credential).placed(&machine.capacity, machine.origin.id(), None, None).await?;
         let adopted = |kind: Kind| {
             let claims = claims.iter().filter(move |claim| claim.address.kind() == kind);
             claims.filter_map(|claim| Some((AttachmentDeclaration { id: claim.adopted()?, attachment: claim.declared.attachment.as_ref() }, claim.declared.bytes)))
         };
         let declared = Declared {
-            machines: adopted(Kind::Machine).map(|(placed, _)| Declaration { id: placed.id, changes: Vec::new() }).collect(),
+            machines: adopted(Kind::Machine).map(|(placed, _)| Declaration::new(placed.id, [])).collect(),
             disks: adopted(Kind::Disk).collect(),
-            snapshots: adopted(Kind::Snapshot).map(|(placed, _)| Declaration { id: placed.id, changes: Vec::new() }).collect(),
-            images: adopted(Kind::Image).map(|(placed, _)| Declaration { id: placed.id, changes: Vec::new() }).collect(),
+            snapshots: adopted(Kind::Snapshot).map(|(placed, _)| Declaration::new(placed.id, [])).collect(),
+            images: adopted(Kind::Image).map(|(placed, _)| Declaration::new(placed.id, [])).collect(),
             addresses: adopted(Kind::Address).map(|(placed, _)| placed).collect(),
         };
         let stock = account.compute();
-        Holdings::of(stock, &claims, async { Held::Compute(Box::new(stock.survey(records, &declared).await)) }).await
+        self.holdings(stock, &claims, stock.survey(records, &declared).map(|stock| Held::Compute(Box::new(stock)))).await
     }
 
     async fn networks(&self, records: &Records, claims: NEVec<Claim<'plan, Part<'plan>>>) -> Reading {
@@ -257,28 +303,29 @@ impl<'plan> Surveying<'plan> {
             Some((claim.adopted()?, NetworkSpec { owner: Uuid::nil(), source: Source::Create, prefixes, ipv6: *ipv6, subnets: BTreeMap::new(), peers: BTreeSet::new(), ingress: None }))
         });
         let specs = specs.collect::<Vec<_>>();
-        let wholes = specs.iter().map(|(id, spec)| Declaration { id, changes: vec![spec] }).collect::<Vec<_>>();
+        let wholes = specs.iter().map(|(id, spec)| Declaration::new(id, [spec])).collect::<Vec<_>>();
         let parts = claims.iter().filter_map(|claim| {
             let subnet = claim.declared.subnet?;
-            Some(Declaration { id: claim.adopted()?, changes: vec![resources::SubnetRequest { network: "", prefix: subnet.cidr, ipv6: subnet.ipv6, location: subnet.location.as_deref() }] })
+            Some(Declaration::new(claim.adopted()?, [resources::SubnetRequest { network: "", prefix: subnet.cidr, ipv6: subnet.ipv6, location: subnet.location.as_deref() }]))
         });
         let parts = parts.collect::<Vec<_>>();
         let survey = join((&*client as &dyn Supplier<Network>).survey(records, &wholes), (&*client as &dyn Supplier<resources::Subnet>).survey(records, &parts));
-        Holdings::of(&*client, &claims, survey.map(|(networks, subnets)| Held::Networks { networks, subnets })).await
+        self.holdings(&*client, &claims, survey.map(|(networks, subnets)| Held::Networks { networks, subnets })).await
     }
 
-    async fn database(&self, records: &Records, claims: NEVec<Claim<'plan, (&'plan Instance, &'plan HostedService)>>) -> Reading {
+    async fn database(&self, records: &Records, claims: NEVec<Claim<'plan, &'plan HostedService>>) -> Reading {
         let (claim, accounts) = (claims.first(), &self.planner.operator.accounts);
-        let (instance, provider) = claim.declared;
-        let account = accounts.database_account(instance.id.name(), provider).await?;
-        let servers = hosted::survey(&*account, provider, claim.adopted(), records).await;
-        Holdings::of(&*account, &claims, ready(Held::Databases(servers))).await
+        let account = accounts.database_account(&claim.address, claim.declared).await?;
+        let servers = hosted::survey(&*account, claim.declared, claim.adopted(), records).await;
+        self.holdings(&*account, &claims, ready(Held::Databases(servers))).await
     }
 
     async fn zone(&self, records: &Records, claims: NEVec<Claim<'plan, &'plan DnsZone>>) -> Reading {
-        let bound = self.planner.operator.accounts.zone_client(claims.first().declared).await?;
-        let zones: &dyn Supplier<Zone> = bound.managed()?;
-        let declared = claims.iter().filter_map(Claim::adopted).map(|id| Declaration { id, changes: Vec::new() }).collect::<Vec<_>>();
-        Holdings::of(zones, &claims, zones.survey(records, &declared).map(Held::Zones)).await
+        let declared_zone = claims.first().declared;
+        let bound = self.planner.operator.accounts.zone_provider(declared_zone).await?;
+        let bound = bound.ok_or_else(|| refused(&claims.first().address, "its names are managed outside its configured accounts"))?;
+        let zones: &dyn Supplier<Zone> = &*bound;
+        let declared = claims.iter().filter_map(Claim::adopted).map(|id| Declaration::new(id, [])).collect::<Vec<_>>();
+        self.holdings(zones, &claims, zones.survey(records, &declared).map(Held::Zones)).await
     }
 }

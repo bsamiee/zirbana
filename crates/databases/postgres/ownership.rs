@@ -22,6 +22,7 @@ pub(crate) struct OwnershipComment {
     pub(crate) owner: String,
     pub(crate) schema: Option<SchemaState>,
     pub(crate) schema_basis: Option<String>,
+    pub(crate) schema_catalog: Option<String>,
     #[serde(default)]
     pub(crate) settings_pending: bool,
 }
@@ -40,7 +41,7 @@ impl OwnershipComment {
         let comment = sqlx::query_scalar::<_, Option<String>>("SELECT shobj_description(oid, 'pg_database') FROM pg_catalog.pg_database WHERE datname = $1");
         let (claim, held) = Self::decode(comment.bind(database).fetch_optional(&mut *connection).await?.flatten().as_deref(), owner);
         (claim != Claim::Another).ok_or_else(|| unowned("database", database))?;
-        let changed = change(held.clone().unwrap_or_else(|| Self { owner: owner.to_owned(), schema: None, schema_basis: None, settings_pending: false }));
+        let changed = change(held.clone().unwrap_or_else(|| Self { owner: owner.to_owned(), schema: None, schema_basis: None, schema_catalog: None, settings_pending: false }));
         if held.as_ref() != Some(&changed) {
             let written = serde_json::to_string(&changed).map_err(|source| sqlx::Error::Encode(source.into()))?;
             execute(connection, format!("COMMENT ON DATABASE {} IS {}", identifier(database), literal(&written))).await?;
@@ -105,6 +106,8 @@ pub(crate) struct RoleEntry {
 
 impl RoleEntry {
     pub(crate) fn claim(&self, owner: &str) -> Claim { OwnershipComment::decode(self.comment.as_deref(), owner).0 }
+
+    pub(crate) fn settings_pending(&self, owner: &str) -> bool { OwnershipComment::decode(self.comment.as_deref(), owner).1.is_some_and(|mark| mark.settings_pending) }
 }
 
 #[derive(Debug, Clone, Deserialize)]

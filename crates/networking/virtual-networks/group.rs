@@ -5,11 +5,11 @@ use futures::{StreamExt, future::select_ok, stream};
 use itertools::Itertools;
 use serde::Serialize;
 use uuid::Uuid;
-use zirbana_accounts::{Discovery, Identity, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Recorded, Replay, Resource, Scope, Standing, Submission, Supplier};
+use zirbana_accounts::{Discovery, Identity, Location, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Recorded, Replay, Resource, Scope, Standing, Submission, Supplier};
 use zirbana_provisioning::graph::Action;
 
 use crate::networks::Networks;
-use crate::topology::{Observed, ResourceKey, Topology};
+use crate::topology::{Observed, Part, ResourceKey, Topology};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,7 +58,7 @@ impl<'topology> Group<'topology> {
 
     #[must_use]
     pub fn recorded(&self, held: Option<Recorded>, request: Uuid) -> Recorded {
-        let held = held.unwrap_or_else(|| Recorded { identity: identity_from_name(self.name()), owner: None, account: None });
+        let held = held.unwrap_or_else(|| Recorded { identity: identity_from_name(self.name()), owner: None, account: None, scope: None });
         Recorded { owner: held.owner.or(Some(request)), ..held }
     }
 
@@ -78,6 +78,13 @@ impl<'topology> Group<'topology> {
 #[async_trait]
 impl Scope for Group<'_> {
     fn provider(&self) -> Provider { self.networks.provider() }
+
+    fn location(&self) -> &Location {
+        match self.keys.as_slice() {
+            [ResourceKey { part: Part::Network, .. }] => self.networks.location(),
+            _ => const { &Location { region: None, zone: None } },
+        }
+    }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.networks.account().await }
 
@@ -106,9 +113,10 @@ impl Supplier<Members> for Group<'_> {
             Goal::Usable => self.keys.iter().all(is_usable),
             Goal::Stated | Goal::Absent => due.is_empty(),
         };
-        let native = found.iter().filter(|(key, _)| self.keys.contains(key)).exactly_one().ok().filter(|_| asked != self.name()).map(|(_, member)| member.identity.clone());
-        let Identity { id, immutable } = native.unwrap_or_else(|| identity_from_name(asked));
-        Ok(Some(Observation::new(id, immutable, owner, ready, Members { found, observations })))
+        let native = self.keys.as_array::<1>().and_then(|[key]| found.get(key)).filter(|_| asked != self.name());
+        let location = native.map_or_default(|member| member.location.clone());
+        let Identity { id, immutable } = native.map_or_else(|| identity_from_name(asked), |member| member.identity.clone());
+        Ok(Some(Observation { location, ..Observation::new(id, immutable, owner, ready, Members { found, observations }) }))
     }
 
     fn replay(&self) -> Replay { Replay::Mark }

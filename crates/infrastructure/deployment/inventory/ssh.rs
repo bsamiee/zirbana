@@ -42,22 +42,24 @@ use crate::report::Outcome;
 
 #[serde_as]
 #[skip_serializing_none]
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Observation {
     #[serde(flatten)]
     pub machine: Host,
     #[serde_as(as = "Outcome")]
+    #[schemars(with = "zirbana_machine::facts::Reading<Docker>")]
     pub docker: Result<Docker, DeploymentError>,
     pub connectivity: Fact<Vec<Interface>>,
     #[serde(skip)]
-    pub(crate) caller: Option<IpAddr>,
+    pub(crate) login: Option<(SocketAddr, SocketAddr)>,
     #[serde_as(as = "Option<Outcome>")]
+    #[schemars(with = "Option<zirbana_machine::facts::Reading<Accelerators>>")]
     pub accelerators: Option<Result<Accelerators, DeviceError>>,
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub bootstrap: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub(crate) struct Container {
     pub(crate) id: String,
     pub(crate) process: Option<ProcessReference>,
@@ -74,7 +76,7 @@ impl Container {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Accelerators {
     pub assignable: u32,
     #[serde(flatten)]
@@ -82,27 +84,30 @@ pub struct Accelerators {
 }
 
 #[serde_as]
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Docker {
     pub id: Option<String>,
     pub name: Option<String>,
     pub version: Option<String>,
+    #[schemars(with = "String")]
     pub architecture: Arch,
     pub cpus: Option<NonZero<u32>>,
     pub memory_bytes: Option<u64>,
     pub filesystem: Fact<Filesystem>,
     pub missing_registries: Fact<BTreeSet<String>>,
     #[serde_as(as = "Outcome")]
+    #[schemars(with = "zirbana_machine::facts::Reading<BTreeMap<String, Container>>")]
     pub(crate) containers: Result<BTreeMap<String, Container>, DeploymentError>,
     #[serde_as(as = "Option<Outcome>")]
+    #[schemars(with = "Option<zirbana_machine::facts::Reading<Usage>>")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Result<Usage, DeploymentError>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
     pub own_bytes: u64,
@@ -121,6 +126,9 @@ impl Usage {
         let units = format!("{}*", service_prefix(project));
         let measured = async {
             let running = engine.api().list_containers(None::<ListContainersOptions>).await?;
+            let gateway = crate::ownership::ingress_project(project);
+            let shared = running.iter().filter(|held| gateway.owns(held.labels.as_ref()) && labelled(held.labels.as_ref(), WorkloadLabel::Ingress).is_some());
+            let sockets = shared.flat_map(|held| held.ports.iter().flatten()).filter_map(|port| Some(SocketAddr::new(port.ip.as_deref()?.parse().ok()?, port.public_port?))).collect::<BTreeSet<_>>();
             let measured = each(&running, bound, async |held| {
                 let id = held.id.as_deref().unwrap_or_default();
                 let frame = match engine.api().stats(id, Some(StatsOptions { stream: false, one_shot: true })).try_next().await {
@@ -132,15 +140,15 @@ impl Usage {
                 let used = sample.and_then(|sample| sample.working_set_bytes).unwrap_or_default();
                 Ok::<_, DeploymentError>(if project.owns(held.labels.as_ref()) { (used, 0) } else { (0, limit.map_or(0, |limit| limit.saturating_sub(used))) })
             });
-            measured.await.into_iter().collect::<Result<(Vec<u64>, Vec<u64>), DeploymentError>>()
+            measured.await.into_iter().collect::<Result<(Vec<u64>, Vec<u64>), DeploymentError>>().map(|usage| (usage, sockets))
         };
         let supervised = host.exec(["systemctl", "show", "--property=MemoryCurrent", "--value", &units], &[], Privilege::User);
-        let (supervised, listening, measured) = tokio::join!(supervised, host.exec(["ss", "-Hltn"], &[], Privilege::User), measured);
+        let (supervised, listening, measured) = tokio::join!(supervised, tcp_listeners(host), measured);
         let supervised = supervised.inspect_err(|error| tracing::debug!(error = %Report::new(error), "no systemd states the memory of this project's units")).unwrap_or_default();
         let supervised = String::from_utf8_lossy(&supervised).lines().filter_map(|bytes| bytes.parse::<u64>().ok()).filter(|&bytes| bytes < u64::MAX).sum::<u64>();
-        let (own, promised) = measured?;
+        let ((own, promised), shared) = measured?;
         let published = observed.containers.iter().flat_map(served).filter_map(|port| port.socket()).collect::<BTreeSet<_>>();
-        let listeners = listeners(&String::from_utf8_lossy(&listening?)).filter(|socket| !published.contains(socket)).collect();
+        let listeners = listening?.into_iter().filter(|socket| !published.contains(socket) && !shared.contains(socket)).collect();
         Ok(Self { own_bytes: own.iter().sum::<u64>() + supervised, promised_bytes: promised.iter().sum(), listeners })
     }
 }
@@ -254,6 +262,11 @@ impl fmt::Display for Observation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) async fn tcp_listeners(host: &zirbana_machine::Machine) -> Result<BTreeSet<SocketAddr>, DeploymentError> {
+    let printed = host.exec(["ss", "-Hltn"], &[], Privilege::User).await?;
+    Ok(listeners(&String::from_utf8_lossy(&printed)).collect())
+}
+
 fn listeners(printed: &str) -> impl Iterator<Item = SocketAddr> {
     printed.lines().filter_map(|line| {
         let (address, port) = line.split_whitespace().nth(3)?.rsplit_once(':')?;
@@ -328,14 +341,9 @@ pub(crate) async fn observe(
             },
         }
     };
-    let (machine, connectivity, caller, (docker, accelerators, reached, bootstrap)) = tokio::join!(Host::observe(&host), Interface::observe(&host), caller(&host), Box::pin(answered));
-    Ok((Observation { machine: machine?, docker, connectivity: connectivity.into(), caller, accelerators, bootstrap }, reached))
-}
-
-async fn caller(host: &zirbana_machine::Machine) -> Option<IpAddr> {
-    let connection = host.exec(["printenv", "SSH_CONNECTION"], &[], Privilege::User).await;
-    let connection = connection.inspect_err(|error| tracing::debug!(error = %Report::new(error), "the machine did not say from where this login comes")).ok()?;
-    str::from_utf8(&connection).ok()?.split_whitespace().next()?.parse::<IpAddr>().ok().map(|address| address.to_canonical())
+    let (machine, connectivity, login, (docker, accelerators, reached, bootstrap)) = tokio::join!(Host::observe(&host), Interface::observe(&host), host.ssh_connection(), Box::pin(answered));
+    let login = login.inspect_err(|error| tracing::debug!(error = %Report::new(error), "the machine did not say from where this login comes"));
+    Ok((Observation { machine: machine?, docker, connectivity: connectivity.into(), login: login.ok().flatten(), accelerators, bootstrap }, reached))
 }
 
 fn known<T, E: Error>(out: &mut fmt::Formatter<'_>, subject: &str, reading: &Result<T, E>, show: impl FnOnce(&mut fmt::Formatter<'_>, &T) -> fmt::Result) -> fmt::Result {

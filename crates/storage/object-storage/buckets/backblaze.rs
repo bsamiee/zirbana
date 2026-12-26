@@ -354,6 +354,7 @@ impl Supplier<Bucket> for Buckets {
     async fn recover(&self, (name, _): &<Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
 
     async fn create(&self, (name, spec): <Bucket as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        (spec.append_only || spec.versioned != Some(false)).ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("the store keeps the versions of every bucket")))?;
         let info = json!({ (Owner::KEY): owner });
         let body = json!({ "accountId": self.account, "bucketName": name, "bucketType": "allPrivate", "bucketInfo": info, "fileLockEnabled": spec.append_only });
         match self.api.write::<IgnoredAny>(Method::POST, ["b2_create_bucket"], &body).await {

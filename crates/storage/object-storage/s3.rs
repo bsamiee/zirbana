@@ -130,7 +130,8 @@ impl ObjectStorage {
                 let next = match (is_truncated, next.map(|marker| marker.filter(|marker| !marker.is_empty()))) {
                     (Some(true), [None, _]) => Err(ProviderError::sdk(self.provider, operation)("a truncated page names no next page")),
                     (Some(true), next) => Ok(Some(next)),
-                    (Some(false) | None, _) => Ok(None),
+                    (Some(false), [None, None]) => Ok(None),
+                    (Some(false) | None, _) => Err(ProviderError::incomplete(self.provider, operation)),
                 };
                 Ok((items, next))
             }

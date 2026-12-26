@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 use tokio::process::Command;
 use walkdir::WalkDir;
-use zirbana::reference::LOCAL;
+use zirbana::reference::{Address, LOCAL};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, connected, reply};
 use zirbana_deployment::state::Snapshot;
 use zirbana_provisioning::{execution::Outputs, graph::Action};
@@ -26,36 +26,69 @@ const MARK: &str = "confidential-";
 
 const PROBED: [&str; 8] = ["--name", "cart", "--location", "office", "--namespace", "tools", "--environment", "production"];
 
-const REQUESTS: [(&str, &[&str]); 38] = [
+const ID: &str = "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55";
+
+const REQUESTS: &[(&str, &[&str])] = &[
+    ("alert acknowledge", &["production", ID, "--machine", "web"]),
+    ("alert list", &["production"]),
+    ("alert silence", &["production", "--for", "1h", "--rule", "disk"]),
     ("apply", &["production"]),
     ("backup create", &["production"]),
+    ("backup forget", &["production", ID]),
     ("backup list", &["production"]),
-    ("backup remove", &["production", "main", "shop_db", "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55"]),
+    ("backup prune", &["production"]),
+    ("backup remove", &["production", "main", "shop_db", ID]),
     ("backup restore", &["production", "main"]),
     ("backup test", &["production", "main", "shop_db"]),
     ("config", &[]),
     ("connect", &["machine:web", "production"]),
+    ("controller install", &["production", "machine:web"]),
+    ("controller remove", &["production", "machine:web"]),
+    ("controller status", &["production"]),
+    ("controller update", &["production"]),
     ("cost", &["production"]),
     ("daemon restart", &["daemon:sync", "production"]),
     ("daemon status", &["daemon:sync", "production"]),
     ("delivery", &["--repository", "trial/shop", "--environment", "production"]),
     ("destroy", &["production", "--workloads", "--out", "destroy.json"]),
+    ("drift", &["production"]),
     ("exec", &["app:web", "--", "printenv", "ZIRBANA_STRIPE_KEY"]),
     ("generate", &[]),
+    ("init", &[]),
+    ("inventory", &["production"]),
     ("logs", &["app:shop", "production"]),
+    ("maintain", &["production"]),
     ("metrics", &["production", "--retain", "--otlp"]),
     ("plan", &["production", "--out", "plan.json"]),
+    ("preview list", &["production"]),
+    ("preview remove", &["production", "preview-1"]),
     ("prune", &[]),
+    ("queue cancel", &["queue:orders", "production", "--job", ID]),
+    ("queue conflicts", &["queue:orders", "production"]),
+    ("queue dead", &["queue:orders", "production"]),
+    ("queue discard", &["queue:orders", "production", "--job", ID, "--finished", "2026-12-24T03:00:00Z"]),
+    ("queue pause", &["queue:orders", "production"]),
+    ("queue release", &["queue:orders", "production", "--job", ID, "--finished", "2026-12-24T03:00:00Z"]),
+    ("queue replay", &["queue:orders", "production", "--job", ID, "--finished", "2026-12-24T03:00:00Z"]),
+    ("queue resolve", &["queue:orders", "production", "--message", ID, "--resolution", "discard"]),
+    ("queue seek", &["app:shop/stream:events", "production", "--group", "invoices", "--position", "end"]),
+    ("queue status", &["queue:orders", "production"]),
+    ("queue version", &["queue:orders", "production", "--worker-version", "candidate"]),
     ("rebind", &["former"]),
     ("repeat", &["app:shop/process:serve", "production"]),
     ("reindex", &["production"]),
+    ("release resume", &["production"]),
     ("rollback", &["production", "--out", "rollback.json"]),
+    ("rotate", &["production", "instance:main"]),
+    ("run cancel", &[ID, "production"]),
+    ("run follow", &[ID, "production"]),
+    ("run resume", &[ID, "production"]),
     ("state adopt", &["production", "machine:web"]),
     ("state history", &["production"]),
     ("state inspect", &["production"]),
     ("state move", &["--to", r#"{"postgresStore":{"url":"postgresql://trial@127.0.0.1:1/state"}}"#]),
     ("state repair", &["production"]),
-    ("state settle", &["production", "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55", "--absent"]),
+    ("state settle", &["production", ID, "--absent"]),
     ("state share", &["readers.txt"]),
     ("state unlock", &["production"]),
     ("telemetry alert", &["production", "--end", "host.name=web", "--webhook", "http://127.0.0.1:1/confidential-webhook"]),
@@ -65,6 +98,8 @@ const REQUESTS: [(&str, &[&str]); 38] = [
     ("telemetry retention", &[]),
     ("telemetry slo", &["pages", "--target", "0.9", "--alert", "fast=0.02:5m:1h", "--webhook", "http://127.0.0.1:1/confidential-webhook"]),
     ("up", &[]),
+    ("workload run", &["app:shop/process:serve", "production"]),
+    ("workload runs", &["app:shop/process:serve", "production"]),
 ];
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -168,8 +203,9 @@ fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
     let guest = json!({ "id": "machine:guest", "capacity": { "incus.machine": { "endpoint": { "unix": "/run/incus.socket" }, "project": "trial", "launch": launch } } });
     let declared = json!({ "id": "environment:production", "machines": [guest] });
     *state = serde_path_to_error::deserialize(json!({ "release_key": format!("{MARK}release-key"), "services": { "instances": { "main": server } }, "declared": declared }))?;
-    let database = state.records.entry("app:shop/database:db".parse()?).or_default();
-    database.intend(Action::Create, json!({ "name": "shop_db" }), Value::Null, None);
+    let address = "app:shop/database:db".parse::<Address>()?;
+    let database = state.records.entry(address.clone()).or_default();
+    database.intend(&address, Action::Create, json!({ "name": "shop_db" }), Value::Null, None)?;
     database.complete(Outputs::default().with_secret("password", format!("{MARK}output").into()));
     Ok(())
 }
@@ -184,7 +220,7 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
     let peer = http_refusal("403 Forbidden")?;
     let document = declared(peer, &is_shared.into());
     let is_offered = |name: &str| form.is_none() || !["config", "connect", "exec", "logs"].contains(&name);
-    let asked = REQUESTS.into_iter().filter(|(name, _)| is_offered(name)).map(|(name, arguments)| {
+    let asked = REQUESTS.iter().copied().filter(|(name, _)| is_offered(name)).map(|(name, arguments)| {
         let project = Project::declaring(&format!("...{document}"))?;
         fs_err::write(project.path("readers.txt"), format!("{MARK}reader"))?;
         if !is_shared {
@@ -264,7 +300,7 @@ fn a_refused_role_login_repeats_no_token_in_the_log_a_command_starts_with() -> i
 fn every_tool_is_asked_with_secrets() -> io::Result<()> {
     let listed = Client::start(&Project::declaring("")?)?.request("tools/list", &json!({}))?;
     let tools = listed.pointer("/result/tools").and_then(Value::as_array).into_iter().flatten().filter_map(|tool| tool.get("name")?.as_str());
-    assert_eq!(tools.map(str::to_owned).collect::<BTreeSet<_>>(), REQUESTS.map(|(name, _)| name).into_iter().chain(["down"]).map(|name| name.replace(' ', "-")).collect());
+    assert_eq!(tools.map(str::to_owned).collect::<BTreeSet<_>>(), REQUESTS.iter().map(|&(name, _)| name).chain(["down"]).map(|name| name.replace(' ', "-")).collect());
     Ok(())
 }
 

@@ -20,7 +20,9 @@ async fn start(root: &Path) -> Result<(), LimaError> {
 }
 ```
 
-Run it again after a changed configuration or an interruption. It does what is left, or nothing. While the machine starts or stops, `instance` returns `LimaError::Busy`.
+Run it again after a changed configuration or an interruption. To plan a tool update separately, call `Lima::is_installed(&release)` before `install`. It reads the release receipt and looks for the executable. While the machine starts or stops, `instance` returns `LimaError::Busy`.
+
+When the host agent reports a degraded start, `instance` returns `Status::Degraded`. Forwarding or file sharing can be unavailable. `change` proposes a restart even with unchanged settings. A running guest can still be waiting for an application such as Docker to accept connections.
 
 ## [01]-[ON_THE_MAC]
 
@@ -40,7 +42,7 @@ Without sizes, a machine gets up to 4 processors (`DEFAULT_CPUS`), up to 4 GiB o
 
 `Configuration::change` compares the configuration with the machine and changes nothing. Show its answer before you call `apply`, because `Change::Restart` shuts the machine down with everything in it, whatever the setting.
 
-- Processors or memory you leave out return to Lima's default. A disk you leave out keeps its size
+- Processors or memory you leave out return to Lima's default. A disk you leave out keeps its size. Memory and disk requests round up to a whole MiB
 - Larger disks grow at the next start, and smaller ones are refused
 - When the machine does not start with new settings, it keeps them. Correct the configuration and apply again
 - Another image has no effect on a machine that has its disk. Create another machine for it

@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use zirbana_terminal::{console::Console, process::ExitStatus, raw_mode::Terminal};
 
 use crate::client::Client;
-use crate::errors::{NoExitStatus, SshError};
+use crate::errors::SshError;
 use crate::sessions::quote_command;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -26,10 +26,11 @@ impl Client {
         let pty = console.terminal().map(|terminal| terminal.size().map(|size| (dimensions(size), terminal_modes(terminal)))).transpose().map_err(failed)?;
         let mut session = self.session().await?;
         if let Some(([cols, rows, width, height], terminal_modes)) = pty {
-            session.request("request a terminal", NoExitStatus::Terminal, async |write| write.request_pty(true, terminal_name, cols, rows, width, height, &terminal_modes).await).await?;
+            session.write.request_pty(true, terminal_name, cols, rows, width, height, &terminal_modes).await.map_err(|source| self.failure("request a terminal", source))?;
+            session.terminal_pending = true;
         }
         session
-            .request("request the interactive process", NoExitStatus::Refused, async |write| match line {
+            .request("request the interactive process", async |write| match line {
                 None => write.request_shell(true).await,
                 Some(line) => write.exec(true, line).await,
             })

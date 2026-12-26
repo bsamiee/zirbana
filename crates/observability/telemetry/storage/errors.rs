@@ -5,14 +5,15 @@ use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
 use opentelemetry_proto::{tonic::common::v1::KeyValue, tonic::common::v1::any_value::Value};
 use opentelemetry_proto::{tonic::trace::v1::Span, tonic::trace::v1::status::StatusCode};
 use opentelemetry_semantic_conventions::attribute::{CODE_FILE_PATH, CODE_FUNCTION_NAME, EXCEPTION_MESSAGE, EXCEPTION_STACKTRACE, EXCEPTION_TYPE, HTTP_RESPONSE_STATUS_CODE};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Page, Query, ServiceIdentity, StoreError, TelemetryStore, database::UnixNanos};
 use crate::signals::{attribute, text, timestamp};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct ErrorGroup {
     #[serde(flatten)]
     #[sqlx(flatten)]
@@ -23,8 +24,10 @@ pub struct ErrorGroup {
     pub name: Option<String>,
     pub severity: Option<i32>,
     #[sqlx(try_from = "UnixNanos")]
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub first: Timestamp,
     #[sqlx(try_from = "UnixNanos")]
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub last: Timestamp,
     pub span_events: u64,
     pub log_records: u64,
@@ -36,7 +39,8 @@ pub struct ErrorGroup {
     pub resource: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Default, Serialize, sqlx::FromRow)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Default, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Exception {
     pub kind: Option<String>,
     pub function: Option<String>,

@@ -10,8 +10,8 @@ Every kind has the operations of [`zirbana-accounts`](../accounts/README.md): fi
 [dependencies]
 tokio = { version = "1", features = ["time"] }
 uuid = "1"
-zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
-zirbana-compute = { version = "0.0.0", features = ["digitalocean"] }
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
+zirbana-compute = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
 ```
 
 This function buys a server and waits up to five minutes until it runs.
@@ -109,10 +109,13 @@ pub async fn can_order(account: &dyn Catalog, size: &Size) -> Result<bool, Provi
 - `Resize` needs a stopped machine. On AWS and Google Cloud, any stop erases the local SSDs
 - `Grow` enlarges a disk. Extend partition and filesystem in the guest afterwards
 - `Attach` and `Detach` move a disk. Unmount it in the guest before you detach it
+- `Placement::accepts` compares the disk identity and location with the target and its occupied slots. Use it before stopping a source server
+- `Attachment::guest_device` returns serials and Linux links for a block disk. Use a link if the guest or provider omits the serial
 - `Assign` and `Move` give a reserved address to a machine. Except on DigitalOcean, it replaces the address the machine was launched with
 - `Placement::interface` names the place on the machine. For a disk it is the whole name of the device, as `data/logs` is another one than `data`
 - For an address it is a network interface, or on Azure one IP configuration of it. Leave it out for the primary interface
 - `Snapshot` copies a disk, `Image` the boot disk of a stopped machine. New disks are raw devices without a filesystem
+- To copy a snapshot, pass its `Recorded` value in `disks::Request`. Each provider calls `source` before creation to resolve a ready snapshot
 
 On Azure, a stopped machine can still be billed as `PowerState::Halted`. A second `Power::Off` releases it. DigitalOcean bills a stopped Droplet until you remove it.
 
@@ -132,12 +135,12 @@ use zirbana_compute::inventory::{Compute, Declared, Inventory};
 use zirbana_compute::machines::{Change, Size};
 
 pub async fn review(account: &dyn Compute, records: &Records, machine: &str, size: &Size) -> Inventory {
-    let machines = vec![Declaration { id: machine, changes: vec![Change::Resize(size)] }];
+    let machines = vec![Declaration::new(machine, [Change::Resize(size)])];
     account.survey(records, &Declared { machines, ..Declared::default() }).await
 }
 ```
 
-`adopt` of a machine puts your mark on its disks too, where they have the same former mark. On Azure, it also marks network card and address.
+When you reclaim a marked machine, its disks with the same former mark must report a single attachment to that machine at the recorded slot. They receive the new mark too. On Azure this also covers the marked network card and address.
 
 `Records` holds the objects and orders you know. `Inventory` prints one line for each object with its holder, and what your declaration changes on it.
 
@@ -155,6 +158,7 @@ At Google Cloud:
 - With OS Login in a project, `create` adds the key to the profile of the signed-in account, where it stays
 - `Launch::user` has no effect there, and `Compute::user` names the login
 - Regional disks and global addresses have their resource path as ID. `create` orders zonal disks and regional addresses
+- Select the machine's zone to compare attachments. Machines in other zones keep their full paths to distinguish matching names
 - Reserved IPv6 addresses are /96 ranges of a subnet with external IPv6. Pass the machine one is for, or state its subnet and user in `SubnetRange`
 - `Unassign` of such a range leaves the interface with IPv4. An interface with IPv6 alone keeps its range as long as the machine exists
 

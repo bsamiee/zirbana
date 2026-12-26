@@ -59,12 +59,15 @@ impl fmt::Display for PoolerLimits {
 // --- [SAMPLES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PoolerSample {
+    #[cfg_attr(feature = "schema", schemars(with = "String", extend("format" = "date-time")))]
     pub time: Timestamp,
     pub pools: Vec<Pool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Pool {
     pub database: String,
     pub user: String,
@@ -137,6 +140,17 @@ impl Endpoints<'_> {
             active.includes(expected).ok_or_else(|| PostgresError::refused("pooler", "still reports different client or server limits after a reload"))
         });
         reloaded.await.map(drop)
+    }
+
+    pub(crate) async fn login_limits(self, login: &str, principal: Option<&str>) -> Result<(), PostgresError> {
+        let Some((mut limits, _)) = self.with_pooler(PoolerLimits::observe).await? else { return Ok(()) };
+        let desired = principal.and_then(|user| limits.users.get(user)).copied();
+        if limits.users.get(login).copied() == desired {
+            return Ok(());
+        }
+        limits.users.remove(login);
+        limits.users.extend(desired.map(|allowed| (login.to_owned(), allowed)));
+        self.limit_pooler(&limits).await
     }
 
     pub async fn reconnect_pooler(self, database: Option<&str>, within: Duration) -> Result<bool, PostgresError> {

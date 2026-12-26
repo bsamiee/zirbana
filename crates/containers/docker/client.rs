@@ -39,6 +39,7 @@ pub struct Docker {
     api: bollard::Docker,
     connector: Connector,
     requests: Arc<RequestPolicy>,
+    identity: Arc<tokio::sync::OnceCell<String>>,
     effects: TaskTracker,
     releases: TaskTracker,
 }
@@ -47,7 +48,7 @@ impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
         let (connector, effects, releases) = (Connector::new(host), TaskTracker::new(), TaskTracker::new());
         [&effects, &releases].into_iter().for_each(|tracker| _ = tracker.close());
-        Ok(Self { api: transport::connect(connector.clone())?, connector, requests: Arc::default(), effects, releases })
+        Ok(Self { api: transport::connect(connector.clone())?, connector, requests: Arc::default(), identity: Arc::default(), effects, releases })
     }
 
     #[must_use]
@@ -107,6 +108,9 @@ impl Docker {
     pub async fn daemon(&self) -> Result<Daemon, DockerError> {
         let (platform, info, bridge) = future::join3(self.platform(), self.api.info(), self.network("bridge")).await;
         let (platform, info) = (platform?, info?);
+        if let Some(id) = info.id.as_ref().filter(|id| !id.is_empty()) {
+            drop(self.identity.set(id.clone()));
+        }
         let gateway = match (self.host(), info.operating_system.as_deref()) {
             (Host::VirtualMachine(_), _) | (_, Some("Docker Desktop" | "OrbStack")) => Gateway::Native,
             _ => gateway(bridge?)?,
@@ -114,6 +118,11 @@ impl Docker {
         let containerd = info.driver_status.iter().flatten().any(|pair| *pair == ["driver-type", "io.containerd.snapshotter.v1"]);
         containerd.ok_or_else(|| DockerError::ImageStore { driver: info.driver.clone().unwrap_or_default() })?;
         Ok(Daemon { platform, gateway, info })
+    }
+
+    pub(crate) async fn daemon_id(&self) -> Result<&str, DockerError> {
+        let id = self.identity.get_or_try_init(async || self.api.info().await?.id.filter(|id| !id.is_empty()).ok_or_else(|| DockerError::missing("daemon ID"))).await?;
+        Ok(id)
     }
 
     pub(crate) async fn platform(&self) -> Result<Platform, DockerError> {

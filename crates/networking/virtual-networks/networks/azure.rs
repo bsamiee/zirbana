@@ -274,9 +274,13 @@ async fn occupant(account: &Subscription, interface: &str) -> Result<Occupant, P
     Ok(immutable.map_or_else(|| Occupant::Other(id.clone()), |immutable| Occupant::Machine(Identity { id: id.clone(), immutable })))
 }
 
-fn observed<T>(native: azure::Resource<Value>, observed: T) -> Result<Observation<T>, ProviderError> {
+fn observed<T: Kind<Subscription, Native = azure::Resource<Value>>>(native: azure::Resource<Value>, observed: T) -> Result<Observation<T>, ProviderError> {
     let id = native.path()?.to_ascii_lowercase();
     let guid = native.properties.as_ref().and_then(|properties| properties.get("resourceGuid")?.as_str()).unwrap_or(&id).to_owned();
     let found = azure::Resource { id: Some(id), ..native }.observe(Some(guid), observed)?;
-    Ok(Observation { owner: found.owner.or_else(|| owner_of(&found.identity.id)), ..found })
+    Ok(Observation { owner: found.owner.or_else(|| owner_of(&found.identity.id).filter(|_| !T::MARKS)), ..found })
+}
+
+fn owned<P>(native: &azure::Resource<P>, owner: Uuid) -> Result<(), ProviderError> {
+    (native.owner() == Some(Owner::Request(owner))).ok_or_else(|| PROVIDER.refuse(native.id.as_deref().unwrap_or("the Azure resource"), Refusal::Foreign))
 }

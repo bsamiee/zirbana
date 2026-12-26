@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use itertools::Itertools;
 use oci_spec::image::Digest;
 use serde_json::Value;
+use zirbana_registry::PinnedImage;
 
-use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, IMAGES, VariableName, in_repository, join, join_within};
+use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, IMAGES, VariableName, in_repository, install_packages, join, join_within};
 use crate::image::identity;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -42,13 +43,14 @@ pub(crate) struct Steps {
 impl Recipe {
     pub(crate) fn files(folder: &Path) -> Result<Self, EcosystemError> {
         let folder = join_within("", folder)?;
-        Ok(Self { dockerfile: format!("{}\n", served(BUILD_CONTEXT, &format!("/{folder}"))), cross: true, paths: BTreeSet::from([PathBuf::from(folder)]), .. })
+        let dockerfile = format!("{}\n", served(&IMAGES.static_web_server, BUILD_CONTEXT, &format!("/{folder}"), ""));
+        Ok(Self { dockerfile, cross: true, paths: BTreeSet::from([PathBuf::from(folder)]), .. })
     }
 
     pub(crate) fn application(application: &Application, inputs: BuildInputs, static_folder: Option<&Path>) -> Result<Self, EcosystemError> {
         let BuildInputs { root, files, manifests, sources, placeholders, images: BaseImages { builder, runtime }, package_manager, steps } = inputs;
-        let Application { project, ecosystem, command, cache, arguments, secrets, .. } = application;
-        let toolchain = (builder.digest.to_string(), package_manager.as_ref().map(ToString::to_string));
+        let Application { project, ecosystem, command, cache, arguments, secrets, packages, .. } = application;
+        let toolchain = (builder.digest.to_string(), package_manager.as_ref().map(ToString::to_string), &packages.builder);
         let stores = steps.stores.iter().map(|target| cache_mount(target, &identity(&(&toolchain, target)), false));
         let mounts = stores.chain(secrets.iter().map(|name| format!("--mount=type=secret,id={name},env={name},required=true"))).collect::<Vec<_>>();
         let run = |step: &str, kept: &[String]| format!("RUN {}", mounts.iter().chain(kept).map(String::as_str).chain([step]).format(" "));
@@ -61,18 +63,25 @@ impl Recipe {
         });
         let (targets, outputs): (Vec<_>, Vec<_>) = numbered.unzip();
 
+        let system = install_packages(&packages.runtime)?.map_or_default(|install| format!("RUN {install}\n"));
         let (package, last) = match static_folder {
             Some(folder) => {
                 let output = match steps.output {
                     Some(built) => built.to_owned(),
                     None => in_repository(&join_within("", ecosystem.folder())?),
                 };
-                (None, served("build", &join(&output, &join_within("", folder)?)))
+                let runtime = match &application.images {
+                    Some(_) => Ok(&runtime),
+                    None if packages.runtime.is_empty() => Ok(&IMAGES.static_web_server),
+                    None => Err(EcosystemError::StaticPackages),
+                }?;
+                (None, served(runtime, "build", &join(&output, &join_within("", folder)?), &system))
             }
-            None => (steps.package, format!("FROM {}\n{}", runtime.reference, steps.runtime)),
+            None => (steps.package, format!("FROM {}\n{system}{}", runtime.reference, steps.runtime)),
         };
         let native = if steps.native { "--platform=$BUILDPLATFORM " } else { "" };
         let instructions = iter::once(format!("FROM {native}{} AS build\nARG TARGETPLATFORM TARGETARCH\nENV SOURCE_DATE_EPOCH=315532800", builder.reference))
+            .chain(install_packages(&packages.builder)?.map(|install| format!("RUN {install}")))
             .chain(steps.prelude)
             .chain([format!("WORKDIR {}", escaped(&in_repository(&root)))])
             .chain(steps.install.map(|step| {
@@ -103,7 +112,7 @@ pub(crate) fn gather<'path>(stage: &str, from: &str, paths: impl IntoIterator<It
     format!("COPY --parents --from={stage} [{}]", words.format(", \\\n  "))
 }
 
-fn served(stage: &str, folder: &str) -> String { format!("FROM {}\n{}", IMAGES.static_web_server.reference, copy(stage, folder, "/public")) }
+fn served(image: &PinnedImage, stage: &str, folder: &str, system: &str) -> String { format!("FROM {}\n{system}{}", image.reference, copy(stage, folder, "/public")) }
 
 pub(crate) fn packaged(from: &str) -> String { format!("WORKDIR /app\n{}", copy("build", from, ".")) }
 

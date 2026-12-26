@@ -149,7 +149,7 @@ async fn taken_over_and_removed<T: Resource>(supplier: &dyn Supplier<T>, id: &st
     let ids = async || Ok::<_, ProviderError>(census(supplier).await?.into_iter().map(|found| found.identity.id).collect::<BTreeSet<_>>());
     let listed = ids().await?;
     let found = supplier.read(Lookup::Id(id)).await?.ok_or("nothing is read by the ID")?;
-    let held = Recorded { identity: found.identity, owner: Some(Uuid::from_u128(7)), account: None };
+    let held = Recorded { identity: found.identity, owner: Some(Uuid::from_u128(7)), account: None, scope: None };
     supplier.adopt(&held, None).await?;
     OptionFuture::from(change.as_ref().map(|change| supplier.change(&held, change, Uuid::new_v4()))).await.transpose()?;
     let changed = supplier.require(&held).await?.observed;
@@ -279,11 +279,11 @@ fn a_machine_taken_back_by_its_lost_mark_brings_its_boot_disk_along() -> Outcome
     project(shelf, &google_key("shop")?, async |project| {
         let (machines, disks): (&dyn Supplier<Machine>, &dyn Supplier<Disk>) = (project, project);
         let found = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
-        let held = Recorded { identity: found.identity, owner: Some(owner), account: None };
+        let held = Recorded { identity: found.identity, owner: Some(owner), account: None, scope: None };
         machines.adopt(&held, Some(LOST)).await?;
         let root = disks.read(Lookup::Id("root")).await?.and_then(|disk| disk.owning_request());
         machines.remove(&held, Uuid::new_v4()).await?;
-        assert_eq!((root, machines.read(Lookup::Id("web")).await?), (Some(owner), None), "the owner of the disk, and the machine once removed with it");
+        assert_eq!((root, machines.read(Lookup::Id("web")).await?, disks.read(Lookup::Id("root")).await?), (Some(owner), None, None), "the disk takes the new owner and leaves with the machine");
         Ok(())
     })
 }

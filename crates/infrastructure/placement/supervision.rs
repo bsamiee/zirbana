@@ -2,9 +2,9 @@ use core::num::NonZero;
 
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana::app::process::{Lifecycle, Ready};
+use zirbana::app::process::Lifecycle;
 use zirbana::container::Container;
-use zirbana::daemon::{Daemon, Supervision};
+use zirbana::daemon::{Daemon, Readiness, Supervision};
 use zirbana::errors::{Refusal, Site};
 use zirbana_service_manager::supervision::{Attempts, Field, Limits, Manager, Restart, Scope, Signal, Start};
 
@@ -24,7 +24,7 @@ pub(crate) fn resolve_daemon(stated: &Daemon, os: Os, default: Scope) -> Validat
     let keep = stated.supervision(scope);
     let settings: [(_, _, &[&str]); _] = [
         (Field::Attempts, matches!(keep.attempts, Attempts::Count(_)), &["keep", "attempts"]),
-        (Field::Notify, keep.ready == Some(Ready::Notify), &["keep", "ready"]),
+        (Field::Notify, keep.ready == Some(Readiness::Notify), &["keep", "ready"]),
         (Field::StopSignal, keep.stop.signal.is_some_and(|signal| signal != Signal::Term), &["keep", "stop", "signal"]),
         (Field::Memory, memory.is_some(), &["limits", "memory"]),
         (Field::Cpus, cpus.is_some(), &["limits", "cpus"]),
@@ -32,7 +32,11 @@ pub(crate) fn resolve_daemon(stated: &Daemon, os: Os, default: Scope) -> Validat
         (Field::After, !after.is_empty(), &["after"]),
         (Field::Logs, logs.is_some(), &["logs"]),
     ];
-    let keep = Supervision { ready: keep.ready.and_then(|ready| ready.at(None)), ..keep };
+    let ready = keep.ready.and_then(|ready| match ready {
+        Readiness::Notify => Some(Readiness::Notify),
+        Readiness::Probe(probe) => probe.at(None).map(Readiness::Probe),
+    });
+    let keep = Supervision { ready, ..keep };
     let unanswered = (keep.ready.is_none() && stated.keep.ready.is_some())
         .then(|| at.keys(&["keep", "ready"]).refuse("a daemon states no port. State the one that answers before the path, such as `:8080/health`"));
     let unsupported =

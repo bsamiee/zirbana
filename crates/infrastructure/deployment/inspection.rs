@@ -1,18 +1,20 @@
 use core::{fmt, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::future::{OptionFuture, join_all};
+use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
+use jiff::Timestamp;
 use secrecy::SecretSlice;
 use serde::Serialize;
-use zirbana::hosting::{HostedService, ServiceKind};
-use zirbana::reference::{Address, Kind, LOCAL, Segment};
-use zirbana::{environment::Environment, errors::grouped};
+use uuid::Uuid;
+use zirbana::reference::{Address, Kind, LOCAL};
+use zirbana::secrets::Source;
+use zirbana::{environment::Environment, errors::grouped, reference::Segment};
 use zirbana::{names::Name, project::Document, provider::Store};
-use zirbana_placement::services::hosted_service;
-use zirbana_state::{Holder, Readers, Scope, StateFailure, records::Fingerprint};
+use zirbana_state::{Claim, Holder, Readers, Scope, StateFailure, records::Fingerprint};
 
+use crate::delivery::preview;
 use crate::host::{Host, Run};
 use crate::state::{ClaimStore, Committed, DeploymentIdentity, Snapshot, state_key};
 use crate::{DeploymentError, accounts::Secrets, disclosure::Withheld};
@@ -23,22 +25,25 @@ mod repair;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Inspection {
     pub backend: Name,
     pub environment: Name,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
     pub readers: Option<Readers>,
     pub holders: Vec<Holder>,
     pub state: Option<Box<StateRecord>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct StateRecord {
     pub basis: Fingerprint,
     pub revisions: Vec<Committed>,
     pub pending: Option<DeploymentIdentity>,
     pub applied: Option<DeploymentIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<crate::rotation::Rotated>,
     pub contents: Withheld<Snapshot>,
 }
 
@@ -47,15 +52,22 @@ impl fmt::Display for Inspection {
         writeln!(out, "State of {}.{}", self.backend, self.environment)?;
         self.readers.iter().try_for_each(|readers| write!(out, "{}", recipients(readers)))?;
         self.holders.iter().try_for_each(|held| writeln!(out, "Claimed {held}"))?;
-        let Some(StateRecord { basis, revisions, pending, applied, contents }) = self.state.as_deref() else { return writeln!(out, "No recorded state") };
+        let Some(StateRecord { basis, revisions, pending, applied, rotation, contents }) = self.state.as_deref() else { return writeln!(out, "No recorded state") };
         writeln!(out, "State basis {basis}")?;
+        contents.rollback_hold.iter().try_for_each(|rollback| writeln!(out, "Delivery held at rollback {rollback}"))?;
         [("Pending", pending), ("Applied", applied)]
             .into_iter()
             .try_for_each(|(label, identity)| identity.iter().try_for_each(|identity| writeln!(out, "{label} release {} ({})", identity.revision, identity.fingerprint)))?;
         revisions.iter().try_for_each(|committed| writeln!(out, "Committed revision {committed}"))?;
+        rotation.iter().try_for_each(|held| write!(out, "{held}"))?;
         for (address, record) in &contents.records {
             record.standing.iter().filter(|_| address.kind() == Kind::Release).try_for_each(|request| writeln!(out, "{address} is {} since {}", request.id, request.at))?;
             contents.removable(address).ok().flatten().iter().try_for_each(|held| writeln!(out, "{address} is {}", held.identity.id))?;
+            record
+                .left
+                .iter()
+                .filter_map(|order| Some((address.child(Segment::Order(order.id)), order.object().ok()??)))
+                .try_for_each(|(order, object)| writeln!(out, "{order} failed and left {}", object.identity.id))?;
             record.open().iter().try_for_each(|request| {
                 let state = if request.receipt.is_some() { "sent" } else { "not sent" };
                 writeln!(out, "{address} has request {} to {} it since {}, {state}", request.id, request.action, request.at)
@@ -66,7 +78,7 @@ impl fmt::Display for Inspection {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct History {
     pub environment: Name,
     pub revisions: Vec<Committed>,
@@ -79,7 +91,7 @@ impl fmt::Display for History {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ClaimRemoval {
     pub environment: Name,
     pub addresses: Vec<Address>,
@@ -97,36 +109,90 @@ impl fmt::Display for ClaimRemoval {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Rewritten {
     pub backend: Name,
     #[serde(flatten)]
     pub rewrite: Rewrite,
-    pub environments: BTreeSet<Name>,
-    pub remaining: BTreeSet<Name>,
+    pub completed: BTreeSet<Partition>,
+    pub remaining: BTreeSet<Partition>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema, derive_more::Display)]
+#[serde(tag = "kind", content = "name", rename_all = "camelCase")]
+pub enum Partition {
+    #[display("{_0}")]
+    Environment(Name),
+    #[display("preview {_0}")]
+    Preview(Name),
+    #[display("preview index")]
+    PreviewIndex,
+}
+
+impl Partition {
+    fn stored(&self, store: &ClaimStore) -> zirbana_state::Environment {
+        match self {
+            Self::Environment(name) => store.environment(name),
+            Self::Preview(name) => store.previews().environment(name),
+            Self::PreviewIndex => store.previews().environment(&preview::index()),
+        }
+    }
+
+    async fn acquire(&self, store: &ClaimStore, holder: &Holder, rewrite: &Rewrite) -> Result<Option<Claims>, StateFailure> {
+        let environment = self.stored(store);
+        let moving = matches!(rewrite, Rewrite::Moved { .. });
+        let queue = match self {
+            Self::PreviewIndex => None,
+            _ => match environment.partition("runs").claim(Scope::everything(), holder).await {
+                Err(StateFailure::Moved { .. }) if moving => None,
+                held => Some(held?),
+            },
+        };
+        match environment.claim(Scope::everything(), holder).await {
+            Ok(main) => Ok(Some(Claims { main, queue })),
+            Err(error) => {
+                OptionFuture::from(queue.as_ref().map(Claim::release)).await.transpose()?;
+                match error {
+                    StateFailure::Moved { .. } if moving => Ok(None),
+                    refused => Err(refused),
+                }
+            }
+        }
+    }
+}
+
+struct Claims {
+    main: Claim<Address, Snapshot>,
+    queue: Option<Claim<Uuid, Timestamp>>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Rewrite {
-    Moved { from: Withheld<Option<Box<Store>>>, to: Withheld<Option<Box<Store>>> },
-    Shared { readers: Readers },
+    Moved {
+        from: Withheld<Option<Box<Store>>>,
+        to: Withheld<Option<Box<Store>>>,
+    },
+    Shared {
+        #[schemars(with = "String")]
+        readers: Readers,
+    },
 }
 
 impl fmt::Display for Rewritten {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { backend, rewrite, environments, remaining } = self;
+        let Self { backend, rewrite, completed, remaining } = self;
         match rewrite {
             Rewrite::Moved { from, to } => writeln!(out, "Moving the state of {backend} from {} to {}", placed((**from).as_deref()), placed((**to).as_deref()))?,
             Rewrite::Shared { readers } => write!(out, "Sealing the state of {backend}\n{}", recipients(readers))?,
         }
-        environments.iter().try_for_each(|environment| writeln!(out, "  {environment} done"))?;
+        completed.iter().try_for_each(|environment| writeln!(out, "  {environment} done"))?;
         remaining.iter().try_for_each(|environment| writeln!(out, "  {environment} is not finished"))?;
         match rewrite {
             _ if !remaining.is_empty() => writeln!(out, "Keep the definition and run the same command again to finish"),
             Rewrite::Moved { to, .. } if to.is_none() => writeln!(out, "Remove `state` from the definition"),
             Rewrite::Moved { to, .. } => writeln!(out, "Set `state` in the definition to {}", serde_json::to_string(to).map_err(|_| fmt::Error)?),
-            Rewrite::Shared { .. } if environments.is_empty() => writeln!(out, "No environment has state yet. Share again after the first `apply`"),
+            Rewrite::Shared { .. } if completed.is_empty() => writeln!(out, "No environment has state yet. Share again after the first `apply`"),
             Rewrite::Shared { .. } => Ok(()),
         }
     }
@@ -148,7 +214,8 @@ pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &
         let ((state, holders), readers) = (inspected?, readers?);
         let recorded = state.map(|state| {
             let (basis, revisions, pending, applied) = (state.basis()?, state.history().collect(), state.pending().cloned(), state.applied().cloned());
-            Ok::<_, DeploymentError>(Box::new(StateRecord { basis, revisions, pending, applied, contents: state.into() }))
+            let rotation = state.rotation.as_ref().map(|held| held.receipt(environment));
+            Ok::<_, DeploymentError>(Box::new(StateRecord { basis, revisions, pending, applied, rotation, contents: state.into() }))
         });
         Ok(Inspection { backend: document.backend.clone(), environment: environment.clone(), readers, holders, state: recorded.transpose()? })
     })
@@ -171,11 +238,16 @@ pub async fn unlock(run: &Run, document: &Document, host: &Host, environment: Na
 }
 
 pub(crate) async fn readers(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<Option<Readers>, DeploymentError> {
-    run.bounded(async || Ok(stored(document, host, environment, ClaimStore::declared).await?.environment(environment).readers().await?)).await
+    run.bounded(async || {
+        let store = stored(document, host, environment, ClaimStore::declared).await?;
+        let store = if document.environment(environment).is_some_and(|target| target.preview) { store.previews() } else { store };
+        Ok(store.environment(environment).readers().await?)
+    })
+    .await
 }
 
 pub(crate) async fn unsealed(run: &Run, document: &Document, host: &Host, environment: &Name, sealed: &[u8]) -> Result<SecretSlice<u8>, DeploymentError> {
-    run.bounded(async || Ok(state_key(&held(document, host, environment).await?, "this saved plan")?.open(sealed)?)).await
+    run.bounded(async || Ok(state_key(&Secrets::state(document, document.environment(environment), host).await?, "this saved plan")?.open(sealed)?)).await
 }
 
 // --- [EVERY_ENVIRONMENT]
@@ -188,55 +260,131 @@ pub async fn transfer(run: &Run, document: &Document, host: &Host, to: Option<St
     (document.state != to).ok_or_else(settled)?;
     let (target, holder) = (Document { state: to, ..document.clone() }.compile()?.into_document(), host.claimant("state move"));
     let rewrite = Rewrite::Moved { from: document.state.clone().map(Box::new).into(), to: target.state.clone().map(Box::new).into() };
-    let open = async |held: &Secrets| ClaimStore::declared(&target, host, held).await;
-    let moving = each(run, document, host, rewrite, open, async |origin, destination, environment| {
-        origin.environment(environment).transfer::<Address, Snapshot>(&destination.environment(environment), &holder).await
+    let open = async |held: &Secrets| ClaimStore::declared_with(&target, host, held).await;
+    let moving = each(run, document, host, &holder, rewrite, open, async |origin, destination, environment, claim| {
+        let (from, target_store) = (environment.stored(origin), environment.stored(destination));
+        let Some(Claims { main, mut queue }) = claim else { return from.transfer::<Address, Snapshot>(&target_store, &holder).await };
+        let moved = main
+            .transfer(&target_store, &holder, async |_| {
+                crate::delivery::transfer(&from, &target_store, &holder).await?;
+                crate::controller::transfer(&from, &target_store, &holder).await?;
+                crate::monitoring::transfer(&from, &target_store, &holder).await?;
+                crate::workloads::transfer(&from, &target_store, &holder).await?;
+                match environment {
+                    Partition::PreviewIndex => Ok(()),
+                    _ => crate::runs::transfer(&from, &target_store, &holder, queue.take()).await,
+                }
+            })
+            .await;
+        moved.and(OptionFuture::from(queue.as_ref().map(Claim::release)).await.transpose().map(drop))
     });
-    moving.await
+    Box::pin(moving).await
 }
 
 pub async fn share(run: &Run, document: &Document, host: &Host, readers: Readers) -> Result<(Rewritten, Option<DeploymentError>), DeploymentError> {
     let local = || DeploymentError::Destination { name: placed(None), reason: "its files are open to this user alone. Move the state to a shared store first".to_owned() };
     document.state.as_ref().ok_or_else(local)?;
     let (rewrite, holder) = (Rewrite::Shared { readers: readers.clone() }, host.claimant("state share"));
-    let sealing = each(run, document, host, rewrite, async |_: &Secrets| Ok(()), async |store, &(), environment| store.environment(environment).share::<Address, Snapshot>(&readers, &holder).await);
-    sealing.await
+    let sealing = each(
+        run,
+        document,
+        host,
+        &holder,
+        rewrite,
+        async |_: &Secrets| Ok(()),
+        async |store, &(), environment, claim| {
+            let stored = environment.stored(store);
+            let Claims { main, mut queue } = claim.ok_or_else(|| StateFailure::conflict(&stored, "has moved"))?;
+            let shared = Box::pin(main.share(&readers, async |_| {
+                crate::delivery::share(&stored, &readers, &holder).await?;
+                crate::controller::share(&stored, &readers, &holder).await?;
+                crate::monitoring::share(&stored, &readers, &holder).await?;
+                crate::workloads::share(&stored, &readers, &holder).await?;
+                OptionFuture::from(queue.take().map(|queue| crate::runs::share(&stored, &readers, &holder, queue))).await.transpose().map(drop)
+            }))
+            .await;
+            shared.and(OptionFuture::from(queue.as_ref().map(Claim::release)).await.transpose().map(drop))
+        },
+    );
+    Box::pin(sealing).await
 }
 
 async fn each<Beside>(
     run: &Run,
     document: &Document,
     host: &Host,
+    holder: &Holder,
     rewrite: Rewrite,
     beside: impl AsyncFn(&Secrets) -> Result<Beside, DeploymentError>,
-    change: impl AsyncFn(&ClaimStore, &Beside, &Name) -> Result<(), StateFailure>,
+    change: impl AsyncFn(&ClaimStore, &Beside, &Partition, Option<Claims>) -> Result<(), StateFailure>,
 ) -> Result<(Rewritten, Option<DeploymentError>), DeploymentError> {
+    let open = async |source: &Source| {
+        let secrets = Secrets::read(source, host).await?;
+        Ok::<_, DeploymentError>((ClaimStore::declared_with(document, host, &secrets).await?, beside(&secrets).await?))
+    };
+    let primary = document.secret_sources(preview::index_environment(document)).state;
+    let index = Partition::PreviewIndex;
+    let (store, other, claim) = run
+        .bounded(async || {
+            let (store, other) = open(primary).await?;
+            let claim = index.acquire(&store, holder, &rewrite).await?;
+            Ok::<_, DeploymentError>((store, other, claim))
+        })
+        .await?;
     let opening = run.bounded(async || {
-        let open = async |config: Option<&Name>| {
-            let secrets = credentials(document, host, config).await?;
-            Ok::<_, DeploymentError>((ClaimStore::declared(document, host, &secrets).await?, beside(&secrets).await?))
-        };
-        let leading = secret_configuration(document, None);
-        let (store, other) = open(leading).await?;
-        let listed = store.environments().await?.into_iter().map(|environment| (secret_configuration(document, document.environment(&environment)), [environment]));
+        let mut normal = store.environments().await?;
+        normal.extend(document.environments.iter().map(|environment| environment.id.name().clone()));
+        let previewed = claim.as_ref().map(|held| preview::environments(held.main.found())).transpose()?.unwrap_or_default();
+        let listed = normal.into_iter().map(|name| (document.secret_sources(document.environment(&name)).state, [Partition::Environment(name)]));
+        let listed = listed.chain(previewed.iter().map(|(name, environment)| (document.secret_sources(Some(environment)).state, [Partition::Preview(name.clone())])));
         let mut configured = grouped::<_, _, BTreeSet<_>>(listed);
-        let first = ((store, other), configured.remove(&leading).unwrap_or_default());
-        let others = join_all(configured.into_iter().map(async |(config, environments)| Ok::<_, DeploymentError>((open(config).await?, environments)))).await;
-        others.into_iter().chain([Ok(first)]).collect::<Result<Vec<_>, _>>()
+        let first = configured.remove(&primary).unwrap_or_default();
+        let others = stream::iter(configured).map(async |(config, partitions)| (open(config).await, partitions));
+        let others = others.buffered(run.parallel.get()).collect::<Vec<_>>().await;
+        let (opened, unread): (Vec<_>, Vec<_>) = others.into_iter().partition_map(|(result, partitions)| match result {
+            Ok(stores) => Either::Left((stores, partitions)),
+            Err(error) => Either::Right((partitions, error)),
+        });
+        Ok::<_, DeploymentError>((first, opened, unread))
     });
-    let opened = opening.await?;
-    let listed = opened.iter().flat_map(|(stores, environments)| environments.iter().map(move |environment| (stores, environment))).collect::<Vec<_>>();
-    let changing = stream::iter(listed.iter().copied()).take_until(run.interrupted()).map(async |((store, other), environment)| (environment, change(store, other, environment).await));
+    let (first, opened, unread) = match opening.await {
+        Ok(opened) => opened,
+        Err(error) => {
+            let release = OptionFuture::from(claim.as_ref().map(|held| held.main.release())).await.transpose();
+            return DeploymentError::cleaned(Err(error), release.map(drop).map_err(DeploymentError::from));
+        }
+    };
+    let leading = ((store, other), first);
+    let listed = core::iter::once(&leading).chain(&opened).flat_map(|(stores, environments)| environments.iter().map(move |environment| (stores, environment))).collect::<Vec<_>>();
+    let changing = stream::iter(listed.iter().copied()).take_until(run.interrupted()).map(async |((source, companion), environment)| {
+        let result = match environment.acquire(source, holder, &rewrite).await {
+            Ok(lease) => change(source, companion, environment, lease).await,
+            Err(failure) => Err(failure),
+        };
+        (environment, result)
+    });
     let changed = changing.buffer_unordered(run.parallel.get()).collect::<BTreeMap<_, _>>().await;
-    let unstarted = (changed.len() < listed.len()).then(async || run.ended(run.interrupted().await));
+    let complete = changed.len() == listed.len();
+    let inaccessible = unread.iter().flat_map(|(partitions, _)| partitions);
+    let index_can_move = complete
+        && !inaccessible.clone().any(|partition| matches!(partition, Partition::Preview(_)))
+        && changed.iter().all(|(partition, result)| !matches!(partition, Partition::Preview(_)) || result.is_ok());
+    let ((origin, companion), _) = &leading;
+    let indexed = match index_can_move.then_some(&index) {
+        Some(partition) => Some((partition, change(origin, companion, partition, claim).await)),
+        None => OptionFuture::from(claim.as_ref().map(|held| held.main.release())).await.filter(Result::is_err).map(|result| (&index, result)),
+    };
+    let unstarted = (!complete).then(async || run.ended(run.interrupted().await));
     let ended = OptionFuture::from(unstarted).await;
-    let (environments, failed): (BTreeSet<_>, Vec<_>) = changed.into_iter().partition_map(|(environment, result)| match result {
+    let (completed, failed): (BTreeSet<_>, Vec<_>) = changed.into_iter().chain(indexed).partition_map(|(environment, result)| match result {
         Ok(()) => Either::Left(environment.clone()),
         Err(error) => Either::Right((environment.clone(), DeploymentError::from(error))),
     });
-    let remaining = listed.into_iter().map(|(_, environment)| environment).filter(|environment| !environments.contains(*environment)).cloned().collect();
-    let failure = DeploymentError::all(failed.into_iter().map(|(name, error)| error.at(Segment::Environment(name))).chain(ended)).err();
-    Ok((Rewritten { backend: document.backend.clone(), rewrite, environments, remaining }, failure))
+    let remaining = listed.into_iter().map(|(_, environment)| environment).chain([&index]).chain(inaccessible).filter(|environment| !completed.contains(*environment)).cloned().collect();
+    let unread = unread.into_iter().map(|(partitions, error)| error.during(format!("open state of {}", partitions.iter().format(", "))));
+    let failed = failed.into_iter().map(|(partition, error)| error.during(format!("rewrite state of {partition}")));
+    let failure = DeploymentError::all(unread.chain(failed).chain(ended)).err();
+    Ok((Rewritten { backend: document.backend.clone(), rewrite, completed, remaining }, failure))
 }
 
 // --- [ACCESS]
@@ -245,28 +393,12 @@ async fn stored(
     document: &Document,
     host: &Host,
     environment: &Name,
-    open: impl AsyncFnOnce(&Document, &Host, &Secrets) -> Result<ClaimStore, DeploymentError>,
+    open: impl AsyncFnOnce(&Document, &Host, Option<&Environment>) -> Result<ClaimStore, DeploymentError>,
 ) -> Result<ClaimStore, DeploymentError> {
     match environment.as_ref() {
         LOCAL => Ok(ClaimStore::local(document, host)),
-        _ => open(document, host, &held(document, host, environment).await?).await,
+        _ => open(document, host, document.environment(environment)).await,
     }
-}
-
-async fn held(document: &Document, host: &Host, environment: &Name) -> Result<Secrets, DeploymentError> {
-    let config = document.state.as_ref().and_then(|_| secret_configuration(document, document.environment(environment)));
-    credentials(document, host, config).await
-}
-
-async fn credentials(document: &Document, host: &Host, config: Option<&Name>) -> Result<Secrets, DeploymentError> {
-    let managed = config.map(|config| Secrets::managed(host, &document.backend, config));
-    Ok(OptionFuture::from(managed).await.transpose()?.unwrap_or_default())
-}
-
-fn secret_configuration<'document>(document: &'document Document, named: Option<&'document Environment>) -> Option<&'document Name> {
-    let named = named.or_else(|| document.environments.first())?;
-    let is_managed = matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject {}));
-    is_managed.then(|| named.secret_configuration())
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

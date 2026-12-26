@@ -1,5 +1,6 @@
 use core::{convert::identity, future::pending, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
 use bollard::models::ContainerSummaryStateEnum;
 use futures::future::{OptionFuture, join_all};
@@ -8,6 +9,7 @@ use itertools::{Either, Itertools};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
+use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, postgres::PgConnectOptions};
 use zirbana::daemon::{CommandLine, Daemon, OUTBOX_RELAY, Supervision};
 use zirbana::{errors::grouped, names::Name, reference::Id};
@@ -15,6 +17,7 @@ use zirbana_docker::{Docker, Project};
 use zirbana_jobs::JobsError;
 use zirbana_jobs::postgres::schema::{Contents, Installed, Schema, StoredQueue};
 use zirbana_jobs::postgres::{OutboxRelay, RunningRelay};
+use zirbana_machine::{Machine, commands::Privilege};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{EngineRole, engine_role};
@@ -24,12 +27,16 @@ use zirbana_provisioning::execution::Exposed;
 use zirbana_service_manager::supervision::{Restart, Scope, Start, Stop};
 
 use crate::DeploymentError;
-use crate::continuity::schedule::{self, Scheduled};
+use crate::continuity::schedule::{self, Retention, Scheduled};
 use crate::continuity::{Backups, Database};
 use crate::host::Run;
-use crate::host::paths::{EngineHome, Location};
+use crate::host::paths::{Directory, EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
-use crate::{requests::Reply, services::ServiceTarget, services::postgres::queues::session, services::postgres::recorded_roles};
+use crate::requests::{
+    Reply,
+    backups::{BackupCreate, BackupPrune},
+};
+use crate::services::{ServiceTarget, postgres::queues::session, postgres::recorded_roles};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -40,13 +47,28 @@ pub const VARIABLE: &str = "ZIRBANA_MAINTENANCE";
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Duty {
+    Liveness(String),
     Relay(Vec<Login>),
     Archive(Box<Scheduled>),
+    Prune(Box<Retention>),
+    Collect { path: PathBuf, revision: String },
+    Monitor { path: PathBuf, revision: String },
+    Workloads(Box<crate::workloads::Local>),
+    Command(crate::workloads::TimedContainer),
 }
 
 impl Duty {
     pub(crate) fn command() -> Vec<String> { ["internal", "maintain"].map(str::to_owned).into() }
 }
+
+pub(crate) fn settings_path(project: &Project, duty: &str) -> PathBuf { EngineHome::System.path(Location::Directory(Directory::Store)).join(project.to_string()).join(format!("{duty}.json")) }
+
+pub(crate) async fn write_settings(machine: &Machine, path: &Path, contents: &[u8]) -> Result<String, DeploymentError> {
+    machine.write(path, contents, 0o600, Privilege::Root).await?;
+    Ok(settings_revision(contents))
+}
+
+pub(crate) fn settings_revision(contents: &[u8]) -> String { hex::encode(Sha256::digest(contents)) }
 
 #[derive(Debug, Default)]
 pub(crate) struct Transfers {
@@ -65,6 +87,8 @@ pub(crate) struct Relays {
 pub(crate) struct Login {
     database: Database,
     port: NonZero<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
     #[serde_as(serialize_as = "Exposed")]
     password: SecretString,
 }
@@ -72,7 +96,30 @@ pub(crate) struct Login {
 impl Login {
     fn options(&self) -> Result<PgConnectOptions, DeploymentError> {
         let role = engine_role(&self.database.name, EngineRole::Mover);
-        Ok(Endpoints { server: self.port, administrator: &role, superuser: false, password: &self.password, .. }.options(&self.database.name)?)
+        let administrator = self.user.as_deref().unwrap_or(&role);
+        Ok(Endpoints { server: self.port, administrator, superuser: false, password: &self.password, .. }.options(&self.database.name)?.options([("role", role)]))
+    }
+}
+
+impl Duty {
+    pub(crate) fn replace_service_credentials(&mut self, instances: &BTreeSet<&Name>, record: &Record) -> bool {
+        match self {
+            Self::Archive(archive) => archive.record.replace_administrators(instances, record),
+            Self::Relay(logins) =>
+                logins
+                    .iter_mut()
+                    .filter(|login| instances.contains(&login.database.instance))
+                    .filter_map(|login| {
+                        let logical = engine_role(&login.database.name, EngineRole::Mover);
+                        let next = record.instances.get(&login.database.instance)?.credentials.logins.get(&logical)?;
+                        login.user = Some(next.user.clone());
+                        login.password = next.password.clone();
+                        Some(())
+                    })
+                    .count()
+                    != 0,
+            Self::Liveness(_) | Self::Prune(_) | Self::Collect { .. } | Self::Monitor { .. } | Self::Workloads(_) | Self::Command(_) => false,
+        }
     }
 }
 
@@ -95,7 +142,7 @@ fn homes(instances: &[Instance]) -> BTreeMap<&str, Database> {
     stored.collect()
 }
 
-fn historical<'record>(instances: impl IntoIterator<Item = &'record Name>, record: &'record Record) -> impl Iterator<Item = (InstanceRecord<'record>, String)> {
+pub(crate) fn historical<'record>(instances: impl IntoIterator<Item = &'record Name>, record: &'record Record) -> impl Iterator<Item = (InstanceRecord<'record>, String)> {
     let stored = instances.into_iter().filter_map(|name| record.stored(name).ok());
     stored.filter(|stored| stored.instance.ownership.as_ref().is_none_or(|held| held.engine == ServiceEngine::Postgres)).flat_map(|stored| {
         let has_mover = move |role: &String| stored.instance.share_secret(role, Generated::Password).is_some();
@@ -107,7 +154,7 @@ pub(crate) fn uses_messaging<P>(instance: &Instance<P>, record: &Record) -> bool
     instance.shares.iter().any(|share| share.kind.messages().next().is_some()) || historical([instance.name()], record).next().is_some()
 }
 
-fn is_gone(failure: &DeploymentError) -> bool { matches!(failure, DeploymentError::Postgres(source) if source.code() == Some("3D000")) }
+pub(crate) fn is_gone(failure: &DeploymentError) -> bool { matches!(failure, DeploymentError::Postgres(source) if source.code() == Some("3D000")) }
 
 async fn observed<'record>(
     (docker, project): (&Docker, &Project),
@@ -258,9 +305,17 @@ impl Relays {
         Self { databases: databases(instances).map(|(database, _)| database).collect(), instances: instances.iter().map(|instance| instance.name().clone()).collect() }
     }
 
-    pub(crate) async fn retain(&mut self, runtime: (&Docker, &Project), record: &Record, awaited: BTreeSet<Name>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    pub(crate) async fn retain(
+        &mut self,
+        runtime: (&Docker, &Project),
+        (record, restoring): (&Record, &BTreeSet<Database>),
+        awaited: BTreeSet<Name>,
+        bound: NonZero<usize>,
+    ) -> Result<(), DeploymentError> {
         self.instances.extend(awaited);
-        let (observed, unread) = observed(runtime, historical(&self.instances, record), bound).await;
+        self.databases.retain(|database| !restoring.contains(database));
+        let available = historical(&self.instances, record).filter(|(stored, name)| !restoring.iter().any(|held| held.instance == *stored.name && held.name == *name));
+        let (observed, unread) = observed(runtime, available, bound).await;
         let (gone, unread): (Vec<_>, Vec<_>) = unread.into_iter().partition(|(_, failure)| is_gone(failure));
         DeploymentError::all(unread.into_iter().map(|(_, failure)| failure))?;
         for (database, _) in gone.iter().filter(|(database, _)| !self.databases.contains(database)) {
@@ -278,8 +333,11 @@ impl Relays {
     fn logins(&self, record: &Record) -> Result<Vec<Login>, DeploymentError> {
         let logins = self.databases.iter().map(|database| {
             let stored = record.stored(&database.instance)?;
-            let password = stored.credential(&engine_role(&database.name, EngineRole::Mover), Generated::Password)?.clone();
-            Ok::<_, DeploymentError>(Login { database: database.clone(), port: stored.port(PORT)?, password })
+            let role = engine_role(&database.name, EngineRole::Mover);
+            let active = stored.instance.credentials.logins.get(&role);
+            let password = active.map_or_else(|| stored.credential(&role, Generated::Password), |login| Ok(&login.password))?.clone();
+            let user = active.map(|login| login.user.clone());
+            Ok::<_, DeploymentError>(Login { database: database.clone(), port: stored.port(PORT)?, user, password })
         });
         logins.collect()
     }
@@ -295,7 +353,7 @@ impl Relays {
         let program = executable.display().to_string().parse()?;
         let work = serde_json::to_string(&Duty::Relay(logins))?;
         let values =
-            [(VARIABLE, work), ("ZIRBANA_LOG", "warn".to_owned())].into_iter().map(|(name, value)| name.parse().map(|name| (name, value)).map_err(PlanError::from)).collect::<Result<_, _>>()?;
+            [(VARIABLE, work), ("ZIRBANA_LOG", "warn".to_owned())].into_iter().map(|(name, value)| name.parse().map(|name| (name, value.into())).map_err(PlanError::from)).collect::<Result<_, _>>()?;
         let daemon = Daemon {
             id: Id::parse_name(OUTBOX_RELAY)?,
             command: CommandLine { program, arguments: Duty::command() },
@@ -326,8 +384,12 @@ pub(crate) async fn finish<T>(relays: Vec<RunningRelay>, result: Result<T, Deplo
 
 // --- [MAINTENANCE]
 
-pub async fn maintain(run: &Run, encoded: &str, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+pub async fn maintain(run: &Run, encoded: &str, reply: &mut (impl Reply<BackupCreate> + Reply<BackupPrune>)) -> Result<(), DeploymentError> {
     match zirbana::decoding::read(encoded.as_bytes())? {
+        Duty::Workloads(local) => Box::pin(local.run(run)).await,
+        Duty::Command(command) => Box::pin(command.run()).await,
+        Duty::Monitor { path, .. } => Box::pin(crate::monitoring::run(run, &path)).await,
+        Duty::Liveness(project) => Box::pin(crate::ingress::liveness::watch(run, project)).await,
         Duty::Relay(logins) => {
             let relays = relays(&logins)?;
             let result = run.held(async || pending().await).await;
@@ -335,8 +397,16 @@ pub async fn maintain(run: &Run, encoded: &str, reply: &mut dyn Reply) -> Result
         }
         Duty::Archive(scheduled) => {
             let environment = scheduled.environment.clone();
+            let reply: &mut dyn Reply<BackupCreate> = reply;
             let answered = schedule::run(run, *scheduled).await.and_then(|backups| reply.send_partial(backups, Backups::failures));
             answered.map_err(|error| error.within(Some(environment)))
         }
+        Duty::Prune(retention) => {
+            let environment = retention.environment.clone();
+            let reply: &mut dyn Reply<BackupPrune> = reply;
+            let answered = schedule::prune(run, *retention).await.and_then(|pruned| reply.send_partial(pruned, crate::continuity::pruning::Pruned::failures));
+            answered.map_err(|error| error.within(Some(environment)))
+        }
+        Duty::Collect { path, .. } => Box::pin(crate::observation::collection::run(run, &path)).await,
     }
 }

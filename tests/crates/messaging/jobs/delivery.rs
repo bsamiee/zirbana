@@ -3,6 +3,7 @@ use core::{num::NonZero, time::Duration};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
+use jiff::Timestamp;
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, any, prop_oneof};
 use proptest::sample::{Index, select};
@@ -97,7 +98,7 @@ impl Job {
         self.state == State::Waiting && self.due > now && self.steps.iter().any(is_awaited)
     }
 
-    fn has_unread_steps(&self, delivery: Uuid) -> bool { self.steps.iter().any(|step| step.delivery != delivery) }
+    fn has_unread_steps(&self, delivery: Uuid) -> bool { self.steps.iter().any(|step| step.delivery != delivery || step.result.is_none()) }
 
     fn settle(&mut self, outcome: &Outcome, now: Duration) -> Result<(), ErrorCode> {
         let State::Held { delivery } = self.state else { return Err(ErrorCode::LeaseExpired) };
@@ -185,11 +186,9 @@ impl Model {
     fn operate(&mut self, delivery: Uuid, (operation, number): (&Operation, u32), delay: Duration, result: Option<String>) -> Result<Option<String>, ErrorCode> {
         let (now, signal) = (self.now, self.signals.get(operation.name.as_str()).copied());
         let job = self.holder(delivery).ok_or(ErrorCode::LeaseExpired)?;
-        let place = job.steps.iter().position(|step| (&step.operation, step.number) == (operation, number));
-        let mut step = match place {
-            Some(place) => job.steps.swap_remove(place),
-            None if operation.kind == OperationKind::Step && result.is_none() => return Ok(None),
-            None => Step { operation: operation.clone(), number, delivery, deadline: (operation.kind != OperationKind::Step).then_some(now + delay), result: None },
+        let step = match job.steps.iter_mut().find(|step| (&step.operation, step.number) == (operation, number)) {
+            Some(step) => step,
+            None => job.steps.push_mut(Step { operation: operation.clone(), number, delivery, deadline: (operation.kind != OperationKind::Step).then_some(now + delay), result: None }),
         };
         step.delivery = delivery;
         let is_past = step.deadline.is_some_and(|deadline| deadline <= now);
@@ -200,7 +199,6 @@ impl Model {
         });
         step.result.clone_from(&read);
         let resumes = step.deadline.map(|deadline| deadline.max(now));
-        job.steps.insert(place.unwrap_or(job.steps.len()), step);
         resumes.filter(|_| read.is_none()).into_iter().for_each(|due| job.release(due));
         Ok(read)
     }
@@ -213,15 +211,20 @@ impl Model {
     }
 
     fn move_group(&mut self, to: Option<u64>) -> GroupChange {
-        let target = match (self.group, to) {
-            (None, _) => return GroupChange::Absent,
-            (Some(_), _) if self.open().any(|job| matches!(job.state, State::Held { .. }) && job.due > self.now) => return GroupChange::Busy,
-            (_, Some(u64::MAX)) => Some(self.log.len()),
-            (_, position) => position.map(|value| usize::try_from(value).unwrap_or(usize::MAX)),
+        let target = match to {
+            Some(u64::MAX) => Some(self.log.len()),
+            position => position.map(|value| usize::try_from(value).unwrap_or(usize::MAX)),
         };
-        self.jobs.retain(|job| !job.is_open() && job.position < target);
-        self.group = target;
-        GroupChange::Applied
+        match self.group {
+            None => GroupChange::Absent,
+            Some(_) if self.open().any(|job| matches!(job.state, State::Held { .. }) && job.due > self.now) => GroupChange::Busy,
+            Some(_) if self.jobs.iter().any(|job| matches!(job.state, State::Dead(_)) && job.position >= target) => GroupChange::HeldDeadLetters,
+            Some(_) => {
+                self.jobs.retain(|job| !job.is_open() && job.position < target);
+                self.group = target;
+                GroupChange::Applied
+            }
+        }
     }
 
     fn counts(&self, is_stream: bool) -> Counts {
@@ -229,7 +232,7 @@ impl Model {
         let held = count(|job| matches!(job.state, State::Held { .. }));
         if is_stream {
             let lag = self.group.map_or(0, |group| self.log.len().saturating_sub(group) + self.open().count());
-            return Counts { leased: held, position: self.finished_through(), lag, ..Counts::default() };
+            return Counts { leased: held, finished_through: self.finished_through(), lag, ..Counts::default() };
         }
         let ready = self.open().filter(|job| job.due <= self.now).count();
         let dead = self.jobs.iter().filter(|job| matches!(job.state, State::Dead(_))).count();
@@ -334,7 +337,8 @@ impl<S: Store> Run<'_, S> {
         if operation.kind != OperationKind::Step && active.as_ref().is_some_and(|unfinished| !unfinished.is_empty()) {
             return Ok(());
         }
-        let number = steps.iter().filter(|step| step.operation == operation && step.delivery == lease.delivery).fold(NonZero::<u32>::MIN, |number, _| number.saturating_add(1));
+        let completed = steps.iter().filter(|step| step.operation == operation && step.delivery == lease.delivery && step.result.is_some());
+        let number = completed.fold(NonZero::<u32>::MIN, |number, _| number.saturating_add(1));
         let Some(client) = self.workers.get(worker) else { return Ok(()) };
         let recording = result.as_deref().map(to_raw_value).transpose()?;
         let answer = match operation.kind {
@@ -376,7 +380,8 @@ impl<S: Store> Run<'_, S> {
                 Replay::Queued
             }
         };
-        compare(&self.store.replay(id).await?, &expected, format_args!("replay of {number}"))
+        let finished = self.store.dead_letters().await?.into_iter().find(|dead| dead.id == id).map_or(Timestamp::UNIX_EPOCH, |dead| dead.finished);
+        compare(&self.store.replay(id, finished).await?, &expected, format_args!("replay of {number}"))
     }
 
     async fn cancel(&mut self, chosen: Index) -> Result<(), Failed> {

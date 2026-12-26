@@ -7,6 +7,7 @@ use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
 use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions};
 use futures::future::join_all;
@@ -15,7 +16,7 @@ use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Join, Lines, join};
@@ -26,6 +27,7 @@ use zirbana_configuration::Target;
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::projects::Owner;
 use zirbana_docker::{Docker, Label, Project};
+use zirbana_faults::{Fault, Line, wire};
 use zirbana_leases::{Client, Isolation, Lease, LeaseError, LeaseRequest};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::PostgresError;
@@ -36,7 +38,7 @@ use zirbana_registry::PinnedImage;
 
 use super::server::{login, sqlstate};
 use crate::support::endpoint::{docker_host, local_docker};
-use crate::support::{ENGINE, home, own_home, session, unique};
+use crate::support::{ENGINE, home, own_home, session, session_on, unique};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -92,10 +94,21 @@ impl Borrower {
         let modules = format!("{}:{}", concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/python/zirbana/python"), project.display());
         let mut command = Command::new(program);
         command.args([file, ENGINE, instance]).current_dir(project).env("HOME", home).env("DOCKER_HOST", docker_host()?).env("PYTHONPATH", modules);
-        let mut child = command.process_group(group).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
-        let (input, output) = child.stdin.take().zip(child.stdout.take()).ok_or_else(|| io::Error::other(format!("{file} opened no streams")))?;
+        Self::piped(command.process_group(group).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?)
+    }
+
+    fn piped(mut child: Child) -> io::Result<Self> {
+        let (input, output) = child.stdin.take().zip(child.stdout.take()).ok_or_else(|| io::Error::other("the borrower opened no streams"))?;
         Ok(Self { child, input, output: BufReader::new(output).lines() })
     }
+
+    async fn hold(home: &Path, directory: &Path, endpoint: &str) -> Result<Self, Box<dyn Error>> {
+        let mut borrower = Self::piped(Holder::spawn(home, directory, endpoint)?)?;
+        borrower.answer::<Value>().await?;
+        Ok(borrower)
+    }
+
+    async fn send(&mut self, message: Value) -> io::Result<()> { self.input.write_all(format!("{message}\n").as_bytes()).await }
 
     async fn answer<T: DeserializeOwned>(&mut self) -> Result<T, Box<dyn Error>> {
         let line = self.output.next_line().await?.ok_or("a borrower ended before it answered")?;
@@ -111,9 +124,12 @@ struct Holder {
 }
 
 impl Holder {
+    fn spawn(home: &Path, directory: &Path, endpoint: &str) -> io::Result<Child> {
+        Command::new(ENGINE).args(["internal", "hold"]).current_dir(directory).env("HOME", home).env("DOCKER_HOST", endpoint).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()
+    }
+
     async fn start(home: &Path) -> Result<Self, Box<dyn Error>> {
-        let mut command = Command::new(ENGINE);
-        let mut child = command.args(["internal", "hold"]).env("HOME", home).env("DOCKER_HOST", docker_host()?).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
+        let mut child = Self::spawn(home, home, &docker_host()?)?;
         let (output, input) = child.stdout.take().zip(child.stdin.take()).ok_or("the engine opened no streams")?;
         let (client, _) = Client::attach(join(output, input), const { NonZero::new(1 << 20).unwrap() }).await?;
         Ok(Self { child, client })
@@ -173,6 +189,80 @@ enum Ending {
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::through_a_link(&["repo"], false, "link/apps/api/bin", "repo")]
+#[case::nested_definition(&["repo", "repo/worktree"], false, "repo/worktree/apps/api", "repo/worktree")]
+#[case::registered_checkout(&["repo"], true, "repo/worktree/apps/api", "repo")]
+#[case::no_project(&[], false, "repo/apps/api", "repo/apps/api")]
+#[tokio::test]
+async fn fixture_errors_name_the_request_and_the_nearest_schema(#[case] roots: &[&str], #[case] removed: bool, #[case] working: &str, #[case] read_from: &str) -> Result<(), Box<dyn Error>> {
+    let (home, project) = (home()?, tempfile::TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?);
+    let tree = fs_err::canonicalize(project.path())?;
+    fs_err::create_dir_all(tree.join("repo/apps/api/bin"))?;
+    fs_err::create_dir_all(tree.join("repo/worktree/apps/api"))?;
+    fs_err::os::unix::fs::symlink(tree.join("repo"), tree.join("link"))?;
+    for root in roots {
+        let definition = tree.join(root).join("backend.ts");
+        let document = json!({"schema": env!("CARGO_PKG_VERSION"), "backend": "tools", "apps":[{"id":"app:api","source":{"node":{"path":"./apps/api"}}}]});
+        fs_err::write(&definition, format!("export default {document};"))?;
+        if removed {
+            fs_err::write(tree.join(root).join("apps/api/package.json"), "{}")?;
+            crate::support::succeeded(Command::new(ENGINE).env("HOME", home.path()).env("DOCKER_HOST", docker_host()?).current_dir(tree.join(root)).arg("generate").output().await?)?;
+            fs_err::remove_file(definition)?;
+        }
+    }
+    let _leases = session_on(home.path(), &local_docker().await?, false).await?;
+    let mut borrower = Borrower::hold(home.path(), &tree.join(working), &docker_host()?).await?;
+    let params = [
+        json!({ "request": { "postgres": { "structure": "absent" } } }),
+        json!({ "request": { "postgres": { "bogus": true } } }),
+        json!({ "request": { "cache": {} }, "instance": "every" }),
+        json!({ "request": { "stream": {} } }),
+    ];
+    for (id, request) in iter::zip(1.., &params) {
+        borrower.send(json!({"jsonrpc":"2.0","id":id,"method":"fixture","params":request})).await?;
+    }
+    let mut answers = BTreeMap::new();
+    for _ in params {
+        let answer = borrower.answer::<Value>().await?;
+        let id = answer.get("id").and_then(Value::as_u64).ok_or("missing request ID")?;
+        answers.insert(id, answer.get("error").cloned().ok_or("missing fixture error")?);
+    }
+    drop(borrower.input);
+    borrower.child.wait().await?.exit_ok()?;
+    let path = format!("`{}`", tree.join(read_from).join("absent").display());
+    let field = |id, key| answers.get(&id).and_then(|answer| answer.get(key));
+    assert!(field(1, "message").and_then(Value::as_str).is_some_and(|message| message.contains(&path)), "{path}: {answers:?}");
+    assert_eq!([1, 2, 3, 4].map(|id| field(id, "code").and_then(Value::as_i64)), [-32603, -32602, -32602, -32603].map(Some));
+    assert_eq!([2, 3, 4].map(|id| field(id, "data").cloned().unwrap_or_default()), [json!("request.postgres"), json!("instance"), Value::Null]);
+    Ok(())
+}
+
+#[rstest]
+#[case::cancelled(true)]
+#[case::input_closed(false)]
+#[tokio::test]
+async fn a_withdrawn_fixture_waits_for_no_image(#[case] cancel: bool) -> Result<(), Box<dyn Error>> {
+    let (docker, home) = (local_docker().await?, home()?);
+    let socket = home.path().join("relay.sock");
+    let line = Arc::new(Line::new(Fault::Held, 0));
+    let _proxy = wire::http(&socket, docker.host().local_socket().ok_or("missing Docker socket")?, &line, |_, uri| uri.path().contains("/images/"))?;
+    let relay = Docker::connect(zirbana_docker::Host::socket(&socket))?;
+    let _server = session_on(home.path(), &relay, false).await?;
+    let mut borrower = Borrower::hold(home.path(), home.path(), &format!("unix://{}", socket.display())).await?;
+    borrower.send(json!({"jsonrpc":"2.0","id":1,"method":"fixture","params":{"request":{"postgres":{}},"instance":"own"}})).await?;
+    assert_eq!(line.until_killed(borrower.answer::<Value>()).await.transpose()?, None);
+    let withdrawal = async {
+        if cancel {
+            borrower.send(json!({"jsonrpc":"2.0","method":"$/cancel","params":{"id":1}})).await?;
+            assert_eq!(borrower.answer::<Value>().await?.pointer("/error/code").and_then(Value::as_i64), Some(-32800));
+        }
+        drop(borrower.input);
+        Ok::<_, Box<dyn Error>>(borrower.child.wait().await?.exit_ok()?)
+    };
+    timeout(Duration::from_secs(10), withdrawal).await?
+}
 
 #[tokio::test]
 async fn borrowers_share_a_server_and_no_row_and_the_last_one_killed_leaves_nothing() -> Result<(), Box<dyn Error>> {

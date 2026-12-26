@@ -5,7 +5,7 @@
 ```toml
 [dependencies]
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
-zirbana-jobs = { version = "0.0.0", features = ["postgres"] }
+zirbana-jobs = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["postgres"] }
 ```
 
 This function installs the tables, sends a job together with an order and handles it. The database has a table `orders` with the columns `id` and `receipt_sent`.
@@ -21,7 +21,7 @@ async fn send_receipts(pool: PgPool, shutdown: impl Future<Output = ()>) -> Resu
     let schema = Schema::default();
     schema.install(&mut *pool.acquire().await?).await?;
     let location = QueueLocation::Local { retention: PositiveDuration::week(), stream: None };
-    schema.define(&pool, &QueueDefinition { name: "receipts".to_owned(), senders: Vec::new(), location }).await?;
+    schema.define(&pool, &QueueDefinition { name: "receipts".to_owned(), address: None, senders: Vec::new(), location }).await?;
 
     let mut transaction = pool.begin().await?;
     sqlx::query("INSERT INTO orders (id) VALUES (42)").execute(&mut *transaction).await?;
@@ -50,27 +50,29 @@ Workers renew leases and delete expired work, so your program starts nothing els
 
 Jobs run at least once, as an attempt can take effect and end before that is recorded. Protect each effect against a repeat:
 
-| [INDEX] | [EFFECT]                     | [CALL]                              | [ON_A_REPEAT]                            |
-| :-----: | :--------------------------- | :---------------------------------- | :--------------------------------------- |
-|  [01]   | Rows in the queue's database | `Delivery::complete_in_transaction` | None, rows and completion commit as one  |
-|  [02]   | Rows, with more steps after  | `Delivery::step_in_transaction`     | Recorded result is read back             |
-|  [03]   | Job for another queue        | `Schema::send` inside 01 or 02      | Sent once                                |
-|  [04]   | Call to a service            | `Delivery::idempotency_key`         | Service gets the same key                |
-|  [05]   | Call with a result to keep   | `Delivery::step` with this key      | Read back, or called again if unrecorded |
+| [INDEX] | [EFFECT]                     | [CALL]                              | [ON_A_REPEAT]                           |
+| :-----: | :--------------------------- | :---------------------------------- | :-------------------------------------- |
+|  [01]   | Rows in the queue's database | `Delivery::complete_in_transaction` | None, rows and completion commit as one |
+|  [02]   | Rows, with more steps after  | `Delivery::step_in_transaction`     | Recorded result is read back            |
+|  [03]   | Job for another queue        | `Schema::send` inside 01 or 02      | Sent once                               |
+|  [04]   | Call to a service            | `Delivery::idempotency_key`         | Service gets the same key               |
+|  [05]   | Call with a receipt          | `Delivery::step_external`           | Reads result or looks up prior effect   |
 
-After a lost reply to a commit in 01 or 02, the delivery asks the database what it stored. `JobsError::CommitUnknown` is left for a database that refuses to answer.
+After a lost commit reply in 01 or 02, the worker looks up the commit. `JobsError::CommitUnknown` means the database could no longer confirm the outcome. Call `complete_in_transaction` after the last step. Only one completion callback can run, and a failed transaction leaves the job for retry even if the handler returns success.
 
 - Handlers return an `Outcome`, or a `Result<(), E>` with an error that asks for a retry. Panics are retried
 - Handlers are dropped when their attempt times out or loses its job. Those that await `Delivery::cancelled` get `grace_period` to finish
 - Handlers of one `run` share its task. Use `spawn_blocking` for long computation, and `tokio::join!` for workers of other queues
 
-`MemoryQueue` runs the same handlers in a test without a database, except those that join a transaction.
+`MemoryQueue` runs the same handlers in a test without a database, except those that join a transaction. Use `queue.pause(true)` to stop new leases, `queue.pause(false)` to resume, `queue.status(id)` to read a job and `queue.cancel(id)` to end it.
+
+Use the same `DeadLetterFilter` as PostgreSQL to find an order by key. Pass `letter.id` and `letter.finished` from `queue.dead_letters(filter)` to `queue.replay`, `queue.discard_dead` or `queue.release_dead`. Both stores use the [same retention rules](#041-operator).
 
 ### [01.1]-[SENDING]
 
-`Schema::send` and `send_batch` take a pool, a connection or an open transaction. After a lost reply to your commit, pass the returned ID to `Schema::status`. `None` means that the job was not stored.
+`Schema::send` and `send_batch` take a pool, a connection or an open transaction. A local queue returns the job ID. A forwarded send returns the outbox ID before the receiver checks the key. The receiver can keep an earlier job with another ID. After a lost commit reply, look up the app row that committed with the send. A missing job in `Schema::status` can also mean its history expired.
 
-While a job with the key of `NewJob::with_key` waits or runs, a send returns its ID and adds nothing. Streams refuse a delay.
+While a job with the key of `NewJob::with_key` waits or runs, a local send returns its ID and adds nothing. `with_key_retention` extends the claim from completion, failure or cancellation, even after the job record expires. Streams use keys for ordering and refuse delay and key retention.
 
 Workers send the jobs of [schedules](../../../docs/design/jobs-and-streams.md#06-schedules) in `WorkerConfig::schedules`. State a `Schedule` with a `Cron`, parsed from text such as `0 4 * * * [Europe/Vienna]`.
 
@@ -78,6 +80,9 @@ Workers send the jobs of [schedules](../../../docs/design/jobs-and-streams.md#06
 
 `Worker::run` goes on while its database is unreachable or restarts. It returns errors that would come again, such as an unknown queue or a refused login.
 
+- Keep `worker.draining()` before calling `run` to follow shutdown on either store
+- Its watch receiver shows handler and settlement IDs, pending lease requests, cancellation notices and both deadlines
+- Use `worker.id()` to find the worker in PostgreSQL statistics
 - When `stop` resolves, handlers have `grace_period` to finish. Jobs that did not finish are then free for another worker
 - `JobsError::IncompleteShutdown` lists jobs with an outcome the database did not confirm. They can run again
 - Stop workers before you close their pool, which ends them with an error
@@ -94,11 +99,14 @@ After each retry, sleep and wait, the handler starts from its first line and rea
 use std::io;
 
 use uuid::Uuid;
-use zirbana_jobs::{Delivery, Outcome, PositiveDuration, SignalResult};
+use zirbana_jobs::{Delivery, EffectOutcome, Outcome, PositiveDuration, SignalResult};
 
-async fn charge_order(delivery: &Delivery<'_>, charge: impl AsyncFn(Uuid) -> io::Result<String>) -> Outcome {
-    let key = delivery.idempotency_key("charge");
-    let receipt = match delivery.step("charge", async || charge(key).await).await {
+async fn charge_order(
+    delivery: &Delivery<'_>,
+    lookup: impl for<'receipt> AsyncFnOnce(Uuid, Option<&'receipt str>) -> io::Result<EffectOutcome<String>>,
+    charge: impl AsyncFnOnce(Uuid) -> io::Result<EffectOutcome<String>>,
+) -> Outcome {
+    let receipt = match delivery.step_external("charge", lookup, charge).await {
         Ok(receipt) => receipt,
         Err(error) => return Err::<(), _>(error).into(),
     };
@@ -110,18 +118,24 @@ async fn charge_order(delivery: &Delivery<'_>, charge: impl AsyncFn(Uuid) -> io:
 }
 ```
 
+Pass the supplied key to the payment service. `step_external` reserves it before dispatch and calls `lookup` after an interrupted call. Return `Applied` with the result and receipt when the service confirms the charge. Return `Absent` only when the supplier confirms it can safely take another request with that key. `Unknown` records any available receipt and leaves the charge for a later lookup.
+
+When a supplier callback fails, `StepError::Supplier` carries the key, the last receipt and the original error. `JobsError::ExternalUnknown` carries the same identifiers when the supplier cannot confirm the result or the worker cannot record it.
+
+External steps can run inside other steps. Their lookup and dispatch callbacks cannot start workflow steps. Successful lookups skip dispatcher work on retry.
+
 - `None` from `wait` and `false` from `sleep` mean that the job is suspended. Return any outcome, as the worker ignores it
-- When a step fails, return a retry. Later calls of `step`, `sleep` and `wait` in that attempt fail with `UnfinishedStep`, and completion retries the job
+- Return a retry after a failed step. Later `step`, `sleep` and `wait` calls fail with `UnfinishedStep`, and completion retries the job
 
 Steps can run side by side through `tokio::join!`, and one step can call another inside its effect. Records are found by name, so you can insert and reorder steps while jobs are open.
 
-- Steps of one name are counted in the order of their calls. Call them in the same order in each attempt, as a loop over stored items does
-- Give an inner step a name of its own. Its call is skipped once the outer step is recorded, and a later step of that name would read its result
+- Calls of one name count in order within their enclosing step or at job level. Keep their order across attempts
+- Inner steps can share names with other steps. Reading a recorded parent skips its effect and the steps inside it
 - Sleeps and waits begin once the steps called before them are recorded. Inside an effect they fail with `PauseInStep`
 
-Before you rename or remove a step, or reorder steps of one name, let started jobs finish with the old code. A job that completes without reading a record becomes a dead letter with the cause `Diverged`. Records of inner steps are left out of this check, as a recorded outer step does not call them again.
+Before you rename or remove a step, or reorder steps of one name, let started jobs finish with the old code. A job that completes with unread steps at job level becomes a dead letter with the cause `Diverged`. Finishing an unfinished parent requires reading its recorded children.
 
-For such [changes](../../../docs/design/jobs-and-streams.md#05-workflows), state a new `WorkerConfig::version` and keep a worker of the old one until its runs ended. New jobs go to the newest version present, and started runs stay with theirs while a worker of it is present. One `lease` after the last one stopped, they go to the newest version present. This query counts what each version has left:
+For such [changes](../../../docs/design/jobs-and-streams.md#05-workflows), set `WorkerConfig::version` on each worker. Each queue or stream group sends new work to its newest live version. Runs with recorded steps stay with their version until its last lease expires. An explicit `route_to_version` leaves current leases intact and reserves the next lease for the selected version. This query counts the unfinished runs for each version.
 
 ```sql
 SELECT run_version, count(*) FROM jobs.job WHERE queue = 'receipts' AND finished_at IS NULL GROUP BY run_version;
@@ -136,6 +150,8 @@ Queues defined with `StreamStorage` are streams. `Postgres::stream` opens a work
 `Schema::install` creates the schema `jobs`, or one named by `Schema::new`, and returns an error if it is from another release. Run `Schema::reconcile` as its owner then, before you start new workers. Jobs that run at that moment can repeat. `reconcile` refuses objects it did not create, and changes that would replace a table or column.
 
 - `Schema::define` creates a queue, or changes its retention and senders. It refuses another kind or database while the queue holds records
+- Set `QueueDefinition::address` to the operator's logical address. Standalone queues can omit it
+- `lock_queue_at` resolves the address to the stored queue and holds its definition until the transaction ends
 - `Schema::retire` refuses new sends while workers finish the rest. `define` opens the queue again
 - Before you remove workers, a relay or the schema, ask `queues` what is left
 
@@ -143,28 +159,43 @@ Logins of workers and relays need `Schema::WORKER`. Logins that only send need `
 
 ### [04.1]-[OPERATOR]
 
-Call these on `Schema`, or run the SQL with a login of a worker. Run `conflicts`, `resolve_conflict` and `forget_destination` in the sending database, the others in the one that stores the queue.
+Call these on `Schema`, or run the SQL with a worker login. `conflicts`, `resolve_conflict` and `forget_destination` run in the sending database. The other calls run in the receiving database.
 
-| [INDEX] | [RUST]                          | [SQL]                                  | [EFFECT]                                        |
-| :-----: | :------------------------------ | :------------------------------------- | :---------------------------------------------- |
-|  [01]   | `statistics`                    | `jobs.statistics()`                    | Counts jobs, lag, losses and outbox messages    |
-|  [02]   | `status`, `dead_letters`        | `jobs.status(queue, id)`, …            | Shows state, cause and last error               |
-|  [03]   | `pause`                         | `jobs.pause(queue, false)`             | Stops or resumes leases, running jobs finish    |
-|  [04]   | `cancel`                        | `jobs.cancel(queue, id)`               | Ends an unfinished job                          |
-|  [05]   | `replay`                        | `jobs.replay(id)`                      | Gives a dead letter all its attempts again      |
-|  [06]   | `discard_dead`                  | `jobs.discard_dead(queue, id)`         | Deletes a dead letter early                     |
-|  [07]   | `route_to_version`              | `jobs.route_to_version(queue, 'v1')`   | Assigns all started runs to a version           |
-|  [08]   | `seek`                          | `jobs.move_group(stream, group, 1200)` | Moves a group to a position                     |
-|  [09]   | `delete_group`                  | `jobs.move_group(stream, group, NULL)` | Deletes a group and its dead letters            |
-|  [10]   | `conflicts`, `resolve_conflict` | `jobs.resolve_conflict(queue, id, …)`  | Lists, sends again or discards refused messages |
-|  [11]   | `forget_destination`            | `jobs.forget_destination(queue)`       | Lets `define` replace a lost destination        |
+| [INDEX] | [RUST]                          | [SQL]                                            | [EFFECT]                                        |
+| :-----: | :------------------------------ | :----------------------------------------------- | :---------------------------------------------- |
+|  [01]   | `statistics`, `statistics_for`  | `jobs.statistics()`, `jobs.statistics(queue)`    | Shows counts, lag and draining workers          |
+|  [02]   | `status`, `dead_letters`        | `jobs.status(queue, id)`, …                      | Shows state, cause and last error               |
+|  [03]   | `pause`                         | `jobs.pause(queue, false)`                       | Stops or resumes leases, running jobs finish    |
+|  [04]   | `cancel`                        | `jobs.cancel(queue, id)`                         | Ends an unfinished job                          |
+|  [05]   | `replay`                        | `jobs.replay(queue, id, finished_at)`            | Restarts a dead letter with its recorded steps  |
+|  [06]   | `release_dead`                  | `jobs.release_dead(queue, id, finished_at)`      | Allows one occurrence to expire                 |
+|  [07]   | `discard_dead`                  | `jobs.discard_dead(queue, id, finished_at)`      | Deletes a dead letter and its steps             |
+|  [08]   | `route_to_version`              | `jobs.route_to_version(queue, 'v1', group_name)` | Assigns started runs in one group or queue      |
+|  [09]   | `seek`                          | `jobs.move_group(stream, group, 1200)`           | Moves a group to a position                     |
+|  [10]   | `delete_group`                  | `jobs.move_group(stream, group, NULL)`           | Deletes a group and its released dead letters   |
+|  [11]   | `conflicts`, `resolve_conflict` | `jobs.resolve_conflict(queue, id, …)`            | Lists, sends again or discards refused messages |
+|  [12]   | `forget_destination`            | `jobs.forget_destination(queue)`                 | Lets `define` replace a lost destination        |
 
-- `seek` deletes waiting records of its group, and dead letters from the target on. Records read again start without their earlier steps
+- `DeadLetterFilter::key` finds dead letters by job key or stream ordering key. `after` takes the last entry's `finished` and `id`
+- For `conflicts`, continue with the last message's `conflicted_at` and `id` from the same sending database
+- For `route_to_version`, pass the group name for a stream or `None` for a queue. `MemoryQueue::route_to_version` takes the version alone
+- Dead letters expire after the queue's retention from their original finish time, once released and all supplier outcomes are known
+- `pending_effects` lists each unresolved step's name, key, parent and any receipt. Replay the same steps to look up those effects
+- Unread pending effects block replacement by steps of the same name. Enqueue keys follow their own retention period
+- Find cancelled jobs with unresolved calls using `DeadLetterCause::Cancelled`. Look up each key and receipt at the supplier
+- Cancelled jobs cannot replay. Only explicit discard removes unresolved effect records, including for streams
+- `dead_letter_events` pages through retained failures without payloads. Pass the last event to continue
+- Use `id` and `finished` from the event to replay, release or discard it
+- `seek` deletes waiting records and released dead letters from the target onward. Records read again start without their earlier steps
 - `seek` and `delete_group` answer `Busy` while a worker holds a record. Pause the stream, wait for its handlers and repeat the call
+- Moves that would delete an unreleased dead letter or one with a pending effect return `HeldDeadLetters`
+- Unfinished deliveries with pending effects also block group moves with `Busy`
 
 Relays set a message aside when its destination refuses it, or received its ID with other content. The ones behind it go on, and it stays until `resolve_conflict` sends it again (`'requeue'`) or drops it (`'discard'`). [Messages set aside](../../../docs/design/jobs-and-streams.md#021-messages_set_aside) shows how to find them.
 
-Delivered messages stay in the outbox for the `retention` of their queue in the destination, and their receipts there as long. A database restored from an archive within that time neither loses nor repeats a relayed message.
+After acknowledgment, the sender keeps each message for the destination's retention period at acceptance. The receiver keeps its receipt until the sender reports pruning through that position. When the receiver's position goes backwards, the relay reopens retained acknowledgments beyond it. It cannot reconstruct pruned messages.
+
+Pause writers and relays before comparing `Schema::relay_progress` across [restore candidates and their peers](../../../docs/design/backup-and-movement.md#05-recovery). A sender restored before a send can lose the app row while the receiving job survives. A receiver restored before completion can run the job again. A matching receipt suppresses a repeat of that message ID while retained. It cannot undo a supplier call or identify a fresh submission for the same order.
 
 ### [04.2]-[RELAYS]
 
@@ -187,7 +218,7 @@ async fn relay(shop: PgConnectOptions, mail: PgConnectOptions, shutdown: impl Fu
 
 `close` returns the failures that were left, by database. Relays read their routes from the queues of their source and need one login for each database that may receive. `with_destination` takes the `database` that `QueueLocation::Remote` names, or its `app` when it names none. When `define` changes the destination of a queue, a running relay follows.
 
-Each login needs a direct connection. Relays can stop at any time, as a receipt in the destination prevents a second job when a message is sent again.
+Each login needs a direct connection. Relays can stop during delivery and retry the same message ID on restart.
 
 - Without a login, or a queue in the receiving database, messages wait in the outbox and `RunningRelay::failures` names them
 - `RunningRelay::failures` holds the current failure of each database. After a refused login, waits grow to an hour, and a new relay retries at once
@@ -208,10 +239,10 @@ Each login needs a direct connection. Relays can stop at any time, as a receipt 
 
 ## [05]-[OTHER_LANGUAGES]
 
-TypeScript, Python and C# have [SDKs](../../../docs/design/jobs-and-streams.md#09-languages). Any other language sends through SQL, with key, delay and headers as optional arguments:
+TypeScript, Python and C# have [SDKs](../../../docs/design/jobs-and-streams.md#09-languages). SQL sends accept key, delay, headers and key retention as optional arguments.
 
 ```sql
-SELECT jobs.send('receipts', '{"order":"A-1"}', 'A-1', '10 minutes', '{"tenant":"north"}');
+SELECT jobs.send('receipts', '{"order":"A-1"}', 'A-1', '10 minutes', '{"tenant":"north"}', '30 days');
 SELECT jobs.signal('receipts', 'approved ch_1', 'true');
 ```
 
@@ -242,18 +273,33 @@ async fn main() -> Result<(), ServeError> {
 |  [10]   | `{"failed":{"delivery":…,"request":1,"reason":…}}`                        | Client | States that the call threw, or its effect           |
 |  [11]   | `"shutdown"`                                                              | Client | Takes no new jobs and starts the grace period       |
 |  [12]   | `"shutdown"`                                                              | Worker | Ends the exchange                                   |
+|  [13]   | `{"check":{"delivery":…, "request":2,"within":1}}`                        | Client | Asks whether steps can let a transaction finish     |
+|  [14]   | `{"completed":{"delivery":…, "request":3}}`                               | Client | Looks up a delivery's committed completion          |
 
 `protocol` is a fingerprint of these messages. Print `bindings::protocol()` when you build the client, and store the value in it. Clients with another value are refused before the worker connects.
 
 - `url` is a direct connection. State a transaction pooler as `pool_url` beside it
 - For a stream, add `"group":{"name":…,"from":"start"}` to `source`. `from` is also `"end"` or `{"at":1200}`
 - Find the handler of a line by `delivery`. Lines for an ended delivery are ignored
-- `outcome` is `"completed"`, `{"retry":{"delay":"10m","reason":…}}` or `{"failed":{"reason":…}}`. Delay and reasons are optional
-- `recorded` without `result` lets a step run its effect. Send the result as line 06, and wait for the answer
-- `request` is a number you choose for each step, sleep and wait of a delivery. `recorded` and `refused` repeat it, and lines 05 and 06 of a step share it
-- Send lines 05 and 07 when the handler makes the call, as steps of one name are counted in that order. The worker holds back a call that has to wait for others
-- Inside the effect of a step, add `"within":1` with the `request` of that step to lines 05 to 07
-- Throw the reason of `refused` where the handler made the call. After a failed step the worker refuses the later calls beside it, the result of the step around it and the completion
+- `outcome` is `"completed"`, `{"retry":{"delay":"10m"}}`, `{"failed":{"reason":…}}` or `"diverged"`. Delay and reasons are optional
+- `recorded` with `step` and without `result` opens the effect. Send the result as line 06 and wait for the answer
+- Set `external` to `true` on every ask for an external step. Its open answer has `effect` with `key`, `unknown` and optional `receipt`
+- External step requests can have a parent but no children
+- When `unknown` is true, look up the result by `key` and any `receipt`. A reply that confirms absence allows dispatch with the same key
+- Supply any supplier `receipt` with the result, or as a separate ask when the outcome stays unknown
+- Run `jobs.open_operation(id, delivery)` at the start of a transaction that joins a step or completion
+- For a step transaction, send `check` with the step request as `within` before `jobs.finish_step(id, delivery, step, result)`
+- Before opening a transaction for final writes, send `check` without `within`
+- After the app's final writes, call `jobs.complete(id, delivery)` and roll back if it returns `false`
+- Report `"diverged"` when either SQL operation returns `JB004`
+- `check` answers with `recorded` and no result. After step commit, repeat the opening ask to read the durable result
+- `completed` answers with `recorded.result` as a Boolean. `true` confirms the delivery's completion. Missing jobs leave commits unknown
+- After a final `check`, report `"completed"` to free the worker slot once the commit is confirmed. Retry failed or uncertain commits
+- Choose a `request` number per step, sleep or wait. `recorded` and `refused` repeat it, and lines 05 and 06 share it
+- Send lines 05 and 07 when the handler calls them. The worker counts same-name steps in that order and holds calls waiting on others
+- Inside the effect of a step, repeat its `request` as `within` on every child ask, including result, receipt and commit lookups
+- Throw the reason of `refused` where the handler made the call
+- After a failed step, the worker refuses later sibling calls, the enclosing step's result and completion
 - Send line 10 for every call that throws, also for a refused one. Reasons are optional
 - `cancel` states `timeout`, `shutdown`, `lost`, or `suspended` after a `sleep` or `wait`. End the handler, and send no `complete` after `suspended`
 - Send `complete` once all calls of the handler have ended
@@ -265,9 +311,10 @@ async fn main() -> Result<(), ServeError> {
 
 ## [06]-[FEATURES]
 
-Build the crate with a nightly toolchain. Without features it has `MemoryQueue` and its worker.
+Build the crate with a nightly toolchain. The default `runtime` feature includes `MemoryQueue` and its worker. Disable default features to use calendars and durations alone.
 
 - `postgres`: durable queues, transactions, streams and relays
 - `bindings`: `postgres` and the worker protocol
 - `resources`: `Sender`, `Receiver` and `Subscriber` for [`zirbana-resources`](../../definition/resources/README.md)
+- `schema` supplies JSON Schema for schedules, durations and the enabled job and operator responses
 - `time-zones`: time zone database inside the program, for an image without one

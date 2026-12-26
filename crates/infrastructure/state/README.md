@@ -10,7 +10,7 @@ jiff = "1"
 object_store = "0.14"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread"] }
-zirbana-state = "0.0.0"
+zirbana-state = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
 This program deploys a version of `web` with a script. It needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
@@ -73,11 +73,19 @@ Addresses can be any ordered type that prints and serializes, and values any typ
 
 `take_over` ends the claims in a scope at once. Use it when you know that the holder has stopped. Nothing tells a holder that it lost its claim: it learns so from `StateFailure::Ended` at its next write.
 
-Claims protect the values and nothing outside the store. Call `require_current` right before an effect you cannot repeat, which makes a late effect unlikely and not impossible. `fence` asks the same for clients that ask before each request, such as `Docker::fenced`. While the store does not answer, it lets requests pass until `lease` is over since the last renewal.
+Call `require_current` right before an effect you cannot repeat. `fence` serves clients that ask before each request, such as `Docker::fenced`. During a shared store outage, `fence` lets requests pass until the lease expires. Releasing the claim closes its fences immediately. After expiry the holder must acquire a new claim, even when the store still lists the old one. Requests already sent can finish after the lease ends.
 
-Calls of `update` that change nothing write nothing, and fail too once the claim ended.
+Calls of `update` that change nothing write nothing and fail once the claim ends. Object field order does not affect equality. Array order does. Repeated calls to `reading` add dependencies to the scope.
 
 After `StateFailure::Store`, the value may be stored or not. Repeat the call until it succeeds.
+
+Call `environment.partition(name)` for another dataset below an environment with its own claims and values. A new partition inherits readers from its nearest sealed ancestor. `stored()` lists direct datasets. Transfer or share each partition using the types of its values.
+
+When one dataset lists others, claim its entire scope. Pass an async closure to `claim.transfer(&destination, &holder, async |snapshot| ...)` or `claim.share(&readers, async |snapshot| ...)` to move or share the children listed in its snapshot. Both operations consume the claim. Writers that also claim the list cannot add a dataset midway through the operation.
+
+Moving state reserves the destination before calling the closure and closes the source after the closure completes. After an interruption, repeat the move with the same destination.
+
+`claim.reset()` consumes a claim on a whole dataset, gives it a new location identity and removes its values, release history and readers. The next writer can initialize the empty dataset with a different key. Child partitions have independent lifetimes.
 
 ## [03]-[STORES]
 
@@ -93,7 +101,7 @@ Create the bucket or database yourself. Its credential must read, write, list an
 
 No earlier version of a value is kept, so a wrong value or a deleted object is final. Turn on versioning in the bucket with a lifecycle rule for old versions, or back up the database or folder. To go back, stop every program and restore one version of `head` with the objects it names. Compare restored state with the real servers before a program acts on it.
 
-`origin.transfer(&destination, &holder)` moves an environment into another store and closes the origin. Repeat it after an interruption. Without a key for the destination, it holds plain text there.
+`origin.transfer(&destination, &holder)` moves an environment into another store and closes the origin. Repeat it after an interruption. Without a key for the destination, it holds plain text there. `location()` returns an identity that changes with each move, `None` before initialization and an error while arriving or after departure.
 
 ## [04]-[REVIEWED_PLANS]
 

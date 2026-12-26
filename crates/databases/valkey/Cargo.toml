@@ -21,7 +21,7 @@ required-features = ["client"]
 
 [features]
 default = ["client"]
-client = ["dep:derive_more", "dep:futures", "dep:hex", "dep:jiff", "dep:nonempty-collections", "dep:redis", "dep:secrecy", "dep:serde", "dep:sha2", "dep:thiserror", "dep:tokio"]
+client = ["dep:derive_more", "dep:futures", "dep:hex", "dep:jiff", "dep:nonempty-collections", "dep:redis", "dep:schemars", "dep:secrecy", "dep:serde", "dep:sha2", "dep:thiserror", "dep:tokio"]
 docker = ["client", "dep:bollard", "dep:zirbana-docker", "dep:zirbana-registry", "tokio/fs"]
 opentelemetry = ["client", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
@@ -36,6 +36,7 @@ opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 redis = { workspace = true, features = ["acl"], optional = true }
+schemars = { workspace = true, features = ["derive", "std"], optional = true }
 secrecy = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }

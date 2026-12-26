@@ -1,6 +1,6 @@
 # [ROUTES]
 
-Routes give processes and containers a hostname. One machine, which `ingress` names, receives the requests of an environment, and a Traefik proxy in a container there passes them on.
+Routes send requests for a hostname and path to a continuous app process or standalone container with a port. One `ingress` machine runs Traefik for the environment.
 
 ```ts
 import { acme, app, backend, environment, ingress, machine, node, route, ssh } from 'zirbana';
@@ -25,85 +25,92 @@ export default backend(
 );
 ```
 
-After `zirbana apply production`, `web` answers at `https://example.com` and `api` at `https://api.example.com`. Libraries for the [proxy](../../crates/networking/reverse-proxy/README.md), [DNS](../../crates/networking/dns/README.md) and [edge](../../crates/networking/edge/README.md) do the same work for a program without a project.
+With the example host replaced and the zone delegated, `zirbana apply production` publishes `web` at `https://example.com` and `api` at `https://api.example.com`. Rust callers can operate the [proxy](../../crates/networking/reverse-proxy/README.md), [DNS](../../crates/networking/dns/README.md) and [edge](../../crates/networking/edge/README.md) separately.
 
 ## [01]-[HOSTNAMES]
 
-Hostnames are the `subdomain` of the route in front of the `zone`. Environments with `label: 'staging'` answer at `staging-api.example.com` and, without a subdomain, at `staging.example.com`. That way environments can share a zone.
+Routes default to the environment's `zone` and accept a zone override. Set `subdomain` for a name below the apex. With `label: 'staging'`, the example serves `staging.example.com` and `staging-api.example.com`. Environments cannot share a hostname claim of the same visibility.
 
-If one process of the environment listens, it needs no route and answers at the zone. That ends when a route names it or takes its hostname. If more than one listens, state a route for each one the outside reaches. Environments with routes need an `ingress`, and evaluation refuses them without one.
+Zones with exactly one listening app process give it a public route unless a route already names that process or occupies its default hostname. If more than one process listens, declare which ones to publish. Every routed environment needs `ingress`. The definition accepts `identity` as a target and reserves its hostname, but planning refuses it because no identity provider runs there.
 
-Routes can share a hostname and differ in `path`. `/api` matches `/api` and `/api/users` but not `/apis`. Longest paths win, and the app receives the path unchanged. Paths are compared decoded, so `/ab` and `/a%62` are one path, and evaluation refuses the second route.
+Public routes sharing a hostname must agree on zone and edge. They can differ by path. `/api` matches `/api` and `/api/users` and excludes `/apis`. The longest matching path wins. Traefik forwards the path with its prefix. Evaluation rejects duplicate decoded paths such as `/ab` and `/a%62`.
 
-Routes serve HTTP, WebSockets included. Toward the app, the proxy speaks HTTP/1.1, so gRPC does not pass, nor do other TCP or UDP protocols. It waits for an answer as long as the app takes, unless the route states a `timeout`. `X-Forwarded-For` and `X-Forwarded-Proto` come from the proxy, and what a client sent in them is dropped.
+Routes carry HTTP and WebSockets. Traefik uses plain HTTP/1.1 upstream. Deployment offers no gRPC, raw TCP or UDP route. Set `timeout` to bound the wait for upstream response headers. Omission leaves that wait unbounded.
 
-`visibility: 'private'` publishes neither a DNS record nor a certificate. Such a route answers plain HTTP on port 8081 of the ingress machine, at its addresses in the subnets of a [`vpc`](networks.md#03-provider_networks) and in the [mesh](networks.md#04-private_paths). Without such an address nobody could reach it, and the plan refuses the app. Callers need the hostname in the request, so add it to your own resolver.
+`visibility: 'private'` serves HTTP on port 8081 at ingress addresses in declared subnets or the [mesh](networks.md#04-private_paths). Planning refuses a private route without such an address. Configure your resolver to supply the hostname. Private routes publish neither DNS records nor TLS certificates and cannot use a tunnel.
 
 ## [02]-[CERTIFICATES]
 
-Without `acme(...)`, public routes speak plain HTTP on port 80. With it, the proxy orders and renews a certificate for each hostname, from Let's Encrypt or the `directory` you state, and redirects port 80 to HTTPS. Wildcard certificates and certificate files of your own are not supported.
+Direct public routes serve HTTP on port 80. With `acme(...)`, Traefik redirects HTTP to HTTPS on port 443. Set `directory` to select another ACME server. Open port 80 for HTTP-01 and point the hostname at ingress. The definition accepts neither wildcard orders nor your own certificate files.
 
-Certificate authorities check the hostname over port 80. Orders therefore start once the DNS records lead to the ingress, and port 80 has to be open to the internet. Until the certificate arrives, visitors of a new hostname see a self-signed one and a browser warning.
-
-DNS and certificate of a hostname have 15 minutes together. If the time ends, the app returns to its [previous version](processes.md#03-handover). Correct the cause that the error states and run `apply` again.
-
-Every `apply` checks that a valid certificate covers each hostname and orders another one if not. Until the next one, nobody watches the renewal, so point a [probe](observability.md) at the hostname.
+When publishing a direct HTTPS hostname, the engine looks for a current certificate and orders one if needed. Traefik handles renewal. Visitors can see a self-signed certificate until the order completes. DNS publication and ordering share a 15-minute budget per hostname. If ordering fails after a DNS change, the engine tries to restore prior recorded answers. A new record can remain when there are none to restore. Correct the reported error and rerun `apply`.
 
 ## [03]-[DNS_RECORDS]
 
-Zirbana creates no zone. It finds one in your account and writes a record for each public hostname: `A` or `AAAA` with the addresses of the ingress, or `CNAME` for a tunnel. With `externalZone`, you write the records. Do it first, as `apply` waits up to 15 minutes for them and then fails.
+Declare an existing zone and grant access to its records. Deployment finds the zone by domain or provider ID. [Adoption](definition.md#03-existing_objects) gives it responsibility for the zone itself. Direct routes publish `A` or `AAAA` records. With `externalZone`, write the answers yourself. `apply` waits for authoritative name servers to serve the expected change. Recursive resolvers can still hold older answers.
 
-State `ttl` of `ingress` in seconds unless the zone is at Cloudflare. Evaluation refuses a public route without it.
+Set `ingress.ttl` in seconds for managed direct records at Route 53, Cloud DNS, Azure DNS and DigitalOcean. Cloudflare accepts an automatic TTL. Plans show public addresses from the host and supplier or SSH connection. Assigned reserved addresses take precedence within each address family. Set `ingress.addresses` to override discovery, for example behind address translation. A direct public route needs at least one address.
 
-Without `addresses` of `ingress`, the records get every public address, IPv4 and IPv6, that the machine or its supplier reports, and the one SSH uses if it is public. State them for a machine behind address translation, as the plan refuses public routes when it sees none. `plan` prints `routes enter at` with the addresses, and shows a route whose records have to change.
+Records of other names and types stay. An old `AAAA` can still attract IPv6 visitors. Foreign records at the same name and type or a conflicting `CNAME` can block publication even when values match. If a recorded set changed outside the engine, restore its previous value or delete it to let the engine publish it again.
 
-- Records at other names, or of another type, are never touched. Delete an old `AAAA`, or IPv6 visitors go elsewhere
-- Records of that name and type from somebody else stop `apply`, even with the right address, as does a `CNAME`. Delete them first
-- If somebody changed a record of the engine, `apply` refuses it too. Restore the value, or delete the record and `apply` writes it again
+DNS publication records its intended answers before sending them. After an interruption, `apply` can finish an earlier publication before changing it again. A failed confirmation can leave records in service. `state repair` can confirm a completed publication.
 
 ## [04]-[NEW_VERSIONS]
 
-[Handover](processes.md#03-handover) describes how requests move from old copies to new ones. If one hostname of an app fails, all its routes lead back to the previous version.
+Traefik distributes requests across healthy copies with equal weights. A route has no setting for sticky sessions or traffic shares. Each new backend must first pass [startup readiness](processes.md#02-readiness). Its address depends on where it runs.
 
-Requests are spread evenly over the copies of a process. No visitor is bound to one copy, and no share of the traffic can be set. Copies that stopped answering keep their share, and a [restarted copy](processes.md#06-restarts_and_reboots) can need an `apply`.
+- On the ingress machine, Traefik uses the container's short ID and project network as its Docker DNS name
+- On another machine, it uses a fixed TCP port on that machine's [private address](networks.md#04-private_paths)
 
-Proxies are replaced when their public ports, their `acme` settings or the Traefik version of the engine change. Old and new one need the same ports and files, so the old one stops first. Every route of the environment is down until the new one answers, and `plan` prints `interruption: service` for the ingress of the machine. Adding the first direct or private route or the first `acme` causes it, and so does moving the last direct route to a [tunnel](#05-tunnels).
+Same-machine routes follow containers across address changes on restart. They stay with the specific copy when the internal process name starts reaching a replacement. Docker keeps a remote binding for the container's lifetime. Planning requires a private path from ingress to every remote copy. Run `apply` again if a host's private address changes.
+
+Before publication, the engine sends an HTTP request from the proxy's network with the route hostname. It can reuse recorded health settings for unchanged backends. New checks have a 2-second deadline.
+
+| [INDEX] | [PATH]                                                              | [REQUIRED_RESPONSE]                |
+| :-----: | :------------------------------------------------------------------ | :--------------------------------- |
+|  [01]   | All copies declare the same HTTP readiness path on the serving port | 2xx or 3xx on that path            |
+|  [02]   | Otherwise, the route prefix or `/`                                  | 2xx, 3xx or 4xx except 408 and 429 |
+
+Traefik repeats these checks every five seconds without following redirects. It skips unhealthy copies until they recover. An initial 4xx on a fallback path makes that exact status the expected response for that backend. Use an explicit HTTP readiness path when success has a narrower meaning. The [liveness daemon](processes.md#021-liveness) decides separately when to restart a hung program.
+
+Proxy publication records previous routes and new backend IDs before switching. A failed publication can return all routes of that app to the earlier version. A route alone cannot keep a standalone container serving while its replacement takes over a writable volume. [Handover](processes.md#03-handover) covers connection draining and when `keepRunning` refuses a replacement.
+
+Unchanged proxy services retain the release ID of their last change. In [telemetry queries](observability.md#02-history), use `--route` for the exact path and `--deployment` for that release. `route.up` reports proxy configuration. Use [probes](observability.md#04-probes_and_alerts) to measure visitor access. With no other observer available, the monitor can probe from ingress itself.
+
+Changing Traefik's ports, ACME settings or image can replace the proxy. Its volume and ports require stopping the previous proxy first. All routes through it can go down. Plans report this interruption at the ingress machine. Adding the first direct or private route or removing the last one can change those bindings.
+
+[Previews](releases.md#061-previews) for one backend on the same machine share a Traefik proxy. Direct previews use port 80 for HTTP and 443 for HTTPS. Traefik distinguishes them by hostname, joins each preview's Docker network and loads separate route files. Keep ports and ACME settings compatible. The engine refuses to replace a proxy while other previews still use it.
 
 ## [05]-[TUNNELS]
 
-Tunnels publish a route without an open port. One `cloudflared` container beside the proxy connects to Cloudflare, and visitors reach the hostname there.
+One Cloudflare tunnel per zone carries public routes through a `cloudflared` connector beside Traefik. It uses a proxied `CNAME` and needs no public port at the origin.
 
 ```ts
 route(shop.processes.web, { edge: cloudflare.tunnel({ cache: true }) })
 ```
 
-- Cloudflare holds the certificate for visitors. `acme` and `addresses` of `ingress` do not apply
-- Its free certificate covers the zone and one label below. `plan` refuses a deeper hostname that no certificate of the zone covers
-- For a deeper hostname the token needs `SSL and Certificates Read`. Total TLS orders no certificate for a tunnel
-- `cache: true` caches what `Cache-Control` of the app permits. Responses without that header are not cached
-- Apps see `X-Forwarded-Proto: http`. Redirects to HTTPS on that value never end. `CF-Connecting-IP` holds the visitor's address
+Routes in that zone share the tunnel's credential and ownership settings. The tunnel and zone must belong to the same account. Cloudflare terminates visitor TLS. Its base certificate covers the zone and one label below it. A deeper name needs `SSL and Certificates Read` and an active certificate that covers it. See [Cloudflare access](../../crates/networking/edge/README.md).
 
-When a hostname changes between tunnel and direct route, both entrances serve until no resolver holds the old answer. That takes the former `ttl` after a direct route and five minutes after a tunnel. `apply` waits for it and then closes the former entrance. Visitors notice nothing, and `plan` prints `interruption: none` for the hostname.
+`cache: true` follows the app's `Cache-Control` for that hostname and leaves responses without that header uncached. Apps can read the visitor's address from `CF-Connecting-IP`. The connector sends HTTP to Traefik, so redirecting on `X-Forwarded-Proto: http` can loop.
 
-- If `apply` is interrupted, both entrances stay open, and the next one waits for the rest of the time
-- `apply` for chosen apps leaves both open. The next one for the whole environment closes the former
-- With `acme`, the certificate is ordered through the tunnel before the DNS record changes
-- If an access policy at Cloudflare stops that order, another follows the change, and visitors see a browser warning until it is done
-- When the first direct route opens the public ports or the last one closes them, the [proxy is replaced](#04-new_versions)
+When a route moves between a tunnel and direct ingress, both entrances serve until the prior DNS answers expire. The former record's TTL applies after a direct route, and the Cloudflare cache window is five minutes after a tunnel. A whole-environment `apply` closes the former entrance after that window. An interruption or an apply for selected apps can leave both entrances open. The next whole-environment apply continues. Changes to proxy ports can still interrupt traffic.
+
+When moving off a tunnel with ACME enabled, the engine first attempts the HTTP challenge through the tunnel. If the challenge cannot pass there, the order follows the DNS change, and visitors can see a browser warning until it succeeds.
 
 ## [06]-[MOVES_AND_REMOVAL]
 
-When `ingress` names another machine, one `apply` moves all routes. The new proxy starts with the certificates of the old one, then the DNS records change. The old proxy and the containers behind it serve on until the TTL of the replaced records has passed, and `apply` waits for that.
+Changing the `ingress` machine starts a proxy at the new location and publishes its DNS records. Keep the former machine in the definition through that apply. The engine can copy its ACME state and keep its routes serving until prior DNS answers expire. To change a hostname's zone, first remove the route and withdraw its records, then declare it in the new zone.
 
-Keep the old machine in the definition for that `apply`. Without it the engine cannot copy the certificates, and new ones can be ordered only after DNS has moved.
+Removing a route withdraws it from the proxy on `apply`. Removing the last explicit route can expose an implicit one. Check the resulting hostnames in `plan`.
 
-After you remove a route, the next `apply` takes its hostname from the proxy. The DNS record still leads to the machine until you run `zirbana destroy production --apply`, which also deletes the cache rule and an unused tunnel. It refuses the record while the ingress machine cannot be reached.
+Review `zirbana destroy production` and add `--apply` to withdraw obsolete managed records, cache rules and unused engine-created tunnels. An unfinished DNS publication or an unread declared ingress can block withdrawal. Remove external records yourself. Adopted tunnels and zones require explicit [deletion](releases.md#07-removal).
 
 ## [07]-[NOT_BUILT]
 
-- Certificates the engine orders are proven over DNS. That works for wildcards, for private routes and before a hostname leads to the ingress
-- Zones that change their supplier keep their records at both until the TTL of the old delegation has passed, as resolvers still ask there
-- Request limits and web filters state per route whether requests pass or stop when the counter or filter fails. Neither is right for every route
-- Forwarded headers are accepted from the tunnel or a declared edge alone, as any other client could invent its address
-- Model gateways try another model only until the caller sees a part of the answer or a tool call, as it can have acted on that
-- Spending limits for models reserve the highest possible charge before a call. Calls without a reply keep it until the supplier states their usage
+- Track changes to private machine addresses between releases so remote backends stay reachable when the host network changes
+- Use DNS challenges for wildcard, private and prepublication certificates, where HTTP-01 cannot prove the intended name
+- Move a DNS zone between suppliers with both zones serving through the old delegation's TTL
+- Choose per route whether to pass traffic if a request counter or filter fails. Routes differ in how much interruption they can tolerate
+- Trust forwarded visitor identity from a declared edge alone so other clients cannot supply it
+- Retry model calls at another supplier only before the caller receives an answer or tool call it could act on
+- Reserve the maximum cost of a model call until the supplier confirms usage, as unanswered requests can still incur charges

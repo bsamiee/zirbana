@@ -74,6 +74,10 @@ struct Device {
     addresses: BTreeSet<IpAddr>,
     tags: Option<BTreeSet<String>>,
     connected_to_control: Option<bool>,
+    #[serde(default)]
+    blocks_incoming_connections: bool,
+    #[serde(default)]
+    is_external: bool,
     authorized: Option<bool>,
     key_expiry_disabled: Option<bool>,
     #[serde(default)]
@@ -87,17 +91,21 @@ struct Device {
 }
 
 impl Device {
-    fn into_observation(self) -> Observation<Peer> {
+    fn into_observation(self, now: Timestamp) -> Observation<Peer> {
         let peer = Peer {
             addresses: self.addresses,
             groups: self.tags.unwrap_or_default(),
             connected: self.connected_to_control,
-            approved: self.authorized != Some(false),
+            approved: self.authorized == Some(true),
             expires: self.expires.filter(|_| self.key_expiry_disabled != Some(true)),
-            routes: Some(Routes { advertised: self.advertised_routes.unwrap_or_default(), enabled: self.enabled_routes.unwrap_or_default() }),
+            routes: (!self.is_external).then(|| Routes { advertised: self.advertised_routes.unwrap_or_default(), enabled: self.enabled_routes.unwrap_or_default() }),
         };
-        let ready = peer.connected != Some(false) && peer.approved && self.tailnet_lock_error.is_none();
-        Observation { name: Some(self.hostname), failure: self.tailnet_lock_error, ..Observation::new(self.node_id.clone(), self.node_id, None, ready, peer) }
+        let failure = self
+            .tailnet_lock_error
+            .or_else(|| peer.expires.is_some_and(|expires| expires <= now).then(|| "device key expired".to_owned()))
+            .or_else(|| self.blocks_incoming_connections.then(|| "device blocks incoming connections".to_owned()));
+        let ready = !self.is_external && peer.connected == Some(true) && peer.approved && !peer.addresses.is_empty() && failure.is_none();
+        Observation { name: Some(self.hostname), failure, ..Observation::new(self.node_id.clone(), self.node_id, None, ready, peer) }
     }
 }
 
@@ -124,12 +132,18 @@ impl Supplier<Peer> for Tailnet {
             devices: Vec<Device>,
         }
         let devices = self.api.get::<Devices>(["tailnet", &self.name, "devices"], &[("fields", "all")]);
-        devices.map_ok(|Devices { devices }| stream::iter(devices.into_iter().map(|device| Ok(device.into_observation())))).try_flatten_stream().boxed()
+        devices
+            .map_ok(|Devices { devices }| {
+                let now = Timestamp::now();
+                stream::iter(devices.into_iter().map(move |device| Ok(device.into_observation(now))))
+            })
+            .try_flatten_stream()
+            .boxed()
     }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Peer>>, ProviderError> {
         match lookup {
-            Lookup::Id(id) => Ok(present(self.api.get(["device", id], &[("fields", "all")]).await)?.map(Device::into_observation)),
+            Lookup::Id(id) => Ok(present(self.api.get::<Device>(["device", id], &[("fields", "all")]).await)?.map(|device| device.into_observation(Timestamp::now()))),
             Lookup::Owner(_) => Ok(None),
         }
     }
@@ -137,7 +151,8 @@ impl Supplier<Peer> for Tailnet {
     fn marks(&self) -> bool { false }
 
     async fn apply(&self, found: &Observation<Peer>, change: &<Peer as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let body = json!({ "routes": found.observed.routes.as_ref().map(|routes| routes.after(change)) });
+        let routes = found.observed.routes.as_ref().ok_or_else(|| ProviderError::incomplete(self.provider(), &found.identity.id))?;
+        let body = json!({ "routes": routes.after(change) });
         self.api.submit(Method::POST, ["device", &found.identity.id, "routes"], Some(&body)).await.map(|()| None)
     }
 
@@ -163,8 +178,9 @@ impl Peers for Tailnet {
             invalid: bool,
         }
         let Keys { keys } = self.api.get(["tailnet", &self.name, "keys"], &[("all", "true")]).await?;
+        let now = Timestamp::now();
         let auth = keys.into_iter().filter(|key| key.key_type == "auth");
-        Ok(auth.map(|KeyDetails { id, description, expires, invalid, .. }| EnrollmentKey { id, name: description, expires, usable: !invalid }).collect())
+        Ok(auth.map(|KeyDetails { id, description, expires, invalid, .. }| EnrollmentKey { id, name: description, expires, usable: !invalid && expires.is_none_or(|expiry| expiry > now) }).collect())
     }
 
     async fn issue_key(&self, spec: &EnrollmentKeySpec<'_>, seconds: NonZero<u64>) -> Result<IssuedKey, ProviderError> {

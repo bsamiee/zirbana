@@ -7,8 +7,10 @@ with recursive available(name, version) as materialized (
     from jsonb_each($1) d cross join jsonb_each_text(d.value) e left join available a on a.name = e.key
 ), held(database, name, version) as materialized (
     select d.key, e.key collate "C", e.value
-    from jsonb_each(coalesce($2, (select jsonb_build_object(current_database(), jsonb_object_agg(extname, extversion)) from pg_extension))) d
-    cross join jsonb_each_text(d.value) e
+    from jsonb_object_keys($1) d(key)
+    cross join jsonb_each_text(coalesce($2::jsonb -> d.key, (
+        select jsonb_object_agg(extname, extversion) from pg_extension where $2 is null or current_database() = 'template1'
+    ))) e
 ), outdated(database, name, version) as materialized (
     select database, name, h.version from held h full join requested r using (database, name) left join available a using (name)
     where h.version is distinct from coalesce(r.version, a.version, h.version)

@@ -1,5 +1,5 @@
 use core::future::{pending, poll_fn};
-use core::pin::Pin;
+use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker, ready};
 use core::{fmt, iter, time::Duration};
 use std::ffi::OsStr;
@@ -26,6 +26,7 @@ mod group;
 // --- [RESULTS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize), serde(rename_all = "lowercase"))]
 pub enum ExitStatus {
     #[display("exited {_0}")]
@@ -98,9 +99,7 @@ impl Process<io::Error> {
         let input = group.child.stdin.take().ok_or(ErrorKind::NotConnected)?;
         let completion = async move {
             let mut stderr = Capture::default();
-            let (status, read) = tokio::join!(biased; group.wait(), copy(&mut errors, &mut stderr));
-            let status = status?;
-            read?;
+            let status = drain_output(group.wait(), copy(&mut errors, &mut stderr)).await?;
             Ok((status.into(), stderr))
         };
         let words = iter::once(command.as_std().get_program()).chain(command.as_std().get_args());
@@ -153,12 +152,11 @@ impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
         let completion = completion.take().ok_or_else(|| io::Error::from(ErrorKind::NotConnected))?;
         let receiving = async {
             let mut stdout = Vec::new();
-            let (ended, read) = tokio::join!(biased; completion, output.read_to_end(&mut stdout));
-            let (status, stderr) = ended?;
-            read?;
+            let read = async { output.read_to_end(&mut stdout).await.map_err(Error::from) };
+            let (status, stderr) = drain_output(completion, read).await?;
             Ok(CommandOutput { status, stdout, stderr: stderr.finish().into() })
         };
-        relay_input_until(input, writer.as_mut(), receiving).await
+        relay_input_until(input, writer.take(), receiving).await
     }
 
     fn poll_completion(&mut self) -> Poll<()> {
@@ -167,7 +165,7 @@ impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
         let waker = waker_fn(move || halves.iter().for_each(Waker::wake_by_ref));
         let ended = ready!(completion.poll(&mut Context::from_waker(&waker)));
         completion.set(async { ended });
-        self.input = None;
+        drop(self.input.take().inspect(|_| self.write_waker.wake_by_ref()));
         Poll::Ready(())
     }
 
@@ -177,6 +175,12 @@ impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
         self.input = None;
         self.write_waker.wake_by_ref();
         Poll::Ready(closed)
+    }
+
+    fn poll_input(&mut self, cx: &Context<'_>) -> Option<Pin<&mut (dyn AsyncWrite + Send + Sync + 'static)>> {
+        self.write_waker.clone_from(cx.waker());
+        _ = self.poll_completion();
+        self.input.as_mut().map(Pin::as_mut)
     }
 }
 
@@ -201,13 +205,9 @@ impl<Error: core::error::Error + Send + Sync + 'static> AsyncRead for Process<Er
 }
 
 impl<Error: core::error::Error + Send + Sync + 'static> AsyncWrite for Process<Error> {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        self.write_waker.clone_from(cx.waker());
-        _ = self.poll_completion();
-        self.input.as_mut().map_or_else(|| Poll::Ready(Err(ErrorKind::BrokenPipe.into())), |input| input.as_mut().poll_write(cx, bytes))
-    }
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> { self.poll_input(cx).ok_or(ErrorKind::BrokenPipe)?.poll_write(cx, bytes) }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.input.as_mut().map_or(Poll::Ready(Ok(())), |input| input.as_mut().poll_flush(cx)) }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.poll_input(cx).map_or(Poll::Ready(Ok(())), |input| input.poll_flush(cx)) }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.write_waker.clone_from(cx.waker());
@@ -242,6 +242,21 @@ fn spawn_watchdog(script: &str, grace: Duration, elevation: &str) -> io::Result<
 
 #[must_use]
 pub fn is_closed(source: &io::Error) -> bool { matches!(source.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::NotConnected) }
+
+async fn drain_output<Received, Copied, Error>(receiving: impl Future<Output = Result<Received, Error>>, copying: impl Future<Output = Result<Copied, Error>>) -> Result<Received, Error> {
+    let (mut receiving, mut copying) = (pin!(receiving), pin!(copying));
+    tokio::select! {
+        biased;
+        received = &mut receiving => {
+            let received = received?;
+            copying.await.map(|_| received)
+        }
+        copied = &mut copying => {
+            copied?;
+            receiving.await
+        }
+    }
+}
 
 async fn relay_input_until<Received, Error: From<io::Error>>(
     input: impl AsyncRead,

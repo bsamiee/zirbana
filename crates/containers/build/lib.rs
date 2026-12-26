@@ -15,7 +15,7 @@ pub use bollard_buildkit_proto::moby::buildkit::v1::{CacheOptions, CacheOptionsE
 pub use bollard_buildkit_proto::pb::Definition;
 pub use buildkit::{Builder, Observer};
 pub use capture::{Artifact, Build, Capture, Destination};
-pub use ecosystems::{Application, BaseImages, BuildInputs, Ecosystem, EcosystemError, VariableName};
+pub use ecosystems::{Application, BaseImages, BuildInputs, Ecosystem, EcosystemError, SystemPackages, VariableName};
 pub use errors::BuildError;
-pub use image::{Content, Image, ImageDefinition};
-pub use source::{Refusal, Snapshot, SourceError, WorkingTree};
+pub use image::{Content, Dockerfile, DockerfileFrontend, Image, ImageDefinition};
+pub use source::{ArchivedTree, Refusal, Snapshot, SourceError, WorkingTree};

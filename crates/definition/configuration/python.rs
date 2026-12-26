@@ -8,7 +8,7 @@ use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana::names::python_identifier;
 use zirbana::resource::connection::{Encoding, Interface};
-use zirbana::resource::postgres::Setting;
+use zirbana::values::SettingValue;
 
 use crate::messages::{Body, Field, Messages, Syntax};
 use crate::variables::{Entry, Record, VariableType, Variables, WHOLE, format_source};
@@ -34,8 +34,8 @@ impl Syntax for Python {
         }
     }
 
-    fn constant(values: &[Setting]) -> python::Tokens {
-        let values = values.iter().map(|value| if let Setting::Boolean(flag) = value { AsUpperCamelCase(flag.to_string()).to_string() } else { json!(value).to_string() });
+    fn constant(values: &[SettingValue]) -> python::Tokens {
+        let values = values.iter().map(|value| if let SettingValue::Boolean(flag) = value { AsUpperCamelCase(flag.to_string()).to_string() } else { json!(value).to_string() });
         quote!($(python::import("typing", "Literal"))[$(values.format(", ").to_string())])
     }
 

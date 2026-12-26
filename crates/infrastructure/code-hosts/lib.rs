@@ -6,4 +6,4 @@ mod github;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use checkout::origin;
-pub use github::{Commit, GitHub, GitHubError, Origin, PullRequest, Revision};
+pub use github::{Commit, CommitState, DeploymentState, GitHub, GitHubError, Origin, PullRequest, Revision};

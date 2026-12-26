@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use aws_sdk_rds::Client;
 use aws_sdk_rds::types::{OrderableDbInstanceOption, Parameter};
 use bytesize::ByteSize;
-use futures::{StreamExt, future::join3, stream};
+use futures::{StreamExt, TryStreamExt, future::join3, stream};
 use itertools::Itertools;
 use zirbana_accounts::aws::{Account, items};
 use zirbana_accounts::{ProviderError, Scope, http::gather};
@@ -22,23 +22,22 @@ impl Catalog for Account {
         let parameter_group = terms.major.map(|major| client.describe_engine_default_parameters().db_parameter_group_family(format!("postgres{major}")).into_paginator().items().send());
         let settings = stream::iter(parameter_group).flat_map(|pages| items(pages, "list the PostgreSQL parameters of RDS"));
         let products = [("regionCode", region), ("instanceType", terms.size), ("databaseEngine", "PostgreSQL"), ("productFamily", "Database Instance")];
-        let orderable = gather(items(rows, "list orderable PostgreSQL instances"));
-        let ((options, incomplete), listing, (settings, unread)) = join3(orderable, on_demand(self.config(), "AmazonRDS", products), gather(settings)).await;
-        if options.is_empty() {
-            return incomplete.map_or(Ok(None), Err);
-        }
+        let orderable = items(rows, "list orderable PostgreSQL instances").try_collect::<Vec<_>>();
+        let (options, listing, (settings, unread)) = join3(orderable, on_demand(self.config(), "AmazonRDS", products), gather(settings)).await;
+        let options = options?;
+        let listed = !options.is_empty();
         let versions = options.iter().filter_map(|row| row.engine_version().map(str::to_owned)).collect();
         let options = options.iter().filter(|row| terms.major.is_none() || row.engine_version().and_then(major_version) == terms.major).collect::<Vec<_>>();
         let supported = |feature: fn(&OrderableDbInstanceOption) -> Option<bool>| options.iter().copied().map(feature).all_equal_value().ok().flatten();
         let replicas = supported(OrderableDbInstanceOption::read_replica_capable);
         let attribute = |name: &str| listing.products.iter().map(|product| product.attributes.get(name)).all_equal_value().ok().flatten();
-        let (prices, unpriced) = listing.quote(terms.size, |product| !product.attributes.contains_key("group") && product.has("deploymentOption", "Single-AZ"));
+        let (prices, price_warnings) = listing.quote(terms.size, |product| !product.attributes.contains_key("group") && product.has("deploymentOption", "Single-AZ"));
         let extension_list = settings.iter().find(|setting| setting.parameter_name() == Some("rds.extensions")).and_then(Parameter::parameter_value);
         let extensions = extension_list.map(|names| names.split(',').map(|name| name.trim().to_owned()).collect());
         let uncatalogued = extensions.is_none().then(|| "RDS catalogs extensions for some major versions alone, and for none without a stated one".to_owned());
         let unreported = replicas.is_none().then(|| format!("Read replica support differs or is unreported for {}", terms.size));
-        let failures = [incomplete, unread].into_iter().flatten().map(|error| Report::new(error).to_string());
-        Ok(Some(Offer {
+        let failures = unread.into_iter().map(|error| Report::new(error).to_string());
+        Ok(listed.then(|| Offer {
             engine: terms.engine,
             versions: Some(versions),
             zones: options.iter().flat_map(|row| row.availability_zones()).filter_map(|zone| zone.name().map(str::to_owned)).collect(),
@@ -49,7 +48,8 @@ impl Catalog for Account {
             vcpus: attribute("vcpu").and_then(|count| count.parse().ok()),
             extensions,
             prices,
-            notes: failures.chain(unpriced).chain(unreported).chain(uncatalogued).collect(),
+            notes: failures.chain(unreported).chain(uncatalogued).collect(),
+            price_warnings,
             ..
         }))
     }

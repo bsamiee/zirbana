@@ -51,9 +51,9 @@
             ],
             "selfHosted": [{ "related": "redis" }, { "refused": "redis" }],
             "prometheus": [
-                { "endpoint": { "related": "https://shop.example.com/metrics" }, "service": { "related": "shop" } },
+                { "endpoint": { "related": "https://shop.example.com/metrics" }, "service": "shop", "instance": { "related": "primary" } },
                 { "endpoint": { "refused": "https://shop.example.com/metrics" }, "service": "docs" },
-                { "endpoint": "https://docs.example.com/metrics", "service": { "refused": "shop" } }
+                { "endpoint": "https://docs.example.com/metrics", "service": "shop", "instance": { "refused": "primary" } }
             ],
             "machines": [
                 { "related": { "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.7" } } } },

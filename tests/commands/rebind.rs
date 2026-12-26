@@ -66,7 +66,7 @@ fn a_checkout_leaves_its_engine_only_when_that_holds_nothing_of_it(#[case] forme
     let answer = Builder::new_current_thread().enable_all().build()?.block_on(async {
         let _current = Engine { id: CURRENT, .. }.serve(&project.docker())?;
         let _former = former.as_ref().map(|engine| engine.serve(&project.home.path().join("former.sock"))).transpose()?;
-        Command::from(project.engine(&["rebind", named])).output().await.map(CommandOutput::from)
+        Command::from(project.engine(&["rebind", named])).current_dir(project.path("web")).output().await.map(CommandOutput::from)
     })?;
     let mut held = None;
     project.update_state(LOCAL, |state| {

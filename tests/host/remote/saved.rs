@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::CreateContainerOptions;
+use itertools::Itertools;
 use jiff::Timestamp;
 use rstest::rstest;
+use rustix::process::Signal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -15,11 +17,12 @@ use zirbana::decoding::read;
 use zirbana::literal;
 use zirbana::reference::Address;
 use zirbana_faults::{Fault, Line};
+use zirbana_postgres::schema::changes::Step;
 use zirbana_provisioning::graph::{Change, DataEffect};
 use zirbana_state::{Holder, Scope, StateFailure};
 
 use crate::support::machine::{Machine, app};
-use crate::support::{BUSYBOX, Report, succeeded};
+use crate::support::{BUSYBOX, Report, interrupt_worker, succeeded};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,7 +61,10 @@ async fn replaced(machine: &Machine, container: &str) -> Result<(), Box<dyn Erro
     Ok(machine.docker.api().start_container(container, None).await.map(drop)?)
 }
 
-async fn posts(database: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> { sqlx::query_scalar("SELECT to_jsonb(posts)::text FROM posts").fetch_all(database).await }
+async fn posts(database: &mut PgConnection) -> Result<Value, Box<dyn Error>> {
+    let rows: String = sqlx::query_scalar("SELECT json_agg(posts ORDER BY id)::text FROM posts").fetch_one(database).await?;
+    Ok(read(rows.as_bytes())?)
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -83,12 +89,13 @@ async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it
     define(&machine, &json!({}))?;
     machine.saved(&["plan", "production"]).await?;
     machine.through(&line, |_, uri| uri.path().ends_with("/containers/create") && uri.query().is_some_and(|query| query.contains(".app.")))?;
-    let ended = line.until_killed(machine.engine(&["apply", "--plan"]).arg(machine.path("plan.json")).output()).await;
-    assert!(ended.is_none(), "the run ends before it creates the app: {ended:?}");
+    let mut apply = machine.engine(&["apply", "--plan"]);
+    assert!(interrupt_worker(&line, apply.arg(machine.path("plan.json")), Signal::KILL).await?, "the worker is interrupted at app creation");
     machine.reconnect()?;
-    sqlx::query("CREATE TABLE kept AS SELECT 'kept' AS word").execute(&mut machine.postgres("web_db").await?).await?;
+    sqlx::raw_sql("SET ROLE web_db; CREATE TABLE kept AS SELECT 'kept' AS word").execute(&mut machine.postgres("web_db").await?).await?;
     let (state, services) = (machine.state().await?, machine.running().await?);
     assert_eq!((state.applied(), services.keys().map(String::as_str).collect::<Vec<_>>()), (None, vec!["rows", "rows-pgbouncer"]));
+    let pending = state.pending().ok_or("the interrupted plan left no pending release")?;
     if !is_recorded {
         let [user, host, program, command] = ["1000", "laptop", "zirbana", "apply"].map(str::to_owned);
         let claim = machine.store().open(&literal!(Name, "production"), Scope::everything(), &Holder { user, host, program, command, started: Timestamp::now() }).await?;
@@ -99,14 +106,16 @@ async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it
     }
 
     let resumed = Report::read(&machine.replayed().await?)?;
-    assert_eq!((resumed.release.as_ref(), resumed.failures), (state.pending(), Vec::new()), "the same plan completes the pending release");
+    let completed = machine.state().await?;
+    assert_eq!((resumed.release.as_ref(), completed.applied(), completed.pending()), (Some(pending), Some(pending), None), "the same plan completes the pending release");
+    resumed.whole()?;
     let mut running = machine.running().await?;
     let replicas = ["app.web.serve.1", "app.web.serve.2"].map(|name| running.remove(name).is_some());
     let kept: String = sqlx::query_scalar("SELECT word FROM kept").fetch_one(&mut machine.postgres("web_db").await?).await?;
     assert_eq!((replicas, running, kept.as_str()), ([true; 2], services, "kept"), "each replica runs once beside the original services and rows");
     let (repeated, changed) = machine.changes(async { Report::read(&machine.replayed().await?) }).await?;
-    assert_eq!((repeated.release, changed), (resumed.release, Vec::new()), "the finished plan repeats without a change");
-    Ok(())
+    assert_eq!((repeated.release.as_ref(), changed), (Some(pending), Vec::new()), "the finished plan repeats without a change");
+    repeated.whole()
 }
 
 #[rstest]
@@ -146,11 +155,12 @@ async fn a_saved_schema_change_is_refused_once_the_database_changed_and_a_new_re
             fs_err::write(checkout.path().join("sql/posts.sql"), sql)
         })
     };
-    let review = async || -> Result<(BTreeSet<String>, DataEffect), Box<dyn Error>> {
+    let address = "app:web/database:db".parse::<Address>()?;
+    let review = async || -> Result<_, Box<dyn Error>> {
         let Reviewed { changes } = read(machine.saved(&["plan", "--json", "production"]).await?.as_bytes())?;
-        let change = changes.into_iter().find(|change| change.address.to_string() == "app:web/database:db").ok_or("the review leaves the database out")?;
-        let statements = change.observed.as_ref().and_then(|observed| observed.pointer("/schema/statements")).ok_or("the review shows no statements")?;
-        Ok((BTreeSet::deserialize(statements)?, change.data))
+        let change = changes.into_iter().filter(|change| change.address == address).exactly_one().map_err(|changes| format!("{} changes for {address}", changes.count()))?;
+        let steps = change.observed.as_ref().and_then(|observed| observed.pointer("/schema/steps")).ok_or("the review shows no steps")?;
+        Ok((<[Step; 1]>::deserialize(steps)?, change.data))
     };
     let add = "ALTER TABLE public.posts ADD COLUMN stars integer".to_owned();
 
@@ -159,17 +169,17 @@ async fn a_saved_schema_change_is_refused_once_the_database_changed_and_a_new_re
     let mut database = machine.postgres("web_db").await?;
     sqlx::raw_sql("INSERT INTO posts VALUES (1, 'kept')").execute(&mut database).await?;
     write(&format!("{TABLE}alter table posts add column stars int;\n"))?;
-    assert_eq!(review().await?, (BTreeSet::from([add.clone()]), DataEffect::Retained));
+    assert_eq!(review().await?, ([Step::Transaction(vec![add.clone()])], DataEffect::Retained));
 
     sqlx::raw_sql("ALTER TABLE posts ADD COLUMN likes int DEFAULT 7").execute(&mut database).await?;
     let refused = machine.replayed().await?;
     let reason = String::from_utf8_lossy(&refused.stderr);
-    assert_eq!((ExitCode::try_from(refused.status), reason.contains("app:web/database:db")), (Ok(ExitCode::DataErr), true), "{reason}");
-    assert_eq!(posts(&mut database).await?, [r#"{"id": 1, "body": "kept", "likes": 7}"#], "nobody reviewed the loss of the new column");
+    assert_eq!((ExitCode::try_from(refused.status), reason.contains(&address.to_string())), (Ok(ExitCode::DataErr), true), "{reason}");
+    assert_eq!(posts(&mut database).await?, json!([{ "id": 1, "body": "kept", "likes": 7 }]), "nobody reviewed the loss of the new column");
 
-    assert_eq!(review().await?, (BTreeSet::from([add, "ALTER TABLE public.posts DROP COLUMN likes".to_owned()]), DataEffect::Deleted));
+    assert_eq!(review().await?, ([Step::Transaction(vec!["ALTER TABLE public.posts DROP COLUMN likes".to_owned(), add])], DataEffect::Deleted));
     succeeded(machine.replayed().await?)?;
-    assert_eq!(posts(&mut database).await?, [r#"{"id": 1, "body": "kept", "stars": null}"#]);
+    assert_eq!(posts(&mut database).await?, json!([{ "id": 1, "body": "kept", "stars": null }]));
     Ok(())
 }
 

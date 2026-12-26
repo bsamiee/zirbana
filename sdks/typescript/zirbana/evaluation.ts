@@ -1,10 +1,11 @@
 import { writeFileSync } from 'node:fs';
-import { findSourceMap, setSourceMapsSupport } from 'node:module';
+import { findSourceMap, registerHooks, setSourceMapsSupport } from 'node:module';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { setInterval } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { format } from 'node:util';
 import { type Declaration, declared, isRecord, mapped, shown } from '#values';
+import manifest from 'zirbana/package.json' with { type: 'json' };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -69,7 +70,22 @@ const serialize = (backend: unknown) => {
 // --- [PROCESS]
 
 const evaluate = async (folder: string, definition: string): Promise<ReadonlyArray<string>> => {
-    const exported = await import(pathToFileURL(resolve(definition)).href) as { readonly [name: string]: unknown };
+    const entry = pathToFileURL(resolve(definition)).href;
+    registerHooks({
+        resolve(specifier, context, nextResolve) {
+            try {
+                return nextResolve(specifier, context);
+            } catch (error) {
+                if (error instanceof Error && 'code' in error && error.code === 'ERR_MODULE_NOT_FOUND' &&
+                    (specifier === manifest.name || specifier.startsWith(`${manifest.name}/`))) {
+                    return nextResolve(specifier, { ...context, parentURL: import.meta.url });
+                }
+                throw error;
+            }
+        },
+        load: (url, context, nextLoad) => nextLoad(url, url === entry ? { ...context, format: 'module-typescript' } : context),
+    });
+    const exported = await import(entry) as { readonly [name: string]: unknown };
     const { default: backend } = exported;
     const declaration = declared(backend);
     const { refusals, ...written } = serialize(backend);

@@ -2,7 +2,6 @@ use std::{collections::BTreeMap, io, path::Path};
 
 use jsonc_parser::ParseOptions;
 use serde::Deserialize;
-use serde_json::{Map, Value};
 
 use crate::ecosystems::{EcosystemError, Marker, decode, uncontested};
 
@@ -28,12 +27,20 @@ impl PackageManager {
 
 #[derive(Deserialize)]
 struct BunLockfile {
-    workspaces: Map<String, Value>,
+    workspaces: BTreeMap<String, Package>,
 }
 
 #[derive(Deserialize)]
 struct NpmLockfile {
-    packages: Map<String, Value>,
+    packages: BTreeMap<String, Package>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: Option<String>,
+    resolved: Option<String>,
+    #[serde(default)]
+    link: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -47,12 +54,27 @@ struct PnpmLockfile {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Importer {
+    name: Option<String>,
     package_manager_dependencies: BTreeMap<String, Installed>,
+    dependencies: BTreeMap<String, Installed>,
+    dev_dependencies: BTreeMap<String, Installed>,
+    optional_dependencies: BTreeMap<String, Installed>,
 }
 
 #[derive(Deserialize)]
-struct Installed {
-    version: String,
+#[serde(untagged)]
+enum Installed {
+    Detailed { version: Option<String>, specifier: Option<String> },
+    Direct(String),
+}
+
+impl Installed {
+    fn resolution(&self) -> Option<&str> {
+        match self {
+            Self::Detailed { version, specifier } => version.as_deref().or(specifier.as_deref()),
+            Self::Direct(version) => Some(version),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -66,6 +88,7 @@ pub(super) struct Lockfile {
     pub(super) names: BTreeMap<String, String> = BTreeMap::new(),
     pub(super) overrides: BTreeMap<String, String> = BTreeMap::new(),
     pub(super) manager_version: Option<String> = None,
+    pub(super) locations: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new(),
 }
 
 impl Lockfile {
@@ -74,12 +97,29 @@ impl Lockfile {
             PackageManager::Pnpm => {
                 let mut documents = lock.read(|text| serde_saphyr::from_multiple_with_options::<PnpmLockfile>(text, serde_saphyr::options! { budget: None }))?;
                 let PnpmLockfile { projects, overrides } = documents.pop().unwrap_or_default();
-                let manager_version = documents.first_mut().and_then(|first| Some(first.projects.remove(".")?.package_manager_dependencies.remove("pnpm")?.version));
-                Self { members: projects.into_keys().collect(), overrides, manager_version, .. }
+                let root = documents.first().and_then(|first| first.projects.get(".")).or_else(|| projects.get("."));
+                let manager_version = root.and_then(|importer| importer.package_manager_dependencies.get("pnpm")?.resolution()).map(str::to_owned);
+                let names = projects.iter().filter_map(|(path, importer)| Some((path.clone(), importer.name.clone()?))).collect();
+                let locations = projects
+                    .iter()
+                    .filter_map(|(path, project)| {
+                        let dependencies = [&project.dependencies, &project.dev_dependencies, &project.optional_dependencies].into_iter().flatten();
+                        let local = dependencies
+                            .filter_map(|(name, item)| {
+                                let resolution = item.resolution()?;
+                                let (scheme, _) = resolution.split_once(':')?;
+                                matches!(scheme, "link" | "file" | "workspace").then(|| (name.clone(), resolution.to_owned()))
+                            })
+                            .collect::<BTreeMap<_, _>>();
+                        (!local.is_empty()).then(|| (path.clone(), local))
+                    })
+                    .collect();
+                Self { members: projects.into_keys().collect(), names, overrides, manager_version, locations }
             }
             PackageManager::Bun => {
                 let BunLockfile { workspaces } = lock.read(|text| jsonc_parser::parse_to_serde_value(text, &ParseOptions::default()))?;
-                Self { members: workspaces.keys().cloned().collect(), .. }
+                let names = workspaces.iter().filter_map(|(path, workspace)| Some((path.clone(), workspace.name.clone()?))).collect();
+                Self { members: workspaces.into_keys().collect(), names, .. }
             }
             PackageManager::Yarn => {
                 let refusal = "Yarn 1 wrote it, which is out of support. Run `yarn set version stable` and `yarn install`";
@@ -90,7 +130,10 @@ impl Lockfile {
             }
             PackageManager::Npm => {
                 let NpmLockfile { packages } = decode(lock.path, lock.text.as_bytes())?;
-                Self { members: packages.keys().filter(|at| !Path::new(at).iter().any(|folder| folder == "node_modules")).cloned().collect(), .. }
+                let names =
+                    packages.iter().filter(|(_, package)| package.link).filter_map(|(path, package)| Some((package.resolved.clone()?, path.strip_prefix("node_modules/")?.to_owned()))).collect();
+                let members = packages.into_keys().filter(|at| !Path::new(at).iter().any(|folder| folder == "node_modules")).collect();
+                Self { members, names, .. }
             }
         })
     }

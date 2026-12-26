@@ -52,7 +52,11 @@ impl ServiceError {
     pub(crate) fn is_connection_lost(&self) -> bool {
         match self {
             Self::Machine(source) => source.is_connection_lost(),
-            Self::Bus { error, .. } => io_error(error).is_some_and(|broken| broken.get_ref().and_then(|cause| cause.downcast_ref()).is_none_or(MachineError::is_connection_lost)),
+            Self::Bus { error, .. } => match error.as_ref() {
+                zbus::Error::FDO(source) => matches!(source.as_ref(), zbus::fdo::Error::NoReply(_) | zbus::fdo::Error::Disconnected(_) | zbus::fdo::Error::TimedOut(_) | zbus::fdo::Error::Timeout(_)),
+                zbus::Error::InputOutput(broken) => broken.get_ref().and_then(|cause| cause.downcast_ref()).is_none_or(MachineError::is_connection_lost),
+                _ => false,
+            },
             Self::NotReady { source, .. } => matches!(source.as_ref(), CheckError::Machine(source) if source.is_connection_lost()),
             _ => false,
         }

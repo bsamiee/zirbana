@@ -1,10 +1,9 @@
 use core::borrow::Borrow;
 use core::fmt;
 use core::time::Duration;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
-use bollard::errors::Error;
 use bollard::models::{ContainerState, ContainerStateStatusEnum, DeviceRequest};
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
@@ -17,13 +16,13 @@ use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Ready, Trigger};
 use zirbana::names::Name;
-use zirbana::project::Document;
+use zirbana::project::{Document, Rename, Renames};
 use zirbana::quantities;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::containers::exec::{Exit, ExitCause, Limits};
 use zirbana_docker::containers::name_of;
 use zirbana_docker::{Docker, DockerError, Project};
-use zirbana_placement::dependencies::{Dependencies, Relation};
+use zirbana_placement::dependencies::Dependencies;
 use zirbana_placement::services::{Instance, Share, ShareKind};
 use zirbana_postgres::docker::{Identity, identity};
 use zirbana_provisioning::execution::{Outputs, Step};
@@ -37,7 +36,6 @@ use super::configuration::Configuration;
 use super::container::{Mode, ProcessContainer, Workload};
 use super::image::Runnable;
 use crate::DeploymentError;
-use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::plan::Target;
@@ -47,27 +45,38 @@ use crate::storage::refused;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const ATTEMPT: &str = "attempt";
+pub(crate) const ATTEMPT: &str = "attempt";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Purpose {
     Release { contents: Fingerprint, data: Fingerprint },
     Seed(Address),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaskRun {
     pub(crate) purpose: Purpose,
     pub(crate) machine: Option<Id<{ Kind::Machine }>>,
     pub(crate) container: String,
+    #[schemars(with = "String")]
     pub(crate) at: Timestamp,
     pub(crate) timeout: Option<quantities::Duration>,
     pub(crate) exit: Option<u32>,
     pub(crate) cause: Option<String>,
+}
+
+impl Rename for TaskRun {
+    fn renamed(self, renames: &Renames) -> Self {
+        let purpose = match self.purpose {
+            Purpose::Seed(database) => Purpose::Seed(database.renamed(renames)),
+            held @ Purpose::Release { .. } => held,
+        };
+        Self { purpose, machine: self.machine.renamed(renames), ..self }
+    }
 }
 
 impl TaskRun {
@@ -90,6 +99,15 @@ pub(crate) enum Attempt {
     Started(TaskRun),
 }
 
+impl Rename for Attempt {
+    fn renamed(self, renames: &Renames) -> Self {
+        match self {
+            Self::Due(database) => Self::Due(database.renamed(renames)),
+            Self::Started(run) => Self::Started(run.renamed(renames)),
+        }
+    }
+}
+
 impl Attempt {
     pub(crate) fn read(request: &Request<Address>) -> Result<Option<Self>, serde_path_to_error::Error<serde_json::Error>> { request.receipt.as_ref().map(serde_path_to_error::deserialize).transpose() }
 
@@ -102,18 +120,21 @@ impl Attempt {
 }
 
 #[skip_serializing_none]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Repetition {
+pub struct Repetition {
+    backend: Name,
     pub(crate) environment: Name,
     pub(crate) task: ProcessReference,
+    request: Uuid,
+    moves: BTreeMap<Address, Address>,
     pub(crate) last: TaskRun,
-    pub(crate) output: Option<String>,
+    output: Option<String>,
 }
 
 impl fmt::Display for Repetition {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { environment, task, last: TaskRun { machine, at, exit, cause, .. }, output } = self;
+        let Self { environment, task, last: TaskRun { machine, at, exit, cause, .. }, output, .. } = self;
         write!(out, "{task} started in {environment}")?;
         machine.iter().try_for_each(|machine| write!(out, " on {machine}"))?;
         match exit {
@@ -143,11 +164,10 @@ pub(crate) struct Task<'run> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn data_shares<'held, P: 'held>(dependencies: &Dependencies, instances: impl IntoIterator<Item = &'held Instance<P>>, app: &Id<{ Kind::App }>) -> Vec<(&'held Instance<P>, &'held Share)> {
-    let owner = Address::from(app);
-    let needed = dependencies.links().iter().filter(|link| link.relation == Relation::Needs && link.from == owner && link.to.kind() != Kind::Cache).map(|link| &link.to).collect::<BTreeSet<_>>();
-    let shares = instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
-    shares.filter(|(_, share)| needed.contains(&share.owner)).collect()
+pub(crate) fn data_shares<'held, P>(dependencies: &Dependencies, instances: &'held [Instance<P>], task: &Address) -> Vec<(&'held Instance<P>, &'held Share)> {
+    let needed = dependencies.connections().filter_map(|(consumer, source)| (consumer.contains(task) && source.kind() != Kind::Cache).then_some(source)).collect::<BTreeSet<_>>();
+    let shares = instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
+    shares.filter(|(_, share)| share.sources().any(|source| needed.contains(source))).collect()
 }
 
 pub(crate) async fn data_identity<'held, P: 'held>(
@@ -165,7 +185,7 @@ pub(crate) async fn data_identity<'held, P: 'held>(
             }
             None => serde_json::to_value(held.shares.get(&share.native_name)),
         };
-        Ok((made?, state.volumes.of(&instance.address()).find_map(|(_, kept)| kept.created)))
+        Ok((made?, state.service_volume(instance.name()).filter(|(_, kept)| kept.backing.is_none()).and_then(|(_, kept)| kept.created)))
     }));
     Ok(Fingerprint::of(&identities.await.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?)?)
 }
@@ -180,7 +200,7 @@ impl Task<'_> {
     ) -> Result<Outputs, DeploymentError> {
         let sent = step.receipt::<Attempt>()?;
         let wanted = match &self.process.run {
-            Trigger::Continuous => None,
+            Trigger::Continuous | Trigger::Schedule(_) | Trigger::Manual => None,
             Trigger::Release => Some(purpose.await?),
             Trigger::Seed(key) => self.app.address(key).filter(|database| sent.as_ref().and_then(Attempt::seed) == Some(database)).map(Purpose::Seed),
         };
@@ -233,12 +253,13 @@ fn seeds(app: &App) -> impl Iterator<Item = (Address, Address)> {
 }
 
 pub(crate) async fn intend_seeds(document: &Document, created: &BTreeSet<&Address>, claim: &Claim) -> Result<(), DeploymentError> {
-    let due = document.apps.iter().flat_map(seeds).filter(|(_, database)| created.contains(database));
+    let awaiting = crate::continuity::lost_machine::awaiting(&claim.state())?;
+    let due = document.apps.iter().flat_map(seeds).filter(|(_, database)| created.contains(database) && !awaiting.contains(database));
     let due = due.map(|(seed, database)| Ok((seed, serde_json::to_value(Attempt::Due(database))?))).collect::<Result<Vec<_>, serde_json::Error>>()?;
     let intending = (!due.is_empty()).then(|| {
         claim.update(|state| {
-            due.into_iter().for_each(|(seed, attempt)| _ = state.records.entry(seed).or_default().intend(Action::Run, Value::Null, attempt, claim.begun()));
-            Ok(())
+            due.into_iter()
+                .try_for_each(|(seed, attempt)| state.records.entry(seed.clone()).or_default().intend(&seed, Action::Run, Value::Null, attempt, claim.begun()).map(drop).map_err(DeploymentError::from))
         })
     });
     OptionFuture::from(intending).await.unwrap_or(Ok(()))
@@ -304,7 +325,7 @@ async fn awaited(docker: &Docker, run: TaskRun, limit: Option<Duration>, step: &
     let exit = match ended {
         Some(exit) => exit?,
         None => {
-            kill(docker, &run.container).await?;
+            docker.kill(&run.container).await?;
             let Exit { status, .. } = docker.wait_exit(&run.container, None).await?;
             Exit { status, cause: (status != 0).then(|| ExitCause::Engine("it passed its `timeout`".to_owned())) }
         }
@@ -312,13 +333,6 @@ async fn awaited(docker: &Docker, run: TaskRun, limit: Option<Duration>, step: &
     let run = run.ended(exit);
     step.submit(&Attempt::Started(run.clone())).await?;
     Ok(run)
-}
-
-async fn kill(docker: &Docker, id: &str) -> Result<(), Error> {
-    match docker.api().kill_container(id, None).await {
-        Err(Error::DockerResponseServerError { status_code: 404 | 409, .. }) => Ok(()),
-        killed => killed,
-    }
 }
 
 async fn ended(docker: &Docker, address: &Address, run: &TaskRun) -> Result<Outputs, DeploymentError> {
@@ -341,19 +355,30 @@ async fn printed(docker: &Docker, id: &str, lines: usize) -> Result<String, Dock
 // --- [REPETITION]
 
 pub(crate) async fn repetition(run: &Run, document: &Document, environment: &Name, host: &Host, task: ProcessReference) -> Result<Repetition, DeploymentError> {
-    let (named, address) = (crate::plan::environment(document, environment)?, Address::from(&task));
-    let is_task = document.app(task.app.name()).is_some_and(|app| app.processes().any(|(name, process)| *name == task.process && process.run.is_task()));
-    is_task.ok_or_else(|| refused(&address, "is no task of the definition"))?;
-    let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
-    let reading = run.bounded(async || {
+    let operator = Operator::connecting(run, document, Some(crate::plan::environment(document, environment)?), host);
+    run.bounded(async || {
         let state = operator.state().await?;
+        let (request, last, output) = Repetition::observe(&operator, &state, &task, true).await?;
+        Ok(Repetition { backend: document.backend.clone(), environment: environment.clone(), task, request: request.id, moves: state.moving, last, output })
+    })
+    .await
+}
+
+impl Repetition {
+    pub(crate) fn without_output(self) -> Self { Self { output: None, ..self } }
+
+    async fn observe<'state>(operator: &Operator<'_>, state: &'state Snapshot, task: &ProcessReference, logs: bool) -> Result<(&'state Request<Address>, TaskRun, Option<String>), DeploymentError> {
+        let address = Address::from(task);
+        let is_task = operator.document.app(task.app.name()).is_some_and(|app| app.processes().any(|(name, process)| *name == task.process && process.run.is_task() && !process.run.is_deferred()));
+        is_task.ok_or_else(|| refused(&address, "is no task of the definition"))?;
         let idle = || refused(&address, "has no failed or lost run to repeat. `apply` runs a task that is due, and waits for one that runs");
-        let last = state.record(&address).filter(|record| record.open().is_some()).and_then(TaskRun::latest).ok_or_else(idle)?;
+        let request = state.record(&address).and_then(zirbana_provisioning::record::Record::open).ok_or_else(idle)?;
+        let Some(Attempt::Started(last)) = Attempt::read(request)? else { return Err(idle()) };
         let observing = async {
-            let docker = operator.docker(last.machine.as_ref().map(Id::name), &state).await?;
+            let docker = operator.docker(last.machine.as_ref().map(Id::name), state).await?;
             let held = docker.container(&last.container).await?;
-            let output = OptionFuture::from(held.as_ref().map(|_| printed(&docker, &last.container, 100))).await.transpose()?;
-            Ok::<_, DeploymentError>((held.and_then(|held| held.state), output))
+            let output = OptionFuture::from((logs && held.is_some()).then(|| printed(&docker, &last.container, 100))).await.transpose()?;
+            Ok::<_, DeploymentError>((held.map(|held| held.state.unwrap_or_default()), output))
         };
         let (container, output) = match observing.await {
             Err(error) if last.exit.is_some() => {
@@ -362,32 +387,35 @@ pub(crate) async fn repetition(run: &Run, document: &Document, environment: &Nam
             }
             observed => observed.map_err(|error| error.at(address.clone()))?,
         };
-        let last = match container.filter(|container| last.exit.is_none() && container.status == Some(ContainerStateStatusEnum::EXITED)) {
-            Some(container) => last.ended(Exit::from(&container)),
+        let last = match container.filter(|_| last.exit.is_none()) {
+            Some(container) if container.status == Some(ContainerStateStatusEnum::EXITED) => last.ended(Exit::from(&container)),
+            Some(_) => return Err(idle()),
             None => last,
         };
-        let is_over = last.exit.is_some() || output.is_none();
-        (is_over && !last.has_succeeded()).ok_or_else(idle)?;
-        Ok::<_, DeploymentError>((last, output))
-    });
-    let (last, output) = reading.await?;
-    Ok(Repetition { environment: environment.clone(), task, last, output })
-}
+        (!last.has_succeeded()).ok_or_else(idle)?;
+        Ok((request, last, output))
+    }
 
-impl Repetition {
     pub(crate) async fn apply(self, run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
-        let Self { environment: name, task, last, .. } = self;
+        let Self { backend, environment: name, task, request, moves, last, .. } = self;
         let address = Address::from(&task);
-        let operator = Operator::open(run, document, Some(crate::plan::environment(document, &name)?), host, Scope::Access).await?;
-        let scope = zirbana_state::Scope::write([Address::from(&task.app)]).reading([environment()]);
-        let closing = operator.claimed(run, scope, format!("repeat {task} {name}"), async |claim| {
-            let state = claim.state();
-            let open = state.record(&address).and_then(zirbana_provisioning::record::Record::open);
-            let attempt = open.map(Attempt::read).transpose()?.flatten();
-            match (open, &attempt) {
-                (Some(request), Some(Attempt::Started(held))) if held.container == last.container => run_again(claim, &address, request, attempt.as_ref(), Some(&document.apps)).await,
-                _ => Err(DeploymentError::Stale { environment: name.clone(), reason: format!("{address} was repeated or released since") }),
-            }
+        let changed = || DeploymentError::Stale { environment: name.clone(), reason: format!("{address} or its last run changed after review") };
+        (backend == document.backend).ok_or_else(changed)?;
+        let named = crate::plan::environment(document, &name)?;
+        let operator = Operator::connecting(run, document, Some(named), host);
+        let scope = zirbana_state::Scope::write([Address::from(&task.app)]).reading([environment(), Segment::Backup.into()]);
+        let closing = operator.reviewed(run, scope, format!("repeat {task} {name}"), async |review| {
+            let state = review.state();
+            state.unreviewed_move(&moves).is_none().ok_or_else(changed)?;
+            crate::rotation::ensure_idle(&state, &name)?;
+            crate::continuity::service_restore::ensure_idle(&state)?;
+            crate::continuity::data::ensure_idle(&state)?;
+            let dependencies = crate::plan::placement(document, named, &state.native())?.dependencies;
+            let waiting = crate::continuity::replacement::writers(&state, &dependencies)?;
+            (!waiting.contains_key(&Address::from(&task.app))).ok_or_else(|| refused(&address, "waits for data restoration"))?;
+            let (open, held, _) = run.bounded(async || Self::observe(&operator, &state, &task, false).await).await?;
+            (open.id == request && held == last).ok_or_else(changed)?;
+            run_again(review.accept().await?, &address, open, Some(&Attempt::Started(held)), Some(&document.apps)).await
         });
         closing.await?;
         Box::pin(crate::rollout::apply(run, document, (&Target::Named(name), &BTreeSet::from([task.app])), host)).await
@@ -404,7 +432,7 @@ pub(crate) async fn settle_interrupted(docker: &Docker, claim: &Claim, apps: Opt
             if run.has_succeeded() {
                 continue;
             }
-            OptionFuture::from(is_over.then(|| kill(docker, &run.container))).await.transpose()?;
+            OptionFuture::from(is_over.then(|| docker.kill(&run.container))).await.transpose()?;
             let held = docker.container(&run.container).await?.and_then(|held| held.state);
             match held.map(|held| (held.status, held.exit_code)) {
                 Some((Some(ContainerStateStatusEnum::EXITED), Some(0))) => {
@@ -429,8 +457,11 @@ pub(crate) async fn run_again(claim: &Claim, address: &Address, request: &Reques
 async fn keep(claim: &Claim, address: &Address, request: &Request<Address>, next: Option<Attempt>) -> Result<(), DeploymentError> {
     let next = next.map(serde_json::to_value).transpose()?;
     let keeping = claim.record(address, |record| match next {
-        Some(receipt) => _ = record.intend(request.action, request.work.clone(), receipt, claim.begun()),
-        None => record.reject("its run is over, and the next one starts from the beginning".to_owned()),
+        Some(receipt) => record.intend(address, request.action, request.work.clone(), receipt, claim.begun()).map(drop),
+        None => {
+            record.reject("its run is over, and the next one starts from the beginning".to_owned());
+            Ok(())
+        }
     });
-    Ok(keeping.await?)
+    keeping.await?.map_err(Into::into)
 }

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use zirbana::errors::Site;
 use zirbana::machine::ProviderLocation::{Aws, Azure, Digitalocean, Google, Incus};
 use zirbana::machine::{ProviderLocation, ProviderScope, Reach, ServerConnection};
+use zirbana::project::Rename;
 use zirbana::{App, Document, Environment, project::DocumentError, provider::incus::Endpoint, reference::Address};
 use zirbana_project_tests::{decode, places::Places};
 
@@ -150,14 +151,17 @@ fn file_servers_receive_only_public_identity_urls() -> Result<(), DocumentError>
 // --- [ADDRESSES]
 
 #[test]
-fn renames_rewrite_recorded_app_and_resource_addresses() -> Result<(), DocumentError> {
+fn renames_rewrite_recorded_app_and_resource_addresses() -> Result<(), Box<dyn Error>> {
     let document = backend(
-        r#""apps":[{"id":"app:shop","source":{"node":{"path":"shop"}},"aliases":["app:store"],
+        r#""apps":[{"id":"app:shop","source":{"node":{"path":"shop"}},"aliases":["app:store"],"settings":{"label":"app:store"},
         "resources":{"db":{"postgres":{"aliases":["app:shop/database:main"]}},"views":{"cache":{"aliases":["app:store/cache:pages"]}}}}]"#,
     )?;
-    let recorded = json!({"app:store/database:main": {"reads": ["app:store/cache:pages", "app:store-2/database:main", "store"], "aliases": ["app:store"]}});
-    let current = json!({"app:shop/database:db": {"reads": ["app:shop/cache:views", "app:store-2/database:main", "store"], "aliases": ["app:store"]}});
-    assert_eq!(document.renames(None).rewritten(recorded), current);
+    let renames = document.renames(None);
+    let current = document.apps.into_iter().next().ok_or("shop")?;
+    let recorded = App { id: "app:store".parse()?, ..current.clone() };
+    assert_eq!(recorded.renamed(&renames), current);
+    let addresses = ["app:store/database:main", "app:store/cache:pages", "app:store-2/database:main"].into_iter().map(str::parse::<Address>).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(addresses.renamed(&renames), ["app:shop/database:db".parse()?, "app:shop/cache:views".parse()?, "app:store-2/database:main".parse()?]);
     Ok(())
 }
 

@@ -46,6 +46,18 @@ pub struct Startup<'names> {
 impl Startup<'_> {
     pub const CERTIFICATES: &str = "acme.json";
 
+    pub fn metrics_arguments() -> impl Iterator<Item = String> {
+        [
+            "--metrics.prometheus=true".to_owned(),
+            format!("--metrics.prometheus.entryPoint={}", Administration::ENTRY_POINT),
+            "--metrics.prometheus.addRoutersLabels=true".to_owned(),
+            "--metrics.prometheus.buckets=0.005,0.01,0.025,0.05,0.075,0.1,0.25,0.5,0.75,1,2.5,5,7.5,10".to_owned(),
+            "--metrics.prometheus.addEntryPointsLabels=false".to_owned(),
+            "--metrics.prometheus.addServicesLabels=false".to_owned(),
+        ]
+        .into_iter()
+    }
+
     pub fn arguments(&self) -> impl Iterator<Item = String> + '_ {
         let routes = self.routes;
         let resolver = self.resolver.iter().flat_map(move |Resolver { name, email, directory, http, https }| {

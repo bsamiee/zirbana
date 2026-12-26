@@ -31,7 +31,6 @@ use zirbana::project::Document;
 use zirbana::reference::{Address, Kind, Segment};
 use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Reply, Request, Shelf, Unplugged, google_key, online, reply};
 use zirbana_deployment::DeploymentError;
-use zirbana_deployment::development::guest::Needed;
 use zirbana_deployment::disclosure::Kept;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
@@ -50,7 +49,7 @@ use zirbana_project_tests::decode;
 use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Interruption, Reason};
 use zirbana_registry::{Credential, PinnedImage};
-use zirbana_state::{Files, Holder, Scope, StateFailure};
+use zirbana_state::{Files, Holder, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -98,15 +97,7 @@ fn reviewed(inventory: Inventory) -> Result<Plan, Box<dyn Error>> {
 }
 
 async fn placed(home: &Path, document: &Document, apps: &Apps) -> Result<Option<(Graph<Address, Value>, Selection)>, DeploymentError> {
-    let host = Host {
-        root: home.join("backend"),
-        home: home.to_owned(),
-        path: OsString::new(),
-        engine: Engine::read(home.join("engine"))?,
-        auth_config: None,
-        doppler_token: None,
-        started: Timestamp::now(),
-    };
+    let host = Host { root: home.join("backend"), secret_root: None, sql: None, home: home.to_owned(), path: OsString::new(), engine: Engine::read(home.join("engine"))?, started: Timestamp::now() };
     let proposal = Proposal::prepare(&Run::new("plan", host.started), document, &literal!(Name, "production"), apps, &host).await?;
     let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Parted { .. } | PlacementConflict::Count { .. });
     let is_separated = |unplaced: &PlanError| matches!(unplaced, PlanError::Conflicts(conflicts) if conflicts.iter().all(is_apart));
@@ -124,7 +115,8 @@ fn change(address: &str, action: Action, reason: Reason, work: Value, (interrupt
 
 fn edit(running: bool) -> Vec<Effect> {
     let settings = Map::from_iter([("cpus".to_owned(), json!(4))]);
-    guest(&Needed { needs_tools: false, change: Some(if running { zirbana_lima::Change::Restart(settings) } else { zirbana_lima::Change::Edit(settings) }) }, &[], false)
+    let change = if running { zirbana_lima::Change::Restart(settings) } else { zirbana_lima::Change::Edit(settings) };
+    guest(false, Some(&change), &[], &[])
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -215,11 +207,11 @@ fn planned_after(applied: &[Value], production: &Value, peer: impl Cloud + 'stat
     let home = TempDir::new_in("/tmp")?;
     let host = Host {
         root: home.path().to_owned(),
+        secret_root: None,
+        sql: None,
         home: home.path().to_owned(),
         path: env::var_os("PATH").unwrap_or_default(),
         engine: Engine::read(env::current_exe()?)?,
-        auth_config: None,
-        doppler_token: None,
         started: Timestamp::now(),
     };
     let declared = |environment: &Value| decode(&json!({ "schema": "<version>", "backend": "studio", "environments": [environment] }).to_string());
@@ -381,7 +373,7 @@ fn what_depends_on_an_unreachable_supplier_says_so_once_after_one_look() -> Outc
 // --- [LOCAL]
 
 #[rstest]
-#[case::start_of_a_stopped_guest(guest(&Needed { needs_tools: false, change: Some(zirbana_lima::Change::Start) }, &[], false), Reason::Stopped, Interruption::None)]
+#[case::start_of_a_stopped_guest(guest(false, Some(&zirbana_lima::Change::Start), &[], &[]), Reason::Stopped, Interruption::None)]
 #[case::edit_of_a_stopped_guest(edit(false), Reason::Declared(["cpus".to_owned()].into()), Interruption::None)]
 #[case::edit_of_a_running_guest(edit(true), Reason::Declared(["cpus".to_owned()].into()), Interruption::Service)]
 #[case::removal_beside_smaller_changes(
@@ -402,7 +394,7 @@ fn a_change_interrupts_as_much_as_the_worst_of_its_effects(#[case] effects: Vec<
 #[case::alone(json!([]), 0, &[])]
 #[case::beside_an_app_that_asks_for_sign_in(json!([{ "id": "app:desk", "source": { "node": { "path": "apps/desk" } }, "resources": { "login": { "identity": {} } } }]), 69, &["app:desk"])]
 fn a_local_plan_names_the_servers_and_databases_it_makes_while_docker_is_absent(#[case] beside: Value, #[case] status: i32, #[case] unresolved: &[&str]) -> Result<(), Box<dyn Error>> {
-    let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in("/tmp")?);
+    let (root, home) = (TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?, TempDir::new_in("/tmp")?);
     let shop = json!({ "id": "app:shop", "source": { "node": { "path": "apps/shop" } }, "resources": { "db": { "postgres": {} } } });
     let apps = iter::once(shop).chain(beside.as_array().cloned().unwrap_or_default()).collect::<Vec<_>>();
     let definition = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": "studio", "apps": apps });
@@ -456,10 +448,10 @@ fn a_plan_for_one_app_changes_all_it_includes_and_no_other_record(#[strategy = b
             let recording = claim.update(|state| {
                 for change in before.changes().filter(|change| change.recorded) {
                     let record = state.records.entry(change.address.clone()).or_default();
-                    record.intend(change.action, change.work.clone(), Value::Null, None);
+                    record.intend(&change.address, change.action, change.work.clone(), Value::Null, None)?;
                     record.complete(Outputs::default());
                 }
-                Ok::<_, StateFailure>(())
+                Ok::<_, DeploymentError>(())
             });
             recording.await?;
             claim.release().await?;

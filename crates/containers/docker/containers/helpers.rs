@@ -50,7 +50,7 @@ impl HelperContainer {
         Self::start(docker, namespace, body, None).await
     }
 
-    pub(crate) async fn in_network(docker: &Docker, namespace: &Namespace, network: String) -> Result<Self, DockerError> {
+    pub async fn in_network(docker: &Docker, namespace: &Namespace, network: String) -> Result<Self, DockerError> {
         Self::with_curl(docker, namespace, HostConfig { network_mode: Some(network), ..HostConfig::default() }).await
     }
 
@@ -66,7 +66,7 @@ impl HelperContainer {
         DockerError::cleaned(done, self.close().await)
     }
 
-    pub async fn close(self) -> Result<(), DockerError> { self.docker.unfenced().remove(self.id()).await }
+    pub async fn close(self) -> Result<(), DockerError> { self.docker.unfenced().remove_with(self.id(), true).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -90,8 +90,8 @@ impl Docker {
                 };
                 match started.await {
                     Ok(AttachContainerResults { input, output }) => break Ok(Attached { id, input, output }),
-                    Err(failure) if was_removed(&id, &failure) => cleanup.remove(&id).await?,
-                    Err(failure) => break DockerError::cleaned(Err(failure), cleanup.remove(&id).await),
+                    Err(failure) if was_removed(&id, &failure) => cleanup.remove_with(&id, true).await?,
+                    Err(failure) => break DockerError::cleaned(Err(failure), cleanup.remove_with(&id, true).await),
                 }
             }
         };

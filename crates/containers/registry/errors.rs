@@ -2,7 +2,7 @@ use std::io;
 
 use http::StatusCode;
 use itertools::Itertools;
-use oci_client::errors::OciDistributionError;
+use oci_client::errors::{OciDistributionError, OciErrorCode};
 use oci_spec::image::{Digest, Platform, Sha256Digest};
 
 use crate::credentials::{AuthConfig, CredentialError, Host};
@@ -54,7 +54,19 @@ impl RegistryError {
         }
     }
 
-    pub(crate) fn is_unauthorized(&self) -> bool { matches!(self.status(), Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) }
+    #[must_use]
+    pub fn is_unauthorized(&self) -> bool { matches!(self.status(), Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) }
+
+    #[must_use]
+    pub fn is_missing_manifest(&self) -> bool {
+        matches!(self, Self::Request { source, .. } if match source.as_ref() {
+            OciDistributionError::RegistryError { code: 404, envelope, .. } => !envelope.errors.is_empty() && envelope.errors.iter().all(|error| {
+                matches!(error.code, OciErrorCode::ManifestUnknown | OciErrorCode::NameUnknown | OciErrorCode::NotFound)
+            }),
+            OciDistributionError::ServerError { code: 404, url, .. } => reqwest::Url::parse(url).is_ok_and(|url| url.path().rsplit('/').nth(1) == Some("manifests")),
+            _ => false,
+        })
+    }
 
     pub(crate) fn is_rate_limited(&self) -> bool { self.status() == Some(StatusCode::TOO_MANY_REQUESTS) }
 

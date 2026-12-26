@@ -17,7 +17,7 @@ use zirbana_accounts::{
 };
 
 use super::{Capabilities, Claim, NAME, Networks, Reach, named};
-use crate::resources::{NatGateway, NatGatewayRequest, Network, NextHop, Occupant, Peering, PeeringRequest, Placement, State, Subnet, SubnetRequest, TimeoutSeconds};
+use crate::resources::{NatGateway, NatGatewayRequest, Network, NextHop, Occupant, Peering, PeeringRequest, Placement, Ports, Protocol, State, Subnet, SubnetRequest, TimeoutSeconds};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -88,6 +88,8 @@ impl Networks for Team {
             Claim::Subnet(range, _) if !is_private(&range) => unplaced,
             Claim::NatGateway(_, nat) if nat.source == Source::Create && (nat.size.is_none() || nat.addresses.len() > 1) => Refusal::Invalid("a new one needs a size and takes one fixed address"),
             Claim::Route { destination, .. } if destination.addr().is_ipv6() => Refusal::Unsupported("a route leads to an IPv4 range"),
+            Claim::Ingress(rule) if matches!(rule.protocol, Protocol::Tcp(Ports { first: 0, last: 0 }) | Protocol::Udp(Ports { first: 0, last: 0 })) =>
+                Refusal::Unsupported("DigitalOcean uses port zero to select all ports"),
             _ => return None,
         })
     }

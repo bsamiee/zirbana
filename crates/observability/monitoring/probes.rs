@@ -18,6 +18,7 @@ use tokio_rustls::{TlsConnector, rustls::client::Resumption, rustls::crypto::aws
 use url::{Host, Position};
 use x509_cert::{Certificate, der::Decode};
 
+use crate::InvalidSetting;
 use crate::timing::{Interval, format_duration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -31,6 +32,7 @@ pub struct Probe<'name> {
     timeout: Duration,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[display("{namespace}/{environment} · {name} at {location}")]
 pub struct ProbeIdentity<'name> {
@@ -70,19 +72,23 @@ enum Connection {
     Socket(Address, Option<(Arc<ClientConfig>, ServerName<'static>)>),
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize)]
 pub struct Check<'name> {
     pub probe: ProbeIdentity<'name>,
     pub endpoint: String,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub started: Timestamp,
     pub elapsed: Duration = Duration::ZERO,
     pub method: Option<String> = None,
     pub status: Option<u16> = None,
     pub peer: Option<IpAddr> = None,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub certificate_expires: Option<Timestamp> = None,
     pub failure: Option<Failure> = None,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Failure {
     pub kind: String,
@@ -95,17 +101,6 @@ pub struct CheckResult {
     pub elapsed: Duration,
     pub failure: Option<String>,
     pub certificate_expires: Option<Timestamp>,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("{setting} {reason}")]
-pub struct InvalidSetting {
-    pub setting: &'static str,
-    pub reason: String,
-}
-
-impl InvalidSetting {
-    pub(crate) fn new(setting: &'static str, reason: impl Into<String>) -> Self { Self { setting, reason: reason.into() } }
 }
 
 impl From<ProbeIdentity<'_>> for BTreeMap<String, String> {

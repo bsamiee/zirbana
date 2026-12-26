@@ -6,6 +6,7 @@ use email_address::{EmailAddress, Options};
 use http::uri::PathAndQuery;
 use itertools::Itertools;
 use percent_encoding::percent_decode_str;
+use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::app::App;
@@ -46,13 +47,13 @@ impl Route {
     const fn is_direct(&self) -> bool { matches!(self, Self { target: Target::Declared(_), visibility: Visibility::Public, edge: None, .. }) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Hostname {
     pub zone: DnsZone,
     pub fqdn: Domain,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Addressed {
     pub address: Hostname,
     #[serde(flatten)]

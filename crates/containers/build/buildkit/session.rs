@@ -1,18 +1,19 @@
 use core::future::ready;
 use std::{collections::BTreeMap, error::Report, io, sync::Arc};
 
-use bollard_buildkit_proto::moby::buildkit::secrets::v1::secrets_server::{Secrets, SecretsServer};
+use bollard_buildkit_proto::moby::buildkit::secrets::v1::secrets_server::{self, Secrets, SecretsServer};
 use bollard_buildkit_proto::moby::buildkit::secrets::v1::{GetSecretRequest, GetSecretResponse};
-use bollard_buildkit_proto::moby::filesync::v1::auth_server::{Auth, AuthServer};
-use bollard_buildkit_proto::moby::filesync::v1::file_sync_server::{FileSyncServer, SERVICE_NAME};
+use bollard_buildkit_proto::moby::filesync::v1::auth_server::{self, Auth, AuthServer};
+use bollard_buildkit_proto::moby::filesync::v1::file_sync_server::{self, FileSyncServer};
 use bollard_buildkit_proto::moby::filesync::v1::{
     CredentialsRequest, CredentialsResponse, FetchTokenRequest, FetchTokenResponse, GetTokenAuthorityRequest, GetTokenAuthorityResponse, VerifyTokenAuthorityRequest, VerifyTokenAuthorityResponse,
 };
 use bollard_buildkit_proto::{moby::buildkit::v1::BytesMessage, moby::buildkit::v1::control_client::ControlClient};
 use bytes::Bytes;
-use futures::{SinkExt, TryFutureExt, TryStreamExt, channel::mpsc};
+use futures::{SinkExt, StreamExt, TryStreamExt, channel::mpsc, future::BoxFuture};
+use hyper::rt::Executor;
 use hyper::server::conn::http2;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use secrecy::{ExposeSecret, SecretString};
 use tokio_util::io::{CopyToBytes, SinkWriter, StreamReader};
@@ -23,6 +24,13 @@ use super::file_sync::FileTree;
 use crate::errors::BuildError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Requests(mpsc::UnboundedSender<BoxFuture<'static, ()>>);
+
+impl<F: Future<Output = ()> + Send + 'static> Executor<F> for Requests {
+    fn execute(&self, request: F) { drop(self.0.unbounded_send(Box::pin(request))) }
+}
 
 #[derive(Clone)]
 pub(super) struct Session {
@@ -59,23 +67,34 @@ impl Secrets for Session {
 }
 
 impl Session {
-    pub(super) async fn serve(self, id: &str, files: FileTree, mut client: ControlClient<Channel>) -> Result<impl Future<Output = ()>, BuildError> {
+    pub(super) async fn serve(self, id: &str, files: FileTree, mut client: ControlClient<Channel>) -> Result<impl Future<Output = Status> + use<>, BuildError> {
         const WINDOW: u32 = i32::MAX.cast_unsigned();
         let (sender, outgoing) = mpsc::channel(1);
         let mut request = Request::new(outgoing);
         let metadata = request.metadata_mut();
         metadata.insert("x-docker-expose-session-uuid", id.parse().map_err(io::Error::other)?);
-        metadata.insert("x-docker-expose-session-grpc-method", format!("/{SERVICE_NAME}/DiffCopy").parse().map_err(io::Error::other)?);
+        for (service, method) in [(file_sync_server::SERVICE_NAME, "DiffCopy"), (auth_server::SERVICE_NAME, "Credentials"), (secrets_server::SERVICE_NAME, "GetSecret")] {
+            metadata.append("x-docker-expose-session-grpc-method", format!("/{service}/{method}").parse().map_err(io::Error::other)?);
+        }
         let incoming = client.session(request).await.map_err(|refused| BuildError::Connection(Box::new(refused)))?.into_inner();
         let reader = StreamReader::new(incoming.map_ok(|message: BytesMessage| Bytes::from(message.data)).map_err(io::Error::other));
         let sink = sender.sink_map_err(io::Error::other).with(|bytes: Bytes| ready(Ok::<_, io::Error>(BytesMessage { data: bytes.into() })));
         let writer = SinkWriter::new(CopyToBytes::new(sink));
         let (_, health) = tonic_health::server::health_reporter();
         let routes = Routes::new(health).add_service(FileSyncServer::new(files)).add_service(AuthServer::new(self.clone())).add_service(SecretsServer::new(self));
-        let mut http = http2::Builder::new(TokioExecutor::new());
+        let (requests, dispatched) = mpsc::unbounded();
+        let mut http = http2::Builder::new(Requests(requests));
         http.initial_connection_window_size(WINDOW);
         let session = http.serve_connection(TokioIo::new(tokio::io::join(reader, writer)), TowerToHyperService::new(routes));
-        Ok(session.unwrap_or_else(|ended| tracing::warn!(error = %Report::new(ended), "the session of a build ended before it")))
+        Ok(async move {
+            tokio::select! {
+                result = session => match result {
+                    Ok(()) => Status::unavailable("BuildKit closed the build session"),
+                    Err(error) => Status::from_error(Box::new(error)),
+                },
+                () = dispatched.for_each_concurrent(None, core::convert::identity) => Status::unavailable("BuildKit stopped requesting build inputs"),
+            }
+        })
     }
 }
 

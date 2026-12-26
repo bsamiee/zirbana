@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, error::Report, sync::Arc};
 
 use oci_spec::image::{Arch, Os};
 use procfs_core::PressureRecord;
+use schemars::JsonSchema;
 use serde::{Serialize, Serializer};
 use serde_with::SerializeDisplay;
 use uuid::Uuid;
@@ -22,8 +23,22 @@ pub mod storage;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, JsonSchema)]
+#[schemars(with = "Reading<T>")]
 pub struct Fact<T>(pub Result<T, Arc<MachineError>>);
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(rename = "Reading_of_{T}")]
+pub enum Reading<T> {
+    Measured(T),
+    Unavailable(UnavailableReading),
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnavailableReading {
+    pub error: String,
+}
 
 impl<T> Fact<T> {
     fn and_then<U>(&self, read: impl FnOnce(&T) -> Result<U, MachineError>) -> Fact<U> { Fact(self.0.as_ref().map_err(Arc::clone).and_then(|value| read(value).map_err(Arc::new))) }
@@ -37,10 +52,12 @@ impl<T: Serialize> Serialize for Fact<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { outcome(&self.0, serializer) }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Host {
+    #[schemars(with = "String")]
     pub architecture: Arch,
+    #[schemars(with = "String")]
     pub operating_system: Os,
     pub kernel: String,
     pub distribution: Fact<Distribution>,
@@ -79,14 +96,14 @@ impl fmt::Display for Host {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Distribution {
     pub id: Option<String>,
     pub version: Option<String>,
     pub name: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Memory {
     #[serde(rename = "totalBytes")]
     pub total: NonZero<u64>,
@@ -96,7 +113,7 @@ pub struct Memory {
     pub swap: Option<Swap>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Swap {
     #[serde(rename = "totalBytes")]
     pub total: NonZero<u64>,
@@ -104,7 +121,8 @@ pub struct Swap {
     pub free: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, SerializeDisplay, strum::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, SerializeDisplay, strum::Display, JsonSchema)]
+#[schemars(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub enum PressureResource {
     Cpu,
@@ -112,14 +130,16 @@ pub enum PressureResource {
     Io,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Pressure {
+    #[schemars(with = "BTreeMap<String, f64>")]
     pub some: PressureRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<BTreeMap<String, f64>>")]
     pub full: Option<PressureRecord>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Activity {
     pub uptime_seconds: Fact<f64>,
@@ -129,7 +149,7 @@ pub struct Activity {
     pub filesystems: Fact<Vec<Filesystem>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DiskActivity {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,7 +160,7 @@ pub struct DiskActivity {
     pub written_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct InterfaceActivity {
     pub received_bytes: u64,
@@ -164,9 +184,10 @@ impl Host {
 
 pub fn outcome<T: Serialize, E: core::error::Error, S: Serializer>(outcome: &Result<T, E>, serializer: S) -> Result<S::Ok, S::Error> {
     match outcome {
-        Ok(value) => value.serialize(serializer),
-        Err(error) => serializer.collect_map([("error", Report::new(error).to_string())]),
+        Ok(value) => Reading::Measured(value),
+        Err(error) => Reading::Unavailable(UnavailableReading { error: Report::new(error).to_string() }),
     }
+    .serialize(serializer)
 }
 
 fn platform([operating_system, kernel, machine]: [&str; 3]) -> (Os, String, Arch) { (Os::from(&*operating_system.to_ascii_lowercase()), kernel.to_owned(), architecture(machine)) }

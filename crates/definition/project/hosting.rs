@@ -2,23 +2,25 @@
 
 use core::cell::LazyCell;
 use core::num::NonZero;
+use std::collections::BTreeMap;
 
 use ipnet::IpNet;
 use nonempty_collections::NEVec;
 use serde_json::{Map, json};
 
 use crate::app::App;
-use crate::app::process::Cpus;
 use crate::decoding::{Either, OneOrMore};
 use crate::environment::Scope;
 use crate::errors::{Refusal, Site, grouped, listed, repeated};
 use crate::names::VariableName;
 use crate::network::host_bits;
 use crate::provider::{ObjectStorage, ProviderName, aws, azure, digitalocean, google};
-use crate::quantities::Size;
+use crate::quantities::{Cpus, Size};
 use crate::reference::{Address, Id, Kind, Origin, ProcessReference, ResourceOptions, Segment};
+use crate::resource::postgres;
 use crate::resource::queue::Role;
 use crate::schema::{Annotation, builder, record, words};
+use crate::values::SettingValue;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,7 +46,6 @@ pub enum ServiceKind {
     Queue,
     Process,
     ReverseProxy,
-    SecretStore,
     #[from]
     #[serde(untagged)]
     Resource(ResourceKind),
@@ -55,7 +56,7 @@ impl ServiceKind {
     pub const fn server(self) -> Self {
         match self {
             Self::Queue | Self::Resource(ResourceKind::Stream) => Self::Resource(ResourceKind::Postgres),
-            Self::Resource(_) | Self::Process | Self::ReverseProxy | Self::SecretStore => self,
+            Self::Resource(_) | Self::Process | Self::ReverseProxy => self,
         }
     }
 }
@@ -107,10 +108,6 @@ pub enum HostedService {
     #[schemars(description = "Cloudflare R2 for app object storage. Provisioning is unavailable.", transform = builder(&[]))]
     #[display("cloudflare.objectStorage")]
     CloudflareR2 {},
-    #[serde(rename = "doppler.project")]
-    #[schemars(description = "A Doppler project named for the backend with one config per environment.", transform = builder(&[]))]
-    #[display("doppler.project")]
-    DopplerProject {},
 }
 
 #[record(Copy, PartialOrd, Ord, derive_more::Display, derive_more::From)]
@@ -145,7 +142,6 @@ impl HostedService {
                 Terms { serves: postgres, size: Some(size), admits: Some(admits.as_slice()), credential: credential.as_ref() },
             Self::AwsObjectStorage(ObjectStorage { credential, .. }) | Self::DigitaloceanSpaces(ObjectStorage { credential, .. }) => Terms { serves: bucket, credential: credential.as_ref(), .. },
             Self::CloudflareR2 {} => Terms { serves: bucket, .. },
-            Self::DopplerProject {} => Terms { serves: ServiceKind::SecretStore, .. },
         }
     }
 
@@ -177,6 +173,14 @@ pub struct Instance {
     pub serves: Option<NEVec<Address>> = None,
     #[schemars(description = "Hosted service that runs this instance. Omit to use the hosted service of the environment or backend for the category, or a machine.")]
     pub hosted: Option<HostedService> = None,
+    #[schemars(description = "Memory requested and limited for the self-hosted server. Omit for its default allocation.")]
+    pub memory: Option<Size> = None,
+    #[schemars(description = "CPUs requested and limited for the self-hosted server. Omit for no limit.")]
+    pub cpus: Option<Cpus> = None,
+    #[schemars(description = "Named volume for the self-hosted server's data directory.")]
+    pub volume: Option<Id<{ Kind::Volume }>> = None,
+    #[schemars(description = "Startup settings of the selected self-hosted engine. PostgreSQL settings replace environment values of the same name.")]
+    pub settings: BTreeMap<String, SettingValue> = BTreeMap::new(),
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
     #[serde(flatten)]
@@ -188,7 +192,7 @@ pub struct Instance {
 #[record]
 #[schemars(description = "Placement rule for a workload or service instance, including its eligible machines, replica count and process size.", transform = builder(&["workload"]))]
 pub struct Place {
-    #[schemars(description = "Process, container, daemon, named instance, or resource category to place.")]
+    #[schemars(description = "Process, container, daemon, volume, named instance, or resource category to place.")]
     pub workload: Workload,
     #[schemars(description = "Eligible machines. Omit to use every machine in the environment. An instance with `hosted` takes no machine.")]
     #[schemars(with = "Option<Either<Id<{ Kind::Machine }>, Vec<Id<{ Kind::Machine }>>>>")]
@@ -212,7 +216,7 @@ pub enum Workload {
     #[display("`{_0}`")]
     Service(ResourceKind),
     #[display("`{_0}`")]
-    Declared(#[schemars(transform = Annotation::Reference(vec!["process", "container", "daemon", "instance"]))] Address),
+    Declared(#[schemars(transform = Annotation::Reference(vec!["process", "container", "daemon", "instance", "volume"]))] Address),
 }
 
 impl<T> From<T> for Workload
@@ -254,6 +258,8 @@ pub(crate) fn check_instances<'app>(root: &Site, instances: &[Instance], apps: i
         grouped::<_, _, Vec<_>>(queues)
     });
     let rows = root.rows("instances", instances);
+    let settings = rows.clone().filter(|(_, instance)| matches!(instance.service, ResourceKind::Postgres | ResourceKind::Stream));
+    let settings = settings.flat_map(|(at, instance)| postgres::check_settings(at.key("settings"), &instance.settings));
     let serving = rows.clone().flat_map(|(at, instance)| at.rows("serves", instance.serves.iter().flatten()).map(move |(at, serve)| (at, instance, serve)));
     let unserved = serving.clone().filter_map(|(at, Instance { id, service, .. }, serve)| {
         let reason = match serve.segments() {
@@ -274,7 +280,7 @@ pub(crate) fn check_instances<'app>(root: &Site, instances: &[Instance], apps: i
     let twice = repeated(serving.map(|(at, instance, serve)| ((instance.service, serve), at)), |(service, serve)| format!("`{serve}` already has a `{service}` instance"));
     let general = rows.filter(|(_, instance)| instance.serves.is_none()).map(|(at, instance)| (instance.service, at));
     let general = repeated(general, |service| format!("another `{service}` instance already takes what no `serves` names"));
-    unserved.chain(twice).chain(general).collect()
+    unserved.chain(twice).chain(general).chain(settings).collect()
 }
 
 pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
@@ -300,7 +306,7 @@ fn check_place(scope: &Scope<'_>, at: &Site, Place { workload, on, replicas, mem
         },
         (Workload::Service(_), None) => (None, false),
         (Workload::Declared(address), None) => match address.segments() {
-            [Segment::Container(_) | Segment::Daemon(_) | Segment::Instance(_)] => (scope.absent(address.clone()), false),
+            [Segment::Container(_) | Segment::Daemon(_) | Segment::Instance(_) | Segment::Volume(_)] => (scope.absent(address.clone()), false),
             _ => (Some(format!("`{address}` is no process, container, daemon or instance")), false),
         },
     };

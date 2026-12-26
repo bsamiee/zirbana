@@ -6,6 +6,7 @@ use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::{net::UnixStream, process::Command};
 use zirbana_filesystem::{Download, DownloadError, downloads::Artifact, existing};
@@ -20,7 +21,21 @@ pub enum Status {
     Uninitialized,
     Stopped,
     Running,
+    Degraded,
     Outdated,
+}
+
+#[derive(Deserialize)]
+struct Event {
+    status: Agent,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Agent {
+    running: bool,
+    degraded: bool,
+    exiting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +86,7 @@ pub struct Lima {
 impl Lima {
     pub const PROGRAM: &str = "bin/limactl";
 
-    pub async fn install(root: &Path) -> Result<(), LimaError> {
+    fn release() -> Result<(String, [u8; 32]), LimaError> {
         const VERSION: &str = "2.3.2";
         const BUILD: Option<(&str, [u8; 32])> = cfg_select! {
             all(target_os = "macos", target_arch = "aarch64") => Some(("arm64", hex_literal::hex!("40fcf4757d218735382c25ac69b82eb6cff87e85f55eb476352372080d92cf51"))),
@@ -79,8 +94,17 @@ impl Lima {
             _ => None,
         };
         let (processor, sha256) = BUILD.ok_or(LimaError::UnsupportedPlatform)?;
-        let url = format!("https://github.com/lima-vm/lima/releases/download/v{VERSION}/lima-{VERSION}-Darwin-{processor}.tar.gz");
-        Download { url: &url, sha256 }.install(Artifact::Archive { root, executable: Path::new(Self::PROGRAM) }).await.map_err(LimaError::Download)
+        Ok((format!("https://github.com/lima-vm/lima/releases/download/v{VERSION}/lima-{VERSION}-Darwin-{processor}.tar.gz"), sha256))
+    }
+
+    pub async fn is_installed(root: &Path) -> Result<bool, LimaError> {
+        let (url, sha256) = Self::release()?;
+        Ok(Download { url: &url, sha256 }.is_installed(Artifact::Archive { root, executable: Path::new(Self::PROGRAM) }).await?)
+    }
+
+    pub async fn install(root: &Path) -> Result<(), LimaError> {
+        let (url, sha256) = Self::release()?;
+        Ok(Download { url: &url, sha256 }.install(Artifact::Archive { root, executable: Path::new(Self::PROGRAM) }).await?)
     }
 
     pub fn new(program: PathBuf, home: PathBuf, path: &OsStr) -> Result<Self, LimaError> {
@@ -111,17 +135,31 @@ impl Lima {
         let decode_error = |source| LimaError::Decode { instance: name.to_owned(), source: Box::new(source) };
         let Some(template) = read("lima.yaml").await?.as_deref().map(serde_saphyr::from_slice).transpose().map_err(decode_error)? else { return Ok(None) };
         let (reported, agent_pid) = serde_saphyr::from_slice::<(String, u32)>(&self.run(&["list", "--format", FORMAT, name], &[]).await?).map_err(decode_error)?;
-        let is_ready = async {
-            let is_running = |line: &[u8]| serde_saphyr::from_slice::<Value>(line).is_ok_and(|event| event.pointer("/status/running") == Some(&Value::Bool(true)));
-            Ok::<_, io::Error>(read("ha.stdout.log").await?.as_deref().and_then(|log| log.trim_ascii_end().rsplit(|&byte| byte == b'\n').next()).is_some_and(is_running))
-        };
         let status = match reported.as_str() {
-            "Running" if !is_ready.await? => None,
-            "Running" if modified("ha.pid").await? < modified("lima.yaml").await? => Some(Status::Outdated),
-            "Running" => Some(Status::Running),
-            _ if agent_pid > 0 && !UnixStream::connect(folder.join("ha.sock")).await.is_err_and(|source| source.kind() == ErrorKind::ConnectionRefused) => None,
-            _ if modified("image").await?.or(modified("disk").await?).is_some() => Some(Status::Stopped),
-            _ => Some(Status::Uninitialized),
+            "Running" if agent_pid > 0 => {
+                let event = read("ha.stdout.log").await?.and_then(|log| {
+                    let line = log.trim_ascii_end().rsplit(|&byte| byte == b'\n').next()?;
+                    let mut json = serde_json::Deserializer::from_slice(line);
+                    let event: Event = serde_path_to_error::deserialize(&mut json).ok()?;
+                    json.end().ok().map(|()| event)
+                });
+                match event.map(|event| event.status) {
+                    Some(Agent { running: true, exiting: false, degraded }) =>
+                        modified("ha.pid").await?.zip(modified("lima.yaml").await?).map(|(started, edited)| match (degraded, started < edited) {
+                            (true, _) => Status::Degraded,
+                            (false, true) => Status::Outdated,
+                            (false, false) => Status::Running,
+                        }),
+                    _ => None,
+                }
+            }
+            "Stopped" | "Broken" if agent_pid == 0 || UnixStream::connect(folder.join("ha.sock")).await.is_err_and(|source| source.kind() == ErrorKind::ConnectionRefused) => {
+                match modified("image").await? {
+                    None if modified("disk").await?.is_none() => Some(Status::Uninitialized),
+                    _ => Some(Status::Stopped),
+                }
+            }
+            _ => None,
         }
         .ok_or_else(|| LimaError::Busy { instance: name.to_owned() })?;
         Ok(Some(Instance { status, template }))
@@ -140,6 +178,7 @@ impl Lima {
                 set("edit", settings).await?;
                 self.start(name).await
             }
+            Change::Restart(settings) if settings.is_empty() => self.restart(name).await,
             Change::Restart(settings) => set("restart", settings).await,
             Change::Unchanged => Ok(()),
         }
@@ -149,7 +188,7 @@ impl Lima {
 
     pub async fn stop(&self, name: &str) -> Result<(), LimaError> { self.run(&["stop", name], &[]).await.map(drop) }
 
-    pub async fn restart(&self, name: &str) -> Result<(), LimaError> { self.run(&["restart", name], &[]).await.map(drop) }
+    pub async fn restart(&self, name: &str) -> Result<(), LimaError> { self.run(&["restart", "--tty=false", name], &[]).await.map(drop) }
 
     pub async fn remove(&self, name: &str) -> Result<(), LimaError> { self.run(&["delete", "--force", name], &[]).await.map(drop) }
 

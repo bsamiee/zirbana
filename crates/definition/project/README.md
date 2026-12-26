@@ -4,6 +4,15 @@
 
 ## [01]-[DEFINE]
 
+Pin the definition library to a revision of the repository in `Cargo.toml`:
+
+```toml
+[dependencies]
+zirbana = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+```
+
+Use the same revision for the other Zirbana libraries you select.
+
 ```rust
 #![feature(default_field_values)]
 
@@ -25,6 +34,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `compile` returns every broken [rule](../../../docs/design/definition.md) at once. Each `Project` has passed them all, but can still ask for something [no deployment supplies](../../../docs/SHAPE.md#02-unsupported_choices).
 
 Fields are public, and `#![feature(default_field_values)]` fills those you leave out, as in `Queue { name, .. }`. `App::connections` lists the variables that each resource gives an app.
+
+Use `values::ProgramValue` in a program's `env`. A `ConnectionField` selects a field from `App::connection` by key. Omit its app to select a resource of the current app. `App::environment` combines app variables with the overrides of one process. `ProgramValue::parts` walks nested joins in order.
 
 Definitions that the `zirbana` command runs are in TypeScript or Python. Pass a document made in Rust to [`zirbana-deployment`](../../infrastructure/deployment/README.md).
 
@@ -56,7 +67,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-`decode` accepts documents of its own version alone, so update the SDK and this crate together. It stops at the first unknown field or malformed value, and `SourceMap::shape` finds the line of that error. Rows of `positions.json` are a path, a file and a line, as in `[["apps", 0], "backend.ts", 12]`.
+`decode` accepts documents from [compatible SDK versions](../../../docs/design/definition.md). It stops at the first unknown field or malformed value, and `SourceMap::shape` finds the line of that error. Rows of `positions.json` are a path, a file and a line, as in `[["apps", 0], "backend.ts", 12]`.
 
 `Document::schema` returns a JSON Schema for editors and code generators such as [`zirbana-bindings`](../bindings/README.md). It describes the form alone, so a document that fits it can still break a rule of `compile`.
 
@@ -64,4 +75,4 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 If your program records what it made, store the `reference::Address` of each declaration, such as `app:shop/database:db`. `Document::declarations` lists them for an environment, with their protection and the ID at the supplier. To name an object that another backend recorded, store a `reference::RecordedAddress`, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. It ends with the ID of the revision. No definition takes one.
 
-Addresses change when somebody renames a declaration and states the old one in `aliases`. Apply `Document::renames` to your records before you compare them with a new document. Otherwise a renamed database looks like a removed one beside a new, empty one, and your program could delete its data. `Renames::current` translates one address, and `Renames::rewritten` each address in a JSON value.
+When a declaration lists former addresses in `aliases`, use `Document::renames` before comparing records with the new document. Otherwise a renamed database looks like a removed one beside a new, empty one. `Renames::current` translates one address. Import `project::Rename` to call `renamed` on an app or environment. It updates typed references and preserves literal text, resource keys and former addresses.

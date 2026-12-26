@@ -14,6 +14,8 @@ with recursive extension_members(classid, oid) as (
 select array(select distinct (select option_value from pg_db_role_setting, pg_options_to_table(setconfig)
                               where setdatabase = d.oid and pg_get_userbyid(setrole)::text = name and option_name = 'temp_file_limit')
              from unnest($1) name) as temp_file_limits,
+       (select coalesce(jsonb_object_agg(lower(option_name), option_value), '{}')
+        from pg_db_role_setting, pg_options_to_table(setconfig) where setdatabase = d.oid and setrole = 0) as settings,
        (select coalesce(jsonb_object_agg(extname, extversion), '{}') from pg_extension) as extensions,
        coalesce(case when d.datcollversion <> pg_database_collation_actual_version(d.oid) then d.datcollversion end,
                 (select min(version) from collations where version <> pg_collation_actual_version(oid))) as outdated_collation,

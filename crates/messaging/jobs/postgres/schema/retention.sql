@@ -28,17 +28,24 @@ begin
     update jobs.installation set clock_offset = ahead, clock_read_at = clock + ahead, floor_sampled_at = clock + ahead, floor_writers = writers;
 end $$;
 
-create or replace function jobs.delete_expired(out deleted_jobs int, out deleted_signals int, out deleted_messages int, out deleted_records int) language plpgsql set enable_seqscan = off as $$
+create or replace function jobs.delete_expired(out deleted_jobs int, out deleted_signals int, out deleted_messages int, out deleted_records int, out deleted_keys int) language plpgsql set enable_seqscan = off as $$
 declare
     clock constant timestamptz := jobs.now();
 begin
     delete from jobs.worker_version v where v.present_until < clock;
+    delete from jobs.draining_worker w where w.shutdown_until <= clock;
+    delete from jobs.key_claim c using (
+        select c.queue, c.key from jobs.key_claim c where c.expires_at <= statement_timestamp() order by c.expires_at limit 1000 for update skip locked
+    ) due where (c.queue, c.key) = (due.queue, due.key);
+    get diagnostics deleted_keys = row_count;
     with finished as (select j.id from jobs.queue q cross join lateral (
                           select j.id from jobs.job j where j.queue = q.name and j.outcome < 'failed'
                              and j.finished_at <= statement_timestamp() - case when q.stream then interval '1 minute' else q.retention end
+                             and (j.outcome = 'done' or not exists (select from jobs.pending_effects(j.id)))
                           order by j.finished_at limit 1000 for update skip locked) j),
          dead as (select j.id from jobs.queue q cross join lateral (
-                      select j.id from jobs.job j where j.queue = q.name and j.outcome >= 'failed' and j.finished_at <= statement_timestamp() - q.retention
+                      select j.id from jobs.job j where j.queue = q.name and j.outcome >= 'failed' and j.dead_letter_released_at is not null
+                          and not jobs.retained_dead(j.id, j.outcome, j.finished_at, j.dead_letter_released_at, q.retention)
                       order by j.finished_at limit 1000 for update skip locked) j)
     delete from jobs.job j where j.id = any(array(table finished union all table dead));
     get diagnostics deleted_jobs = row_count;
@@ -49,10 +56,14 @@ begin
                     when matched and d.is_needed then update set expires_at = clock + d.retention
                     when matched then delete returning merge_action() as action)
     select count(*) filter (where j.action = 'DELETE') into deleted_signals from judged j;
-    with gone as (delete from jobs.outbox o where o.acknowledged_at < statement_timestamp() - coalesce(o.retention, '0') and o.id = any(array(
-                      select w.id from jobs.queue q cross join lateral (
-                          select w.id from jobs.outbox w where w.queue = q.name and w.conflicted_at is null order by w.position limit 1000) w)) returning o.queue, o.position),
-         pruned as (update jobs.queue q set pruned_through = greatest(q.pruned_through, g.position) from (select queue, max(position) as position from gone group by queue) g where q.name = g.queue)
+    with gone as (delete from jobs.outbox o where o.id = any(array(
+                      select w.id from jobs.outbox w where w.acknowledged_at is not null
+                          and (w.acknowledged_at at time zone 'UTC') + coalesce(w.retention, '0') < statement_timestamp() at time zone 'UTC'
+                      order by (w.acknowledged_at at time zone 'UTC') + coalesce(w.retention, '0') limit 1000 for update skip locked))
+                  returning o.queue, o.position, o.accepted_position),
+         pruned as (update jobs.queue q set pruned_through = greatest(q.pruned_through, g.position),
+                      pruned_accepted_position = case when q.pruned_through = 0 or q.pruned_accepted_position is not null then greatest(q.pruned_accepted_position, g.accepted, 0) end
+                    from (select queue, max(position) as position, max(accepted_position) as accepted from gone group by queue) g where q.name = g.queue)
     select count(*) into deleted_messages from gone;
     with due as (select h.name as stream, r.position from jobs.stream h join jobs.queue q on q.name = h.name cross join lateral (
                      select a.position from (
@@ -76,7 +87,7 @@ begin
         return idle;
     end if;
     perform jobs.advance_visibility_floor();
-    select greatest(d.deleted_jobs, d.deleted_signals, d.deleted_messages, d.deleted_records) into most from jobs.delete_expired() d;
+    select greatest(d.deleted_jobs, d.deleted_signals, d.deleted_messages, d.deleted_records, d.deleted_keys) into most from jobs.delete_expired() d;
     appended := (select sum(jobs.append_records(h.name)) from jobs.stream h);
     begin
         perform set_config('lock_timeout', '100ms', true);

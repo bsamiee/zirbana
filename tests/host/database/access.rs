@@ -8,21 +8,27 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Deserialize;
 use sqlx::postgres::{PgConnectOptions, PgListener};
-use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
 use tokio::time::timeout;
+use zirbana::decoding::read;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::reference::Kind;
+use zirbana_deployment::continuity::Database;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::requests::access::{Connect, Exec};
 use zirbana_deployment::requests::{Command, Operation, Streams, defined};
 use zirbana_deployment::rollout;
+use zirbana_jobs::postgres::schema::Schema;
+use zirbana_jobs::{DeadLetter, NewJob, Outcome, Postgres, WorkerConfig};
+use zirbana_jobs_tests::work;
 use zirbana_placement::catalog::instance;
 use zirbana_terminal::process::ExitStatus;
 
 use super::server::login;
+use crate::support::endpoint::docker_host;
 use crate::support::services::{LocalServices, endpoints};
-use crate::support::session;
+use crate::support::{ENGINE, session, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -122,12 +128,44 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
         let (host, mut stdout, mut stderr) = (self.host(), Vec::new(), Vec::new());
         let ended = Box::pin(exec.execute(&Run::new(Exec::NAME, host.started), &host, Some(Streams { stdout: &mut stdout, stderr: &mut stderr }))).await?;
         match ended {
-            Ok(ExitStatus::Exited(0)) => Ok(zirbana::decoding::read(&stdout)?),
+            Ok(ExitStatus::Exited(0)) => Ok(read(&stdout)?),
             _ => Err(format!("{app} printed no connections: {ended:?}\n{}", String::from_utf8_lossy(&stderr)).into()),
         }
     }
 
     fn resource(&self, request: &str) -> Result<&Resource, String> { self.resources.get(request).ok_or_else(|| format!("no app holds {request}")) }
+
+    async fn replay_by_order(&self) -> Result<(), Box<dyn Error>> {
+        #[derive(Deserialize)]
+        struct Found {
+            databases: [Location; 1],
+        }
+        #[derive(Deserialize)]
+        struct Location {
+            database: Database,
+            result: [DeadLetter; 1],
+        }
+
+        let host = self.host();
+        let queue = async |args: &[&str]| -> Result<String, Box<dyn Error>> {
+            let mut engine = tokio::process::Command::new(ENGINE);
+            engine.arg("queue").args(args).arg("--json").current_dir(&host.root).env("HOME", &host.home).env("DOCKER_HOST", docker_host()?);
+            succeeded(engine.kill_on_drop(true).output().await?)
+        };
+        let mut sender = PgConnection::connect(&self.resource("notify.outgoing")?.url).await?;
+        let receiver = PgPool::connect(&self.resource("media.inbox")?.url).await?;
+        let worker = Postgres::new(receiver, Schema::default()).queue("uploads".to_owned(), WorkerConfig::default());
+        let order = "order-7";
+        let id = Schema::default().send(&mut sender, "uploads", &NewJob::new(&7)?.with_key(order.to_owned())).await?;
+        worker.complete(work(&worker).await?.lease.completion(Outcome::Failed { reason: None })).await?;
+        let found = queue(&["dead", "app:api/queue:outgoing", "--key", order]).await?;
+        let Found { databases: [Location { database, result: [letter] }] } = read(found.as_bytes())?;
+        assert_eq!((database.name.as_str(), letter.id, letter.key.as_deref()), ("media_store", id, Some(order)), "the receiver's database holds the dead letter");
+        queue(&["replay", "queue:uploads", "--job", &letter.id.to_string(), "--finished", &letter.finished.to_string()]).await?;
+        let replayed = work(&worker).await?;
+        assert_eq!((replayed.lease.id, replayed.decode::<i32>()?), (id, 7), "replay keeps the dead letter's job and payload");
+        Ok(worker.complete(replayed.lease.completion(Outcome::Completed)).await?)
+    }
 
     async fn run(&self, route: Route, request: &str, statements: &[String]) -> Result<Vec<Result<String, String>>, Box<dyn Error>> {
         let resource = self.resource(request)?;
@@ -194,6 +232,7 @@ fn staged(queue: &str, from: &str, end: &str) -> String { format!("BEGIN; INSERT
 async fn each_connection_of_an_app_serves_its_own_requests_and_nothing_else() -> Result<(), Box<dyn Error>> {
     let done = |answer: &str| Ok::<_, String>(answer.to_owned());
     let backend = Backend::deployed().await?;
+    backend.replay_by_order().await?;
     let databases = LOGINS.iter().map(|&(_, _, database)| database).collect::<BTreeSet<_>>();
 
     let held = backend.services.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;

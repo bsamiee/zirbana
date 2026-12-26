@@ -1,15 +1,22 @@
 use core::{fmt, time::Duration};
 
-use jiff::{Span, SpanRelativeTo, Timestamp, fmt::StdFmtWrite, fmt::friendly::SpanPrinter};
+#[cfg(feature = "probes")]
+use jiff::Timestamp;
+use jiff::{Span, SpanRelativeTo, fmt::StdFmtWrite, fmt::friendly::SpanPrinter};
+#[cfg(feature = "probes")]
 use serde::Serialize;
 
-use crate::probes::InvalidSetting;
+#[cfg(feature = "probes")]
+use crate::InvalidSetting;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[cfg(feature = "probes")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct Interval(Duration);
 
+#[cfg(feature = "probes")]
 impl Interval {
     pub(crate) fn new(length: Duration) -> Result<Self, InvalidSetting> { (!length.is_zero()).then_some(Self(length)).ok_or_else(|| InvalidSetting::new("interval", "is zero")) }
 
