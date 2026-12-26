@@ -1,1 +1,1 @@
-{ "name": "portfolio", "version": "1.0.0", "files": ["dist"], "scripts": { "build": "node build.js" }, "dependencies": { "@studio/ui": "workspace:*" } }
+{ "name": "portfolio", "type": "module", "version": "1.0.0", "files": ["dist"], "scripts": { "build": "cp -R zirbana/. dist" }, "dependencies": { "@studio/ui": "workspace:*" } }

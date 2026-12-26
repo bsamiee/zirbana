@@ -306,7 +306,7 @@ def test_a_leased_database_is_given_back_however_its_scope_ends(exchange: Callab
 def test_the_worker_keeps_the_contract(client: Path, tmp_path: Path, row: Mapping[str, Any]) -> None:
     """Follow the words of each payload, one list for each attempt."""
     (tmp_path / "internal").write_bytes((ROOT / "tests/sdks/engine.js").read_bytes())
-    (tmp_path / "work").write_text(json.dumps(row), encoding="utf-8")
+    (tmp_path / "work.json").write_text(json.dumps(row), encoding="utf-8")
     raised = {"failed": f"System.IO.IOException: {CONTRACT['failure']}", "refused": f"Zirbana.EngineException: {CONTRACT['failure']}"}
     outcomes = CONTRACT["outcomes"] | {name: {"retry": {"delay": None, "reason": reason}} for name, reason in raised.items()}
 

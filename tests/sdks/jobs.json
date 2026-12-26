@@ -128,7 +128,7 @@
     },
     {
       "name": "an engine that no longer reads leaves the verdict to its acknowledgement and its exit",
-      "deaf": true,
+      "close": [0],
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[]] } }, "shutdown"],

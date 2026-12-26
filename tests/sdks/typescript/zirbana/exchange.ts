@@ -9,7 +9,7 @@ import contract from '../../jobs.json' with { type: 'json' };
 
 export interface Exchange {
     readonly turns: readonly { readonly engine: readonly unknown[]; readonly raw?: string | undefined; readonly worker: readonly unknown[] }[];
-    readonly deaf?: boolean | undefined;
+    readonly close?: readonly number[] | undefined;
     readonly status?: number | null | undefined;
 }
 
@@ -29,7 +29,7 @@ const parsed = (line: string): unknown => JSON.parse(line, (_key, value: unknown
 export const scripted = async (context: TestContext, exchange: Exchange) => {
     const { path, remove } = await mkdtempDisposable(`${tmpdir()}/jobs-`);
     context.after(remove);
-    await Promise.all([copyFile(new URL('../../engine.js', import.meta.url), `${path}/internal`), writeFile(`${path}/work`, JSON.stringify(exchange))]);
+    await Promise.all([copyFile(new URL('../../engine.js', import.meta.url), `${path}/internal`), writeFile(`${path}/work.json`, JSON.stringify(exchange))]);
     const answers = async () => (await readFile(`${path}/answers`, 'utf8')).trimEnd().split('\n').map((line) => parsed(line)) as (readonly unknown[])[];
     return { path, answers };
 };

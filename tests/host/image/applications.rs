@@ -36,7 +36,7 @@ def is_stale(path):
 loaded = {getattr(module, '__file__', None) or '' for module in list(sys.modules.values())}
 print(sorted(path for path in loaded if path.endswith('.py') and is_stale(path)))";
 
-fn node(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Node { folder: folder.into(), .. }, "const proof = 37;\n") }
+fn node(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Node { folder: folder.into(), .. }, "export default 37;\n") }
 
 fn python(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Python { folder: folder.into() }, "proof = 37\n") }
 

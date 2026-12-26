@@ -1,1 +1,1 @@
-exports.word = 'ui';
+export default 'ui';

@@ -1,1 +1,1 @@
-{ "name": "lone", "version": "1.0.0", "engines": { "node": "^24" }, "packageManager": "pnpm@13.0.0-alpha.0", "scripts": { "build": "node build.js" } }
+{ "name": "lone", "type": "module", "version": "1.0.0", "engines": { "node": "^24" }, "packageManager": "pnpm@13.0.0-alpha.0", "scripts": { "build": "cp -R zirbana/. dist" } }

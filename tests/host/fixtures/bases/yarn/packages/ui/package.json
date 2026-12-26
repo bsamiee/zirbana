@@ -1,5 +1,6 @@
 {
   "name": "@studio/ui",
+  "type": "module",
   "version": "1.0.0",
   "exports": {
     "./word": "./index.js"
