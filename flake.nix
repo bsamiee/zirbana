@@ -99,10 +99,6 @@
                 env.CARGO_INCREMENTAL = "0";
                 shards."cargo nextest run" = [ ];
               };
-              base = {
-                max_age_hours = 6;
-                stale_inputs = [ "Cargo.lock" ];
-              };
             };
           };
         };
