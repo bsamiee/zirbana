@@ -18,7 +18,6 @@
 
       perSystem =
         {
-          config,
           lib,
           pkgs,
           ...
@@ -68,14 +67,9 @@
                 DOPPLER_CONFIG = "dev";
                 DOPPLER_PROJECT = "zirbana";
                 PYTHONPATH = "$PRJ_ROOT/sdks/python/zirbana/python";
-                RUST_BACKTRACE = "1";
-                RUST_LIB_BACKTRACE = "0";
                 UV_NO_INSTALL_WORKSPACE = "1";
               };
-              links = {
-                ".cache/editor-tools" = "${config.devShells.default.editorTools}";
-                ".cache/lint" = "${inputs.platform.lib.mkLintHome pkgs}/.config";
-              };
+              links.".cache/lint" = "${inputs.platform.lib.mkLintHome pkgs}/.config";
             };
           };
 
@@ -83,11 +77,6 @@
 
           devSandbox = {
             docker = true;
-            programs = [
-              "pytest"
-              "tsc"
-            ]
-            ++ lib.optional isLinux "oxlint";
             warm = [
               "cargo test --workspace --no-run"
               "cargo test -p zirbana-cli --test host --no-run"
