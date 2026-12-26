@@ -27,15 +27,15 @@ Host suites use a real Docker Engine with API 1.57 or later. All other Cargo tes
 
 ## [02]-[SANDBOXES]
 
-When an agent calls `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `tsc` or `oxlint`, the program runs in the Boat sandbox of the checkout, and the files it changes come back. `devSandbox` in [`flake.nix`](../../flake.nix) defines the sandbox.
+On a host with a configured Boat account, when an agent calls `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `tsc` or `oxlint`, Navgan runs the program in the checkout's sandbox and returns changed files. `devSandbox` in [`flake.nix`](../../flake.nix) defines the sandbox.
 
 - Type each command as usual. `node`, `ruff` and `git` run on this machine, and so do calls that need sources alone, such as `cargo fmt`
 - Run the commands of a checkout in turn. A second one at the same time can take another sandbox and build from nothing there
 - `docker` is the exception. It goes to the sandbox that holds the checkout's containers, also while another command runs there
 - Variables set in front of a command never reach the sandbox
-- Run a whole shell line in the sandbox with `boatparty run sh -c '<line>'`
+- Run a whole shell line in the sandbox with `navgan run --sh '<line>'`
 - In a plain `sh -c '<line>'`, only the programs above go there. The rest of the line changes this machine
 - After you merge a change of `flake.nix` or `flake.lock`, the first command can still use the old sandbox file. The second uses the new one
 - Read the last line of a failed run. Above 30% CPU steal, repeat a case that failed on time before you look for a defect
-- Run `boatparty release` when the work in a checkout is finished
+- Run `navgan release` when the work in a checkout is finished
 - Run a command on this machine with `env -u BOATPARTY_ROUTE flakenv exec -- <command>`
