@@ -1,17 +1,19 @@
+use core::{fmt, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use nonempty_collections::NEVec;
+use itertools::Either;
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::SetPreventDuplicates;
-use zirbana_service_manager::supervision::{Limits, Logs, Restart, Scope, Start};
+use zirbana_service_manager::supervision::{Attempts, Limits, Logs, Restart, Scope, Start, Stop};
 
-use crate::app::process::{Http, Probe, Ready, Supervision};
+use crate::app::process::{Http, Probe, Ready};
 use crate::decoding::variables;
-use crate::errors::{InvalidValue, Refusal, Site, Subject};
+use crate::errors::{InvalidValue, Refusal, Site, Subject, prefixed};
 use crate::names::{UserName, VariableName, text};
-use crate::quantities::Size;
+use crate::quantities::{Duration, Size};
 use crate::reference::{Id, Kind, Origin, ResourceOptions};
 use crate::schema::{builder, record};
 
@@ -22,6 +24,8 @@ pub const BACKUP: &str = "backup";
 pub const OUTBOX_RELAY: &str = "outbox-relay";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [DAEMONS]
 
 #[record]
 #[schemars(description = "Native service managed by launchd on macOS or systemd on Linux.")]
@@ -113,6 +117,39 @@ impl Daemon {
     }
 }
 
+// --- [SUPERVISION]
+
+#[record(Default)]
+#[schemars(description = "Startup, restart, readiness, and shutdown settings for a daemon.", rename = "Supervision")]
+#[schemars(bound = "S: JsonSchema + Default, R: JsonSchema + Default, P: Default, Ready<P>: JsonSchema")]
+#[serde(bound(deserialize = "S: Deserialize<'de>, R: Deserialize<'de>, Supervision<S, R, P>: Default, Ready<P>: Deserialize<'de>", serialize = "S: Serialize, R: Serialize, Ready<P>: Serialize"))]
+#[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
+pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZero<u16>>> {
+    #[schemars(description = "Start automatically at login for user daemons and at boot for system daemons.")]
+    pub start: S,
+    #[schemars(description = "Restart policy after exit. Daemons restart after failure by default.")]
+    pub restart: R,
+    #[schemars(description = "Maximum number of start attempts. Unlimited by default.")]
+    pub attempts: Attempts = Attempts::Unlimited,
+    #[schemars(description = "Readiness probe. A daemon is ready at startup by default.")]
+    pub ready: Option<Ready<P>> = None,
+    #[schemars(description = "Shutdown signal and grace period.")]
+    pub stop: Stop<Duration>,
+}
+
+impl<P> fmt::Display for Supervision<Start, Restart, P>
+where Ready<P>: fmt::Display
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { start, restart, attempts, ready, stop: Stop { signal, within } } = self;
+        let limit = if let Attempts::Count(count) = attempts { Some(format!("{count} starts")) } else { None };
+        let ready = ready.as_ref().map_or(Either::Left("ready when started"), Either::Right);
+        write!(f, "start {start}, restart {restart}{}, {ready}{}, stop within {within}", prefixed(" with at most ", limit), prefixed(", stop with ", *signal))
+    }
+}
+
+// --- [EXECUTABLES]
+
 #[record(Default)]
 #[schemars(description = "Source of the daemon executable.")]
 pub enum Binary {
@@ -134,8 +171,8 @@ impl TryFrom<NEVec<String>> for CommandLine {
     type Error = InvalidValue;
 
     fn try_from(value: NEVec<String>) -> Result<Self, Self::Error> {
-        let (program, arguments) = value.split_first();
-        Ok(Self { program: program.parse()?, arguments: arguments.to_vec() })
+        let (program, arguments) = value.into_nonempty_iter().next();
+        Ok(Self { program: Program::try_new(program)?, arguments: arguments.collect() })
     }
 }
 

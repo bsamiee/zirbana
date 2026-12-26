@@ -1,5 +1,7 @@
 #![feature(default_field_values, ip, type_changing_struct_update)]
 
+// --- [MODULES] -------------------------------------------------------------------------
+
 pub mod catalog;
 pub mod connection;
 pub mod dependencies;
@@ -12,5 +14,7 @@ pub mod scheduling;
 pub mod selection;
 pub mod services;
 mod supervision;
+
+// --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use errors::PlanError;

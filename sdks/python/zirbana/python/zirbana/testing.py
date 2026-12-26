@@ -11,6 +11,10 @@ from zirbana.database import fixtures, RelationalDatabase
 from zirbana.engine import Engine
 lazy from zirbana.evaluation import serialize
 
+# --- [VALUES] ---------------------------------------------------------------------------
+
+_IDLE: Final[dict[tuple[object, ...], list[Popen[bytes]]]] = {}
+
 # --- [TYPES] ----------------------------------------------------------------------------
 
 
@@ -39,16 +43,14 @@ class FixtureError(RuntimeError):
 
 # --- [OPERATIONS] -----------------------------------------------------------------------
 
-_idle: Final[dict[tuple[object, ...], list[Popen[bytes]]]] = {}
 
-
-def _resumed(idle: list[Popen[bytes]]) -> Popen[bytes] | None:
-    """Take an idle engine that still runs."""
+def _acquire(engine: Engine, idle: list[Popen[bytes]]) -> Popen[bytes]:
+    """Reuse a running engine or start a fixture session."""
     with suppress(IndexError):
         while (child := idle.pop()).poll() is not None:
             child.communicate()
         return child
-    return None
+    return engine.start("internal", "hold", stdin=PIPE, stdout=PIPE)
 
 
 def _ask(child: Popen[bytes], method: str, **params: object) -> Any:
@@ -75,8 +77,8 @@ def fixture(source: Postgres | _Fixture[object], *, engine: Engine | None = None
     """Lease a fresh database and release it on scope exit. A failure ends the engine that holds the lease, which releases it and leaves the failure to the caller."""
     engine = engine or Engine()
     request, read = (serialize(source)[0], fixtures.database.read) if isinstance(source, Postgres) else (source.request, source.read)
-    idle = _idle.setdefault((engine.executable, Path(engine.directory or ".").absolute(), frozendict(engine.environment)), [])
-    child = _resumed(idle) or engine.start("internal", "hold", stdin=PIPE, stdout=PIPE)
+    idle = _IDLE.setdefault((engine.executable, Path(engine.directory or ".").absolute(), frozendict(engine.environment)), [])
+    child = _acquire(engine, idle)
     try:
         lease = _ask(child, "fixture", request=request, instance=instance)
         yield read(lease["values"])

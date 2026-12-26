@@ -12,7 +12,7 @@ use zirbana_docker::projects::plan::{Change, Resource, Run};
 use zirbana_docker::projects::replacement::Member;
 use zirbana_machine::docker;
 use zirbana_provisioning::graph::{self, Interruption, Reason};
-use zirbana_service_manager::plan as supervisor;
+use zirbana_service_manager::plan::{Action, Plan};
 
 use super::ObservedContainer;
 use crate::development::guest::Needed;
@@ -64,15 +64,15 @@ impl Effect {
     }
 }
 
-pub fn supervised(kind: &str, plan: &supervisor::Plan) -> impl Iterator<Item = Effect> {
+pub fn supervised(kind: &str, plan: &Plan) -> impl Iterator<Item = Effect> {
     plan.stages().flatten().filter_map(move |change| {
         let (action, interruption) = match change.action {
-            supervisor::Action::Start(_) => ("start", Interruption::None),
-            supervisor::Action::Restart(_) => ("restart", Interruption::Service),
-            supervisor::Action::Install(_) => ("install", Interruption::None),
-            supervisor::Action::Remove(_) => ("remove", Interruption::Service),
-            supervisor::Action::Overridden(_) => (BLOCKED, Interruption::None),
-            supervisor::Action::Unchanged => return None,
+            Action::Start(_) => ("start", Interruption::None),
+            Action::Restart(_) => ("restart", Interruption::Service),
+            Action::Install(_) => ("install", Interruption::None),
+            Action::Remove(_) => ("remove", Interruption::Service),
+            Action::Overridden(_) => (BLOCKED, Interruption::None),
+            Action::Unchanged => return None,
         };
         Some(Effect { action, subject: format!("{kind} {}", change.service.name), interruption, .. })
     })

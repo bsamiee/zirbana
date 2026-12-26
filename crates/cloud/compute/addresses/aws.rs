@@ -7,7 +7,7 @@ use zirbana_accounts::aws::{Account, read_error, write_error};
 use zirbana_accounts::ec2::{Regional, made, owner_tags};
 use zirbana_accounts::{Kind, Observation, Operation, ProviderError, Refusal, Replay, Scope, Submission};
 
-use super::{Address, AddressFamily, Change, Request, selected};
+use super::{Address, AddressFamily, Change, Request, require_interface};
 use crate::disks::Attachment;
 use crate::machines::aws::{PROVIDER, zone};
 
@@ -46,7 +46,7 @@ impl Kind<Account> for Address {
         let client = account.writer(&found.location);
         match change {
             Change::Assign(place) | Change::Move { to: place, .. } => {
-                let call = client.associate_address().allocation_id(&found.identity.id).network_interface_id(selected(place, PROVIDER)?);
+                let call = client.associate_address().allocation_id(&found.identity.id).network_interface_id(require_interface(place, PROVIDER)?);
                 call.allow_reassociation(matches!(change, Change::Move { .. })).send().await.map(|_| None).map_err(write_error("associate the Elastic IP"))
             }
             Change::Unassign(_) => client.disassociate_address().set_association_id(found.revision.clone()).send().await.map(|_| None).map_err(write_error("disassociate the Elastic IP")),

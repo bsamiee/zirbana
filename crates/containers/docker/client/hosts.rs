@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use zirbana_filesystem::existing;
 
-use crate::client::Docker;
-use crate::errors::DockerError;
+use crate::{client::Docker, errors::DockerError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -61,14 +60,14 @@ pub fn configured() -> Result<Option<PathBuf>, DockerError> {
     }
 }
 
-pub fn desktop(home: &Path) -> Result<Option<PathBuf>, DockerError> { listening([home.join(".docker/run/docker.sock"), PathBuf::from(SYSTEM_SOCKET)]) }
+pub fn desktop(home: &Path) -> Result<Option<PathBuf>, DockerError> { find_socket([home.join(".docker/run/docker.sock"), PathBuf::from(SYSTEM_SOCKET)]) }
 
 pub fn rootless() -> Result<Option<PathBuf>, DockerError> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|path| path.is_absolute());
-    listening([runtime.unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw()))).join("docker.sock")])
+    find_socket([runtime.unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw()))).join("docker.sock")])
 }
 
-fn listening(sockets: impl IntoIterator<Item = PathBuf>) -> Result<Option<PathBuf>, DockerError> {
+fn find_socket(sockets: impl IntoIterator<Item = PathBuf>) -> Result<Option<PathBuf>, DockerError> {
     let mut held = sockets.into_iter().map(|path| Ok(existing(fs_err::metadata(&path))?.filter(|file| file.file_type().is_socket()).map(|_| path)));
     held.find_map(Result::transpose).transpose()
 }

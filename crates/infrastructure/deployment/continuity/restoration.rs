@@ -1,34 +1,27 @@
-use core::future::pending;
-use core::{fmt, iter};
+use core::{fmt, future::pending, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use zirbana::environment::Environment;
-use zirbana::hosting::HostedService;
-use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
+use zirbana::{environment::Environment, hosting::HostedService, names::Name, project::Document};
 use zirbana_accounts::{Observation, Owner, Provider, Recorded, Supplier};
 use zirbana_managed_databases::servers::{self, Backup, Capacity, Change, Engine, Network, Origin, Point, Server, Source, State};
 use zirbana_placement::services::NativeNames;
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::{self, Action, Graph};
 
-use crate::DeploymentError;
-use crate::accounts::Accounts;
-use crate::accounts::requirements::Scope;
 use crate::apply::{completed, execute};
-use crate::changes::{change, made};
+use crate::changes::{change, object_outputs};
 use crate::host::{Host, Run};
 use crate::hosted::{Opened, managed};
 use crate::operator::Operator;
 use crate::plan::{Apps, Target, environment, placement};
 use crate::rollout::{self, Applied};
 use crate::state::{self, OBJECT, Snapshot, claimed};
-use crate::storage::refused;
-use crate::suppliers::unsupported_by;
+use crate::{DeploymentError, accounts::Accounts, accounts::requirements::Scope};
+use crate::{storage::refused, suppliers::unsupported_by};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -140,7 +133,7 @@ impl Restoration {
             let outputs = match earlier {
                 Some(outputs) => outputs.clone(),
                 None => {
-                    let ordering = graph::Change { outputs: made(), ..change(&state, order.clone(), Action::Create, work) };
+                    let ordering = graph::Change { outputs: object_outputs(), ..change(&state, order.clone(), Action::Create, work) };
                     let ordered = execute(run, Graph::new([ordering], [])?, BTreeMap::new(), claim, false, pending(), async |step| Box::pin(fulfil(&operator.accounts, step)).await).await;
                     completed(ordered)?.remove(&order).ok_or_else(|| refused(&order, "was not sent"))?
                 }

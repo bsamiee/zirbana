@@ -1,6 +1,5 @@
-use core::assert_matches;
-use core::num::NonZero;
-use std::collections::BTreeMap;
+use core::{assert_matches, num::NonZero};
+use std::collections::{BTreeMap, HashMap};
 
 use bollard::body_full;
 use bollard::query_parameters::{ImportImageOptions, RemoveImageOptions};
@@ -8,12 +7,14 @@ use futures::TryStreamExt;
 use itertools::Itertools;
 use nonempty_collections::nev;
 use oci_spec::distribution::Reference;
+use oci_spec::image::{ConfigBuilder, Platform};
 use uuid::Uuid;
-use zirbana_docker::{ContainerSpec, DockerError};
-use zirbana_docker_tests::registry;
+use zirbana_docker::{ContainerSpec, Docker, DockerError, images::Image};
+use zirbana_docker_tests::{Object, own, registry};
+use zirbana_registry::layout::{Kind, Layer};
 use zirbana_registry::{AuthConfig, Client, Credential, Layout, PinnedImage, RegistryError, platforms};
 
-use crate::{Outcome, echoing, engine, imported, packed, project, shown};
+use crate::{Outcome, echoing, engine, project, shown};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -21,10 +22,25 @@ const USERS: &str = "ann:$2y$05$T1bUff/Pw2oIjkdgkZ.1..hL/wYIQMDY10K1.fC7IpstMVre
 
 fn unique() -> String { format!("zirbana-docker-images/{}", Uuid::new_v4().simple()) }
 
+async fn packed(repository: &str, platform: Platform, volumes: &[&str]) -> Outcome<Layout> {
+    own(None, &[Object::Image(repository)])?;
+    let labels = HashMap::from([(repository.to_owned(), String::new())]);
+    let volumes = volumes.iter().map(|&path| path.to_owned()).collect::<Vec<_>>();
+    let config = ConfigBuilder::default().cmd(["/none".to_owned()]).volumes(volumes).labels(labels).build()?;
+    Ok(Layout::pack([(Kind::Image(platform, Box::new(config)), |_: &mut Layer<'_>| Ok(()))]).await?)
+}
+
+pub(super) async fn imported(engine: &Docker, repository: &str, volumes: &[&str]) -> Outcome<(Platform, Image)> {
+    let platform = engine.daemon().await?.platform;
+    let image = engine.import_image(&packed(repository, platform.clone(), volumes).await?, &platform).await?;
+    engine.tag_image(image.id.as_ref(), &format!("docker.io/{repository}:first")).await?;
+    Ok((platform, image))
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn an_engine_that_holds_the_content_under_another_name_receives_the_requested_one() -> Outcome<()> {
+async fn import_restores_a_missing_tag_for_existing_image_content() -> Outcome<()> {
     let (engine, repository) = (engine()?, unique());
     let (platform, held) = imported(&engine, &repository, &[]).await?;
     let name = format!("docker.io/{repository}:second");
@@ -39,7 +55,7 @@ async fn an_engine_that_holds_the_content_under_another_name_receives_the_reques
 }
 
 #[tokio::test]
-async fn an_image_keeps_each_name_while_a_container_uses_it() -> Outcome<()> {
+async fn pruning_preserves_every_tag_of_an_image_in_use() -> Outcome<()> {
     let (engine, project, repository) = (engine()?, project("images")?, unique());
     let (_, image) = imported(&engine, &repository, &[]).await?;
     engine.tag_image(image.id.as_ref(), &format!("docker.io/{repository}:second")).await?;
@@ -55,7 +71,7 @@ async fn an_image_keeps_each_name_while_a_container_uses_it() -> Outcome<()> {
 }
 
 #[tokio::test]
-async fn a_private_image_is_written_and_pulled_only_with_the_credential_of_its_registry() -> Outcome<()> {
+async fn publishing_and_pulling_private_images_require_registry_credentials() -> Outcome<()> {
     let (engine, host) = (engine()?, registry(Some(USERS))?);
     let layout = packed(&format!("{host}/apps"), engine.daemon().await?.platform, &[]).await?;
     let target = Reference::with_tag(host.clone(), "apps".to_owned(), "private".to_owned());
@@ -70,7 +86,7 @@ async fn a_private_image_is_written_and_pulled_only_with_the_credential_of_its_r
 }
 
 #[tokio::test]
-async fn an_image_whose_content_is_gone_is_not_held_and_is_acquired_again() -> Outcome<()> {
+async fn an_incomplete_image_is_pulled_again() -> Outcome<()> {
     let (engine, host) = (engine()?, registry(None)?);
     let repository = format!("{host}/apps");
     let mut variants = Vec::new();

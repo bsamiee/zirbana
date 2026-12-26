@@ -114,7 +114,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 Wait until the new backend answers before you call `release`, and make sure that Traefik can reach it. Otherwise visitors get 502.
 
-`hand_over` writes `orders.yml`, waits up to 30 seconds until Traefik runs it, and then up to 5 minutes until the old backends hold no connection.
+`hand_over` writes `orders.yml`. The example gives Traefik 30 seconds to load it and gives old connections 5 minutes to finish. Each polling phase can finish a final Traefik request after its deadline, with a 30-second timeout on that request.
 
 ## [02]-[OLD_BACKENDS]
 
@@ -128,7 +128,7 @@ Drains that run out of time are no error. Read the returned `Drain` before you s
 
 Store the `Switch` of `prepare` before you call `hand_over`, as the program does. After any interruption, run the program again, also with another backend. Without the stored `Switch` there is no way back to the previous routes, and nobody knows which old backends still run.
 
-When a hostname changes its entry point, visitors can already use the new one before a failure. Put the result of `previous.entered_as(&routes)` in `previous` of the `Switch`, and the old backends come back at both entry points.
+When a hostname changes its entry point, visitors can already use the new one before a failure. Put the result of `previous.with_additional_entry_points(&routes)` in `previous` of the `Switch`, and the old backends come back at both entry points.
 
 `HandOverError` says where traffic goes:
 

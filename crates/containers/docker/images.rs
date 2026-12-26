@@ -2,10 +2,9 @@ use core::num::NonZero;
 use std::io;
 
 use backon::{ExponentialBuilder, Retryable};
-use bollard::auth::DockerCredentials;
-use bollard::errors::Error;
 use bollard::models::{ImageConfig, ImageInspect, ImageSummary};
 use bollard::query_parameters::{CreateImageOptions, ExportImageOptions, ImportImageOptions, InspectImageOptions, ListImagesOptions, RemoveImageOptions, TagImageOptions};
+use bollard::{auth::DockerCredentials, errors::Error};
 use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -25,7 +24,7 @@ use {
 };
 
 use crate::client::Docker;
-use crate::errors::{DockerError, all, found};
+use crate::errors::{DockerError, allow_missing, combine_failures};
 use crate::projects::filters;
 #[cfg(feature = "ssh")]
 use crate::{client::Host, errors::ConnectionError};
@@ -85,7 +84,7 @@ impl Docker {
         let options = wanted.map(|wanted| InspectImageOptions { platform: Some(wanted), ..InspectImageOptions::default() });
         let held = match self.api().inspect_image(name, options).await {
             Err(Error::JsonDataError { message, .. }) if message.starts_with(WITHOUT_CONTENT) => None,
-            answer => found(answer)?,
+            answer => allow_missing(answer)?,
         };
         held.map(|held| Image::read(name, platform, held)).transpose()
     }
@@ -118,13 +117,13 @@ impl Docker {
         let options = CreateImageOptions { from_image: Some(reference.to_owned()), platform, ..CreateImageOptions::default() };
         let credential = credential.map(credentials);
         let pulling = || self.api().create_image(Some(options.clone()), None, credential.clone()).try_for_each(async |_| Ok(()));
-        let repeated = pulling.retry(ExponentialBuilder::default().with_jitter()).when(is_passing);
+        let repeated = pulling.retry(ExponentialBuilder::default().with_jitter()).when(is_transient);
         let reported = repeated.notify(|refusal, pause| tracing::debug!(image = reference, error = %refusal, seconds = pause.as_secs_f64(), "pulling again after a pause"));
         reported.await.map_err(DockerError::operation("pull", reference))
     }
 }
 
-fn is_passing(refusal: &Error) -> bool {
+fn is_transient(refusal: &Error) -> bool {
     const CUT: &str = "connection reset by peer";
     let (Error::DockerResponseServerError { message, .. } | Error::DockerStreamError { error: message }) = refusal else { return false };
     let cause = message.rsplit(": ").next().unwrap_or(message);
@@ -160,37 +159,31 @@ impl Docker {
     pub async fn import_image(&self, layout: &Layout, platform: &Platform) -> Result<Image, DockerError> {
         layout.variant(platform)?;
         let digest = layout.digest().as_ref();
-        let served = match self.image(digest, Some(platform)).await? {
-            Some(_) => None,
-            None => self.send(layout, platform).await?,
+        let needs_import = self.image(digest, Some(platform)).await?.is_none();
+        #[cfg(feature = "ssh")]
+        let served = match (needs_import, self.host()) {
+            (true, Host::Ssh(client)) => self.pull_layout(client, layout, platform).await.inspect_err(|error| tracing::debug!(error = %Report::new(error), "sending the whole image")).ok(),
+            _ => None,
         };
+        #[cfg(not(feature = "ssh"))]
+        let served = None;
+        if needs_import && served.is_none() {
+            let importing = self.api().import_image_stream(ImportImageOptions { quiet: true, platform: None }, layout.archive()?, None);
+            importing.try_for_each(async |_| Ok(())).await.map_err(DockerError::operation("import image", layout.digest()))?;
+        }
         if !layout.names().is_empty() {
-            let naming = self.clone().give_names(digest.to_owned(), layout.names().to_vec(), served);
+            let naming = self.clone().restore_tags(digest.to_owned(), layout.names().to_vec(), served);
             self.finishing(Box::pin(naming)).await?;
         }
         self.image(digest, Some(platform)).await?.ok_or_else(|| DockerError::missing(format!("image {digest}")))
     }
 
-    async fn give_names(self, digest: String, names: Vec<String>, served: Option<String>) -> Result<(), DockerError> {
+    async fn restore_tags(self, digest: String, names: Vec<String>, served: Option<String>) -> Result<(), DockerError> {
         let tagged = future::join_all(names.iter().map(|name| self.tag_image(&digest, name))).await.into_iter().collect();
         match served {
             None => tagged,
-            Some(served) => DockerError::cleaned(tagged, found(self.api().remove_image(&served, None::<RemoveImageOptions>, None).await).map(drop)),
+            Some(served) => DockerError::cleaned(tagged, allow_missing(self.api().remove_image(&served, None::<RemoveImageOptions>, None).await).map(drop)),
         }
-    }
-
-    #[cfg_attr(not(feature = "ssh"), expect(unused_variables, reason = "The `ssh` feature pulls the layers of one platform"))]
-    async fn send(&self, layout: &Layout, platform: &Platform) -> Result<Option<String>, DockerError> {
-        #[cfg(feature = "ssh")]
-        if let Host::Ssh(client) = self.host() {
-            match self.pull_layout(client, layout, platform).await {
-                Ok(served) => return Ok(Some(served)),
-                Err(unreachable) => tracing::debug!(error = %Report::new(unreachable), "sending the whole image"),
-            }
-        }
-        let importing = self.api().import_image_stream(ImportImageOptions { quiet: true, platform: None }, layout.archive()?, None);
-        importing.try_for_each(async |_| Ok(())).await.map_err(DockerError::operation("import image", layout.digest()))?;
-        Ok(None)
     }
 
     #[cfg(feature = "ssh")]
@@ -235,13 +228,13 @@ impl Docker {
                 ([], digests) => digests.to_vec(),
                 _ => removed.clone(),
             };
-            let discarding = stream::iter(references).then(async |name| found(self.api().remove_image(&name, None::<RemoveImageOptions>, None).await));
+            let discarding = stream::iter(references).then(async |name| allow_missing(self.api().remove_image(&name, None::<RemoveImageOptions>, None).await));
             match discarding.try_collect::<Vec<_>>().await {
                 Err(used) if used.status() == Some(409) => Ok(Vec::new()),
                 gone => gone.map(|gone| if gone.iter().flatten().next().is_some() { removed } else { Vec::new() }),
             }
         });
         let (removed, failed): (Vec<_>, Vec<_>) = removing.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
-        all(failed).map(|()| removed.into_iter().flatten().collect())
+        combine_failures(failed).map(|()| removed.into_iter().flatten().collect())
     }
 }

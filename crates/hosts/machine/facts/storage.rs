@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::{VecSkipError, serde_as};
 
 use crate::commands::{Privilege, shell};
-use crate::errors::MachineError;
-use crate::machine::Machine;
+use crate::{errors::MachineError, machine::Machine};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,30 +32,33 @@ impl Filesystem {
         const READ: &str = r#"timeout -s KILL 5 stat -f -c '%S %b %f %a %c %d' -- "$1" && readlink -f -- "$1" && exec cat /proc/self/mountinfo"#;
         let reply = machine.exec(shell(READ, [path]), &[], Privilege::User).await?;
         let reply = String::from_utf8_lossy(&reply);
-        let held = reply.splitn(3, '\n').collect_array().and_then(|[sizes, resolved, table]| {
-            let mut mounts = mounts(table.as_bytes()).ok()?;
-            Self::sized(Path::new(resolved).ancestors().find_map(|folder| mounts.remove_entry(folder))?, sizes)
-        });
-        held.ok_or_else(|| machine.malformed(format!("filesystem at `{}`", path.display()), None))
+        reply
+            .splitn(3, '\n')
+            .collect_array()
+            .and_then(|[sizes, resolved, table]| {
+                let mut mounts = parse_mount_table(table.as_bytes()).ok()?;
+                Self::from_mount_and_stat(Path::new(resolved).ancestors().find_map(|folder| mounts.remove_entry(folder))?, sizes)
+            })
+            .ok_or_else(|| machine.malformed(format!("filesystem at `{}`", path.display()), None))
     }
 
     pub async fn local(machine: &Machine) -> Result<Vec<Self>, MachineError> {
         const SIZES: &str = r#"for path do timeout -s KILL 5 stat -f -c '%S %b %f %a %c %d' -- "$path" 2>/dev/null || echo; done"#;
         let table = machine.exec(["cat", "/proc/self/mountinfo"], &[], Privilege::User).await?;
-        let mounts = mounts(&table).map_err(|source| machine.malformed("mount table", Some(source.into())))?;
+        let mounts = parse_mount_table(&table).map_err(|source| machine.malformed("mount table", Some(source.into())))?;
         let is_disk = |(path, mount): &(PathBuf, MountInfo)| path == Path::new("/") || mount.fs_type == "zfs" || mount.mount_source.as_ref().is_some_and(|source| source.starts_with("/dev/"));
         let disks = mounts.into_iter().filter(is_disk).sorted_by_key(|(_, mount)| is_read_only(mount)).unique_by(|(_, mount)| mount.majmin.clone()).collect::<Vec<_>>();
         let sizes = machine.exec(shell(SIZES, disks.iter().map(|(path, _)| path)), &[], Privilege::User).await?;
-        let held = iter::zip(disks, String::from_utf8_lossy(&sizes).lines()).filter_map(|(disk, sizes)| Self::sized(disk, sizes)).collect::<Vec<_>>();
-        (!held.is_empty()).then_some(held).ok_or_else(|| machine.malformed("filesystem sizes", None))
+        let filesystems = iter::zip(disks, String::from_utf8_lossy(&sizes).lines()).filter_map(|(disk, sizes)| Self::from_mount_and_stat(disk, sizes)).collect::<Vec<_>>();
+        (!filesystems.is_empty()).then_some(filesystems).ok_or_else(|| machine.malformed("filesystem sizes", None))
     }
 
     #[must_use]
     pub const fn writable_bytes(&self) -> u64 { if self.read_only || (self.total_inodes > 0 && self.free_inodes == 0) { 0 } else { self.available_bytes } }
 
-    fn sized((path, mount): (PathBuf, MountInfo), sizes: &str) -> Option<Self> {
-        let stated = sizes.split(' ').map_while(|size| size.parse::<i128>().ok()).map(|size| u64::try_from(size).ok());
-        let [Some(unit), Some(capacity), Some(free), available, Some(total_inodes), free_inodes] = stated.collect_array()? else { return None };
+    fn from_mount_and_stat((path, mount): (PathBuf, MountInfo), sizes: &str) -> Option<Self> {
+        let sizes = sizes.split(' ').map_while(|size| size.parse::<i128>().ok()).map(|size| u64::try_from(size).ok());
+        let [Some(unit), Some(capacity), Some(free), available, Some(total_inodes), free_inodes] = sizes.collect_array()? else { return None };
         let read_only = is_read_only(&mount);
         Some(Self {
             device: mount.mount_source.unwrap_or_default(),
@@ -112,7 +114,7 @@ impl BlockDevice {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn mounts(table: &[u8]) -> ProcResult<BTreeMap<PathBuf, MountInfo>> {
+fn parse_mount_table(table: &[u8]) -> ProcResult<BTreeMap<PathBuf, MountInfo>> {
     Ok(MountInfos::from_buf_read(table)?.0.into_iter().map(|mount| (mount.mount_point.display().to_string().replace(r"\040", " ").into(), mount)).collect())
 }
 

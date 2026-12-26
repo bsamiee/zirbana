@@ -1,7 +1,5 @@
-use core::str::FromStr;
-use core::{fmt, iter};
-use std::borrow::Cow;
-use std::collections::BTreeMap;
+use core::{fmt, iter, str::FromStr};
+use std::{borrow::Cow, collections::BTreeMap};
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -13,19 +11,19 @@ use serde_path_to_error::Track;
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::DeserializeAs;
 
-use crate::errors::{InvalidValue, led};
+use crate::errors::{InvalidValue, prefixed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 enum Json {
     Null,
-    Flag(bool),
-    Whole(u64),
-    Negative(i64),
-    Fraction(f64),
-    Text(String),
-    Key(String),
-    List(Vec<Self>),
+    Boolean(bool),
+    Unsigned(u64),
+    Signed(i64),
+    Float(f64),
+    String(String),
+    MapKey(String),
+    Array(Vec<Self>),
     Object(Vec<(String, Self)>),
 }
 
@@ -34,28 +32,28 @@ impl<'de> Deserialize<'de> for Json {
         UntaggedEnumVisitor::new()
             .expecting("JSON")
             .unit(|| Ok(Self::Null))
-            .bool(|flag| Ok(Self::Flag(flag)))
-            .u64(|number| Ok(Self::Whole(number)))
-            .i64(|number| Ok(Self::Negative(number)))
-            .f64(|number| Ok(Self::Fraction(number)))
-            .string(|text| Ok(Self::Text(text.to_owned())))
-            .seq(|items| items.deserialize().map(Self::List))
+            .bool(|flag| Ok(Self::Boolean(flag)))
+            .u64(|number| Ok(Self::Unsigned(number)))
+            .i64(|number| Ok(Self::Signed(number)))
+            .f64(|number| Ok(Self::Float(number)))
+            .string(|text| Ok(Self::String(text.to_owned())))
+            .seq(|items| items.deserialize().map(Self::Array))
             .map(|mut fields| iter::from_fn(|| fields.next_entry().transpose()).collect::<Result<_, _>>().map(Self::Object))
             .deserialize(deserializer)
     }
 }
 
-impl IntoDeserializer<'_, Malformed> for Json {
+impl IntoDeserializer<'_, JsonError> for Json {
     type Deserializer = Self;
 
     fn into_deserializer(self) -> Self { self }
 }
 
-macro_rules! numbers {
+macro_rules! deserialize_integers {
     ($($method:ident)+) => {$(
-        fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Malformed> {
+        fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, JsonError> {
             match self {
-                Self::Key(text) => text.parse().map(Self::Whole).or_else(|_| text.parse().map(Self::Negative)).unwrap_or(Self::Text(text)).deserialize_any(visitor),
+                Self::MapKey(text) => text.parse().map(Self::Unsigned).or_else(|_| text.parse().map(Self::Signed)).unwrap_or(Self::String(text)).deserialize_any(visitor),
                 held => held.deserialize_any(visitor),
             }
         }
@@ -63,18 +61,18 @@ macro_rules! numbers {
 }
 
 impl<'de> Deserializer<'de> for Json {
-    type Error = Malformed;
+    type Error = JsonError;
 
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Malformed> {
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, JsonError> {
         match self {
             Self::Null => visitor.visit_unit(),
-            Self::Flag(flag) => visitor.visit_bool(flag),
-            Self::Whole(number) => visitor.visit_u64(number),
-            Self::Negative(number) => visitor.visit_i64(number),
-            Self::Fraction(number) => visitor.visit_f64(number),
-            Self::Text(text) | Self::Key(text) if text.contains('\0') => Err(Error::custom("the text holds a NUL character")),
-            Self::Text(text) | Self::Key(text) => visitor.visit_string(text),
-            Self::List(items) => SeqDeserializer::new(items.into_iter()).deserialize_any(visitor),
+            Self::Boolean(flag) => visitor.visit_bool(flag),
+            Self::Unsigned(number) => visitor.visit_u64(number),
+            Self::Signed(number) => visitor.visit_i64(number),
+            Self::Float(number) => visitor.visit_f64(number),
+            Self::String(text) | Self::MapKey(text) if text.contains('\0') => Err(Error::custom("the text holds a NUL character")),
+            Self::String(text) | Self::MapKey(text) => visitor.visit_string(text),
+            Self::Array(items) => SeqDeserializer::new(items.into_iter()).deserialize_any(visitor),
             Self::Object(fields) => match fields.iter().map(|(key, _)| key).duplicates().next() {
                 Some(twice) => Err(Error::custom(format_args!("duplicate key `{twice}`"))),
                 None => keyed(fields).deserialize_any(visitor),
@@ -82,39 +80,39 @@ impl<'de> Deserializer<'de> for Json {
         }
     }
 
-    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Malformed> {
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, JsonError> {
         match self {
             Self::Null => visitor.visit_none(),
             held => visitor.visit_some(held),
         }
     }
 
-    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _: &'static str, visitor: V) -> Result<V::Value, Malformed> { visitor.visit_newtype_struct(self) }
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _: &'static str, visitor: V) -> Result<V::Value, JsonError> { visitor.visit_newtype_struct(self) }
 
-    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Malformed> {
-        if let Self::List(_) = self { Err(Error::invalid_type(Unexpected::Seq, &visitor)) } else { self.deserialize_any(visitor) }
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, JsonError> {
+        if let Self::Array(_) = self { Err(Error::invalid_type(Unexpected::Seq, &visitor)) } else { self.deserialize_any(visitor) }
     }
 
-    fn deserialize_struct<V: Visitor<'de>>(self, _: &'static str, _: &'static [&'static str], visitor: V) -> Result<V::Value, Malformed> { self.deserialize_map(visitor) }
+    fn deserialize_struct<V: Visitor<'de>>(self, _: &'static str, _: &'static [&'static str], visitor: V) -> Result<V::Value, JsonError> { self.deserialize_map(visitor) }
 
-    fn deserialize_enum<V: Visitor<'de>>(self, _: &'static str, _: &'static [&'static str], visitor: V) -> Result<V::Value, Malformed> {
+    fn deserialize_enum<V: Visitor<'de>>(self, _: &'static str, _: &'static [&'static str], visitor: V) -> Result<V::Value, JsonError> {
         match self {
-            Self::Text(word) | Self::Key(word) => visitor.visit_enum(word.into_deserializer()),
+            Self::String(word) | Self::MapKey(word) => visitor.visit_enum(word.into_deserializer()),
             Self::Object(fields) if fields.len() == 1 => visitor.visit_enum(MapAccessDeserializer::new(keyed(fields))),
             held => held.deserialize_any(UntaggedEnumVisitor::new().expecting("an object with one key, which names its kind, or a word alone")),
         }
     }
 
-    numbers! { deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64 deserialize_u8 deserialize_u16 deserialize_u32 deserialize_u64 }
+    deserialize_integers! { deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64 deserialize_u8 deserialize_u16 deserialize_u32 deserialize_u64 }
 
     forward_to_deserialize_any! { bool i128 u128 f32 f64 char str string bytes byte_buf unit unit_struct seq tuple tuple_struct identifier ignored_any }
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-struct Malformed(String);
+struct JsonError(String);
 
-impl Error for Malformed {
+impl Error for JsonError {
     fn custom<T: fmt::Display>(message: T) -> Self {
         let message = message.to_string();
         Self(if message == nonempty_collections::Error::Empty.to_string() { "the list is empty. State one item at least".to_owned() } else { message })
@@ -123,7 +121,7 @@ impl Error for Malformed {
     fn invalid_type(found: Unexpected<'_>, expected: &dyn Expected) -> Self {
         match found {
             Unexpected::UnitVariant => Self("this kind takes options. Write an object with the kind as its one key".to_owned()),
-            Unexpected::Unsigned(_) | Unexpected::Signed(_) | Unexpected::Float(_) => Self(format!("found a number, expected {}", form(expected))),
+            Unexpected::Unsigned(_) | Unexpected::Signed(_) | Unexpected::Float(_) => Self(format!("found a number, expected {}", describe_expected(expected))),
             _ => Self::invalid_value(found, expected),
         }
     }
@@ -137,13 +135,13 @@ impl Error for Malformed {
             Unexpected::Bool(_) | Unexpected::Unsigned(_) | Unexpected::Signed(_) | Unexpected::Float(_) => &found.to_string(),
             _ => "another form",
         };
-        Self(format!("found {found}, expected {}", form(expected)))
+        Self(format!("found {found}, expected {}", describe_expected(expected)))
     }
 
     fn unknown_variant(found: &str, words: &'static [&'static str]) -> Self {
         let is_word = found.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '.' | '-' | '_' | '/'));
         let words = words.iter().format_with(", ", |word, write| write(&format_args!("`{word}`")));
-        Self(format!("unknown word{}, expected one of {words}", led(" ", is_word.then(|| format!("`{found}`")))))
+        Self(format!("unknown word{}, expected one of {words}", prefixed(" ", is_word.then(|| format!("`{found}`")))))
     }
 }
 
@@ -183,11 +181,11 @@ pub fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_path_to_error:
     serde_path_to_error::deserialize(stated).map_err(|refused| serde_path_to_error::Error::new(refused.path().clone(), Error::custom(refused.into_inner())))
 }
 
-fn keyed<'de>(fields: Vec<(String, Json)>) -> MapDeserializer<'de, impl Iterator<Item = (Json, Json)>, Malformed> {
-    MapDeserializer::new(fields.into_iter().map(|(key, value)| (Json::Key(key), value)))
+fn keyed<'de>(fields: Vec<(String, Json)>) -> MapDeserializer<'de, impl Iterator<Item = (Json, Json)>, JsonError> {
+    MapDeserializer::new(fields.into_iter().map(|(key, value)| (Json::MapKey(key), value)))
 }
 
-fn form(expected: &dyn Expected) -> Cow<'static, str> {
+fn describe_expected(expected: &dyn Expected) -> Cow<'static, str> {
     let stated = expected.to_string();
     let (least, kind) = stated.strip_prefix("a nonzero ").map_or((0, stated.as_str()), |kind| (1, kind));
     let whole = |most: u64| format!("a whole number from {least} to {most}").into();

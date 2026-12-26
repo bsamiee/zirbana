@@ -2,9 +2,8 @@ use core::num::NonZero;
 use std::fs::File;
 
 use async_trait::async_trait;
-use aws_sdk_s3::operation::head_object::HeadObjectOutput;
-use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::{ObjectLockLegalHoldStatus, ObjectLockRetentionMode};
+use aws_sdk_s3::{operation::head_object::HeadObjectOutput, primitives::DateTime};
 use aws_smithy_types_convert::date_time::DateTimeExt;
 use futures::TryStreamExt;
 use http::StatusCode;
@@ -13,7 +12,7 @@ use zirbana_accounts::{ProviderError, Refusal, Scope};
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::transfers::{Upload, Uploaded};
 
-use super::{Contents, Hold, Object, Store};
+use super::{ArchiveUpload, Hold, ObjectMetadata, Store};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -26,27 +25,32 @@ pub struct S3 {
 #[async_trait]
 impl Store for S3 {
     async fn list(&self, prefix: &str) -> Result<Vec<(String, Timestamp)>, ProviderError> {
-        let listed = self.storage.list_objects(&self.bucket, prefix).try_filter_map(async |object| {
-            let saved = object.last_modified.and_then(|saved| saved.to_jiff().ok()).unwrap_or(Timestamp::MAX);
-            Ok(object.key.map(|key| (key, saved)))
-        });
-        listed.try_collect().await
+        self.storage
+            .list_objects(&self.bucket, prefix)
+            .try_filter_map(async |object| {
+                let modified = object.last_modified.and_then(|modified| modified.to_jiff().ok()).unwrap_or(Timestamp::MAX);
+                Ok(object.key.map(|key| (key, modified)))
+            })
+            .try_collect()
+            .await
     }
 
-    async fn find(&self, key: &str) -> Result<Option<Object>, ProviderError> {
-        let found = self.storage.head_object(&self.bucket, key).await?;
-        let read = found.map(|HeadObjectOutput { version_id, content_length, content_type, metadata, object_lock_legal_hold_status, object_lock_retain_until_date, .. }| {
-            let bytes = content_length.and_then(|length| u64::try_from(length).ok()).ok_or_else(|| ProviderError::incomplete(self.storage.provider(), key))?;
-            let hold = match object_lock_legal_hold_status {
-                Some(ObjectLockLegalHoldStatus::On) => Some(Hold::Indefinite),
-                _ => object_lock_retain_until_date.map(|until| until.to_jiff().map_or(Hold::Indefinite, Hold::Until)),
-            };
-            Ok(Object { version: version_id, bytes, content_type, metadata: metadata.unwrap_or_default(), hold })
-        });
-        read.transpose()
+    async fn find(&self, key: &str) -> Result<Option<ObjectMetadata>, ProviderError> {
+        self.storage
+            .head_object(&self.bucket, key)
+            .await?
+            .map(|HeadObjectOutput { version_id, content_length, content_type, metadata, object_lock_legal_hold_status, object_lock_retain_until_date, .. }| {
+                let bytes = content_length.and_then(|length| u64::try_from(length).ok()).ok_or_else(|| ProviderError::incomplete(self.storage.provider(), key))?;
+                let hold = match object_lock_legal_hold_status {
+                    Some(ObjectLockLegalHoldStatus::On) => Some(Hold::Indefinite),
+                    _ => object_lock_retain_until_date.map(|until| until.to_jiff().map_or(Hold::Indefinite, Hold::Until)),
+                };
+                Ok(ObjectMetadata { version: version_id, bytes, content_type, metadata: metadata.unwrap_or_default(), hold })
+            })
+            .transpose()
     }
 
-    async fn create(&self, key: &str, Contents { file, content_type, metadata, retain_until }: Contents<'_>) -> Result<Uploaded, ProviderError> {
+    async fn create(&self, key: &str, ArchiveUpload { file, content_type, metadata, retain_until }: ArchiveUpload<'_>) -> Result<Uploaded, ProviderError> {
         let lock = retain_until.map(|until| (ObjectLockRetentionMode::Governance, DateTime::from_jiff(until)));
         self.storage.upload(&self.bucket, key, file, Upload { content_type, metadata, create_only: true, lock }).await
     }

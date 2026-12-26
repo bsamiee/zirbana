@@ -34,10 +34,10 @@ struct Reaper {
 impl Reaper {
     fn start(engine: Option<&str>) -> io::Result<Self> {
         const SOCKET: &str = "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock";
-        let mut images: BTreeMap<String, String> = toml::from_str(include_str!("../../../../crates/containers/docker/images.toml")).map_err(io::Error::other)?;
-        let image = images.remove("curl").ok_or_else(|| io::Error::other("the catalog names no curl image"))?;
+        let images: BTreeMap<String, String> = toml::from_str(include_str!("../../../../crates/containers/docker/containers/images.toml")).map_err(io::Error::other)?;
+        let image = images.get("curl").ok_or_else(|| io::Error::other("missing curl image in helper catalog"))?;
         let mut client = Command::new("docker")
-            .args(["run", "--rm", "--interactive", "--user=0", "--network=none", "--log-driver=none", "--env=STOP=0", "--mount", SOCKET, "--entrypoint=sh", &image, "-c"])
+            .args(["run", "--rm", "--interactive", "--user=0", "--network=none", "--log-driver=none", "--env=STOP=0", "--mount", SOCKET, "--entrypoint=sh", image, "-c"])
             .arg(include_str!("../../../../crates/containers/docker/projects/reaper.sh"))
             .envs(engine.map(|engine| ("DOCKER_HOST", engine)))
             .stdin(Stdio::piped())

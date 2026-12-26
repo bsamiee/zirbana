@@ -1,18 +1,15 @@
-use core::str::FromStr;
-use core::time::Duration;
+use core::{str::FromStr, time::Duration};
 
 use croner::CronError;
 use croner::parser::{CronParser, FixedTimeRule, Seconds, Year};
 use jiff::fmt::temporal::{DateTimeParser, DateTimePrinter};
-use jiff::tz::TimeZone;
-use jiff::{SignedDuration, Span, SpanRelativeTo, Timestamp};
-use serde::de::Error;
-use serde::{Deserialize, Deserializer, Serialize};
+use jiff::{SignedDuration, Span, SpanRelativeTo, Timestamp, tz::TimeZone};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_with::{DeserializeAs, DeserializeFromStr, SerializeDisplay};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [LENGTHS]
+// --- [DURATIONS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema), schemars(with = "String"))]
@@ -25,7 +22,7 @@ impl PositiveDuration {
     #[must_use]
     pub const fn new(length: Duration) -> Option<Self> {
         match length.as_micros() {
-            1.. if length.as_micros() <= Self::MAX.0.as_micros() && length.subsec_nanos().is_multiple_of(1_000) => Some(Self(length)),
+            micros @ 1.. if micros <= Self::MAX.0.as_micros() && length.subsec_nanos().is_multiple_of(1_000) => Some(Self(length)),
             _ => None,
         }
     }
@@ -40,24 +37,22 @@ impl PositiveDuration {
 impl TryFrom<Span> for PositiveDuration {
     type Error = DurationError;
 
-    fn try_from(span: Span) -> Result<Self, Self::Error> { fixed(span).and_then(Duration::try_from).ok().and_then(Self::new).ok_or(DurationError(span)) }
+    fn try_from(span: Span) -> Result<Self, Self::Error> { duration_with_fixed_days(span).and_then(Duration::try_from).ok().and_then(Self::new).ok_or(DurationError(span)) }
 }
 
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[error("`{0:#}` is not a span of time above zero in whole microseconds, up to a thousand years and with no month or year")]
 pub struct DurationError(pub Span);
 
-pub(crate) struct FixedLength;
+pub(crate) struct NonnegativeDuration;
 
-impl<'de> DeserializeAs<'de, Duration> for FixedLength {
+impl<'de> DeserializeAs<'de, Duration> for NonnegativeDuration {
     fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
-        fixed(Span::deserialize(deserializer)?).map(|length| length.max(SignedDuration::ZERO).unsigned_abs()).map_err(D::Error::custom)
+        duration_with_fixed_days(Span::deserialize(deserializer)?).map(|length| length.max(SignedDuration::ZERO).unsigned_abs()).map_err(D::Error::custom)
     }
 }
 
-fn fixed(span: Span) -> Result<SignedDuration, jiff::Error> { span.to_duration(SpanRelativeTo::days_are_24_hours()) }
-
-// --- [TIMES]
+// --- [CRON]
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
@@ -114,17 +109,15 @@ pub enum ScheduleError {
     DaylightSaving(String),
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl Cron {
     pub fn new(expression: &str, zone: TimeZone, dst: DstRule) -> Result<Self, ScheduleError> {
         let refused = |source| ScheduleError::Expression { expression: expression.to_owned(), source };
-        let fixed = match dst {
+        let dst_rule = match dst {
             DstRule::SingleValue => FixedTimeRule::SingleValue,
             DstRule::NoWildcard => FixedTimeRule::NoWildcard,
             DstRule::All => FixedTimeRule::All,
         };
-        let parsed = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).fixed_time_rule(fixed).build().parse(expression).map_err(refused)?;
+        let parsed = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).fixed_time_rule(dst_rule).build().parse(expression).map_err(refused)?;
         parsed.find_next_occurrence(&Timestamp::now().to_zoned_datetime(zone.clone()), false).map_err(refused)?;
         let name = DateTimePrinter::new().time_zone_to_string(&zone).map_err(|source| ScheduleError::TimeZone { name: format!("{zone:?}"), source })?;
         let text = match (name.as_str(), dst) {
@@ -159,3 +152,7 @@ impl FromStr for Cron {
         Self::new(expression, zone, dst)
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn duration_with_fixed_days(span: Span) -> Result<SignedDuration, jiff::Error> { span.to_duration(SpanRelativeTo::days_are_24_hours()) }

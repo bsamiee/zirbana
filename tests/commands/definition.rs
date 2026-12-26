@@ -3,7 +3,7 @@ use std::io;
 use rstest::rstest;
 use serde_json::json;
 
-use super::{Answer, Project, parsed};
+use super::{CommandOutput, Project, parse_json};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -29,7 +29,7 @@ const EMPTY: &str = r#"export default { schema: "<version>", backend: "tools" };
 #[case::python(&[("backend.py", TWO_WRONG_PY), ("jobs.py", JOBS_PY)], ["backend.py:3", "jobs.py:3"])]
 fn every_refusal_names_the_line_that_wrote_its_value(#[case] files: &[(&str, &str)], #[case] lines: [&str; 2]) -> io::Result<()> {
     let project = Project::new(files)?;
-    let answer = Answer::of(&mut project.engine(&["plan"]))?;
+    let answer = CommandOutput::capture(&mut project.engine(&["plan"]))?;
     let mut named = answer.stderr.lines().filter_map(|line| line.split_once("written at ")?.1.split(": ").next()).collect::<Vec<_>>();
     named.sort_unstable();
     assert_eq!((answer.status, answer.stdout.as_str(), named), (Some(65), "", lines.to_vec()), "{}", answer.stderr);
@@ -45,7 +45,7 @@ fn every_refusal_names_the_line_that_wrote_its_value(#[case] files: &[(&str, &st
 #[case::is_killed("console.error('broke'); process.kill(process.pid, 'SIGKILL');", 65)]
 fn a_definition_that_fails_says_so_itself_and_leaves_standard_output_empty(#[case] source: &str, #[case] status: i32) -> io::Result<()> {
     let project = Project::new(&[("backend.ts", source)])?;
-    let answer = Answer::of(&mut project.engine(&["config"]))?;
+    let answer = CommandOutput::capture(&mut project.engine(&["config"]))?;
     let last = answer.stderr.lines().last().unwrap_or_default();
     assert_eq!((answer.status, answer.stdout.as_str(), answer.stderr.contains("broke"), last.contains("`backend.ts`")), (Some(status), "", true, true), "{}", answer.stderr);
     Ok(())
@@ -57,7 +57,7 @@ fn a_definition_that_fails_says_so_itself_and_leaves_standard_output_empty(#[cas
 #[case::a_folder(&[("backend.py/part", "")], 65)]
 fn a_folder_without_one_definition_is_refused_before_anything_runs(#[case] files: &[(&str, &str)], #[case] status: i32) -> io::Result<()> {
     let project = Project::new(files)?;
-    let answer = Answer::of(&mut project.engine(&["config"]))?;
+    let answer = CommandOutput::capture(&mut project.engine(&["config"]))?;
     assert_eq!((answer.status, answer.stdout.as_str(), fs_err::exists(project.path("evaluated"))?), (Some(status), "", false), "{}", answer.stderr);
     Ok(())
 }
@@ -67,7 +67,7 @@ fn a_folder_without_one_definition_is_refused_before_anything_runs(#[case] files
 #[case::python("backend.py")]
 fn a_language_that_is_not_installed_is_unavailable(#[case] file: &str) -> io::Result<()> {
     let project = Project::new(&[(file, EMPTY)])?;
-    let answer = Answer::of(project.engine(&["config"]).env("PATH", "."))?;
+    let answer = CommandOutput::capture(project.engine(&["config"]).env("PATH", "."))?;
     assert_eq!((answer.status, answer.stdout.as_str()), (Some(69), ""), "{}", answer.stderr);
     Ok(())
 }
@@ -90,8 +90,8 @@ fn a_language_that_is_not_installed_is_unavailable(#[case] file: &str) -> io::Re
 fn a_document_depends_on_the_definition_alone(#[case] files: &[(&str, &str)], #[case] settings: &[(&str, &str)], #[case] said: usize) -> io::Result<()> {
     let project = Project::new(&[files, &[("input", "-from-input")]].concat())?;
     let input = fs_err::File::open(project.path("input"))?.into_file();
-    let answer = Answer::of(project.engine(&["config"]).envs(settings.iter().copied()).stdin(input))?;
-    let document = parsed(&answer.stdout)?;
+    let answer = CommandOutput::capture(project.engine(&["config"]).envs(settings.iter().copied()).stdin(input))?;
+    let document = parse_json(&answer.stdout)?;
     assert_eq!((document, answer.stderr.matches("said").count()), (json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": "tools" }), said), "{}", answer.stderr);
     Ok(())
 }

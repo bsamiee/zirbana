@@ -1,11 +1,9 @@
-use core::time::Duration;
-use core::{error, fmt};
+use core::{error, fmt, time::Duration};
 
 use reqwest::StatusCode;
 use zirbana_accounts::{Operation, ProviderError};
 
-use crate::propagation::Propagation;
-use crate::records::RecordKey;
+use crate::{propagation::Propagation, records::RecordKey};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,15 +43,20 @@ impl DnsError {
     }
 
     #[must_use]
-    pub fn status(&self) -> Option<StatusCode> { self.answered()?.status() }
+    pub fn status(&self) -> Option<StatusCode> { self.provider_error()?.status() }
 
     #[must_use]
-    pub fn retry_after(&self) -> Option<Duration> { if let Self::Unconfirmed { after, .. } = self { *after } else { self.answered()?.retry_after() } }
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Unconfirmed { after, .. } => *after,
+            other => other.provider_error()?.retry_after(),
+        }
+    }
 
-    fn answered(&self) -> Option<&ProviderError> {
+    fn provider_error(&self) -> Option<&ProviderError> {
         match self {
             Self::Provider(source) => Some(source),
-            Self::Partial { source, .. } => source.answered(),
+            Self::Partial { source, .. } => source.provider_error(),
             Self::Protocol { .. } | Self::Refused { .. } | Self::Stale(_) | Self::Unconfirmed { .. } => None,
         }
     }

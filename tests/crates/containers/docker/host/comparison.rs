@@ -5,26 +5,25 @@ use bollard::query_parameters::CreateContainerOptions;
 use futures::{StreamExt, stream};
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_docker::containers::Provenance;
-use zirbana_docker::containers::comparison::Difference;
 use zirbana_docker::containers::files::{Upload, UploadChange};
 use zirbana_docker::containers::health::Probe;
 use zirbana_docker::projects::plan::{Change, Run};
 use zirbana_docker::{ContainerSpec, Docker};
+use zirbana_docker::{containers::Provenance, containers::comparison::Difference};
 
-use crate::{BOUND, ENDING, Outcome, echoing, engine, planned, project, shown, stated};
+use crate::{BOUND, ENDING, Outcome, echoing, engine, planned, project, shown, with_settings};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn restated(engine: &Docker, field: &str, in_place: bool, values: &Value) -> Outcome<()> {
-    let plain = stated(ContainerSpec { started: false, ..echoing(&project("comparison")?, "web") }, &json!({ "Cmd": ["-l"] }))?;
+async fn apply_settings(engine: &Docker, field: &str, in_place: bool, values: &Value) -> Outcome<()> {
+    let plain = with_settings(ContainerSpec { started: false, ..echoing(&project("comparison")?, "web") }, json!({ "Cmd": ["-l"] }))?;
     let mut held = engine.converge(&plain).await.map_err(shown)?;
     for value in values.as_array().into_iter().flatten() {
         let (name, fields) = match field.split_once('.') {
             Some((section, name)) => (name, json!({ section: { name: value } })),
             None => (field, json!({ field: value })),
         };
-        let spec = stated(plain.clone(), &fields)?;
+        let spec = with_settings(plain.clone(), fields)?;
         let names = |reason: &Difference| matches!(reason, Difference::Field(named) if named.contains(name));
         match planned(engine, &spec).await? {
             Change::Keep { id, update: Some(_), .. } if in_place && id == held => (),
@@ -43,7 +42,7 @@ async fn restated(engine: &Docker, field: &str, in_place: bool, values: &Value) 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn each_stated_setting_is_changed_once_and_then_left_alone() -> Outcome<()> {
+async fn each_setting_converges_after_one_update_or_replacement() -> Outcome<()> {
     let engine = engine()?;
     let settings = [
         ("Cmd", false, json!([["-v"], ["-n", "-v"]])),
@@ -70,20 +69,20 @@ async fn each_stated_setting_is_changed_once_and_then_left_alone() -> Outcome<()
         ("HostConfig.PidsLimit", true, json!([64, 128, null])),
         ("HostConfig.RestartPolicy", true, json!([{ "Name": "always" }, { "Name": "on-failure", "MaximumRetryCount": 3 }, { "Name": "no" }])),
     ];
-    let failed = stream::iter(settings).map(async |(field, in_place, values)| restated(&engine, field, in_place, &values).await.err().map(|failure| format!("{field}: {failure}")));
+    let failed = stream::iter(settings).map(async |(field, in_place, values)| apply_settings(&engine, field, in_place, &values).await.err().map(|failure| format!("{field}: {failure}")));
     let failed = failed.buffer_unordered(BOUND.get()).filter_map(core::future::ready).collect::<Vec<_>>().await;
     assert_eq!(failed, Vec::<String>::new());
     Ok(())
 }
 
 #[tokio::test]
-async fn only_what_a_container_runs_with_replaces_it() -> Outcome<()> {
+async fn runtime_changes_trigger_replacement_while_provenance_and_drain_changes_preserve_the_container() -> Outcome<()> {
     let (engine, project) = (engine()?, project("comparison")?);
     let upload = |path: &str, bytes: &[u8], on_change| Upload { path: path.to_owned(), bytes: bytes.to_vec().into(), on_change, .. };
     let uploads = |updated: &[u8], read: &[u8]| vec![upload("/tmp/updated", updated, UploadChange::Keep), upload("/tmp/read", read, UploadChange::Recreate)];
     let provenance = |revision: &str| Provenance { labels: [("revision".to_owned(), revision.to_owned())].into(), variables: [("REVISION".to_owned(), revision.to_owned())].into() };
     let plain = ContainerSpec { started: false, uploads: uploads(b"one", b"one"), provenance: provenance("one"), ..echoing(&project, "web") };
-    let plain = stated(plain, &json!({ "Env": ["REVISION=stated"], "HostConfig": { "Memory": 67_108_864 } }))?;
+    let plain = with_settings(plain, json!({ "Env": ["REVISION=stated"], "HostConfig": { "Memory": 67_108_864 } }))?;
     let id = engine.converge(&plain).await.map_err(shown)?;
     for (change, spec) in [
         ("provenance", ContainerSpec { provenance: provenance("two"), ..plain.clone() }),
@@ -104,11 +103,11 @@ async fn only_what_a_container_runs_with_replaces_it() -> Outcome<()> {
 }
 
 #[tokio::test]
-async fn what_someone_changed_on_a_container_is_put_back() -> Outcome<()> {
+async fn convergence_restores_resource_limits_and_network_aliases() -> Outcome<()> {
     let (engine, project) = (engine()?, project("comparison")?);
     let network = project.network().name;
     let joined = json!({ "NetworkingConfig": { "EndpointsConfig": { (network.as_str()): { "Aliases": ["web"] } } }, "HostConfig": { "PidsLimit": 64 } });
-    let spec = stated(echoing(&project, "web"), &joined)?;
+    let spec = with_settings(echoing(&project, "web"), joined)?;
     let id = engine.converge(&spec).await.map_err(shown)?;
     engine.stop(&id).await?;
     assert_matches!(planned(&engine, &spec).await?, Change::Keep { run: Some(Run::Start), .. });
@@ -127,13 +126,13 @@ async fn what_someone_changed_on_a_container_is_put_back() -> Outcome<()> {
 #[case::as_it_was(None, &[])]
 #[case::with_a_host_folder(Some("/etc:/host:ro"), &["HostConfig.Binds"])]
 #[tokio::test]
-async fn a_container_remade_by_hand_with_our_labels_is_replaced_for_what_it_adds(#[case] folder: Option<&str>, #[case] named: &[&str]) -> Outcome<()> {
+async fn copied_labels_do_not_hide_an_extra_bind_mount(#[case] folder: Option<&str>, #[case] named: &[&str]) -> Outcome<()> {
     let (engine, spec) = (engine()?, ContainerSpec { started: false, ..echoing(&project("comparison")?, "web") });
     let id = engine.converge(&spec).await.map_err(shown)?;
     let held = engine.container(&id).await?.ok_or("the container is gone")?;
     engine.remove(&id).await?;
     let host = HostConfig { binds: folder.map(|folder| vec![folder.to_owned()]), ..held.host_config.unwrap_or_default() };
-    let copied = stated(spec.clone(), &serde_json::to_value(held.config)?)?;
+    let copied = with_settings(spec.clone(), serde_json::to_value(held.config)?)?;
     let options = CreateContainerOptions { name: Some(spec.name.clone()), ..CreateContainerOptions::default() };
     engine.api().create_container(Some(options), ContainerCreateBody { host_config: Some(host), ..copied.body }).await?;
     let reasons = match planned(&engine, &spec).await? {

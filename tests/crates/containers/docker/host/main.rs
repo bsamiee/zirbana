@@ -1,14 +1,7 @@
 #![feature(default_field_values)]
 
-use core::error::Error;
-use core::fmt::Debug;
-use core::num::NonZero;
-use core::slice;
-use core::time::Duration;
-use std::collections::HashMap;
-use std::io;
-use std::path::Path;
-use std::sync::Arc;
+use core::{error::Error, fmt::Debug, num::NonZero, slice, time::Duration};
+use std::{collections::HashMap, io, path::Path, sync::Arc};
 
 use bollard::models::{ContainerCreateBody, ExecConfig};
 use bollard::query_parameters::{EventsOptions, WaitContainerOptions};
@@ -16,14 +9,10 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use http::Method;
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
-use oci_spec::image::{ConfigBuilder, Platform};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::runtime::Runtime;
-use tokio::time::timeout;
-use tokio_util::context::RuntimeExt;
-use tokio_util::task::AbortOnDropHandle;
+use tokio::{net::TcpStream, runtime::Runtime, time::timeout};
+use tokio_util::{context::RuntimeExt, task::AbortOnDropHandle};
 use uuid::Uuid;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
 use zirbana_docker::containers::exec::Attached;
@@ -32,13 +21,12 @@ use zirbana_docker::containers::health::Check;
 use zirbana_docker::containers::helpers::IMAGES;
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::expiry::Sweep;
-use zirbana_docker::images::Image;
 use zirbana_docker::projects::plan::{Change, Plan};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Host, Label, Namespace, Project};
 use zirbana_docker_tests::{Object, own};
 use zirbana_faults::{Fault, Line, sweep, wire};
-use zirbana_registry::Layout;
-use zirbana_registry::layout::{Kind, Layer};
+
+// --- [MODULES] -------------------------------------------------------------------------
 
 mod comparison;
 mod conflicts;
@@ -120,10 +108,21 @@ fn echoing(project: &Project, name: &str) -> ContainerSpec {
     ContainerSpec { project: project.clone(), identity: name.to_owned(), name: project.container_name(name), image: IMAGES.curl.clone(), body, drain: Duration::ZERO, .. }
 }
 
-fn stated(spec: ContainerSpec, fields: &Value) -> Outcome<ContainerSpec> {
-    let body = serde_json::to_value(&spec.body)?;
-    let merged = [&body, fields].into_iter().filter_map(Value::as_object).flatten().map(|(field, value)| (field.clone(), value.clone())).collect::<Value>();
+fn with_settings(spec: ContainerSpec, fields: Value) -> Outcome<ContainerSpec> {
+    let object = |value| match value {
+        Value::Object(entries) => entries,
+        _ => serde_json::Map::new(),
+    };
+    let merged = [serde_json::to_value(spec.body)?, fields].into_iter().flat_map(object).collect::<Value>();
     Ok(ContainerSpec { body: serde_path_to_error::deserialize(merged)?, ..spec })
+}
+
+fn mounted_web(project: &Project) -> Outcome<ContainerSpec> {
+    let body = json!({
+        "NetworkingConfig": { "EndpointsConfig": { (project.network().name): {} } },
+        "HostConfig": { "Mounts": [{ "Type": "volume", "Source": project.container_name("data"), "Target": "/data" }] }
+    });
+    with_settings(echoing(project, "web"), body)
 }
 
 fn check(script: &str) -> Check { Check::Command(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]) }
@@ -160,20 +159,4 @@ async fn removed(engine: &Docker, container: &str) -> Outcome<()> {
         Err(DockerError::Engine(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. })) => Ok(()),
         ended => Ok(ended.map(drop)?),
     }
-}
-
-// --- [IMAGES]
-
-async fn packed(repository: &str, platform: Platform, volumes: &[&str]) -> Outcome<Layout> {
-    own(None, &[Object::Image(repository)])?;
-    let (volumes, labels) = (volumes.iter().map(|&path| path.to_owned()).collect::<Vec<_>>(), HashMap::from([(repository.to_owned(), String::new())]));
-    let config = ConfigBuilder::default().cmd(["/none".to_owned()]).volumes(volumes).labels(labels).build()?;
-    Ok(Layout::pack([(Kind::Image(platform, Box::new(config)), |_: &mut Layer<'_>| Ok(()))]).await?)
-}
-
-async fn imported(engine: &Docker, repository: &str, volumes: &[&str]) -> Outcome<(Platform, Image)> {
-    let platform = engine.daemon().await?.platform;
-    let image = engine.import_image(&packed(repository, platform.clone(), volumes).await?, &platform).await?;
-    engine.tag_image(image.id.as_ref(), &format!("docker.io/{repository}:first")).await?;
-    Ok((platform, image))
 }

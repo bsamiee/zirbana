@@ -1,6 +1,8 @@
 #![feature(default_field_values)]
 #![cfg_attr(feature = "manager", feature(iter_next_chunk))]
 
+// --- [MODULES] -------------------------------------------------------------------------
+
 pub mod supervision;
 
 cfg_select! {
@@ -11,11 +13,11 @@ cfg_select! {
         mod manager;
         pub mod plan;
         pub mod readiness;
+        mod reconciliation;
         mod schedule;
         mod service;
         mod status;
         mod systemd;
-        mod transaction;
 
         pub use errors::ServiceError;
         pub use logs::{LogEntry, LogStart, Severity};

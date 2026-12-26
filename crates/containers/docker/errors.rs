@@ -1,9 +1,7 @@
-use core::num::NonZero;
-use core::{fmt, iter};
+use core::{fmt, iter, num::NonZero};
 use std::error::Report;
 use std::io::{self, ErrorKind};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use bollard::errors::Error;
 use itertools::Itertools;
@@ -14,10 +12,7 @@ use zirbana_registry::RegistryError;
 use zirbana_ssh::SshError;
 use zirbana_terminal::process::CommandError;
 
-use crate::containers::health::NotReady;
-use crate::containers::ports;
-use crate::projects::Owner;
-use crate::projects::plan::Resource;
+use crate::{containers::health::NotReady, containers::ports, projects::Owner, projects::plan::Resource};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -210,16 +205,16 @@ fn lost_connection(error: &(dyn core::error::Error + 'static)) -> Option<Connect
     })
 }
 
-pub(crate) fn found<T>(answer: Result<T, Error>) -> Result<Option<T>, DockerError> {
+pub(crate) fn allow_missing<T>(answer: Result<T, Error>) -> Result<Option<T>, DockerError> {
     match answer {
         Err(Error::DockerResponseServerError { status_code: 404, .. }) => Ok(None),
         answer => Ok(answer.map(Some)?),
     }
 }
 
-pub(crate) fn all(failures: Vec<DockerError>) -> Result<(), NEVec<DockerError>> { NEVec::try_from_vec(failures).map_or(Ok(()), Err) }
+pub(crate) fn combine_failures(failures: Vec<DockerError>) -> Result<(), NEVec<DockerError>> { NEVec::try_from_vec(failures).map_or(Ok(()), Err) }
 
-pub(crate) fn unclaimed(conflicts: Vec<Conflict>) -> Result<(), DockerError> { NEVec::try_from_vec(conflicts).map_or(Ok(()), |conflicts| Err(DockerError::Conflict(conflicts))) }
+pub(crate) fn reject_conflicts(conflicts: Vec<Conflict>) -> Result<(), DockerError> { NEVec::try_from_vec(conflicts).map_or(Ok(()), |conflicts| Err(DockerError::Conflict(conflicts))) }
 
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(subject: &str, bytes: &[u8]) -> Result<T, DockerError> {
     zirbana_registry::decode(bytes).map_err(|source| DockerError::malformed(subject, source))

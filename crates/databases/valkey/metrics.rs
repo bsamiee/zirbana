@@ -5,11 +5,11 @@ use opentelemetry_semantic_conventions::attribute::DB_NAMESPACE;
 use zirbana_telemetry::metrics::Instrument::{self, Counter, Gauge, UpDownCounter};
 use zirbana_telemetry::metrics::{Series, metrics, number};
 
-use crate::statistics::ServerSample;
+use crate::ServerSample;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const READINGS: [(&str, &str, Instrument, &str); 19] = [
+const READINGS: &[(&str, &str, Instrument, &str)] = &[
     ("redis.clients.connected", "{client}", UpDownCounter, "connected_clients"),
     ("redis.clients.blocked", "{client}", UpDownCounter, "blocked_clients"),
     ("redis.clients.limit", "{client}", Gauge, "maxclients"),
@@ -40,10 +40,11 @@ impl ServerSample {
             "err" | "down" => Some(0),
             text => text.parse::<u64>().ok(),
         };
-        let started = value("uptime_in_seconds").and_then(|uptime| Timestamp::from_second(self.time.as_second() - uptime.cast_signed()).ok());
+        let started = value("uptime_in_seconds").and_then(|uptime| Timestamp::from_second(self.time.as_second().checked_sub_unsigned(uptime)?).ok());
         let series = |name, unit, instrument| Series { time: self.time, start: started.filter(|_| instrument == Counter), name, unit, instrument };
         let server = READINGS.iter().filter_map(|&(name, unit, instrument, field)| Some(series(name, unit, instrument).point(number(value(field)?), [])));
-        let keys = self.databases.iter().filter_map(|(id, space)| Some(series("redis.db.keys", "{key}", Gauge).point(number(*space.get("keys")?), [KeyValue::new(DB_NAMESPACE, id.to_string())])));
-        metrics(server.chain(keys)).into_iter()
+        let keys = series("redis.db.keys", "{key}", Gauge);
+        let databases = self.databases.iter().filter_map(|(id, database)| Some(keys.point(number(*database.get("keys")?), [KeyValue::new(DB_NAMESPACE, id.to_string())])));
+        metrics(server.chain(databases)).into_iter()
     }
 }

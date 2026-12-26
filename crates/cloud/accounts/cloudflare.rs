@@ -1,4 +1,4 @@
-use core::num::NonZero;
+use core::{fmt, num::NonZero};
 
 use async_trait::async_trait;
 use derive_more::{Deref, Display, From};
@@ -10,8 +10,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 
 use crate::errors::{ProviderError, present};
 use crate::http::{self, Response};
-use crate::provider::Provider;
-use crate::supplier::Scope;
+use crate::{provider::Provider, supplier::Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -66,7 +65,16 @@ impl Client {
             (true, Ok(envelope @ Envelope { success: true, .. })) => Ok((response, envelope)),
             (true, Err(source)) => Err(ProviderError::Undecoded { call: response.call, source }),
             (_, Ok(Envelope { errors: Some(problems), .. })) if !problems.is_empty() => {
-                let body = problems.into_iter().map(|Problem { code, message }| code.map_or_else(|| message.clone(), |code| format!("{code}: {message}"))).join(", ");
+                let body = problems
+                    .into_iter()
+                    .map(|Problem { code, message }| {
+                        fmt::from_fn(move |formatter| match code {
+                            Some(code) => write!(formatter, "{code}: {message}"),
+                            None => formatter.write_str(&message),
+                        })
+                    })
+                    .format(", ")
+                    .to_string();
                 Err(ProviderError::Answered { after: response.retry_after(), call: response.call, status: response.status, body })
             }
             _ => Err(response.refused()),
@@ -115,7 +123,7 @@ pub struct Account {
 
 #[derive(Deserialize, Display)]
 #[display("{name} ({id})")]
-struct Reached {
+struct AccountSummary {
     id: String,
     name: String,
 }
@@ -124,16 +132,19 @@ impl Account {
     pub async fn id(&self) -> Result<String, ProviderError> {
         match &self.id {
             Some(id) => Ok(id.clone()),
-            None => {
-                let reached = self.reached().await?.into_iter().exactly_one();
-                reached.map(|account| account.id).map_err(|listed| PROVIDER.refuse(format_args!("the accounts [{}] of the token", listed.format(", ")), "the request needs one. State its ID"))
-            }
+            None => self
+                .accounts()
+                .await?
+                .into_iter()
+                .exactly_one()
+                .map(|account| account.id)
+                .map_err(|listed| PROVIDER.refuse(format_args!("the accounts [{}] of the token", listed.format(", ")), "the request needs one. State its ID")),
         }
     }
 
     pub async fn at<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Client, ProviderError> { self.client.at(["accounts", &self.id().await?])?.at(path).map(Client) }
 
-    async fn reached(&self) -> Result<Vec<Reached>, ProviderError> { self.client.list(|| self.client.request(Method::GET, ["accounts"])).await }
+    async fn accounts(&self) -> Result<Vec<AccountSummary>, ProviderError> { self.client.list(|| self.client.request(Method::GET, ["accounts"])).await }
 }
 
 #[async_trait]
@@ -143,9 +154,9 @@ impl Scope for Account {
     async fn account(&self) -> Result<Option<String>, ProviderError> {
         match &self.id {
             Some(id) => Ok(Some(id.clone())),
-            None => Ok(self.reached().await?.into_iter().exactly_one().ok().map(|account| account.id)),
+            None => Ok(self.accounts().await?.into_iter().exactly_one().ok().map(|account| account.id)),
         }
     }
 
-    async fn reaches(&self, account: &str) -> Result<bool, ProviderError> { Ok(self.reached().await?.iter().any(|reached| reached.id == account)) }
+    async fn reaches(&self, account: &str) -> Result<bool, ProviderError> { Ok(self.accounts().await?.iter().any(|listed| listed.id == account)) }
 }

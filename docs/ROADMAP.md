@@ -47,7 +47,7 @@ Teams deploy programs that already read `DATABASE_URL` or `STRIPE_API_KEY`, and 
 
 Works: apps read each connection, setting and secret as `ZIRBANA_<KEY>` (`definition/project/names.rs`), directly or through a generated reader. Containers and daemons take plain text in `env`. Processes can get one kind of reference, the internal address of another process on their machine.
 
-Within reach: `infrastructure/provisioning/execution.rs` hands typed outputs from one change to another and keeps secret ones out of every record. Containers that need a database URL lack a reference that states it.
+Within reach: `infrastructure/provisioning/execution.rs` passes typed outputs between changes and removes secrets from public records. Containers that need a database URL lack a reference that states it.
 
 Missing:
 - Variable names that a program expects, per app and process, filled from a connection field, setting, secret or text
@@ -336,7 +336,7 @@ All ten companies work this way every day. This phase completes none of them and
 
 Works: `up` runs each app against its real services and keeps their data. It follows edits of the source, definition and schema folders, and the old processes serve on when one fails. Each edit still takes a new image, a stopped and started container and, for a changed app, its `release` tasks again (`deployment/development/edits.rs`).
 
-Within reach: `Docker::upload_archive` in `containers/docker` puts files into a running container. Build recipes already separate dependencies from source (`Steps` in `containers/build/definition.rs`).
+Within reach: `Docker::upload_archive` in `containers/docker` puts files into a running container. Build recipes already separate dependencies from source (`Steps` in `containers/build/image/dockerfile.rs`).
 
 Missing:
 - Images with the dependencies alone, into which changed files go, and processes that reload or restart
@@ -773,7 +773,7 @@ Teams that replace Terraform arrive with an account and have to begin with what 
 
 Works: `existing` and `adopt` take one object by its ID, after a plan that lists what the account holds. With `mark`, `adopt` takes back an object whose environment lost its state. Orders of machines, disks, networks and databases follow the published interfaces of their suppliers, and none was ever sent to a real account.
 
-Within reach: `Supplier::survey` in `cloud/accounts` and `Stock::survey` in `cloud/compute` list everything in an account with its owner, and only a first adoption calls them. `AssumeRole` in `cloud/accounts/aws.rs` reaches a role in another account.
+Within reach: `Supplier::survey` in `cloud/accounts` and `Compute::survey` in `cloud/compute` list everything in an account with its owner, and only a first adoption calls them. `AssumeRole` in `cloud/accounts/aws.rs` reaches a role in another account.
 
 Missing:
 - Command that lists an account and writes declarations for it

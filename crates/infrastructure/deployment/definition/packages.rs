@@ -1,18 +1,11 @@
-use std::ffi::OsString;
-use std::path::Path;
-use std::process::Stdio;
-use std::{env, io};
+use std::{env, ffi::OsString, io, path::Path, process::Stdio};
 
 use tokio::process::Command;
 use zirbana_build::ecosystems::PackageManager;
 use zirbana_terminal::process::Group;
 
 use super::Language;
-use crate::accounts::credentials::DOPPLER_TOKEN;
-use crate::host::Host;
-use crate::{DeploymentError, FailureClass};
-
-// --- [TYPES] ---------------------------------------------------------------------------
+use crate::{DeploymentError, FailureClass, accounts::credentials::DOPPLER_TOKEN, host::Host};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

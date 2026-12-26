@@ -1,28 +1,27 @@
-use core::net::IpAddr;
-use core::num::NonZero;
+use core::{future::ready, net::IpAddr, num::NonZero};
+use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
-use futures::future::OptionFuture;
-use google_cloud_compute_v1::client::Projects;
-use google_cloud_compute_v1::model::instance::Status;
-use google_cloud_compute_v1::model::machine_type::Accelerators;
-use google_cloud_compute_v1::model::scheduling::OnHostMaintenance;
+use futures::StreamExt;
+use futures::future::{OptionFuture, join_all};
+use futures::stream::BoxStream;
 use google_cloud_compute_v1::model::{
     self, AccessConfig, AttachedDisk, AttachedDiskInitializeParams, InstancesSetMachineTypeRequest, MachineType, Metadata, Scheduling, access_config, attached_disk, instances, metadata,
 };
+use google_cloud_compute_v1::{client::Projects, model::instance::Status, model::machine_type::Accelerators, model::scheduling::OnHostMaintenance};
 use google_cloud_oslogin_common::model::SshPublicKey;
 use google_cloud_oslogin_v1::client::OsLoginService;
 use itertools::Itertools;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Native, current, last, marks, zone_of};
+use zirbana_accounts::compute_engine::{Native, current, last, marks, resource_path, zone_of};
 use zirbana_accounts::google::{Mutation, Project, optional};
-use zirbana_accounts::{Kind, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, Supplier};
+use zirbana_accounts::{Discovery, Kind, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, Supplier};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request};
-use crate::disks::google::{performance, placed_id};
-use crate::disks::{Disk, check_exclusive, launched};
-use crate::hardware::Hardware;
-use crate::offers;
+use crate::disks::google::{id_from_link, performance};
+use crate::disks::{Attachment, Disk, check_exclusive, owned_disks};
+use crate::{hardware::Hardware, offers};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -41,6 +40,35 @@ pub struct Launch {
     pub user: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InstanceLookup(Arc<OnceCell<HashMap<String, model::Instance>>>);
+
+impl InstanceLookup {
+    pub(crate) fn direct() -> Self { Self(Arc::new(OnceCell::from(HashMap::new()))) }
+
+    pub(crate) fn discover<'scope, N: Native, T: Send + 'scope, Read>(rows: BoxStream<'scope, Result<N, ProviderError>>, observe: impl Fn(N, Self) -> Read + Send + 'scope) -> Discovery<'scope, T>
+    where Read: Future<Output = Result<Observation<T>, ProviderError>> + Send + 'scope {
+        let instances = Self::default();
+        zirbana_accounts::observed(rows, move |native| observe(native, instances.clone()))
+    }
+
+    pub(crate) async fn attachments(&self, project: &Project, users: &[String], interface_of: impl Fn(&model::Instance) -> Option<String>) -> Result<Vec<Attachment>, ProviderError> {
+        let keyed = |instance: model::Instance| Some((resource_path(instance.self_link.as_deref()?).to_owned(), instance));
+        let listed = || model::Instance::list(project, None).filter_map(move |found| ready(found.ok().and_then(keyed))).collect();
+        let held = users.iter().map(async |user| match model::Instance::path(project, &project.location, user) {
+            Ok(path) => {
+                let interface = match self.0.get_or_init(listed).await.get(resource_path(user)) {
+                    Some(instance) => interface_of(instance),
+                    None => model::Instance::read(project, path).await?.as_ref().and_then(&interface_of),
+                };
+                Ok(Attachment { machine: path.name.to_owned(), interface })
+            }
+            Err(_) => Ok(Attachment { machine: resource_path(user).to_owned(), .. }),
+        });
+        join_all(held).await.into_iter().collect()
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
@@ -51,8 +79,8 @@ impl Kind<Project> for Machine {
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let (launch, zone, size) = (request.launch::<Launch>(PROVIDER)?, zone_of(project, &project.location)?, request.size.name(PROVIDER)?);
-        let network = request.joins(PROVIDER, launch.network.as_deref(), |held| &held.network)?;
-        let subnetwork = request.joins(PROVIDER, launch.subnetwork.as_deref(), |held| &held.subnet)?;
+        let network = request.resolve_network_reference(PROVIDER, launch.network.as_deref(), |held| &held.network)?;
+        let subnetwork = request.resolve_network_reference(PROVIDER, launch.subnetwork.as_deref(), |held| &held.subnet)?;
         (network.is_some() || subnetwork.is_some()).ok_or_else(|| PROVIDER.refuse(request.name, "an instance needs a network, a subnetwork or a prepared network"))?;
         let interface = model::NetworkInterface::new()
             .set_or_clear_network(network)
@@ -68,7 +96,7 @@ impl Kind<Project> for Machine {
             .set_or_clear_provisioned_iops(iops)
             .set_or_clear_provisioned_throughput(throughput);
         let done = format!("/var/lib/{}", Owner::name("ssh-port", owner));
-        let once = request.listens().map(|script| ("startup-script", format!("test -e {done} || {{\n{script}\ntouch {done}\n}}")));
+        let once = request.ssh_port_script().map(|script| ("startup-script", format!("test -e {done} || {{\n{script}\ntouch {done}\n}}")));
         let is_pinned = offers::google::machine_type(project, zone, size).await?.is_some_and(|listed| stops_for_maintenance(&listed));
         let login = if uses_os_login(project, None).await? {
             register(project, request.public_key).await?;
@@ -89,7 +117,7 @@ impl Kind<Project> for Machine {
     }
 
     async fn mark(project: &Project, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (disks, supplier) = (launched(project, found).await?, project as &dyn Supplier<Disk>);
+        let (disks, supplier) = (owned_disks(project, found).await?, project as &dyn Supplier<Disk>);
         for (place, disk) in disks.iter().enumerate() {
             let sent = supplier.mark(disk, owner).await.map_err(|error| if place == 0 { error } else { error.unconfirmed() })?;
             OptionFuture::from(sent.as_ref().map(|sent| project.finish(sent, "mark the disk of the instance"))).await.transpose()?;
@@ -144,7 +172,7 @@ impl Kind<Project> for Machine {
             Some((cores, threads)) => cores.zip(threads).and_then(|(cores, threads)| u32::try_from(cores.checked_mul(threads)?).ok()).and_then(NonZero::new).map(NonZero::get),
         };
         let disks = native.disks.iter().filter(|disk| disk.r#type != Some(attached_disk::Type::Scratch)).map(|disk| MachineDisk {
-            id: placed_id(disk.source.as_deref()),
+            id: id_from_link(disk.source.as_deref()),
             interface: disk.device_name.clone(),
             retention: if disk.auto_delete == Some(true) { DiskRetention::Delete } else { DiskRetention::Retain },
             boot: disk.boot == Some(true),

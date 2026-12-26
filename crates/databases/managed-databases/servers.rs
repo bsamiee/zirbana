@@ -1,6 +1,4 @@
-use core::fmt;
-use core::net::Ipv4Addr;
-use core::num::NonZero;
+use core::{fmt, net::Ipv4Addr, num::NonZero};
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
@@ -63,7 +61,7 @@ impl Resource for Server {
     fn compare(found: &Observation<Self>, change: &Change<'_>, _: Provider) -> Standing {
         let Self { capacity, sources, state, .. } = &found.observed;
         let is_reached = match change {
-            Change::Resize(wanted) => capacity.as_ref().is_some_and(|held| held.holds(wanted)),
+            Change::Resize(wanted) => capacity.as_ref().is_some_and(|held| held.satisfies(wanted)),
             Change::Admit(wanted) => sources.as_ref() == Some(*wanted),
         };
         match (is_reached, found.ready, &found.failure) {
@@ -112,24 +110,26 @@ pub struct Capacity {
 
 impl Capacity {
     #[must_use]
-    pub fn holds(&self, wanted: &Self) -> bool { self.size.eq_ignore_ascii_case(&wanted.size) && (wanted.nodes.is_none() || self.nodes == wanted.nodes) && self.storage_bytes >= wanted.storage_bytes }
+    pub fn satisfies(&self, wanted: &Self) -> bool {
+        self.size.eq_ignore_ascii_case(&wanted.size) && (wanted.nodes.is_none() || self.nodes == wanted.nodes) && self.storage_bytes >= wanted.storage_bytes
+    }
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    fn growth(&self, held: Option<&Self>) -> Option<NonZero<u64>> { self.storage_bytes.filter(|bytes| Some(*bytes) > held.and_then(|held| held.storage_bytes)) }
+    fn increased_storage(&self, held: Option<&Self>) -> Option<NonZero<u64>> { self.storage_bytes.filter(|bytes| Some(*bytes) > held.and_then(|held| held.storage_bytes)) }
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-    fn difference<Count>(&self, held: Option<&Self>, provider: Provider) -> Result<(Option<bool>, Option<Count>), ProviderError>
+    fn resize_settings<Count>(&self, held: Option<&Self>, provider: Provider) -> Result<(Option<bool>, Option<Count>), ProviderError>
     where Count: TryFrom<u64, Error: Into<Box<dyn core::error::Error + Send + Sync>>> {
         let has_standby = match self.nodes.filter(|nodes| held.and_then(|held| held.nodes) != Some(*nodes)).map(NonZero::get) {
             None => Ok(None),
             Some(nodes @ 1..=2) => Ok(Some(nodes == 2)),
             Some(_) => Err(provider.refuse(self, Refusal::Unsupported("the provider keeps one standby at most"))),
         }?;
-        Ok((has_standby, self.growth(held).map(|bytes| provider.gibibytes(bytes)).transpose()?))
+        Ok((has_standby, self.increased_storage(held).map(|bytes| provider.gibibytes(bytes)).transpose()?))
     }
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-    fn observed(size: String, has_standby: bool, gibibytes: Option<impl TryInto<u64>>) -> Self {
+    fn from_gibibytes(size: String, has_standby: bool, gibibytes: Option<impl TryInto<u64>>) -> Self {
         let storage_bytes = gibibytes.and_then(|held| NonZero::new(held.try_into().ok()?.checked_mul(bytesize::GIB)?));
         Self { size, nodes: NonZero::new(1 + u32::from(has_standby)), storage_bytes }
     }
@@ -183,7 +183,7 @@ impl Source {
     pub fn is_everyone(&self) -> bool { matches!(self, Self::Network(network) if network.prefix_len() == 0) }
 
     #[cfg(any(feature = "digitalocean", feature = "google"))]
-    fn network(text: String) -> Self { text.parse::<IpNet>().or_else(|_| text.parse::<core::net::IpAddr>().map(IpNet::from)).map_or(Self::Other(text), Self::Network) }
+    fn parse_network(text: String) -> Self { text.parse::<IpNet>().or_else(|_| text.parse::<core::net::IpAddr>().map(IpNet::from)).map_or(Self::Other(text), Self::Network) }
 }
 
 // --- [REQUESTS]
@@ -196,6 +196,13 @@ pub struct Request<'input> {
     pub capacity: &'input Capacity,
     pub network: Option<&'input Network>,
     pub sources: Option<&'input BTreeSet<Source>>,
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+impl Request<'_> {
+    fn require_postgres(&self, provider: Provider) -> Result<(), ProviderError> {
+        (self.engine == Engine::Postgres).ok_or_else(|| provider.refuse(self.engine, Refusal::Unsupported("the provider runs PostgreSQL alone")))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -215,7 +222,7 @@ pub enum Point {
 
 impl Point {
     #[cfg(any(feature = "azure", feature = "digitalocean"))]
-    fn timestamp(&self) -> String {
+    fn timestamp_text(&self) -> String {
         match self {
             Self::Backup(at) => at.clone(),
             Self::Time(at) => at.to_string(),
@@ -252,10 +259,12 @@ pub enum Change<'input> {
 pub trait Access: Supplier<Server> {
     async fn connection(&self, server: &Observation<Server>, private: bool) -> Result<Connection, ProviderError> {
         let Server { endpoints, role, engine, .. } = &server.observed;
-        let selected = endpoints.iter().find(|endpoint| endpoint.role == *role && endpoint.private.is_none_or(|held| held == private)).cloned();
-        let endpoint = selected.ok_or_else(|| self.provider().refuse(&server.identity.id, Refusal::State("it has no endpoint on the selected network")))?;
+        let endpoint = endpoints
+            .iter()
+            .find(|endpoint| endpoint.role == *role && endpoint.private.is_none_or(|reported| reported == private))
+            .ok_or_else(|| self.provider().refuse(&server.identity.id, Refusal::State("it has no endpoint on the selected network")))?;
         let database = (*engine == Software::Known(Engine::Postgres)).then(|| "postgres".to_owned());
-        self.sign_in(server, Connection { endpoint, database, .. }).await
+        self.sign_in(server, Connection { endpoint: endpoint.clone(), database, .. }).await
     }
 
     async fn sign_in(&self, _: &Observation<Server>, connection: Connection) -> Result<Connection, ProviderError> { Ok(connection) }
@@ -282,13 +291,8 @@ pub struct Backup {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-fn check_engine(request: &Request<'_>, provider: Provider) -> Result<(), ProviderError> {
-    (request.engine == Engine::Postgres).ok_or_else(|| provider.refuse(request.engine, Refusal::Unsupported("the provider runs PostgreSQL alone")))
-}
-
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-fn admitted<Rule, Rules>(sources: &BTreeSet<Source>, provider: Provider, admits: &'static str, rule: impl Fn(&Source) -> Option<Rule>) -> Result<Rules, ProviderError>
+fn access_rules<Rule, Rules>(sources: &BTreeSet<Source>, provider: Provider, requirement: &'static str, encode: impl Fn(&Source) -> Option<Rule>) -> Result<Rules, ProviderError>
 where Rules: FromIterator<Rule> {
-    sources.iter().map(|source| rule(source).ok_or_else(|| provider.refuse(source, Refusal::Unsupported(admits)))).collect()
+    sources.iter().map(|source| encode(source).ok_or_else(|| provider.refuse(source, Refusal::Unsupported(requirement)))).collect()
 }

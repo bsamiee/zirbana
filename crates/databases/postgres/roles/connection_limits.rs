@@ -1,5 +1,4 @@
-use core::iter;
-use core::num::NonZero;
+use core::{iter, num::NonZero};
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
@@ -38,12 +37,13 @@ impl<'spec> DatabaseSpec<'spec> {
     fn copies(&self) -> u64 { u32::try_from(self.replicas).unwrap_or(u32::MAX).into() }
 
     fn granted(&self, sessions: u64) -> (Share<'spec>, [(&'spec str, u64); 2]) {
-        let (surge, spare) = (self.surge as u64, sessions.saturating_sub(self.copies() + 1));
+        let replicas = self.copies();
+        let (surge, spare) = (self.surge as u64, sessions.saturating_sub(replicas + 1));
         let writer_surge = surge.min(spare);
         let reader_surge = surge.min(spare - writer_surge);
-        let direct = self.copies().min(sessions) + writer_surge;
+        let direct = replicas.min(sessions) + writer_surge;
         let pool_size = sessions - direct - reader_surge;
-        let pooled = UserLimits { pool_size, connections: pool_size, clients: pool_size + self.copies() + 1 };
+        let pooled = UserLimits { pool_size, connections: pool_size, clients: pool_size + replicas + 1 };
         (Share { role: &self.roles.writer, direct: direct + u64::from(self.reserved_connections), pooled }, [(&self.roles.writer, writer_surge), (&self.roles.reader, reader_surge)])
     }
 }

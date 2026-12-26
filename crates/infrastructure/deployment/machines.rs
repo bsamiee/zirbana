@@ -1,17 +1,15 @@
-use core::num::NonZero;
-use core::time::Duration;
+use core::{num::NonZero, time::Duration};
 use std::collections::BTreeSet;
 
 use itertools::{Either, Itertools};
-use zirbana::app::process::{Lifecycle, Ready, Supervision};
+use zirbana::app::process::{Lifecycle, Ready};
 use zirbana::app::source::RegistryConnection;
 use zirbana::container::{Container, Lifetime};
-use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
+use zirbana::{daemon::Supervision, project::Document};
 use zirbana_docker::{Daemon, Docker, DockerError};
-use zirbana_machine::Machine;
-use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{GROUP, Installation, RELEASE, Registries, prepare};
+use zirbana_machine::{Machine, commands::Privilege};
 use zirbana_placement::services::Instance;
 use zirbana_service_manager::supervision::{Restart, Scope, Start};
 

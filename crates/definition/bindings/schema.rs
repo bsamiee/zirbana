@@ -9,44 +9,43 @@ use zirbana::schema::Annotation;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct Root<'description> {
+pub(crate) struct SchemaDocument<'description> {
     pub(crate) title: &'description str,
     #[serde(default, rename = "$defs")]
-    pub(crate) shapes: BTreeMap<&'description str, SchemaNode<'description>>,
+    pub(crate) definitions: BTreeMap<&'description str, SchemaNode<'description>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(try_from = "Keywords<'description>")]
 pub(crate) struct SchemaNode<'description> {
-    pub(crate) doc: Option<&'description str>,
-    pub(crate) role: Option<Annotation<'description>>,
+    pub(crate) description: Option<&'description str>,
+    pub(crate) annotation: Option<Annotation<'description>>,
     pub(crate) name: Option<String>,
     pub(crate) required: bool,
-    pub(crate) shape: SchemaType<'description>,
+    pub(crate) schema_type: SchemaType<'description>,
 }
 
 impl<'description> SchemaNode<'description> {
-    pub(crate) const fn bare(shape: SchemaType<'description>) -> Self { Self { doc: None, role: None, name: None, required: false, shape } }
+    pub(crate) const fn new(schema_type: SchemaType<'description>) -> Self { Self { description: None, annotation: None, name: None, required: false, schema_type } }
 
-    pub(crate) fn union(members: impl IntoIterator<Item = Self>) -> Self { members.into_iter().unique().exactly_one().unwrap_or_else(|members| Self::bare(SchemaType::Union(members.collect()))) }
+    pub(crate) fn union(members: impl IntoIterator<Item = Self>) -> Self { members.into_iter().unique().exactly_one().unwrap_or_else(|members| Self::new(SchemaType::Union(members.collect()))) }
 
-    pub(crate) fn members(&self) -> &[Self] { if let SchemaType::Union(members) = &self.shape { members } else { &[] } }
+    pub(crate) fn union_members(&self) -> &[Self] { if let SchemaType::Union(members) = &self.schema_type { members } else { &[] } }
 
-    pub(crate) fn children(&self) -> Vec<&Self> {
-        match &self.shape {
-            SchemaType::List { item, .. } | SchemaType::Map(item) => vec![item],
-            SchemaType::Record(fields) => fields.values().collect(),
-            SchemaType::Union(members) => members.iter().collect(),
-            SchemaType::String | SchemaType::Integer | SchemaType::Number | SchemaType::Boolean | SchemaType::Word(_) | SchemaType::Named(_) | SchemaType::Handle(_) | SchemaType::Identifier(_) =>
-                Vec::new(),
-        }
+    pub(crate) fn children(&self) -> impl Iterator<Item = &Self> {
+        let item = match &self.schema_type {
+            SchemaType::List { item, .. } | SchemaType::Map(item) => Some(item.as_ref()),
+            _ => None,
+        };
+        let properties = self.schema_type.record().into_iter().flat_map(BTreeMap::values);
+        item.into_iter().chain(properties).chain(self.union_members())
     }
 
-    pub(crate) fn positional(&self) -> Option<&[&'description str]> { if let Some(Annotation::Builder(positional)) = &self.role { Some(positional) } else { None } }
+    pub(crate) fn positional(&self) -> Option<&[&'description str]> { if let Some(Annotation::Builder(positional)) = &self.annotation { Some(positional) } else { None } }
 
-    pub(crate) fn tagged(&self) -> Option<(&'description str, &Self)> {
-        let only = self.shape.record().filter(|_| self.positional().is_some())?.iter().exactly_one().ok();
-        only.map(|(&tag, held)| (tag, held))
+    pub(crate) fn tagged_record(&self) -> Option<(&'description str, &Self)> {
+        let (&tag, payload) = self.schema_type.record().filter(|_| self.positional().is_some())?.iter().exactly_one().ok()?;
+        Some((tag, payload))
     }
 }
 
@@ -54,15 +53,15 @@ impl<'description> TryFrom<Keywords<'description>> for SchemaNode<'description> 
     type Error = &'static str;
 
     fn try_from(keywords: Keywords<'description>) -> Result<Self, Self::Error> {
-        let Keywords { description: doc, role, r#type, reference, r#const, r#enum, any_of, all_of, items, min_items, properties, pattern_properties, additional_properties, required } = keywords;
+        let Keywords { description, annotation, r#type, reference, r#const, r#enum, any_of, all_of, items, min_items, properties, pattern_properties, additional_properties, required } = keywords;
         let field = |(name, node)| (name, Self { required: required.contains(name), ..node });
         let stated = [
-            reference.map(|target| SchemaType::Named(target.strip_prefix("#/$defs/").unwrap_or(target))),
+            reference.map(|target| SchemaType::Reference(target.strip_prefix("#/$defs/").unwrap_or(target))),
             properties.map(|fields| SchemaType::Record(fields.into_iter().map(field).collect())),
             any_of.map(SchemaType::Union),
             items.map(|item| SchemaType::List { item, non_empty: min_items > 0 }),
-            r#const.map(SchemaType::Word),
-            r#enum.map(|words| SchemaType::Union(words.into_iter().map(SchemaType::Word).map(Self::bare).collect())),
+            r#const.map(SchemaType::Literal),
+            r#enum.map(|words| SchemaType::Union(words.into_iter().map(SchemaType::Literal).map(Self::new).collect())),
         ];
         let maps = pattern_properties.into_values().chain(additional_properties).map(|item| SchemaType::Map(Box::new(item)));
         let plain = match r#type {
@@ -74,7 +73,7 @@ impl<'description> TryFrom<Keywords<'description>> for SchemaNode<'description> 
             _ => None,
         };
         let shape = stated.into_iter().flatten().chain(maps).at_most_one().ok().filter(|_| all_of.is_none()).and_then(|shape| shape.or(plain));
-        Ok(Self { doc, role, ..Self::bare(shape.ok_or("states no type or more than one. A flattened enum or map needs a field of its own")?) })
+        Ok(Self { description, annotation, ..Self::new(shape.ok_or("states no type or more than one. A flattened enum or map needs a field of its own")?) })
     }
 }
 
@@ -84,18 +83,18 @@ pub(crate) enum SchemaType<'description> {
     Integer,
     Number,
     Boolean,
-    Word(&'description str),
+    Literal(&'description str),
     List { item: Box<SchemaNode<'description>>, non_empty: bool },
     Map(Box<SchemaNode<'description>>),
     Record(BTreeMap<&'description str, SchemaNode<'description>>),
     Union(Vec<SchemaNode<'description>>),
-    Named(&'description str),
+    Reference(&'description str),
     Handle(String),
     Identifier(&'description str),
 }
 
 impl<'description> SchemaType<'description> {
-    pub(crate) const fn named(&self) -> Option<&'description str> { if let Self::Named(name) = self { Some(name) } else { None } }
+    pub(crate) const fn reference(&self) -> Option<&'description str> { if let Self::Reference(name) = self { Some(name) } else { None } }
 
     pub(crate) const fn record(&self) -> Option<&BTreeMap<&'description str, SchemaNode<'description>>> { if let Self::Record(fields) = self { Some(fields) } else { None } }
 }
@@ -105,7 +104,7 @@ impl<'description> SchemaType<'description> {
 struct Keywords<'description> {
     description: Option<&'description str>,
     #[serde(rename = "x-builder")]
-    role: Option<Annotation<'description>>,
+    annotation: Option<Annotation<'description>>,
     r#type: Option<&'description str>,
     #[serde(rename = "$ref")]
     reference: Option<&'description str>,
@@ -118,14 +117,14 @@ struct Keywords<'description> {
     min_items: u64,
     properties: Option<BTreeMap<&'description str, SchemaNode<'description>>>,
     pattern_properties: BTreeMap<&'description str, SchemaNode<'description>>,
-    #[serde(deserialize_with = "additional")]
+    #[serde(deserialize_with = "deserialize_additional_properties")]
     additional_properties: Option<SchemaNode<'description>>,
     required: BTreeSet<&'description str>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn additional<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<SchemaNode<'de>>, D::Error> {
+fn deserialize_additional_properties<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<SchemaNode<'de>>, D::Error> {
     UntaggedEnumVisitor::new()
         .bool(|is_open| if is_open { Err(Error::custom("admits fields of any value, which no type states")) } else { Ok(None) })
         .map(|schema| schema.deserialize().map(Some))

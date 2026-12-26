@@ -1,5 +1,7 @@
 #![cfg_attr(feature = "client", feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison))]
 
+// --- [MODULES] -------------------------------------------------------------------------
+
 pub mod hazards;
 pub mod installation;
 
@@ -8,7 +10,6 @@ cfg_select! {
         pub mod backup;
         pub mod configuration;
         pub mod connection;
-        mod database_settings;
         pub mod databases;
         #[cfg(feature = "docker")]
         pub mod docker;

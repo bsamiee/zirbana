@@ -1,11 +1,8 @@
-use std::collections::BTreeSet;
-use std::io;
-use std::path::PathBuf;
-use std::process::Command;
+use std::{collections::BTreeSet, io, path::PathBuf, process::Command};
 
 use rstest::rstest;
 
-use super::{Answer, Project};
+use super::{CommandOutput, Project};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -28,12 +25,12 @@ const FILES: [(&str, &str); 7] = [
 fn tracked(project: &Project) -> io::Result<BTreeSet<PathBuf>> {
     let git = |arguments: &[&str]| Command::new("git").args(arguments).current_dir(&project.folder).env("GIT_CONFIG_GLOBAL", "/dev/null").output();
     git(&["init", "--quiet"])?;
-    let listed = Answer::from(git(&["ls-files", "--others", "--exclude-standard"])?);
+    let listed = CommandOutput::from(git(&["ls-files", "--others", "--exclude-standard"])?);
     Ok(listed.stdout.lines().map(PathBuf::from).collect())
 }
 
 fn generate(project: &Project) -> io::Result<Vec<PathBuf>> {
-    let answer = Answer::of(&mut project.engine(&["generate"]))?;
+    let answer = CommandOutput::capture(&mut project.engine(&["generate"]))?;
     if answer.status != Some(0) {
         return Err(io::Error::other(answer.stderr));
     }
@@ -50,7 +47,7 @@ fn every_app_reads_its_generated_file_which_git_never_sees() -> io::Result<()> {
     let written = generate(&project)?;
     let files = written.iter().map(|path| fs_err::metadata(path).map(|found| found.is_file())).collect::<io::Result<Vec<_>>>()?;
     assert_eq!((files, tracked(&project)?), (vec![true; 3], before), "{written:?}");
-    let read = Answer::from(Command::new("node").arg("read.ts").current_dir(project.path("shop")).output()?);
+    let read = CommandOutput::from(Command::new("node").arg("read.ts").current_dir(project.path("shop")).output()?);
     assert_eq!((read.status, read.stdout.as_str()), (Some(0), "hi\n"), "{}", read.stderr);
     Ok(())
 }
@@ -77,7 +74,7 @@ fn generating_again_touches_only_a_file_that_changed() -> io::Result<()> {
 fn a_file_the_team_owns_stops_generation_before_anything_is_written(#[case] path: &str, #[case] text: &str) -> io::Result<()> {
     let project = Project::new(&[&FILES[..], &[(path, text)]].concat())?;
     let before = tracked(&project)?;
-    let answer = Answer::of(&mut project.engine(&["generate"]))?;
+    let answer = CommandOutput::capture(&mut project.engine(&["generate"]))?;
     assert_eq!((answer.status, answer.stdout.as_str(), tracked(&project)?, fs_err::read_to_string(project.path(path))?), (Some(65), "", before, text.to_owned()), "{}", answer.stderr);
     Ok(())
 }
@@ -87,7 +84,7 @@ fn a_wrong_path_of_one_app_is_named_before_anything_is_written() -> io::Result<(
     let project = Project::new(&FILES)?;
     fs_err::write(project.path("backend.ts"), fs_err::read_to_string(project.path("backend.ts"))?.replace("./shop", "./shpo"))?;
     let before = tracked(&project)?;
-    let answer = Answer::of(&mut project.engine(&["generate"]))?;
+    let answer = CommandOutput::capture(&mut project.engine(&["generate"]))?;
     assert_eq!((answer.status, answer.stdout.as_str(), answer.stderr.contains("`shpo`"), tracked(&project)?), (Some(65), "", true, before), "{}", answer.stderr);
     Ok(())
 }

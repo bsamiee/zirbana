@@ -110,11 +110,11 @@ impl Resource for Disk {
             Change::Detach(place) if place.machine.observed.disks.iter().any(|held| held.boot && is_this(held)) => Standing::Refused(Refusal::Unsupported("the machine boots from it")),
             Change::Attach(_) | Change::Detach(_) => Standing::Differs,
         };
-        settling(found, standing)
+        defer_while_pending(found, standing)
     }
 
     fn removal(found: &Observation<Self>) -> Standing {
-        settling(found, if found.observed.attached.is_empty() { Standing::Differs } else { Standing::Refused(Refusal::State("it is attached to a machine")) })
+        defer_while_pending(found, if found.observed.attached.is_empty() { Standing::Differs } else { Standing::Refused(Refusal::State("it is attached to a machine")) })
     }
 }
 
@@ -152,11 +152,11 @@ impl Resource for Image {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) const fn is_busy<T>(found: &Observation<T>) -> bool { !found.ready && found.failure.is_none() }
+pub(crate) const fn is_pending<T>(found: &Observation<T>) -> bool { !found.ready && found.failure.is_none() }
 
-pub(crate) const fn settling<T>(found: &Observation<T>, standing: Standing) -> Standing {
+pub(crate) const fn defer_while_pending<T>(found: &Observation<T>, standing: Standing) -> Standing {
     match standing {
-        Standing::Settled | Standing::Differs if is_busy(found) => Standing::Underway,
+        Standing::Settled | Standing::Differs if is_pending(found) => Standing::Underway,
         standing => standing,
     }
 }
@@ -165,20 +165,20 @@ pub(crate) const fn settling<T>(found: &Observation<T>, standing: Standing) -> S
 fn bytes(gibibytes: Option<impl TryInto<u64>>) -> Option<u64> { gibibytes?.try_into().ok()?.checked_mul(GIB) }
 
 #[cfg(any(feature = "azure", feature = "google"))]
-async fn check_source(snapshots: &dyn Supplier<Snapshot>, source: Option<&Identity>) -> Result<(), ProviderError> {
+async fn require_ready_snapshot(snapshots: &dyn Supplier<Snapshot>, source: Option<&Identity>) -> Result<(), ProviderError> {
     let Some(source) = source else { return Ok(()) };
     let found = snapshots.require(&zirbana_accounts::Recorded { identity: source.clone(), owner: None, account: None }).await?;
-    let reason = if is_busy(&found) { "the source snapshot is still being created" } else { "the source snapshot failed" };
+    let reason = if is_pending(&found) { "the source snapshot is still being created" } else { "the source snapshot failed" };
     found.ready.ok_or_else(|| snapshots.provider().refuse(&source.id, Refusal::State(reason)))
 }
 
 #[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "incus"))]
-fn check_stopped(machine: &Observation<Machine>, provider: Provider) -> Result<(), ProviderError> {
+fn require_stopped_machine(machine: &Observation<Machine>, provider: Provider) -> Result<(), ProviderError> {
     (machine.observed.power == crate::machines::PowerState::Stopped).ok_or_else(|| provider.refuse(&machine.identity.id, Refusal::State("an image is captured from a stopped machine")))
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-pub(crate) async fn launched(disks: &dyn Supplier<Disk>, machine: &Observation<Machine>) -> Result<Vec<Observation<Disk>>, ProviderError> {
+pub(crate) async fn owned_disks(disks: &dyn Supplier<Disk>, machine: &Observation<Machine>) -> Result<Vec<Observation<Disk>>, ProviderError> {
     let ids = machine.observed.disks.iter().filter(|_| machine.owner.is_some()).filter_map(|disk| disk.id.as_deref());
     let own = ids.map(async |id| disks.read(Lookup::Id(id)).await.map(|found| found.filter(|disk| disk.owner == machine.owner)));
     join_all(own).await.into_iter().filter_map(Result::transpose).collect()

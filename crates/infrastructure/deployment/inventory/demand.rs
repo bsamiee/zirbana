@@ -8,13 +8,9 @@ use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use tokio::time::Instant;
-use zirbana::app::process::Cpus;
-use zirbana::errors::grouped;
-use zirbana::machine::Reach;
-use zirbana::names::Name;
-use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::route::Visibility;
+use zirbana::{app::process::Cpus, errors::grouped, machine::Reach, names::Name, quantities::Size};
 use zirbana_accounts::Observation;
 use zirbana_compute::offers::{self, Availability, LocationKind, Storage};
 use zirbana_compute::quotas::{Charge, charges};
@@ -28,14 +24,11 @@ use zirbana_placement::services::{BucketPolicy, ShareKind};
 use zirbana_provisioning::record::Request;
 
 use super::{Demand, Inventory, Machine, Provision, Reached, ssh, unread};
-use crate::accounts::compute::provider;
-use crate::application::launching;
 use crate::ingress::{Exposure, Gateway, dns, edge};
 use crate::ownership::{WorkloadLabel, labelled};
-use crate::plan::{Planner, works};
-use crate::state::Snapshot;
-use crate::storage::reserved;
-use crate::{DeploymentError, RecordError};
+use crate::plan::{Planner, resources};
+use crate::{DeploymentError, RecordError, state::Snapshot, storage::reserved};
+use crate::{accounts::compute::provider, application::launching};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -222,10 +215,10 @@ impl Inventory {
         self.failures.extend(placement.refused.iter().map(|(address, conflicts)| DeploymentError::from(PlanError::Conflicts(conflicts.clone())).at(address.clone())));
         let uncertified = edge::uncertified(&operator.accounts, &self.zones, &placement).await;
         self.failures.extend(crate::ingress::unreachable(named, &placement).into_iter().chain(uncertified).map(|(subject, error)| error.at(subject)));
-        self.failures.extend(state.into_iter().flat_map(|state| works::unusable(&placement, state, &operator.topology(named))));
+        self.failures.extend(state.into_iter().flat_map(|state| resources::placement_conflicts(&placement, state, &operator.topology(named))));
         self.notes.extend(unrouted_buckets(&placement));
         let engines = reached.iter().filter_map(|(name, reached)| Some((name, &reached.engine.as_ref()?.2))).collect::<BTreeMap<_, _>>();
-        let (volumes, placed) = (state.map(|state| &state.volumes), works::placed(&placement));
+        let (volumes, placed) = (state.map(|state| &state.volumes), resources::replicas(&placement));
         let lost = volumes.into_iter().flat_map(|volumes| engines.iter().flat_map(move |(&name, &seen)| volumes.lost(seen, Some(name))));
         let lost = lost.filter(|(replica, _)| placed.contains(*replica));
         self.failures.extend(lost.map(|(replica, reason)| DeploymentError::from(RecordError::Retained(NEVec::new(reason))).at(replica.owner.clone())));
@@ -235,7 +228,7 @@ impl Inventory {
         });
         self.notes.extend(left.map(|(point, held)| format!("volume {} holds {point}, which no declaration uses", held.volume)));
         self.enter(planner, &placement, state, reached);
-        (!planner.is_whole()).then(|| self.narrow(|subject| works::concerns(&placement.selection, true, named, subject)));
+        (!planner.is_whole()).then(|| self.narrow(|subject| resources::includes_subject(&placement.selection, true, named, subject)));
         Some(placement)
     }
 

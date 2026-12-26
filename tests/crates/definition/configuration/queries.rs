@@ -9,7 +9,7 @@ use zirbana_configuration::Target;
 use zirbana_configuration::queries::{Query, QueryError};
 use zirbana_postgres::statements::{Column, Description, Type};
 
-use super::{Failure, extension, passed, reading};
+use super::{Failure, extension, reading, run_command};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -26,7 +26,7 @@ plain = types(queries.plain).values()
 print(*[name for name, held in types(queries.db).items() if held and held in plain])
 ";
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn query(resource: &'static str, name: &str, statement: &str, types: &[&str]) -> Query<'static> {
     let types = types.iter().map(|held| Type { schema: "pg_catalog".to_owned(), name: (*held).to_owned() });
@@ -34,7 +34,7 @@ fn query(resource: &'static str, name: &str, statement: &str, types: &[&str]) ->
     Query { resource, statement: statement.to_owned(), description: Description { name: name.to_owned(), parameters: types.collect(), columns: columns.collect() } }
 }
 
-fn app() -> Result<App, Failure> { reading::apps()?.into_iter().find(|app| app.id.name().as_ref() == "server").ok_or_else(|| Failure::Unplaced { project: "server".into() }) }
+fn app() -> Result<App, Failure> { reading::app_definitions()?.into_iter().find(|app| app.id.name().as_ref() == "server").ok_or_else(|| Failure::Unplaced { project: "server".into() }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -50,8 +50,8 @@ fn an_app_sends_the_text_of_each_sql_file_unchanged(#[case] target: Target) -> R
     fs_err::write(folder.path().join("package.json"), r#"{ "type": "module" }"#)?;
     fs_err::write(folder.path().join("app").with_extension(extension(&target)), target.render_with_queries(&app()?, &queries)?)?;
     let sent = match target {
-        Target::Python => passed(Command::new("python3").args(["-B", "-c", PYTHON]).current_dir(folder.path())),
-        _ => passed(Command::new("node").args(["--input-type=module", "-e", &format!("import {{ queries }} from './app.{}'; {NODE}", extension(&target))]).current_dir(folder.path())),
+        Target::Python => run_command(Command::new("python3").args(["-B", "-c", PYTHON]).current_dir(folder.path())),
+        _ => run_command(Command::new("node").args(["--input-type=module", "-e", &format!("import {{ queries }} from './app.{}'; {NODE}", extension(&target))]).current_dir(folder.path())),
     };
     assert_eq!(zirbana::decoding::read::<Vec<String>>(sent?.as_bytes())?, statements);
     Ok(())
@@ -64,7 +64,7 @@ fn a_python_query_keeps_its_types_beside_queries_named_after_them() -> Result<()
     let queries = NAMES.map(|name| query("db", name, "SELECT", &HELD)).into_iter().chain([query("plain", "sale", "SELECT", &HELD)]).collect::<Vec<_>>();
     let folder = TempDir::new()?;
     fs_err::write(folder.path().join("app.py"), Target::Python.render_with_queries(&app()?, &queries)?)?;
-    let kept = passed(Command::new("python3").args(["-B", "-c", TYPES]).current_dir(folder.path()))?;
+    let kept = run_command(Command::new("python3").args(["-B", "-c", TYPES]).current_dir(folder.path()))?;
     let wanted = NAMES.iter().flat_map(|name| [format!("{}Row", AsUpperCamelCase(name)), (*name).to_owned()]).collect::<Vec<_>>();
     assert_eq!(kept.split_whitespace().collect::<Vec<_>>(), wanted);
     Ok(())

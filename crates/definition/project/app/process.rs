@@ -1,29 +1,21 @@
-use core::fmt;
-use core::num::NonZero;
-use core::str::FromStr;
-use std::borrow::Cow;
-use std::sync::LazyLock;
+use core::{fmt, num::NonZero, str::FromStr};
+use std::{borrow::Cow, sync::LazyLock};
 
-use croner::parser::CronParser;
 use http::uri::PathAndQuery;
 use itertools::{Either, Itertools};
-use jiff::tz::TimeZone;
-use jiff::{Timestamp, ZonedDateTime};
 use nonempty_collections::NEVec;
-use percent_encoding::percent_decode_str;
-use regex::Regex;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::{Error, Unexpected};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
-use zirbana_service_manager::supervision::{Attempts, Check, Restart, Start, Stop};
+use zirbana_service_manager::supervision::{Check, Stop};
 
 use crate::decoding::read;
-use crate::errors::{InvalidValue, led};
+use crate::errors::{InvalidValue, prefixed};
 use crate::literal;
-use crate::names::{Key, Name, pattern, text};
+use crate::names::{Key, Name};
 use crate::quantities::{Duration, Size};
 use crate::schema::{Annotation, record};
 
@@ -135,35 +127,7 @@ where Ready<P>: fmt::Display
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { ready, stop: Stop { signal, within } } = self;
         let ready = ready.as_ref().map_or(Either::Left("ready by default"), Either::Right);
-        write!(f, "{ready}{}, stop within {within}", led(", stop with ", *signal))
-    }
-}
-
-// --- [SCHEDULES]
-
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display)]
-#[schemars(with = "String", rename = "github.Cron", description = "Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`.")]
-#[as_ref(str)]
-pub struct CronExpression(String);
-
-impl FromStr for CronExpression {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        static GRAMMAR: LazyLock<Regex> = LazyLock::new(|| {
-            let fields = ["[0-5]?[0-9]", "[01]?[0-9]|2[0-3]", "[0-2]?[0-9]|3[01]", "0?[1-9]|1[0-2]|[A-Za-z]{3}", "0?[0-6]|[A-Za-z]{3}"].map(|value| {
-                let entry = format!(r"(?:\*|(?:{value})(?:-(?:{value}))?)(?:/(?:{value}))?");
-                format!("{entry}(?:,{entry})*")
-            });
-            pattern(&fields.join(" "))
-        });
-        let written = text.split_ascii_whitespace().join(" ");
-        let schedule = GRAMMAR.is_match(&written).then(|| written.to_ascii_uppercase().replace("SUN", "0"));
-        let parsed = schedule.and_then(|stated| CronParser::builder().sloppy_ranges(true).build().parse(&stated).ok());
-        let occurs = parsed.is_some_and(|cron| cron.find_next_occurrence(&ZonedDateTime::new(Timestamp::UNIX_EPOCH, TimeZone::UTC), false).is_ok());
-        occurs
-            .then_some(Self(written))
-            .ok_or_else(|| InvalidValue::new("a cron expression such as `30 5 * * MON-FRI`: minute, hour, day, month and weekday from `0` or `SUN` to `6` or `SAT`, on a date that exists", text))
+        write!(f, "{ready}{}, stop within {within}", prefixed(", stop with ", *signal))
     }
 }
 
@@ -312,46 +276,5 @@ impl FromStr for Http {
 impl<P> fmt::Display for Http<P>
 where P: Copy + Into<Option<NonZero<u16>>>
 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}{}", led(":", self.port.into()), self.path) }
-}
-
-// --- [ROUTES]
-
-text! {
-    RoutePath(withheld "a path such as `/api`, with no query, fragment or space", "/[^?#]*") where |path: &str| !path.contains(char::is_whitespace) && path.parse::<PathAndQuery>().is_ok();
-}
-
-impl RoutePath {
-    pub fn segments(&self) -> impl Iterator<Item = Cow<'_, [u8]>> { self.0.split('/').map(|segment| percent_decode_str(segment).into()) }
-}
-
-// --- [SUPERVISION]
-
-#[record(Default)]
-#[schemars(description = "Startup, restart, readiness, and shutdown settings for a daemon.", rename = "Supervision")]
-#[schemars(bound = "S: JsonSchema + Default, R: JsonSchema + Default, P: Default, Ready<P>: JsonSchema")]
-#[serde(bound(deserialize = "S: Deserialize<'de>, R: Deserialize<'de>, Supervision<S, R, P>: Default, Ready<P>: Deserialize<'de>", serialize = "S: Serialize, R: Serialize, Ready<P>: Serialize"))]
-#[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
-pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZero<u16>>> {
-    #[schemars(description = "Start automatically at login for user daemons and at boot for system daemons.")]
-    pub start: S,
-    #[schemars(description = "Restart policy after exit. Daemons restart after failure by default.")]
-    pub restart: R,
-    #[schemars(description = "Maximum number of start attempts. Unlimited by default.")]
-    pub attempts: Attempts = Attempts::Unlimited,
-    #[schemars(description = "Readiness probe. A daemon is ready at startup by default.")]
-    pub ready: Option<Ready<P>> = None,
-    #[schemars(description = "Shutdown signal and grace period.")]
-    pub stop: Stop<Duration>,
-}
-
-impl<P> fmt::Display for Supervision<Start, Restart, P>
-where Ready<P>: fmt::Display
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { start, restart, attempts, ready, stop: Stop { signal, within } } = self;
-        let limit = if let Attempts::Count(count) = attempts { Some(format!("{count} starts")) } else { None };
-        let ready = ready.as_ref().map_or(Either::Left("ready when started"), Either::Right);
-        write!(f, "start {start}, restart {restart}{}, {ready}{}, stop within {within}", led(" with at most ", limit), led(", stop with ", *signal))
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}{}", prefixed(":", self.port.into()), self.path) }
 }

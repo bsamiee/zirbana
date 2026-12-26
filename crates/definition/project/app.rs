@@ -1,27 +1,24 @@
-use core::iter;
-use core::num::NonZero;
+use core::{iter, num::NonZero};
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use schemars::JsonSchema;
-use serde::de::Error;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_json::Value;
 use serde_untagged::UntaggedEnumVisitor;
 
 use crate::app::process::{IMPLIED, Process, Trigger};
-use crate::app::source::{Base, Crate, Source, plain};
+use crate::app::source::{Base, Crate, Source};
 use crate::errors::{Refusal, Site, grouped, repeated};
 use crate::hosting::{ResourceKind, ServiceKind};
 use crate::names::{Key, Name, VariableName};
-use crate::project::{Declaration, Document, Index, cycles};
+use crate::project::{Declaration, DeclarationIndex, Document, cycles};
 use crate::reference::{Address, Id, Kind, ResourceOptions, Segment};
-use crate::resource::Request;
-use crate::resource::connection::Connection;
 use crate::resource::postgres::{self, Postgres, Structure};
 use crate::resource::queue::{Queue, Receive, Role};
 use crate::resource::stream::Stream;
 use crate::schema::{Annotation, builder, record};
+use crate::{resource::Request, resource::connection::Connection};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -54,7 +51,12 @@ impl App {
     }
 
     #[must_use]
-    pub fn process(&self, name: &Name) -> Option<&Process> { self.processes().find_map(|(held, process)| (held == name).then_some(process)) }
+    pub fn process(&self, name: &Name) -> Option<&Process> {
+        match &self.processes {
+            processes if processes.is_empty() && &IMPLIED.0 == name => Some(&IMPLIED.1),
+            processes => processes.get(name),
+        }
+    }
 
     #[must_use]
     pub const fn serving_port(&self, process: &Process) -> Option<NonZero<u16>> {
@@ -71,17 +73,20 @@ impl App {
 
     fn databases(&self) -> impl Iterator<Item = &Key> { self.resources.iter().filter(|(_, request)| matches!(request, Request::Postgres(_))).map(|(key, _)| key) }
 
-    fn database(&self, key: &Key) -> Result<&Key, String> { self.databases().find(|&held| held == key).ok_or_else(|| format!("`{}` has no PostgreSQL request `{key}`", self.id)) }
+    fn database(&self, key: &Key) -> Result<&Key, String> {
+        self.resources.get_key_value(key).filter(|(_, request)| matches!(request, Request::Postgres(_))).map(|(name, _)| name).ok_or_else(|| format!("`{}` has no PostgreSQL request `{key}`", self.id))
+    }
 
     fn message_database(&self, request: &Request) -> Result<Option<&Key>, String> {
-        let (Request::Queue(Queue { database: stated, .. }) | Request::Receive(Receive { database: stated, .. }) | Request::Stream(Stream { database: stated, .. })) = request else {
-            return Ok(None);
-        };
-        match (stated, self.databases().at_most_one()) {
-            (Some(stated), _) => self.database(stated).map(Some),
-            (None, Ok(only)) => Ok(only),
-            (None, Err(_)) if matches!(request, Request::Stream(_)) => Ok(None),
-            (None, Err(several)) => Err(format!("the app has more than one database. State {}", several.map(|database| format!("`{database}`")).join(" or "))),
+        match request {
+            Request::Queue(Queue { database: Some(key), .. }) | Request::Receive(Receive { database: Some(key), .. }) | Request::Stream(Stream { database: Some(key), .. }) =>
+                self.database(key).map(Some),
+            Request::Queue(_) | Request::Receive(_) | Request::Stream(_) => match self.databases().at_most_one() {
+                Ok(only) => Ok(only),
+                Err(_) if matches!(request, Request::Stream(_)) => Ok(None),
+                Err(several) => Err(format!("the app has more than one database. State {}", several.map(|database| format!("`{database}`")).join(" or "))),
+            },
+            Request::Postgres(_) | Request::Bucket(_) | Request::Cache(_) | Request::Kv(_) | Request::Identity(_) | Request::Process(_) => Ok(None),
         }
     }
 
@@ -180,7 +185,7 @@ impl<'de> Deserialize<'de> for Setting {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check(document: &Document, apps: &Index<'_, Id<{ Kind::App }>, App>) -> Vec<Refusal> {
+pub(crate) fn check(document: &Document, apps: &DeclarationIndex<'_, Id<{ Kind::App }>, App>) -> Vec<Refusal> {
     let own = document.apps.iter().flat_map(|app| {
         let source = app.source.check(&Site::from(&app.id).key("source"));
         let processes = app.processes.iter().flat_map(move |(name, process)| check_process(app, name, process));
@@ -193,7 +198,7 @@ fn check_folders(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let sources = apps.iter().filter_map(|app| {
         let base = app.source.base();
         let binary = if let Some(Base::Rust(Crate { bin, .. })) = base { bin.as_ref() } else { None };
-        Some(((base.is_some(), plain(&app.source.folder()?)), [(binary, Site::from(&app.id).key("source"))]))
+        Some(((base.is_some(), app.source.folder()?.normalized_path()), [(binary, Site::from(&app.id).key("source"))]))
     });
     grouped::<_, _, Vec<_>>(sources).into_iter().flat_map(|((_, folder), rows)| {
         let is_whole = rows.iter().any(|(binary, _)| binary.is_none());
@@ -270,7 +275,7 @@ fn check_settings(app: &App) -> impl Iterator<Item = Refusal> {
     })
 }
 
-fn check_links(document: &Document, apps: &Index<'_, Id<{ Kind::App }>, App>) -> Vec<Refusal> {
+fn check_links(document: &Document, apps: &DeclarationIndex<'_, Id<{ Kind::App }>, App>) -> Vec<Refusal> {
     let links = document.apps.iter().flat_map(|app| {
         let requests = app.resources.iter().filter_map(|(key, request)| Some((key, request.try_as_process_ref()?)));
         requests.map(move |(key, reference)| {

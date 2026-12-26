@@ -1,5 +1,4 @@
-use core::future::ready;
-use core::num::NonZero;
+use core::{future::ready, num::NonZero};
 use std::env;
 
 use futures::{StreamExt, stream};
@@ -11,27 +10,19 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::TempDir;
-use zirbana::app::process::CronExpression;
-use zirbana::decoding::read;
-use zirbana::names::Name;
-use zirbana::provider::github;
-use zirbana::quantities::Duration;
-use zirbana::reference::Address;
-use zirbana_accounts::Provider;
-use zirbana_accounts::http::Client;
+use zirbana::provider::github::{self, CronExpression};
+use zirbana::{decoding::read, names::Name};
+use zirbana::{quantities::Duration, reference::Address};
+use zirbana_accounts::{Provider, http::Client};
 use zirbana_code_hosts::{Commit, GitHub, GitHubError, PullRequest};
 
 use self::preview::{Active, Preview, State};
 use self::workflow::Workflow;
-use crate::DeploymentError;
-use crate::definition::packages::install;
 use crate::definition::{Definition, DefinitionError};
 use crate::host::{Host, Run};
 use crate::plan::{Apps, Proposal, Target};
-use crate::requests::Reply;
-use crate::requests::releases::deployed;
-use crate::retirement::Applied;
-use crate::rollout::Promotion;
+use crate::{DeploymentError, definition::packages::install};
+use crate::{requests::Reply, requests::releases::deployed, retirement::Applied, rollout::Promotion};
 
 // --- [MODULES] -------------------------------------------------------------------------
 

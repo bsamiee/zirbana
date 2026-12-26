@@ -1,9 +1,5 @@
-use core::error::Error;
-use core::num::NonZero;
-use core::time::Duration;
-use std::collections::BTreeSet;
-use std::process::Output;
-use std::sync::Arc;
+use core::{error::Error, num::NonZero, time::Duration};
+use std::{collections::BTreeSet, process::Output, sync::Arc};
 
 use aws_sdk_s3::primitives::ByteStream;
 use bollard::models::ContainerCreateBody;
@@ -11,8 +7,7 @@ use jiff::{SignedDuration, Timestamp};
 use object_store::ObjectStore;
 use object_store::aws::{AmazonS3Builder, AwsAuthorizer, AwsCredential, S3ConditionalPut};
 use object_store::azure::{AzureAccessKey, AzureAuthorizer, AzureCredential, MicrosoftAzureBuilder};
-use object_store::client::HttpRequestBody;
-use object_store::path::Path;
+use object_store::{client::HttpRequestBody, path::Path};
 use reqwest::Client;
 use rstest::rstest;
 use secrecy::ExposeSecret;
@@ -20,30 +15,25 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::hosting::{ResourceKind, ServiceKind};
-use zirbana::literal;
-use zirbana::names::Name;
-use zirbana::reference::Address;
-use zirbana_accounts::Provider;
-use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_backup::{ArchiveFormat, Capture, Objects, Repository, S3, Store as ArchiveStore, Subject};
+use zirbana::{literal, names::Name, reference::Address};
+use zirbana_accounts::{Provider, aws_sdk::AccessKey};
+use zirbana_backup::{ArchiveFormat, Capture, Objects, Repository, S3, Subject};
 use zirbana_backup_tests::{a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, file};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_docker::containers::health::Check;
-use zirbana_docker_tests::{Store as Server, store};
+use zirbana_docker_tests::store;
 use zirbana_faults::Line;
 use zirbana_object_storage::{AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_provisioning::execution::Outputs;
-use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::{execution::Outputs, graph::Action};
 use zirbana_registry::PinnedImage;
 use zirbana_state::{Environment, Files, Postgres, Scope, StateFailure, StateKey, Store};
 use zirbana_state_tests::{holder, keeps};
 
-use crate::support::checkout::Checkout;
-use crate::support::endpoint::local_docker;
 use crate::support::shared::{PASSWORD, Shared, postgres};
 use crate::support::unique;
+use crate::{support::checkout::Checkout, support::endpoint::local_docker};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -84,8 +74,6 @@ async fn s3(bucket: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     Ok(Arc::new(builder.with_access_key_id(id).with_secret_access_key(secret).with_conditional_put(S3ConditionalPut::ETagMatch).build()?))
 }
 
-// --- [LAWS]
-
 async fn keeps_state(store: Arc<dyn Store>) -> Result<(), Box<dyn Error>> {
     let key = StateKey::generate().expose_secret().parse::<StateKey>()?;
     Ok(keeps(&Environment { store, root: Path::from("shop/production"), key: Some(Arc::new(key)), .. }).await?)
@@ -104,14 +92,14 @@ async fn an_object_store_keeps_state(#[case] opened: impl AsyncFn(&str) -> Resul
 #[tokio::test]
 async fn azure_keeps_archives() -> Result<(), Box<dyn Error>> {
     let store = Arc::new(Objects { store: azure(&unique("archives")).await?, provider: Provider::Azure });
-    an_archive_keeps_its_first_contents("first/", Arc::clone(&store) as Arc<dyn ArchiveStore>).await?;
-    Ok(a_cut_backup_keeps_what_it_reports(&Line::intact(), "kept/", Arc::clone(&store) as Arc<dyn ArchiveStore>, store).await?)
+    an_archive_keeps_its_first_contents("first/", Arc::clone(&store) as Arc<dyn zirbana_backup::Store>).await?;
+    Ok(a_cut_backup_keeps_what_it_reports(&Line::intact(), "kept/", Arc::clone(&store) as Arc<dyn zirbana_backup::Store>, store).await?)
 }
 
 #[tokio::test]
 async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_covers_it() -> Result<(), Box<dyn Error>> {
     const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
-    let (checkout, endpoint) = (Checkout::new(&local_docker().await?, "archives")?, store(Server::Seaweedfs, KEY.id, KEY.secret)?);
+    let (checkout, endpoint) = (Checkout::new(&local_docker().await?, "archives")?, store(zirbana_docker_tests::Store::Seaweedfs, KEY.id, KEY.secret)?);
     let bucket = S3 { storage: ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path), bucket: "archives".to_owned() };
     let s3 = bucket.storage.s3();
     s3.create_bucket().bucket(&bucket.bucket).object_lock_enabled_for_bucket(true).send().await?;
@@ -142,7 +130,12 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
     let files = Files::new(EngineHome::User(checkout.home.path()).path(Location::Directory(Directory::Store)));
     let claim = ClaimStore::new(files, &checkout.backend, None).open(&literal!(Name, "production"), Scope::everything(), &holder("ann")).await?;
     let protected = |draft: &mut Snapshot| {
-        let held = |kind, engine, declared: Option<&str>, shares: Value| json!({ "secrets": {}, "ports": {}, "shares": {}, "ownership": { "category": ServiceKind::Resource(kind), "engine": engine, "declared": declared, "shares": shares } });
+        let held = |kind, engine, declared: Option<&str>, shares: Value| {
+            json!({
+                "secrets": {}, "ports": {}, "shares": {},
+                "ownership": { "category": ServiceKind::Resource(kind), "engine": engine, "declared": declared, "shares": shares }
+            })
+        };
         draft.services = serde_path_to_error::deserialize(json!({ "instances": {
             "main": held(ResourceKind::Postgres, ServiceEngine::Postgres, None, json!({ "web_db": "app:web/database:db" })),
             "rows": held(ResourceKind::Postgres, ServiceEngine::Postgres, Some("instance:rows"), json!({ "blog_db": "app:blog/database:db" })),

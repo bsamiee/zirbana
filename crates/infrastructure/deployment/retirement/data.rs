@@ -1,16 +1,12 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future::OptionFuture, stream};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};
 use zirbana_provisioning::execution::Outputs;
 
-use super::discovery::Inputs;
-use super::observation::Runtime;
-use super::report::Effect;
-use super::{RemovalError, in_use};
+use super::{RemovalError, discovery::Inputs, in_use, observation::Runtime, report::Effect};
 use crate::record::{Instance, InstanceRecord};
 use crate::services::ServiceTarget;
 use crate::state::{Snapshot, VOLUME};
@@ -88,7 +84,7 @@ impl Server<'_> {
 
     pub(super) fn describe(&self, owner: &Address, data: &BTreeSet<String>, machines: &BTreeMap<Name, Runtime>) -> Result<Effect, RemovalError> {
         if let Some(machine) = self.machine.filter(|_| self.is_abandoned) {
-            return Ok(Effect::Abandoned(changes::machine(machine, None)));
+            return Ok(Effect::Abandoned(changes::machine_address(machine, None)));
         }
         let (volume, is_last) = (self.inputs.operator.project.container_name(self.name), self.shares().all(|(share, _)| data.contains(&share.to_string())));
         let leaving = self.runtime(machines)?.filter(|_| self.is_leaving);

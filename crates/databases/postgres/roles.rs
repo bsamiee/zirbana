@@ -8,9 +8,8 @@ use sqlx::PgConnection;
 use tokio::task::spawn_blocking;
 
 use crate::connection::{Server, execute, execute_formatted, identifier, literal};
-use crate::databases::Claim;
-use crate::errors::PostgresError;
-use crate::ownership::{HeldRole, Verifier, role_mark, unowned};
+use crate::ownership::{RoleEntry, Verifier, role_comment, unowned};
+use crate::{databases::Claim, errors::PostgresError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -61,7 +60,7 @@ impl Server<'_> {
     pub(crate) async fn role(
         &self,
         name: &str,
-        held: &HeldRole,
+        held: &RoleEntry,
         password: Option<&SecretString>,
         (required, adopted, databases): (&BTreeSet<&str>, &BTreeSet<&str>, &BTreeSet<&str>),
     ) -> Result<Role, PostgresError> {
@@ -89,7 +88,7 @@ impl Server<'_> {
             }
             None => match self.endpoints.verify_login(role, password, self.endpoints.database).await {
                 Ok(()) => Ok(true),
-                Err(failure) => match failure.answer().map(|answer| (answer.code(), answer.routine())) {
+                Err(failure) => match failure.database_error().map(|answer| (answer.code(), answer.routine())) {
                     Some(("28P01", _)) => Ok(false),
                     Some(("42501", Some("CheckMyDatabase")) | ("53300", Some("InitPostgres" | "InitializeSessionUserId" | "CheckMyDatabase"))) => Ok(true),
                     _ => Err(failure),
@@ -125,7 +124,7 @@ pub(crate) fn changes(required: &BTreeMap<&str, i32>, observed: &BTreeMap<String
 // --- [EXECUTION]
 
 pub(crate) fn login(verb: &str, role: &str, password: &SecretString, owner: &str) -> String {
-    let (role, password, mark) = (identifier(role), literal(&scram_sha_256(password.expose_secret().as_bytes())), literal(&role_mark(owner)));
+    let (role, password, mark) = (identifier(role), literal(&scram_sha_256(password.expose_secret().as_bytes())), literal(&role_comment(owner)));
     format!("{verb} ROLE {role} LOGIN PASSWORD {password} VALID UNTIL 'infinity'; COMMENT ON ROLE {role} IS {mark}")
 }
 
@@ -152,7 +151,7 @@ impl Server<'_> {
             RoleChange::ResetLogin => execute(connection, login("ALTER", role, password(role)?, self.owner)).await?,
             RoleChange::Disable => {
                 assume(connection, &[role]).await?;
-                let (named, mark) = (identifier(role), literal(&role_mark(self.owner)));
+                let (named, mark) = (identifier(role), literal(&role_comment(self.owner)));
                 execute(connection, format!("ALTER ROLE {named} NOLOGIN PASSWORD NULL; COMMENT ON ROLE {named} IS {mark}")).await?;
                 let direct = sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection);
                 let (direct, pooled) = tokio::join!(direct, self.endpoints.disconnect_clients(role, self.drain));

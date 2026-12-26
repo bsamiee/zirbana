@@ -1,6 +1,5 @@
 use core::error::Error;
-use std::io;
-use std::path::PathBuf;
+use std::{io, path::PathBuf};
 
 use sysexits::ExitCode;
 use tracing_subscriber::filter::ParseError;
@@ -35,16 +34,16 @@ impl From<TerminalError> for CliError {
 
 #[derive(Debug, derive_more::Display)]
 #[display("{error}")]
-pub(crate) struct Failed {
+pub(crate) struct CommandFailure {
     pub(crate) error: Box<CliError>,
     pub(crate) directory: Option<PathBuf>,
 }
 
-impl Error for Failed {
+impl Error for CommandFailure {
     fn source(&self) -> Option<&(dyn Error + 'static)> { self.error.source() }
 }
 
-impl program::Failure for Failed {
+impl program::Failure for CommandFailure {
     fn exit_code(&self) -> ExitCode {
         let class = match self.error.as_ref() {
             CliError::MissingHome | CliError::Log(_) => None,

@@ -1,6 +1,4 @@
-use core::net::IpAddr;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{net::IpAddr, num::NonZero, time::Duration};
 
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
@@ -18,7 +16,7 @@ use zirbana_accounts::ec2::{Regional, filter, made, owner_tags, tag};
 use zirbana_accounts::{Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Removal, Request};
-use crate::disks::{DiskKind, check_exclusive, launched};
+use crate::disks::{DiskKind, check_exclusive, owned_disks};
 use crate::hardware::{Hardware, architecture};
 use crate::offers;
 
@@ -104,7 +102,7 @@ impl Kind<Account> for Machine {
 
     async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let launch = request.launch::<Launch>(PROVIDER)?;
-        let subnet = request.joins(PROVIDER, launch.subnet.as_deref(), |network| &network.subnet)?;
+        let subnet = request.resolve_network_reference(PROVIDER, launch.subnet.as_deref(), |network| &network.subnet)?;
         let subnet = subnet.ok_or_else(|| PROVIDER.refuse(request.name, "an instance needs a subnet or a prepared network"))?;
         let interface = InstanceNetworkInterfaceSpecification::builder()
             .device_index(0)
@@ -148,7 +146,7 @@ impl Kind<Account> for Machine {
     }
 
     async fn mark(account: &Account, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let marked = launched(account, found).await?.into_iter().map(|disk| disk.identity.id).chain([found.identity.id.clone()]).collect();
+        let marked = owned_disks(account, found).await?.into_iter().map(|disk| disk.identity.id).chain([found.identity.id.clone()]).collect();
         let call = account.writer(&found.location).create_tags().set_resources(Some(marked)).tags(tag(Owner::KEY, owner));
         call.send().await.map(|_| None).map_err(write_error("tag the EC2 instance and its volumes with their owner"))
     }

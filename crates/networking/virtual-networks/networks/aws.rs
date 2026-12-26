@@ -1,24 +1,21 @@
-use core::future::ready;
-use core::net::IpAddr;
+use core::{future::ready, net::IpAddr};
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use aws_sdk_ec2::Client;
-use aws_sdk_ec2::error::ProvideErrorMetadata;
 use aws_sdk_ec2::types::{
-    self, AttributeBooleanValue, Filter, ResourceType, SubnetCidrBlockStateCode, SubnetState, VpcCidrBlockStateCode, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode as PeeringCode, VpcState,
+    self, AttributeBooleanValue, Filter, ResourceType, SubnetCidrBlockStateCode, SubnetState, VpcCidrBlockStateCode, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode, VpcState,
 };
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use aws_sdk_ec2::{Client, error::ProvideErrorMetadata};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{self, Native, Regional, filter, made, owner_tags};
-use zirbana_accounts::{Identity, Kind, Location, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, Writes};
+use zirbana_accounts::{Identity, Kind, Location, Lookup, MutationBatch, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
 
 use super::{Capabilities, Claim, Networks, Reach};
-use crate::resources::{Connection, INTERNET, Network, Occupant, Peering, Segment, State, Subnet, TimeoutSeconds, overlap};
+use crate::resources::{INTERNET, Network, Occupant, Peering, PeeringRequest, State, Subnet, SubnetRequest, TimeoutSeconds, overlap};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -130,7 +127,7 @@ impl Kind<Account> for Network {
             let addition = client.associate_vpc_cidr_block().vpc_id(&found.identity.id).set_cidr_block(range.map(ToString::to_string));
             addition.set_amazon_provided_ipv6_cidr_block(range.is_none().then_some(true)).send().await.map(|_| None).map_err(write_error("add an address range to the VPC"))
         });
-        Writes::default().then(additions).await.map(|sent| sent.operation)
+        MutationBatch::default().then(additions).await.map(|sent| sent.operation)
     }
 }
 
@@ -157,7 +154,7 @@ impl Kind<Account> for Subnet {
         Ok(Observation { location: Location { region: Some(native.region.clone()), zone }, failure, ..native.observation(is_ready, subnet)? })
     }
 
-    async fn create(account: &Account, Segment { network, prefix, location, .. }: Segment<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(account: &Account, SubnetRequest { network, prefix, location, .. }: SubnetRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let region = account.region()?;
         let zone = location.or(account.location().zone.as_deref()).filter(|zone| *zone != region).map(str::to_owned);
         let (name, id) = if zone.as_deref().is_some_and(|zone| zone.starts_with(region)) { (zone, None) } else { (None, zone) };
@@ -170,7 +167,7 @@ impl Kind<Account> for Subnet {
         made(created.subnet.and_then(|subnet| subnet.subnet_id), owner)
     }
 
-    async fn apply(account: &Account, found: &Observation<Self>, wanted: &Segment<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(account: &Account, found: &Observation<Self>, wanted: &SubnetRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (id, client) = (&found.identity.id, account.writer(&found.location));
         if found.observed.prefixes.iter().any(|range| range.addr().is_ipv6()) {
             let assigned = AttributeBooleanValue::builder().value(true).build();
@@ -211,27 +208,27 @@ impl Kind<Account> for Peering {
 
     fn rows<'scope>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Regional<VpcPeeringConnection>, ProviderError>> {
         let peerings = Natives::<Regional<VpcPeeringConnection>>::rows(account, <Self as Kind<Account>>::ENDPOINT, lookup);
-        peerings.try_filter(|native| ready(code(native) != Some(&PeeringCode::Failed))).boxed()
+        peerings.try_filter(|native| ready(code(native) != Some(&VpcPeeringConnectionStateReasonCode::Failed))).boxed()
     }
 
     async fn observe(_: &Account, native: Regional<VpcPeeringConnection>) -> Result<Observation<Self>, ProviderError> {
         let id = native.vpc_peering_connection_id().unwrap_or("a VPC peering");
         let [requester, accepter] = [native.requester_vpc_info(), native.accepter_vpc_info()].map(|end| end.and_then(|end| end.vpc_id.clone()).ok_or_else(|| missing(id)));
         let state = match code(&native) {
-            Some(PeeringCode::Active | PeeringCode::Provisioning) => State::Active,
-            Some(PeeringCode::Deleting | PeeringCode::Failed) => State::Deleting,
+            Some(VpcPeeringConnectionStateReasonCode::Active | VpcPeeringConnectionStateReasonCode::Provisioning) => State::Active,
+            Some(VpcPeeringConnectionStateReasonCode::Deleting | VpcPeeringConnectionStateReasonCode::Failed) => State::Deleting,
             _ => State::Pending,
         };
-        let failed = native.status().filter(|status| status.code() == Some(&PeeringCode::Failed));
-        let failure = failed.map(|status| status.message().unwrap_or(PeeringCode::Failed.as_str()).to_owned());
-        Ok(Observation { failure, ..native.observation(code(&native) == Some(&PeeringCode::Active), Self { network: requester?, remote: accepter?, state })? })
+        let failed = native.status().filter(|status| status.code() == Some(&VpcPeeringConnectionStateReasonCode::Failed));
+        let failure = failed.map(|status| status.message().unwrap_or(VpcPeeringConnectionStateReasonCode::Failed.as_str()).to_owned());
+        Ok(Observation { failure, ..native.observation(code(&native) == Some(&VpcPeeringConnectionStateReasonCode::Active), Self { network: requester?, remote: accepter?, state })? })
     }
 
-    async fn recover(account: &Account, wanted: &Connection<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn recover(account: &Account, wanted: &PeeringRequest<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let ends = ["requester-vpc-info.vpc-id", "accepter-vpc-info.vpc-id"].map(|end| Filter::builder().name(end).values(wanted.network).values(wanted.remote).build());
         let natives = VpcPeeringConnection::list(&Client::new(account.config()), Some(ends.into())).try_collect::<Vec<_>>().await?;
-        let is_visible = |native: &VpcPeeringConnection| !wanted.accepts || code(native) != Some(&PeeringCode::InitiatingRequest);
-        let (failed, live) = natives.into_iter().partition::<Vec<_>, _>(|native| code(native) == Some(&PeeringCode::Failed));
+        let is_visible = |native: &VpcPeeringConnection| !wanted.accepts || code(native) != Some(&VpcPeeringConnectionStateReasonCode::InitiatingRequest);
+        let (failed, live) = natives.into_iter().partition::<Vec<_>, _>(|native| code(native) == Some(&VpcPeeringConnectionStateReasonCode::Failed));
         let refused = failed.into_iter().find(|native| ec2::owner(native.tags()) == Some(Owner::Request(owner)));
         let Some(native) = PROVIDER.unique(owner, live)?.or(refused).filter(is_visible) else { return Ok(None) };
         let found = Self::observe(account, Regional { region: account.region()?.to_owned(), native }).await?;
@@ -240,7 +237,7 @@ impl Kind<Account> for Peering {
         Ok(Some(Observation { owner: found.owner.or(asked), observed, ..found }))
     }
 
-    async fn create(account: &Account, Connection { network, remote, peer, accepts }: Connection<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(account: &Account, PeeringRequest { network, remote, peer, accepts }: PeeringRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         if accepts {
             return Ok(Submission { id: None, operation: None });
         }
@@ -250,10 +247,10 @@ impl Kind<Account> for Peering {
         made(created.vpc_peering_connection.and_then(|native| native.vpc_peering_connection_id), owner)
     }
 
-    async fn apply(account: &Account, found: &Observation<Self>, _: &Connection<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(account: &Account, found: &Observation<Self>, _: &PeeringRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let call = account.writer(&found.location).accept_vpc_peering_connection().vpc_peering_connection_id(&found.identity.id);
         call.send().await.map(|_| None).map_err(write_error("accept the VPC peering"))
     }
 }
 
-fn code(native: &VpcPeeringConnection) -> Option<&PeeringCode> { native.status()?.code() }
+fn code(native: &VpcPeeringConnection) -> Option<&VpcPeeringConnectionStateReasonCode> { native.status()?.code() }

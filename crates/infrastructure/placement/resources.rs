@@ -4,21 +4,19 @@ use nonempty_collections::{NEBTreeMap, NEVec};
 use serde::Serialize;
 use validated::Validated;
 use zirbana::app::App;
-use zirbana::app::process::{Cpus, Lifecycle, Process, Supervision, Trigger};
-use zirbana::app::source::Source;
-use zirbana::container::Container;
-use zirbana::daemon::Daemon;
+use zirbana::app::process::{Cpus, Lifecycle, Process, Trigger};
+use zirbana::daemon::{Daemon, Supervision};
 use zirbana::errors::{Refusal, Site, Subject, repeated};
-use zirbana::project::Document;
-use zirbana::quantities::Size;
 use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::{app::source::Source, container::Container};
+use zirbana::{project::Document, quantities::Size};
 use zirbana_service_manager::supervision::{Restart, Scope, Start};
 
 use crate::PlanError;
 use crate::catalog::{Routing, ServiceEngine, interface};
 use crate::dependencies::Dependencies;
 use crate::services::{Instance, NativeNames, collisions, local_instances, reverse_proxy};
-use crate::supervision::{container, daemon};
+use crate::supervision::{resolve_container, resolve_daemon};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -92,7 +90,7 @@ pub fn runs<'app>(apps: impl IntoIterator<Item = &'app App>) -> impl Iterator<It
 
 pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result<Resources, NEVec<Refusal>> {
     let local = &document.local;
-    let supervised = local.daemons.iter().map(|stated| daemon(stated, system, Scope::User));
+    let supervised = local.daemons.iter().map(|stated| resolve_daemon(stated, system, Scope::User));
     let ports = runs(&document.apps).filter_map(|run| Some((run.published?, Site::from(&run.process).key("port"))));
     let ports = repeated(ports, |port| format!("port {port} is stated more than once on this computer"));
     let (mut instances, unavailable) = local_instances(document, native);
@@ -100,5 +98,5 @@ pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result
     instances.extend(fronted.then(|| reverse_proxy(None, |engine| engine)));
     let refused = unavailable.into_iter().chain(ports).chain(collisions(&instances, &Subject::Local));
     let refused = refused.map(Err).collect::<Validated<(), _>>();
-    refused.map2(supervised.collect(), |(), daemons| Resources { containers: local.containers.iter().map(container).collect(), daemons, instances }).ok()
+    refused.map2(supervised.collect(), |(), daemons| Resources { containers: local.containers.iter().map(resolve_container).collect(), daemons, instances }).ok()
 }

@@ -1,15 +1,9 @@
-use core::error::Error;
-use core::fmt;
-use core::marker::PhantomData;
-use core::num::NonZero;
-use core::ops::Deref;
-use core::str::FromStr;
-use std::env;
-use std::ffi::OsString;
+use core::{error::Error, fmt, marker::PhantomData, num::NonZero, ops::Deref, str::FromStr};
+use std::{env, ffi::OsString};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [READING]
+// --- [RESOURCES]
 
 pub trait Value: Sized {
     fn read(variables: &mut Variables<'_>) -> Option<Self>;
@@ -17,25 +11,23 @@ pub trait Value: Sized {
 
 #[macro_export]
 macro_rules! record {
-    ($($(#[$about:meta])* pub struct $name:ident {
-        $($(#[$note:meta])* $field:ident: $typed:ty = $property:literal,)*
+    ($($(#[$record_attr:meta])* pub struct $name:ident {
+        $($(#[$field_attr:meta])* $field:ident: $ty:ty = $suffix:literal,)*
     })*) => {$(
-        $(#[$about])*
+        $(#[$record_attr])*
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub struct $name {
-            $($(#[$note])* pub $field: $typed,)*
+            $($(#[$field_attr])* pub $field: $ty,)*
         }
 
         impl Value for $name {
             fn read(variables: &mut Variables<'_>) -> Option<Self> {
-                $(let $field = variables.property($property);)*
+                $(let $field = variables.property($suffix);)*
                 Some(Self { $($field: $field?,)* })
             }
         }
     )*};
 }
-
-pub(crate) use record;
 
 #[derive(Debug)]
 pub struct Resource<T> {
@@ -55,46 +47,42 @@ impl<T: Value> Resource<T> {
     }
 
     pub fn read(&self) -> Result<T, Unset> {
-        self.find(&|name| env::var_os(name), true)
+        self.read_from(|name| env::var_os(name))
+            .map_err(|error| Unset {
+                is_environment: true,
+                ..error
+            })
     }
 
     pub fn read_from<S: Into<OsString>>(
         &self,
         source: impl Fn(&str) -> Option<S>,
     ) -> Result<T, Unset> {
-        self.find(&|name| source(name).map(Into::into), false)
-    }
-
-    fn find(
-        &self,
-        source: &dyn Fn(&str) -> Option<OsString>,
-        is_environment: bool,
-    ) -> Result<T, Unset> {
         let mut faults = Vec::new();
-        let found = T::read(&mut Variables {
-            source,
-            name: self.variable.to_owned(),
+        T::read(&mut Variables {
+            source: &|name| source(name).map(Into::into),
+            name: self.variable,
             faults: &mut faults,
-        });
-        found.ok_or(Unset {
+        })
+        .ok_or(Unset {
             app: self.app,
             faults,
-            is_environment,
+            is_environment: false,
         })
     }
 }
 
 pub struct Variables<'read> {
     source: &'read dyn Fn(&str) -> Option<OsString>,
-    name: String,
+    name: &'read str,
     faults: &'read mut Vec<Fault>,
 }
 
 impl Variables<'_> {
-    pub fn property<T: Value>(&mut self, property: &str) -> Option<T> {
+    pub fn property<T: Value>(&mut self, suffix: &str) -> Option<T> {
         T::read(&mut Variables {
             source: self.source,
-            name: format!("{}_{property}", self.name),
+            name: &format!("{}_{suffix}", self.name),
             faults: self.faults,
         })
     }
@@ -104,21 +92,15 @@ impl Variables<'_> {
         expected: &'static str,
         parse: impl FnOnce(&str) -> Option<T>,
     ) -> Option<T> {
-        let value = self.text()?;
-        parse(&value).or_else(|| self.refused(Reason::Malformed { value, expected }))
+        let value = String::read(self)?;
+        parse(&value).or_else(|| self.reject(Reason::Malformed { value, expected }))
     }
 
-    fn text(&mut self) -> Option<String> {
-        match (self.source)(&self.name).map(OsString::into_string) {
-            Some(Ok(text)) => Some(text),
-            Some(Err(_)) => self.refused(Reason::NotUnicode),
-            None => self.refused(Reason::Missing),
-        }
-    }
-
-    fn refused<T>(&mut self, reason: Reason) -> Option<T> {
-        let variable = self.name.clone();
-        self.faults.push(Fault { variable, reason });
+    fn reject<T>(&mut self, reason: Reason) -> Option<T> {
+        self.faults.push(Fault {
+            variable: self.name.to_owned(),
+            reason,
+        });
         None
     }
 }
@@ -132,12 +114,6 @@ impl fmt::Debug for Variables<'_> {
 // --- [FAILURES]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fault {
-    pub variable: String,
-    pub reason: Reason,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Reason {
     Missing,
@@ -148,10 +124,16 @@ pub enum Reason {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    pub variable: String,
+    pub reason: Reason,
+}
+
 impl fmt::Display for Fault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let variable = &self.variable;
-        match &self.reason {
+        let Self { variable, reason } = self;
+        match reason {
             Reason::Missing => write!(formatter, "{variable} is not set"),
             Reason::NotUnicode => write!(formatter, "{variable} is not UTF-8 text"),
             Reason::Malformed { value, expected } => {
@@ -173,15 +155,18 @@ pub struct Unset {
 impl fmt::Display for Unset {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let app = self.app;
-        let faults: Vec<_> = self.faults.iter().map(Fault::to_string).collect();
-        let faults = faults.join(", ");
-        write!(formatter, "app {app} cannot read its resources: {faults}")?;
-        if self.is_environment {
-            write!(
-                formatter,
-                ": start it with `zirbana exec app:{app} -- <command>`"
-            )?;
-        }
+        write!(formatter, "app {app} cannot read its resources: ")?;
+        self.faults.iter().try_fold("", |separator, fault| {
+            write!(formatter, "{separator}{fault}").map(|()| ", ")
+        })?;
+        self.is_environment
+            .then(|| {
+                write!(
+                    formatter,
+                    ": start it with `zirbana exec app:{app} -- <command>`"
+                )
+            })
+            .transpose()?;
         Ok(())
     }
 }
@@ -194,7 +179,7 @@ impl fmt::Debug for Unset {
 
 impl Error for Unset {}
 
-// --- [VALUES]
+// --- [CREDENTIALS]
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
@@ -221,38 +206,43 @@ impl fmt::Debug for Secret {
 
 impl Value for Secret {
     fn read(variables: &mut Variables<'_>) -> Option<Self> {
-        variables.text().map(Self)
-    }
-}
-
-impl Value for String {
-    fn read(variables: &mut Variables<'_>) -> Option<Self> {
-        variables.text()
-    }
-}
-
-impl Value for NonZero<u16> {
-    fn read(variables: &mut Variables<'_>) -> Option<Self> {
-        variables.parsed("a port from 1 to 65535", canonical)
-    }
-}
-
-impl Value for i64 {
-    fn read(variables: &mut Variables<'_>) -> Option<Self> {
-        variables.parsed("a whole number", canonical)
-    }
-}
-
-impl Value for bool {
-    fn read(variables: &mut Variables<'_>) -> Option<Self> {
-        variables.parsed("true or false", canonical)
+        String::read(variables).map(Self)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn canonical<T: FromStr + ToString>(text: &str) -> Option<T> {
-    text.parse()
-        .ok()
-        .filter(|value: &T| value.to_string() == text)
+impl Value for String {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        match (variables.source)(variables.name).map(OsString::into_string) {
+            Some(Ok(text)) => Some(text),
+            Some(Err(_)) => variables.reject(Reason::NotUnicode),
+            None => variables.reject(Reason::Missing),
+        }
+    }
 }
+
+fn parse_integer<T: FromStr>(text: &str) -> Option<T> {
+    match text.as_bytes() {
+        [b'0'] | [b'1'..=b'9', ..] | [b'-', b'1'..=b'9', ..] => text.parse().ok(),
+        _ => None,
+    }
+}
+
+macro_rules! scalar {
+    ($ty:ty, $expected:literal, $parse:expr) => {
+        impl Value for $ty {
+            fn read(variables: &mut Variables<'_>) -> Option<Self> {
+                variables.parsed($expected, $parse)
+            }
+        }
+    };
+}
+
+scalar!(bool, "true or false", |text| text.parse().ok());
+scalar!(i64, "a whole number", parse_integer);
+scalar!(NonZero<u16>, "a port from 1 to 65535", parse_integer);
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub(crate) use record;

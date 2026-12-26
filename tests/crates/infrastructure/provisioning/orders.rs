@@ -1,8 +1,5 @@
-use core::num::NonZero;
-use core::ops::Range;
-use core::time::Duration;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use core::{assert_matches, num::NonZero, ops::Range, time::Duration};
+use std::{collections::BTreeSet, sync::Arc};
 
 use jiff::SignedDuration;
 use rstest::rstest;
@@ -12,20 +9,21 @@ use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana_accounts::{Observation, Owner, Progress, Recorded, Refusal, Replay};
-use zirbana_faults::{Broken, Fault as Cut, Line, sweep};
-use zirbana_provisioning::execution::{ChangeError, Execution, Failure, Fault, Outputs, Run};
+use zirbana_faults::{Broken, Fault, Line, sweep};
+use zirbana_provisioning::execution::{self, Execution, Failure, Outputs, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::Record;
-use zirbana_state::{Claim, Scope};
+use zirbana_state::{Claim, Scope, StateFailure};
 use zirbana_state_tests::{Memory, holder, over};
 
-use crate::{Alteration, Cloud, Failed, Server, Servers, change, cloud};
+use crate::servers::{Server, Servers, Update};
+use crate::{TestError, change};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Answer {
-    Done,
+enum Outcome {
+    Completed,
     Withheld,
     Open,
     Stale,
@@ -33,266 +31,263 @@ enum Answer {
     Unresolved,
     Rejected,
     Refused(Refusal),
-    Lost,
+    LostReply,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
-enum Act {
+enum Order {
     Create(u32),
     CreateThenResize,
-    CreateAndClear,
+    ReplaceAndRemoveAbandoned,
     Adopt,
     AdoptThenResize,
     Resize,
 }
 
 #[derive(Debug, Clone, Copy)]
-enum History {
-    Arrived,
-    Lost,
-    Unread,
+enum PriorRequest {
+    Completed,
+    LostReply,
+    ReadRefused,
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const OWNER: Uuid = Uuid::from_u128(7);
+fn owned_server(servers: &Servers) -> Recorded { servers.insert(Server::new(1), Some(Owner::Request(Uuid::from_u128(7)))) }
 
-type Held = Claim<String, Record<String>>;
+fn plan(order: Order) -> Change<String, Order> { change("server".to_owned(), Action::Create, order) }
 
-fn placed(cloud: &Cloud) -> Recorded { cloud.place(Server::made(1), Some(Owner::Request(OWNER))) }
+fn record(claim: &Claim<String, Record<String>>) -> Record<String> { claim.state().get(&"server".to_owned()).cloned().unwrap_or_default() }
 
-fn wanted(act: Act) -> Change<String, Act> { change("server".to_owned(), Action::Create, act) }
+async fn claim_state() -> Result<Claim<String, Record<String>>, StateFailure> { over(Memory::default()).claim(Scope::everything(), &holder("ann")).await }
 
-fn record(claim: &Held) -> Record<String> { claim.state().get(&"server".to_owned()).cloned().unwrap_or_default() }
-
-async fn claimed() -> Result<Held, Failed> { Ok(over(Memory::default()).claim(Scope::everything(), &holder("ann")).await?) }
-
-async fn ordered(claim: &Held, cloud: &Cloud, wanted: Change<String, Act>, held: Option<&Recorded>, settles: bool) -> Result<Answer, Failed> {
-    let (run, cloud) = (Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(claim), settles, .. }, &Servers(cloud.clone()));
-    let execution = Graph::new([wanted], claim.state().iter())?.execute(&run, async |step, act| {
-        match (act, held) {
-            (Act::Create(size), _) => drop(step.create(cloud, size).await?),
-            (Act::CreateThenResize, _) => {
-                let made = Recorded { identity: step.create(cloud, 1).await?.identity, owner: Some(step.request.id), account: None };
-                let resized = step.change(cloud, &made, Alteration::Resize(2), None).await;
-                step.change(cloud, &made, Alteration::Resize(3), None).await.and(resized)?;
+async fn execute(claim: &Claim<String, Record<String>>, servers: &Servers, plan: Change<String, Order>, held: Option<&Recorded>, settles: bool) -> Result<Outcome, TestError> {
+    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(claim), settles, .. };
+    let execution = Graph::new([plan], claim.state().iter())?.execute(&run, async |step, order| {
+        match (order, held) {
+            (Order::Create(size), _) => drop(step.create(servers, size).await?),
+            (Order::CreateThenResize, _) => {
+                let created = Recorded { identity: step.create(servers, 1).await?.identity, owner: Some(step.request.id), account: None };
+                let resized = step.change(servers, &created, Update::Resize(2), None).await;
+                step.change(servers, &created, Update::Resize(3), None).await.and(resized)?;
             }
-            (Act::CreateAndClear, _) => {
-                step.create(cloud, 3).await?;
-                for (owner, found) in step.abandoned(cloud).await? {
-                    step.remove(cloud, &Recorded { identity: found.identity, owner: Some(owner), account: None }).await?;
+            (Order::ReplaceAndRemoveAbandoned, _) => {
+                step.create(servers, 3).await?;
+                for (owner, found) in step.abandoned(servers).await? {
+                    step.remove(servers, &Recorded { identity: found.identity, owner: Some(owner), account: None }).await?;
                 }
             }
-            (Act::Adopt, Some(held)) => drop(step.adopt(cloud, &held.identity, None).await?),
-            (Act::AdoptThenResize, Some(held)) => {
-                let taken = Recorded { identity: step.adopt(cloud, &held.identity, None).await?.identity, owner: Some(step.request.id), account: None };
-                step.change(cloud, &taken, Alteration::Resize(2), None).await?;
+            (Order::Adopt, Some(held)) => drop(step.adopt(servers, &held.identity, None).await?),
+            (Order::AdoptThenResize, Some(held)) => {
+                let adopted = Recorded { identity: step.adopt(servers, &held.identity, None).await?.identity, owner: Some(step.request.id), account: None };
+                step.change(servers, &adopted, Update::Resize(2), None).await?;
             }
-            (Act::Resize, Some(held)) => {
-                step.change(cloud, held, Alteration::Stop, Some(Alteration::Cut)).await?;
-                step.change(cloud, held, Alteration::Resize(2), None).await?;
+            (Order::Resize, Some(held)) => {
+                step.change(servers, held, Update::Stop, Some(Update::ForceStop)).await?;
+                step.change(servers, held, Update::Resize(2), None).await?;
             }
-            (Act::Adopt | Act::AdoptThenResize | Act::Resize, None) => return Err(Failed::Drawn),
+            (Order::Adopt | Order::AdoptThenResize | Order::Resize, None) => return Err(TestError::Fixture),
         }
         Ok(Outputs::default())
     });
-    let Execution { completed, mut failed, .. } = execution.await;
-    let fault = match failed.pop_first().map(|(_, failure)| failure) {
-        None => return Ok(if completed.is_empty() { Answer::Withheld } else { Answer::Done }),
-        Some(Failed::Change(error) | Failed::Supplier(Failure::Change(error))) => error.fault,
-        Some(Failed::Supplier(Failure::Effect(error))) => return Ok(error.refusal().filter(|_| error.is_rejected()).map_or(Answer::Lost, Answer::Refused)),
-        Some(other) => return Err(other),
-    };
-    match fault {
-        Fault::Stale => Ok(Answer::Stale),
-        Fault::Open => Ok(Answer::Open),
-        Fault::Unfinished(_) => Ok(Answer::Unfinished),
-        Fault::Unresolved(_) => Ok(Answer::Unresolved),
-        Fault::Rejected(_) => Ok(Answer::Rejected),
-        fault @ (Fault::Unrecorded(_) | Fault::Unusable { .. }) => Err(ChangeError { address: "server".to_owned(), request: None, fault }.into()),
+    let Execution { completed, failed, .. } = execution.await;
+    match failed.into_values().next() {
+        None if completed.is_empty() => Ok(Outcome::Withheld),
+        None => Ok(Outcome::Completed),
+        Some(TestError::Change(error) | TestError::Supplier(Failure::Change(error))) => match error.fault {
+            execution::Fault::Stale => Ok(Outcome::Stale),
+            execution::Fault::Open => Ok(Outcome::Open),
+            execution::Fault::Unfinished(_) => Ok(Outcome::Unfinished),
+            execution::Fault::Unresolved(_) => Ok(Outcome::Unresolved),
+            execution::Fault::Rejected(_) => Ok(Outcome::Rejected),
+            execution::Fault::Unrecorded(_) | execution::Fault::Unusable { .. } => Err(error.into()),
+        },
+        Some(TestError::Supplier(Failure::Effect(error))) => Ok(error.refusal().filter(|_| error.is_rejected()).map_or(Outcome::LostReply, Outcome::Refused)),
+        Some(error) => Err(error),
     }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::an_answered_order_that_another_plan_followed(History::Arrived, |change, _| Change { work: Act::Create(2), ..change }, Answer::Stale, &[1])]
-#[case::a_plan_made_from_the_answered_order(History::Arrived, |change, basis| Change { work: Act::Create(2), basis, ..change }, Answer::Done, &[1, 2])]
-#[case::a_lost_answer_holds_against_another_size(History::Lost, |change, _| Change { work: Act::Create(2), ..change }, Answer::Open, &[1])]
-#[case::a_lost_answer_holds_against_another_account(History::Lost, |change, _| Change { scope: Some("other".to_owned()), ..change }, Answer::Open, &[1])]
-#[case::what_was_never_sent_gives_way_to_a_corrected_plan(History::Unread, |change, _| Change { work: Act::Create(2), ..change }, Answer::Done, &[2])]
+#[case::stale_basis(PriorRequest::Completed, |change, _| Change { work: Order::Create(2), ..change }, Outcome::Stale, &[1])]
+#[case::current_basis(PriorRequest::Completed, |change, basis| Change { work: Order::Create(2), basis, ..change }, Outcome::Completed, &[1, 2])]
+#[case::lost_reply_different_size(PriorRequest::LostReply, |change, _| Change { work: Order::Create(2), ..change }, Outcome::Open, &[1])]
+#[case::lost_reply_different_account(PriorRequest::LostReply, |change, _| Change { scope: Some("other".to_owned()), ..change }, Outcome::Open, &[1])]
+#[case::unsent_request(PriorRequest::ReadRefused, |change, _| Change { work: Order::Create(2), ..change }, Outcome::Completed, &[2])]
 #[tokio::test(start_paused = true)]
-async fn the_next_plan_continues_replaces_or_respects_the_last_order(
-    #[case] history: History,
-    #[case] next: fn(Change<String, Act>, Option<Uuid>) -> Change<String, Act>,
-    #[case] want: Answer,
+async fn a_new_plan_must_match_the_recorded_basis_and_any_open_request(
+    #[case] prior: PriorRequest,
+    #[case] next: fn(Change<String, Order>, Option<Uuid>) -> Change<String, Order>,
+    #[case] expected: Outcome,
     #[case] sizes: &[u32],
-) -> Result<(), Failed> {
-    let (claim, cloud, first) = (claimed().await?, cloud(Replay::Mark), wanted(Act::Create(1)));
-    let (through, met) = match history {
-        History::Arrived => (cloud.clone(), Answer::Done),
-        History::Lost => (cloud.behind(&Arc::new(Line::new(Cut::Unanswered, 1))), Answer::Lost),
-        History::Unread => {
-            cloud.refuse_reads(Refusal::State("closed"));
-            (cloud.clone(), Answer::Refused(Refusal::State("closed")))
+) -> Result<(), TestError> {
+    let (claim, servers, first) = (claim_state().await?, Servers::new(Replay::Mark), plan(Order::Create(1)));
+    let (supplier, initial) = match prior {
+        PriorRequest::Completed => (servers.clone(), Outcome::Completed),
+        PriorRequest::LostReply => (servers.behind(&Arc::new(Line::new(Fault::Unanswered, 1))), Outcome::LostReply),
+        PriorRequest::ReadRefused => {
+            servers.refuse_reads(Some(Refusal::State("closed")));
+            (servers.clone(), Outcome::Refused(Refusal::State("closed")))
         }
     };
-    assert_eq!(ordered(&claim, &through, first.clone(), None, false).await?, met, "{history:?}");
-    cloud.refuse_reads(None);
-    let next = next(first, record(&claim).basis());
-    let is_carried = Graph::new([next.clone()], [])?.carries(&"server".to_owned(), &record(&claim));
-    assert_eq!((ordered(&claim, &cloud, next, None, false).await?, is_carried), (want, want == Answer::Done), "a saved plan is accepted exactly when it can run");
-    assert_eq!(cloud.objects().iter().map(|found| found.observed.size).collect::<Vec<_>>(), sizes);
+    assert_eq!(execute(&claim, &supplier, first.clone(), None, false).await?, initial, "{prior:?}");
+    servers.refuse_reads(None);
+    let previous = record(&claim);
+    let revised = next(first, previous.basis());
+    let accepted = Graph::new([revised.clone()], [])?.carries(&revised.address, &previous);
+    assert_eq!((execute(&claim, &servers, revised, None, false).await?, accepted), (expected, expected == Outcome::Completed), "plan acceptance must match execution");
+    assert_eq!(servers.objects().iter().map(|found| found.observed.size).collect::<Vec<_>>(), sizes);
     Ok(())
 }
 
 #[rstest]
-#[case::an_unreadable_account_is_not_an_empty_one(Act::Create(1), |cloud: &Cloud| { cloud.refuse_reads(Refusal::State("closed")); None }, Answer::Refused(Refusal::State("closed")), 0, false)]
-#[case::an_object_left_by_a_failed_order_stands(Act::Create(1), |cloud: &Cloud| { cloud.end_operations(Progress::Failed { reason: "no capacity".to_owned() }, true); None }, Answer::Rejected, 1, true)]
-#[case::an_order_nobody_knows_any_more_is_left_to_its_owner(Act::Create(1), |cloud: &Cloud| { cloud.end_operations(Progress::Expired, false); None }, Answer::Unresolved, 1, false)]
-#[case::an_order_that_waits_for_somebody_stays_open(Act::Create(1), |cloud: &Cloud| { cloud.end_operations(Progress::Awaiting("a signature".to_owned()), false); None }, Answer::Unfinished, 1, false)]
-#[case::an_object_stands_when_a_later_call_of_its_change_is_refused(Act::CreateThenResize, |_: &Cloud| None, Answer::Refused(Refusal::State("it changes its size while it is stopped")), 1, true)]
-#[case::adoption_marks_what_nobody_owns(Act::Adopt, |cloud: &Cloud| Some(cloud.place(Server::made(1), None)), Answer::Done, 1, true)]
-#[case::an_adopted_object_stands_when_a_later_call_of_its_change_is_refused(Act::AdoptThenResize, |cloud: &Cloud| Some(cloud.place(Server::made(1), None)),
-    Answer::Refused(Refusal::State("it changes its size while it is stopped")), 1, true)]
-#[case::adoption_leaves_what_another_owns(Act::Adopt, |cloud: &Cloud| Some(placed(cloud)), Answer::Refused(Refusal::Foreign), 0, false)]
-#[case::a_change_leaves_what_took_the_place_of_its_object(Act::Resize, |cloud: &Cloud| { let held = placed(cloud); cloud.alter(&held.identity.id,
-    |found| found.identity.immutable.push('2')); Some(held) }, Answer::Refused(Refusal::Replaced), 0, false)]
-#[case::a_change_leaves_what_another_took_over(Act::Resize, |cloud: &Cloud| { let held = placed(cloud); cloud.alter(&held.identity.id,
-    |found| found.owner = Some(Owner::Request(Uuid::nil()))); Some(held) }, Answer::Refused(Refusal::Foreign), 0, false)]
+#[case::unreadable_account(Order::Create(1), |servers: &Servers| { servers.refuse_reads(Some(Refusal::State("closed"))); None }, Outcome::Refused(Refusal::State("closed")), 0, false)]
+#[case::failed_creation_with_object(Order::Create(1), |servers: &Servers| { servers.set_outcome(Progress::Failed { reason: "no capacity".to_owned() }, true); None }, Outcome::Rejected, 1, true)]
+#[case::expired_operation(Order::Create(1), |servers: &Servers| { servers.set_outcome(Progress::Expired, false); None }, Outcome::Unresolved, 1, false)]
+#[case::pending_approval(Order::Create(1), |servers: &Servers| { servers.set_outcome(Progress::Awaiting("a signature".to_owned()), false); None }, Outcome::Unfinished, 1, false)]
+#[case::resize_refused_after_creation(Order::CreateThenResize, |_: &Servers| None, Outcome::Refused(Refusal::State("stop the server before resizing")), 1, true)]
+#[case::unowned_server(Order::Adopt, |servers: &Servers| Some(servers.insert(Server::new(1), None)), Outcome::Completed, 1, true)]
+#[case::resize_refused_after_adoption(Order::AdoptThenResize, |servers: &Servers| Some(servers.insert(Server::new(1), None)),
+    Outcome::Refused(Refusal::State("stop the server before resizing")), 1, true)]
+#[case::foreign_owner(Order::Adopt, |servers: &Servers| Some(owned_server(servers)), Outcome::Refused(Refusal::Foreign), 0, false)]
+#[case::replaced_server(Order::Resize, |servers: &Servers| { let held = owned_server(servers); servers.alter(&held.identity.id,
+    |found| found.identity.immutable.push('2')); Some(held) }, Outcome::Refused(Refusal::Replaced), 0, false)]
+#[case::ownership_changed(Order::Resize, |servers: &Servers| { let held = owned_server(servers); servers.alter(&held.identity.id,
+    |found| found.owner = Some(Owner::Request(Uuid::nil()))); Some(held) }, Outcome::Refused(Refusal::Foreign), 0, false)]
 #[tokio::test(start_paused = true)]
-async fn a_change_ends_as_its_supplier_answers_and_records_what_stands(
-    #[case] act: Act,
-    #[case] prepared: fn(&Cloud) -> Option<Recorded>,
-    #[case] want: Answer,
+async fn supplier_outcome_determines_the_recorded_object_and_open_request(
+    #[case] order: Order,
+    #[case] prepared: fn(&Servers) -> Option<Recorded>,
+    #[case] expected: Outcome,
     #[case] sent: usize,
-    #[case] stands: bool,
-) -> Result<(), Failed> {
-    let (claim, cloud) = (claimed().await?, cloud(Replay::Mark));
-    let held = prepared(&cloud);
-    let answer = ordered(&claim, &cloud, wanted(act), held.as_ref(), false).await?;
+    #[case] has_basis: bool,
+) -> Result<(), TestError> {
+    let (claim, servers) = (claim_state().await?, Servers::new(Replay::Mark));
+    let held = prepared(&servers);
+    let outcome = execute(&claim, &servers, plan(order), held.as_ref(), false).await?;
     let recorded = record(&claim);
-    let is_open = matches!(want, Answer::Unresolved | Answer::Unfinished);
-    assert_eq!((answer, cloud.sent().len(), recorded.basis().is_some(), recorded.open().is_some()), (want, sent, stands, is_open), "{recorded:?}");
+    let is_open = matches!(expected, Outcome::Unresolved | Outcome::Unfinished);
+    assert_eq!((outcome, servers.sent().len(), recorded.basis().is_some(), recorded.open().is_some()), (expected, sent, has_basis, is_open), "{recorded:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::beside_an_object_that_stands(Progress::Finished, &[1, 3])]
-#[case::after_an_order_that_failed_too(Progress::Failed { reason: "no capacity".to_owned() }, &[3])]
+#[case::previous_creation_succeeded(Progress::Finished, &[1, 3])]
+#[case::previous_creation_failed(Progress::Failed { reason: "no capacity".to_owned() }, &[3])]
 #[tokio::test(start_paused = true)]
-async fn a_failed_replacement_stays_on_record_until_removed_and_a_corrected_plan_runs(
+async fn failed_replacements_remain_recorded_until_cleanup(
     #[case] earlier: Progress,
     #[case] sizes: &[u32],
-    #[values(Act::Create(2), Act::CreateThenResize)] act: Act,
-    #[values(Cut::Unsent, Cut::Unanswered, Cut::KilledBefore, Cut::KilledAfter)] fault: Cut,
-) -> Result<(), Broken<Failed>> {
+    #[values(Order::Create(2), Order::CreateThenResize)] order: Order,
+    #[values(Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
+) -> Result<(), Broken<TestError>> {
     sweep(fault, 1, async |line| {
-        let (memory, cloud) = (Memory::default(), cloud(Replay::Name));
+        let (memory, servers) = (Memory::default(), Servers::new(Replay::Name));
         let environment = over(memory.clone());
-        let claimed = async || environment.claim::<_, Record<String>>(Scope::everything(), &holder("ann")).await;
-        let former = claimed().await?;
-        cloud.end_operations(earlier.clone(), true);
-        ordered(&former, &cloud, wanted(Act::Create(1)), None, false).await?;
+        let acquire = async || environment.claim::<_, Record<String>>(Scope::everything(), &holder("ann")).await;
+        let former = acquire().await?;
+        servers.set_outcome(earlier.clone(), true);
+        execute(&former, &servers, plan(Order::Create(1)), None, false).await?;
         let basis = record(&former).basis();
         former.release().await?;
-        let replacing = |with| Change { action: Action::Replace, basis, ..wanted(with) };
-        cloud.end_operations(if matches!(act, Act::Create(_)) { Progress::Failed { reason: "no capacity".to_owned() } } else { Progress::Finished }, true);
-        let cut = async { ordered(&over(memory.behind(line)).claim(Scope::everything(), &holder("ann")).await?, &cloud.behind(line), replacing(act), None, false).await };
-        drop(line.until_killed(cut).await);
+        let replacing = |with| Change { action: Action::Replace, basis, ..plan(with) };
+        servers.set_outcome(if matches!(order, Order::Create(_)) { Progress::Failed { reason: "no capacity".to_owned() } } else { Progress::Finished }, true);
+        let interrupted = async { execute(&over(memory.behind(line)).claim(Scope::everything(), &holder("ann")).await?, &servers.behind(line), replacing(order), None, false).await };
+        drop(line.until_killed(interrupted).await);
         sleep(environment.lease * 2).await;
-        let claim = claimed().await?;
-        let again = ordered(&claim, &cloud, replacing(act), None, false).await?;
-        assert!(matches!(again, Answer::Rejected | Answer::Refused(_)), "{line}: {again:?}");
+        let claim = acquire().await?;
+        let retry = execute(&claim, &servers, replacing(order), None, false).await?;
+        assert_matches!(retry, Outcome::Rejected | Outcome::Refused(_), "{line}");
         let failed = record(&claim);
         let live = failed.live().map(|request| request.id).collect::<Vec<_>>();
-        let owners = cloud.objects().iter().filter_map(Observation::owning_request).collect::<BTreeSet<_>>();
+        let owners = servers.objects().iter().filter_map(Observation::owning_request).collect::<BTreeSet<_>>();
         assert_eq!((failed.basis(), failed.open().is_some(), live.len(), live.into_iter().collect()), (basis, false, owners.len(), owners), "{line}: {failed:?}");
-        cloud.end_operations(Progress::Finished, true);
-        assert_eq!(ordered(&claim, &cloud, replacing(Act::CreateAndClear), None, false).await?, Answer::Done, "{line}");
-        let left = cloud.objects().iter().map(|found| found.observed.size).collect::<Vec<_>>();
-        assert_eq!((record(&claim).left.len(), left.as_slice()), (0, sizes), "{line}: {:?}", record(&claim));
+        servers.set_outcome(Progress::Finished, true);
+        assert_eq!(execute(&claim, &servers, replacing(Order::ReplaceAndRemoveAbandoned), None, false).await?, Outcome::Completed, "{line}");
+        let remaining = servers.objects().iter().map(|found| found.observed.size).collect::<Vec<_>>();
+        let current = record(&claim);
+        assert_eq!((current.left.len(), remaining.as_slice()), (0, sizes), "{line}: {current:?}");
         Ok(())
     })
     .await
     .map(drop)
 }
 
+#[rstest]
+#[case::changed(9, Outcome::Stale, 0)]
+#[case::unchanged(1, Outcome::Completed, 2)]
 #[tokio::test(start_paused = true)]
-async fn nothing_is_sent_to_an_object_that_changed_since_the_review() -> Result<(), Failed> {
-    for (reviewed, want, sent) in [(json!({"size": 9, "running": true}), Answer::Stale, 0), (json!({"size": 1, "running": true}), Answer::Done, 2)] {
-        let (claim, cloud) = (claimed().await?, cloud(Replay::Name));
-        let held = placed(&cloud);
-        let change = Change { observed: Some(reviewed.clone()), ..wanted(Act::Resize) };
-        assert_eq!((ordered(&claim, &cloud, change, Some(&held), false).await?, cloud.sent().len()), (want, sent), "reviewed as {reviewed}");
-    }
+async fn only_the_reviewed_server_can_be_resized(#[case] size: u32, #[case] expected: Outcome, #[case] sent: usize) -> Result<(), TestError> {
+    let (claim, servers) = (claim_state().await?, Servers::new(Replay::Name));
+    let held = owned_server(&servers);
+    let change = Change { observed: Some(json!({"size": size, "running": true})), ..plan(Order::Resize) };
+    assert_eq!((execute(&claim, &servers, change, Some(&held), false).await?, servers.sent().len()), (expected, sent), "reviewed size {size}");
     Ok(())
 }
 
 #[rstest]
-#[case::after_half_the_time_when_the_first_does_nothing(|held: &Server, change: &Alteration| Ok(if matches!(change, Alteration::Stop) { held.clone() } else { held.changed(*change) }), 60..120)]
-#[case::at_once_when_the_first_is_refused(|held: &Server, change: &Alteration| if matches!(change, Alteration::Stop) { Err(Refusal::State("no agent answers")) } else { Ok(held.changed(*change)) },
+#[case::graceful_stop_has_no_effect(|server: Server, update: Update| Ok(if matches!(update, Update::Stop) { server } else { server.updated(update) }), 60..120)]
+#[case::graceful_stop_refused(|server: Server, update: Update| if matches!(update, Update::Stop) { Err(Refusal::State("no agent answers")) } else { Ok(server.updated(update)) },
     0..1)]
 #[tokio::test(start_paused = true)]
-async fn the_stronger_form_of_a_change_goes_out_once(#[case] changed: fn(&Server, &Alteration) -> Result<Server, Refusal>, #[case] seconds: Range<u64>) -> Result<(), Failed> {
-    let (claim, cloud, began) = (claimed().await?, Cloud::new(Replay::Name, Server::made, changed), Instant::now());
-    let held = placed(&cloud);
-    let change = Change { within: Some(SignedDuration::from_mins(2)), ..wanted(Act::Resize) };
-    assert_eq!(ordered(&claim, &cloud, change, Some(&held), false).await?, Answer::Done);
-    let sent = cloud.sent().into_iter().map(|at| at.duration_since(began).as_secs()).collect::<Vec<_>>();
-    assert!(matches!(sent.as_slice(), [0, stronger, _] if seconds.contains(stronger)), "{sent:?}");
-    assert_eq!(cloud.objects().iter().map(|found| found.observed.clone()).collect::<Vec<_>>(), [Server { size: 2, running: false }]);
+async fn forced_stop_runs_once_after_refusal_or_half_the_deadline(#[case] changed: fn(Server, Update) -> Result<Server, Refusal>, #[case] seconds: Range<u64>) -> Result<(), TestError> {
+    let (claim, servers, began) = (claim_state().await?, Servers::new(Replay::Name).with_update(changed), Instant::now());
+    let held = owned_server(&servers);
+    let change = Change { within: Some(SignedDuration::from_mins(2)), ..plan(Order::Resize) };
+    assert_eq!(execute(&claim, &servers, change, Some(&held), false).await?, Outcome::Completed);
+    let sent = servers.sent().into_iter().map(|at| at.duration_since(began).as_secs()).collect::<Vec<_>>();
+    assert_matches!(sent.as_slice(), [0, forced, _] if seconds.contains(forced), "{seconds:?}");
+    assert_eq!(servers.objects().iter().map(|found| found.observed).collect::<Vec<_>>(), [Server { size: 2, running: false }]);
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_order_whose_object_vanishes_after_any_look_fails_after_a_few_minutes_without_it() -> Result<(), Failed> {
-    for looks in 2.. {
-        let (claim, cloud, began) = (claimed().await?, cloud(Replay::Name), Instant::now());
-        cloud.end_operations(Progress::Finished, true);
-        cloud.vanish_after(looks);
-        let change = Change { within: Some(SignedDuration::from_hours(1)), ..wanted(Act::Create(1)) };
-        let answer = ordered(&claim, &cloud.slowed(Duration::ZERO, Duration::from_mins(1)), change, None, false).await?;
-        assert!(
-            (Duration::from_mins(2)..Duration::from_mins(7)).contains(&began.elapsed()) || cloud.sent().len() == 1 && record(&claim).standing.is_some(),
-            "gone after {looks} looks and told after {:?}",
-            began.elapsed()
-        );
-        if answer == Answer::Done {
-            assert!(looks > 3, "the object was ready after {looks} looks");
+async fn creation_fails_after_the_server_disappears_during_polling() -> Result<(), TestError> {
+    for reads in 2.. {
+        let (claim, servers, began) = (claim_state().await?, Servers::new(Replay::Name), Instant::now());
+        servers.set_outcome(Progress::Finished, true);
+        servers.vanish_after(reads);
+        let change = Change { within: Some(SignedDuration::from_hours(1)), ..plan(Order::Create(1)) };
+        let outcome = execute(&claim, &servers.delayed(Duration::ZERO, Duration::from_mins(1)), change, None, false).await?;
+        let (elapsed, sent, current) = (began.elapsed(), servers.sent().len(), record(&claim));
+        assert!((Duration::from_mins(2)..Duration::from_mins(7)).contains(&elapsed) || sent == 1 && current.standing.is_some(), "missing after {reads} reads, reported after {elapsed:?}");
+        if outcome == Outcome::Completed {
+            assert!(reads > 3, "the object was ready after {reads} reads");
             break;
         }
-        assert_eq!((answer, cloud.sent().len(), record(&claim).open().is_none()), (Answer::Rejected, 1, true), "gone after {looks} looks");
+        assert_eq!((outcome, sent, current.open().is_none()), (Outcome::Rejected, 1, true), "gone after {reads} reads");
     }
     Ok(())
 }
 
 #[rstest]
-#[case::nothing_recorded(None, Answer::Withheld, 0)]
-#[case::an_order_that_shows(Some(Cut::Unanswered), Answer::Done, 1)]
-#[case::an_order_that_does_not_show(Some(Cut::Unsent), Answer::Unfinished, 1)]
+#[case::no_request(None, Outcome::Withheld, 0)]
+#[case::lost_reply(Some(Fault::Unanswered), Outcome::Completed, 1)]
+#[case::unsent_request(Some(Fault::Unsent), Outcome::Unfinished, 1)]
 #[tokio::test(start_paused = true)]
-async fn a_run_that_settles_records_what_shows_and_sends_nothing(#[case] cut: Option<Cut>, #[case] want: Answer, #[case] sent: usize) -> Result<(), Failed> {
-    let (claim, cloud) = (claimed().await?, cloud(Replay::Name));
+async fn settlement_records_visible_servers_without_resubmitting(#[case] cut: Option<Fault>, #[case] expected: Outcome, #[case] sent: usize) -> Result<(), TestError> {
+    let (claim, servers) = (claim_state().await?, Servers::new(Replay::Name));
+    let create = plan(Order::Create(1));
     if let Some(cut) = cut {
-        assert_eq!(ordered(&claim, &cloud.behind(&Arc::new(Line::new(cut, 1))), wanted(Act::Create(1)), None, false).await?, Answer::Lost);
+        assert_eq!(execute(&claim, &servers.behind(&Arc::new(Line::new(cut, 1))), create.clone(), None, false).await?, Outcome::LostReply);
     }
-    assert_eq!((ordered(&claim, &cloud, wanted(Act::Create(1)), None, true).await?, cloud.sent().len()), (want, sent));
+    assert_eq!((execute(&claim, &servers, create, None, true).await?, servers.sent().len()), (expected, sent));
     Ok(())
 }
 
 #[rstest]
-#[case::an_order_known_by_its_name(Act::Create(1), Progress::Expired, 10)]
-#[case::a_change_that_does_nothing(Act::Resize, Progress::Finished, 2)]
+#[case::expired_creation(Order::Create(1), Progress::Expired, 10)]
+#[case::ineffective_resize(Order::Resize, Progress::Finished, 2)]
 #[tokio::test(start_paused = true)]
-async fn an_order_without_effect_is_not_repeated_in_a_rush_and_never_after_the_time_of_its_change(#[case] act: Act, #[case] fate: Progress, #[case] most: usize) -> Result<(), Failed> {
-    let (claim, cloud, began) = (claimed().await?, cloud(Replay::Name), Instant::now());
-    let held = placed(&cloud);
-    cloud.end_operations(fate, false);
-    let slow = cloud.slowed(Duration::from_millis(100), Duration::ZERO);
-    let change = Change { within: Some(SignedDuration::from_mins(1)), ..wanted(act) };
-    assert_eq!(ordered(&claim, &slow, change, Some(&held), false).await?, Answer::Unfinished);
-    let sent = cloud.sent().into_iter().map(|at| at.duration_since(began)).collect::<Vec<_>>();
-    assert!(sent.len() <= most && sent.iter().all(|at| *at < Duration::from_mins(1)), "{sent:?}");
+async fn retries_respect_backoff_and_deadline(#[case] order: Order, #[case] progress: Progress, #[case] limit: usize) -> Result<(), TestError> {
+    let (claim, servers, began) = (claim_state().await?, Servers::new(Replay::Name), Instant::now());
+    let held = owned_server(&servers);
+    servers.set_outcome(progress, false);
+    let slow = servers.delayed(Duration::from_millis(100), Duration::ZERO);
+    let change = Change { within: Some(SignedDuration::from_mins(1)), ..plan(order) };
+    assert_eq!(execute(&claim, &slow, change, Some(&held), false).await?, Outcome::Unfinished);
+    let sent = servers.sent().into_iter().map(|at| at.duration_since(began)).collect::<Vec<_>>();
+    assert!(sent.len() <= limit && sent.iter().all(|at| *at < Duration::from_mins(1)), "{sent:?}");
     Ok(())
 }

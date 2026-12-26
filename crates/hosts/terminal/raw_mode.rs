@@ -2,9 +2,8 @@ use core::mem::DropGuard;
 use std::error::Report;
 use std::io::{self, ErrorKind};
 use std::os::fd::{BorrowedFd, OwnedFd};
-use std::panic::update_hook;
-use std::sync::nonpoison::Mutex;
 use std::sync::{Arc, Once, Weak};
+use std::{panic::update_hook, sync::nonpoison::Mutex};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, retry_on_intr, write};
@@ -16,9 +15,9 @@ use crate::process::listen;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-static HELD: Mutex<Vec<Weak<Terminal>>> = Mutex::new(Vec::new());
+static RAW_TERMINALS: Mutex<Vec<Weak<Terminal>>> = Mutex::new(Vec::new());
 
-const MODES_ENDED: &str = concat!(
+const RESET_SEQUENCES: &str = concat!(
     "\x1b\\",
     "\x1b[?1049h\x1b[=0u\x1b[?1049l",
     "\x1b[>4m\x1b[?1l\x1b>",
@@ -47,10 +46,10 @@ pub struct Terminal {
 
 impl Terminal {
     pub fn open(input: BorrowedFd<'_>, output: BorrowedFd<'_>) -> Result<Option<Self>, TerminalError> {
-        (isatty(input) && isatty(output)).then(|| output.try_clone_to_owned().map_err(during("open a stream for terminal I/O")).and_then(|fd| Self::read(Arc::new(fd)))).transpose()
+        (isatty(input) && isatty(output)).then(|| output.try_clone_to_owned().map_err(during("open a stream for terminal I/O")).and_then(|fd| Self::snapshot(Arc::new(fd)))).transpose()
     }
 
-    fn read(fd: Arc<OwnedFd>) -> Result<Self, TerminalError> { tcgetattr(&fd).map(|settings| Self { fd, settings }).map_err(during("read terminal settings")) }
+    fn snapshot(fd: Arc<OwnedFd>) -> Result<Self, TerminalError> { tcgetattr(&fd).map(|settings| Self { fd, settings }).map_err(during("read terminal settings")) }
 
     pub fn size(&self) -> Result<Winsize, TerminalError> { tcgetwinsize(&self.fd).map_err(during("read terminal size")) }
 
@@ -70,30 +69,30 @@ impl Terminal {
         static INSTALLED: Once = Once::new();
         let install = || {
             update_hook(|print, panic| {
-                drop(HELD.try_lock().map(|held| held.iter().rev().filter_map(Weak::upgrade).for_each(|terminal| drop(terminal.recover()))));
+                drop(RAW_TERMINALS.try_lock().map(|held| held.iter().rev().filter_map(Weak::upgrade).for_each(|terminal| drop(terminal.reset()))));
                 print(panic);
             });
         };
         cfg!(panic = "abort").then(|| INSTALLED.call_once(install));
         let refused = || io::Error::new(ErrorKind::PermissionDenied, "the terminal belongs to a different foreground process group");
         self.is_foreground().ok_or_else(refused).map_err(during("set terminal mode"))?;
-        let held = Arc::new(Self::read(self.fd.clone())?);
-        let mut table = HELD.lock();
+        let terminal = Arc::new(Self::snapshot(self.fd.clone())?);
+        let mut table = RAW_TERMINALS.lock();
         table.retain(|earlier| earlier.strong_count() > 0);
-        table.push(Arc::downgrade(&held));
+        table.push(Arc::downgrade(&terminal));
         drop(table);
-        let guard = RawGuard { held: DropGuard::new(held, |terminal| terminal.recover().unwrap_or_else(unrestored)), size: None };
-        guard.held.make_raw()?;
+        let guard = RawGuard { terminal: DropGuard::new(terminal, |terminal| terminal.reset().unwrap_or_else(log_restore_failure)), size: None };
+        guard.terminal.make_raw()?;
         Ok(guard)
     }
 
     pub(crate) fn restore(&self) -> Result<(), TerminalError> { self.set(&self.settings) }
 
-    pub(crate) fn recover(&self) -> Result<(), TerminalError> {
+    pub(crate) fn reset(&self) -> Result<(), TerminalError> {
         let restored = self.restore();
         let patience = Timespec { tv_sec: 1, tv_nsec: 0 };
         if self.is_foreground() && retry_on_intr(|| poll(&mut [PollFd::new(&self.fd, PollFlags::OUT)], Some(&patience))).is_ok_and(|ready| ready > 0) {
-            _ = write(&self.fd, MODES_ENDED.as_bytes());
+            _ = write(&self.fd, RESET_SEQUENCES.as_bytes());
         }
         restored
     }
@@ -115,7 +114,7 @@ impl Terminal {
 #[derive(Debug)]
 #[must_use = "the guard holds the terminal in raw mode"]
 pub struct RawGuard {
-    held: DropGuard<Arc<Terminal>, fn(Arc<Terminal>)>,
+    terminal: DropGuard<Arc<Terminal>, fn(Arc<Terminal>)>,
     size: Option<Winsize>,
 }
 
@@ -123,8 +122,8 @@ impl RawGuard {
     pub async fn resized(&mut self) -> Result<Winsize, TerminalError> {
         let (mut changed, mut resumed) = (listen(SignalKind::window_change())?, listen(SignalKind::from_raw(Signal::CONT.as_raw()))?);
         loop {
-            self.held.make_raw()?;
-            let current = self.held.size()?;
+            self.terminal.make_raw()?;
+            let current = self.terminal.size()?;
             if self.size.replace(current) != Some(current) {
                 return Ok(current);
             }
@@ -135,12 +134,12 @@ impl RawGuard {
         }
     }
 
-    pub fn restore(self) -> Result<(), TerminalError> { DropGuard::dismiss(self.held).restore() }
+    pub fn restore(self) -> Result<(), TerminalError> { DropGuard::dismiss(self.terminal).restore() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn unrestored(error: TerminalError) {
+pub(crate) fn log_restore_failure(error: TerminalError) {
     tracing::warn!(error = %Report::new(error), "could not restore terminal settings");
 }
 

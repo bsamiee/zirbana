@@ -7,11 +7,9 @@ use zirbana::daemon::OUTBOX_RELAY;
 use zirbana::errors::{Subject, grouped};
 use zirbana::literal;
 use zirbana::reference::{Address, LOCAL, Segment};
-use zirbana_docker::Docker;
-use zirbana_docker::containers::comparison::Difference;
 use zirbana_docker::containers::{is_running, name_of};
-use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::Change;
+use zirbana_docker::{Docker, containers::comparison::Difference};
+use zirbana_docker::{projects::Observation, projects::plan::Change};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::{Resources, runs};
 use zirbana_provisioning::graph::{Action, Graph};
@@ -19,35 +17,31 @@ use zirbana_provisioning::graph::{Action, Graph};
 use super::guest::{self, Guest};
 use super::{Lifetime, LocalEnvironment};
 use crate::DeploymentError;
-use crate::changes::{self, Decisions, Goal, Live, Order, Wanted, machine};
-use crate::containers::pinned;
-use crate::errors::both;
-use crate::host::paths::EngineHome;
-use crate::inventory::supervision::Supervised;
-use crate::report::Plan;
+use crate::changes::{self, DesiredAction, DesiredChange, Order, Reconciliation, ResourceObservation, machine_address};
 use crate::report::local::{self, Effect};
 use crate::services::ServiceTarget;
 use crate::services::ports::{Operations, part};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::services::postgres::{Reached, Review};
 use crate::state::{Snapshot, sealed};
-use crate::worker::exchanges;
+use crate::worker::uses_messaging;
+use crate::{containers::pinned, errors::both, host::paths::EngineHome, inventory::supervision::Supervised, report::Plan};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Default)]
 pub(super) struct Reading {
     effects: BTreeMap<Address, Vec<Effect>>,
-    live: BTreeMap<Address, Live>,
+    live: BTreeMap<Address, ResourceObservation>,
     leaving: BTreeSet<Address>,
     refusals: BTreeMap<Address, String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn here(part: Option<Segment>) -> Address { machine(&literal!(Name, LOCAL), part) }
+pub(super) fn here(part: Option<Segment>) -> Address { machine_address(&literal!(Name, LOCAL), part) }
 
-fn order(of: &Wanted, on: &Wanted) -> Option<Order> {
+fn order(of: &DesiredChange, on: &DesiredChange) -> Option<Order> {
     match (of.address.segments(), on.address.segments()) {
         ([Segment::Machine(_), Segment::Daemons], [Segment::Machine(_)]) | ([Segment::App(_), Segment::Artifacts], [Segment::Machine(_), Segment::Runtime]) => Some(Order::Needs),
         ([Segment::App(app), Segment::Release], [Segment::App(held), Segment::Process(_)]) if app == held => Some(Order::Needs),
@@ -62,20 +56,20 @@ impl LocalEnvironment<'_> {
 
     pub(super) fn graph(&self, state: &Snapshot, is_docker_used: bool, Reading { effects, live, leaving, refusals }: Reading) -> Result<Graph<Address, Value>, DeploymentError> {
         let (name, resources, record) = (&literal!(Name, LOCAL), &self.resources, &state.services);
-        let works = self.works(state)?;
+        let specifications = self.specifications(state)?;
         let instances = resources.instances.iter().filter(|_| is_docker_used).collect::<Vec<_>>();
-        let engine = (!self.scopes().is_empty()).then(|| Wanted::step(here(None), Action::Check));
-        let left = leaving.into_iter().map(|address| Wanted { part_of: Some(here(Some(Segment::Daemons))), ..Wanted::new(address, Goal::Withdrawn, Value::Null) });
+        let engine = (!self.scopes().is_empty()).then(|| DesiredChange::step(here(None), Action::Check));
+        let left = leaving.into_iter().map(|address| DesiredChange { part_of: Some(here(Some(Segment::Daemons))), ..DesiredChange::new(address, DesiredAction::Withdrawn, Value::Null) });
         let supervised = if self.lifetime == Lifetime::Command { Vec::new() } else { engine.into_iter().chain(changes::daemons(name, &resources.daemons)?).chain(left).collect() };
-        let kept = (self.lifetime == Lifetime::Kept).then(|| Wanted::step(here(Some(Segment::Release)), Action::Check));
+        let kept = (self.lifetime == Lifetime::Kept).then(|| DesiredChange::step(here(Some(Segment::Release)), Action::Check));
         let served = if is_docker_used { changes::services(name, &instances, &resources.containers, record, &|_: &Address| true)? } else { Vec::new() };
-        let runtime = is_docker_used.then(|| Wanted::step(here(Some(Segment::Runtime)), Action::Check));
-        let relayed = instances.iter().filter(|instance| self.lifetime != Lifetime::Kept && exchanges(instance, record)).map(|instance| instance.address()).collect::<BTreeSet<_>>();
-        let relay = (!relayed.is_empty()).then(|| Wanted::step(here(Some(Segment::Daemon(literal!(Name, OUTBOX_RELAY)))), Action::Run).needing(relayed));
+        let runtime = is_docker_used.then(|| DesiredChange::step(here(Some(Segment::Runtime)), Action::Check));
+        let relayed = instances.iter().filter(|instance| self.lifetime != Lifetime::Kept && uses_messaging(instance, record)).map(|instance| instance.address()).collect::<BTreeSet<_>>();
+        let relay = (!relayed.is_empty()).then(|| DesiredChange::step(here(Some(Segment::Daemon(literal!(Name, OUTBOX_RELAY)))), Action::Run).needing(relayed));
         let apps = if self.lifetime == Lifetime::Session && is_docker_used { self.apps()? } else { Vec::new() };
         let wanted = supervised.into_iter().chain(kept).chain(served).chain(runtime).chain(relay).chain(apps);
         let standing = state.standing().filter(|address| !effects.contains_key(*address)).cloned().collect();
-        let decisions = Decisions { state, standing, works: &works, live: &live, protected: changes::protected(self.document, None), refusals, .. };
+        let decisions = Reconciliation { state, standing, specifications: &specifications, live: &live, protected: changes::protected(self.document, None), refusals, .. };
         let graph = decisions.graph(name, wanted, order, |_| false, |_| None)?;
         let wholes = graph.iter().filter_map(|change| Some((change.address.clone(), change.part_of.clone()?))).collect::<BTreeMap<_, _>>();
         let effects = grouped::<_, _, Vec<_>>(effects.into_iter().map(|(address, held)| (wholes.get(&address).cloned().unwrap_or(address), held)));
@@ -86,7 +80,7 @@ impl LocalEnvironment<'_> {
         Ok(Graph::new(stated, [])?)
     }
 
-    fn works(&self, state: &Snapshot) -> Result<BTreeMap<Address, Value>, DeploymentError> {
+    fn specifications(&self, state: &Snapshot) -> Result<BTreeMap<Address, Value>, DeploymentError> {
         let (Self { document, resources, .. }, key) = (self, state.key().unwrap_or_else(Snapshot::fresh_key));
         let runtimes = resources.instances.iter().map(|instance| {
             let settings = (instance.placed == ServiceEngine::Postgres).then_some(&document.local.postgres);
@@ -97,10 +91,10 @@ impl LocalEnvironment<'_> {
         runtimes.chain(environments.map(|(address, environment)| Ok((address, json!({ "environment": environment? }))))).collect()
     }
 
-    fn apps(&self) -> Result<Vec<Wanted>, DeploymentError> {
+    fn apps(&self) -> Result<Vec<DesiredChange>, DeploymentError> {
         let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &runs(&self.document.apps).collect::<Vec<_>>(), |_| true)?;
         let released = self.document.apps.iter().map(|app| Address::from(&app.id).child(Segment::Release)).chain([here(Some(Segment::Release))]);
-        Ok(wanted.into_iter().chain(released.map(|address| Wanted::step(address, Action::Remove))).collect())
+        Ok(wanted.into_iter().chain(released.map(|address| DesiredChange::step(address, Action::Remove))).collect())
     }
 
     // --- [REPORTS]
@@ -152,7 +146,7 @@ impl LocalEnvironment<'_> {
         let refused = inputs.1.into_iter().chain(unresolved).chain(unplanned).chain(unanswered).chain(overridden).chain(unseen).collect::<Vec<_>>();
         let reasons = grouped::<_, _, Vec<_>>(refused.iter().map(|(owner, error)| (owner.clone(), [Report::new(error).to_string()])));
         let reasons = reasons.into_iter().map(|(owner, reasons)| (owner, reasons.join("\n"))).collect::<BTreeMap<_, _>>();
-        let unread = reasons.iter().map(|(owner, reason)| (owner.clone(), Live::unread(reason)));
+        let unread = reasons.iter().map(|(owner, reason)| (owner.clone(), ResourceObservation::unread(reason)));
         let declared = resources.dependencies(document);
         let reading = Reading {
             effects: grouped(prepared.chain(contained).map(|(address, effect)| (address, [effect]))),
@@ -165,7 +159,12 @@ impl LocalEnvironment<'_> {
         Ok(Plan::local(document, resources, graph, engine.as_ref().map(|(_, observed)| observed)).unresolved(failures))
     }
 
-    async fn databases(&self, state: &Snapshot, inputs: &SchemaInputs, reached: Option<&(&Docker, &Observation, Operations)>) -> (BTreeMap<Address, Live>, Vec<(Address, DeploymentError)>) {
+    async fn databases(
+        &self,
+        state: &Snapshot,
+        inputs: &SchemaInputs,
+        reached: Option<&(&Docker, &Observation, Operations)>,
+    ) -> (BTreeMap<Address, ResourceObservation>, Vec<(Address, DeploymentError)>) {
         let Self { resources, project, bound, .. } = self;
         let read = resources.instances.iter().filter(|instance| instance.placed == ServiceEngine::Postgres).map(async |instance| {
             let (stored, unit) = (state.services.stored(instance.name()).ok(), project.container_name(instance.name()));

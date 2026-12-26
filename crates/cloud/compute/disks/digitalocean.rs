@@ -1,16 +1,14 @@
 use async_trait::async_trait;
-use futures::future::OptionFuture;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, future::OptionFuture};
 use jiff::Timestamp;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Answer, Endpoint, Team, marked, owner_tag};
-use zirbana_accounts::http::stated;
-use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission, http::stated};
 
-use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes, check_stopped};
+use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes, require_stopped_machine};
 use crate::machines::Machine;
 use crate::machines::digitalocean::{PROVIDER, RegionSlug, numeric};
 
@@ -134,7 +132,7 @@ impl Kind<Team> for Image {
     }
 
     async fn create(team: &Team, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
-        check_stopped(machine, PROVIDER)?;
+        require_stopped_machine(machine, PROVIDER)?;
         let started = team.act::<Machine>(&machine.identity.id, json!({ "type": "snapshot", "name": Owner::name("image", owner) })).await?;
         Ok(Submission { id: None, operation: Some(started) })
     }

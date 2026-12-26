@@ -14,7 +14,7 @@ fn aladdin() -> Credential { Credential::Password("Aladdin".to_owned(), "open se
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn each_host_finds_the_credential_docker_login_wrote_for_it_and_none_past_a_source_nobody_can_read() -> Outcome<()> {
+async fn docker_credentials_follow_configuration_precedence() -> Outcome<()> {
     const STATED: &str = r#"{"auths":{"ghcr.io":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="},"quay.io":{}}}"#;
     let home = TempDir::new()?;
     let file = home.path().join("config.json");
@@ -43,7 +43,7 @@ async fn each_host_finds_the_credential_docker_login_wrote_for_it_and_none_past_
 #[case::unreadable(r#"{"auths":{"ghcr.io":{"auth":"Aladdin:open sesame"}}}"#)]
 #[case::helper_that_is_not_installed(r#"{"auths":{"quay.io":{"auth":"open sesame"}},"credHelpers":{"ghcr.io":"zirbana-fixture-absent"}}"#)]
 #[tokio::test]
-async fn a_credential_that_cannot_be_read_names_its_registry_and_no_secret(#[case] document: &str) -> Outcome<()> {
+async fn credential_errors_identify_the_registry(#[case] document: &str) -> Outcome<()> {
     let config = AuthConfig { document: Some(document.into()), ..AuthConfig::default() };
     let refused = config.find(&"ghcr.io".parse()?).await;
     assert_matches!(&refused, Err(unread) if unread.host.to_string() == "ghcr.io", "{document}");
@@ -57,6 +57,6 @@ async fn a_credential_that_cannot_be_read_names_its_registry_and_no_secret(#[cas
 #[case::scheme("https://ghcr.io", None)]
 #[case::port_with_a_leading_zero("ghcr.io:0443", None)]
 #[case::port_past_the_last("ghcr.io:65536", None)]
-fn a_registry_host_is_a_name_with_a_port_that_can_be_reached(#[case] text: &str, #[case] host: Option<&str>) {
+fn registry_hosts_parse_with_optional_ports(#[case] text: &str, #[case] host: Option<&str>) {
     assert_eq!(text.parse::<Host>().ok().map(|read| read.to_string()).as_deref(), host, "{text}");
 }

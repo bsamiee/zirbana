@@ -1,33 +1,24 @@
 use core::error::Error;
 use core::net::{IpAddr, SocketAddr};
-use core::ops::RangeInclusive;
-use core::time::Duration;
-use core::{fmt, iter};
-use std::collections::BTreeMap;
-use std::error::Report;
-use std::io;
-use std::sync::Arc;
+use core::{fmt, iter, ops::RangeInclusive, time::Duration};
+use std::{collections::BTreeMap, error::Report, io, sync::Arc};
 
 use futures::stream::{self, FuturesUnordered, Stream, StreamExt};
 use itertools::Itertools;
 use jiff::Timestamp;
-use jiff::fmt::friendly::SpanPrinter;
 use reqwest::header::{CONTENT_TYPE, HeaderMap};
-use reqwest::redirect::Policy;
-use reqwest::tls::TlsInfo;
-use reqwest::{Client, ClientBuilder, Method, StatusCode, Url};
+use reqwest::{Client, ClientBuilder, Method, StatusCode, Url, redirect::Policy, tls::TlsInfo};
 use rustls_platform_verifier::Verifier;
 use serde::Serialize;
 use tokio::net::{TcpStream, lookup_host};
 use tokio::time::{Instant, sleep, timeout};
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::client::Resumption;
-use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{self, ClientConfig};
+use tokio_rustls::{TlsConnector, rustls::client::Resumption, rustls::crypto::aws_lc_rs};
 use url::{Host, Position};
-use x509_cert::Certificate;
-use x509_cert::der::Decode;
+use x509_cert::{Certificate, der::Decode};
+
+use crate::timing::{Interval, format_duration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -72,9 +63,6 @@ pub struct Address {
     pub host: Host<String>,
     pub port: u16,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) struct Interval(pub(crate) Duration);
 
 #[derive(Debug, Clone)]
 enum Connection {
@@ -153,23 +141,6 @@ impl TryFrom<Url> for Target {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [INTERVALS]
-
-impl Interval {
-    pub(crate) fn new(length: Duration) -> Result<Self, InvalidSetting> { (!length.is_zero()).then_some(Self(length)).ok_or(InvalidSetting::new("interval", "is zero")) }
-
-    pub(crate) fn start(self, time: Timestamp) -> Timestamp {
-        let length = self.0.as_nanos().cast_signed();
-        Timestamp::from_nanosecond(time.as_nanosecond().div_euclid(length) * length).unwrap_or(Timestamp::MIN)
-    }
-
-    pub(crate) fn count(self, window: Duration) -> u32 { u32::try_from(window.as_nanos() / self.0.as_nanos()).unwrap_or(u32::MAX) }
-}
-
-pub(crate) fn shown(length: Duration) -> String { SpanPrinter::new().unsigned_duration_to_string(&length) }
-
 // --- [CHECKS]
 
 impl<'name> Probe<'name> {
@@ -178,13 +149,13 @@ impl<'name> Probe<'name> {
             Target::Http(request) => {
                 (!request.expected.is_empty()).ok_or_else(|| InvalidSetting::new("status", "names no HTTP status"))?;
                 let endpoint = &request.endpoint;
-                let client = client("endpoint", endpoint, certificates, |client| client.pool_max_idle_per_host(0).tls_info(true))?;
+                let client = http_client("endpoint", endpoint, certificates, |client| client.pool_max_idle_per_host(0).tls_info(true))?;
                 (format!("{}{}", &endpoint[..Position::BeforeUsername], &endpoint[Position::BeforeHost..Position::AfterPath]), Connection::Http(client, request))
             }
             Target::Tcp(address) => (format!("tcp://{address}"), Connection::Socket(address, None)),
             Target::Tls(address) => {
                 let name = ServerName::try_from(address.host.to_string().trim_matches(['[', ']']).to_owned()).map_err(|source| InvalidSetting::new("endpoint", source.to_string()))?;
-                (format!("tls://{address}"), Connection::Socket(address, Some((Arc::new(tls(certificates)?), name))))
+                (format!("tls://{address}"), Connection::Socket(address, Some((Arc::new(tls_config(certificates)?), name))))
             }
         };
         Ok(Self { identity, endpoint, connection, interval: Interval::new(interval)?, timeout: interval })
@@ -196,46 +167,21 @@ impl<'name> Probe<'name> {
     pub async fn check(&self) -> Check<'name> {
         let clock = Instant::now();
         let mut check = Check { probe: self.identity, endpoint: self.endpoint.clone(), started: Timestamp::now(), .. };
-        let expired = |_| Err(Failure { kind: "timeout".to_owned(), message: format!("no complete answer within {}", shown(self.timeout)) });
+        let expired = |_| Err(Failure { kind: "timeout".to_owned(), message: format!("no complete answer within {}", format_duration(self.timeout)) });
         let failure = timeout(self.timeout, self.connection.attempt(&mut check)).await.unwrap_or_else(expired).err();
         Check { elapsed: clock.elapsed(), failure, ..check }
     }
 
     pub fn checks(self) -> impl Stream<Item = Check<'name>> {
-        stream::unfold((None::<Timestamp>, self), async |(checked, probe)| {
-            while let (now, Some(start)) = (Timestamp::now(), checked)
-                && probe.interval.start(now) == start
-            {
-                sleep(probe.interval.0.saturating_sub(now.duration_since(start).unsigned_abs())).await;
+        stream::unfold((None, self), async |(previous, probe)| {
+            while let Some(remaining) = previous.and_then(|start| probe.interval.remaining(start, Timestamp::now())) {
+                sleep(remaining).await;
             }
             let check = probe.check().await;
             let interval = probe.interval.start(check.started);
             Some((check, (Some(interval), probe)))
         })
     }
-}
-
-pub(crate) fn client(setting: &'static str, endpoint: &Url, certificates: &[CertificateDer<'static>], configure: impl FnOnce(ClientBuilder) -> ClientBuilder) -> Result<Client, InvalidSetting> {
-    let client = Client::builder().user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"))).redirect(Policy::none());
-    let is_loopback = endpoint.host_str().is_some_and(|host| host == "localhost" || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|address| address.is_loopback()));
-    let client = if is_loopback { client.no_proxy() } else { client };
-    let client = match (endpoint.scheme(), tls(certificates)) {
-        ("http" | "https", Ok(config)) => Ok(client.tls_backend_preconfigured(config)),
-        ("http", Err(_)) => Ok(client.tls_certs_only([])),
-        ("https", Err(refused)) => Err(refused),
-        _ => Err(InvalidSetting::new(setting, "is no HTTP or HTTPS address")),
-    }?;
-    configure(client).build().map_err(|source| InvalidSetting::new(setting, Report::new(source).to_string()))
-}
-
-fn tls(certificates: &[CertificateDer<'static>]) -> Result<ClientConfig, InvalidSetting> {
-    let refused = |source: rustls::Error| InvalidSetting::new("certificates", source.to_string());
-    let provider = Arc::new(aws_lc_rs::default_provider());
-    let verifier = Verifier::new_with_extra_roots(certificates.iter().cloned(), Arc::clone(&provider)).map_err(refused)?;
-    let versions = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_err(refused)?;
-    let mut config = versions.dangerous().with_custom_certificate_verifier(Arc::new(verifier)).with_no_client_auth();
-    config.resumption = Resumption::disabled();
-    Ok(config)
 }
 
 // --- [CONNECTIONS]
@@ -249,7 +195,7 @@ impl Connection {
                 let status = response.status();
                 check.status = Some(status.as_u16());
                 check.peer = response.remote_addr().map(|peer| peer.ip());
-                check.certificate_expires = response.extensions().get::<TlsInfo>().and_then(TlsInfo::peer_certificate).and_then(expiry);
+                check.certificate_expires = response.extensions().get::<TlsInfo>().and_then(TlsInfo::peer_certificate).and_then(certificate_expiry);
                 expected.contains(&status).ok_or_else(|| Failure { kind: status.as_str().to_owned(), message: status.to_string() })?;
                 let is_event_stream = response.headers().get(CONTENT_TYPE).is_some_and(|media| media.as_bytes().to_ascii_lowercase().starts_with(b"text/event-stream"));
                 let limit = if is_event_stream { 0 } else { *answer_limit };
@@ -262,11 +208,11 @@ impl Connection {
             }
             Self::Socket(address, tls) => {
                 let addresses = lookup_host(address.to_string()).await.map_err(|source| Failure::new("dns", source))?.collect::<Vec<_>>();
-                let stream = raced(&addresses).await.map_err(|source| Failure::new("connect", source))?;
+                let stream = connect(&addresses).await.map_err(|source| Failure::new("connect", source))?;
                 check.peer = stream.peer_addr().ok().map(|peer| peer.ip());
                 if let Some((config, name)) = tls {
                     let secured = TlsConnector::from(Arc::clone(config)).connect(name.clone(), stream).await.map_err(|source| Failure::new("tls", source))?;
-                    check.certificate_expires = secured.get_ref().1.peer_certificates().and_then(<[_]>::first).and_then(|held| expiry(held));
+                    check.certificate_expires = secured.get_ref().1.peer_certificates().and_then(<[_]>::first).and_then(certificate_expiry);
                 }
             }
         }
@@ -274,27 +220,7 @@ impl Connection {
     }
 }
 
-async fn raced(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
-    const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
-    let (preferred, other) = addresses.iter().copied().partition::<Vec<_>, _>(|address| addresses.first().is_some_and(|first| first.is_ipv6() == address.is_ipv6()));
-    let mut waiting = preferred.into_iter().interleave(other);
-    let (mut attempts, mut failure) = (FuturesUnordered::new(), io::ErrorKind::AddrNotAvailable.into());
-    loop {
-        attempts.extend(waiting.next().map(TcpStream::connect));
-        match timeout(ATTEMPT_DELAY, attempts.next()).await {
-            Ok(Some(Ok(stream))) => break Ok(stream),
-            Ok(Some(Err(source))) => failure = source,
-            Ok(None) => break Err(failure),
-            Err(_) => {}
-        }
-    }
-}
-
-fn expiry(certificate: &[u8]) -> Option<Timestamp> {
-    Timestamp::from_duration(Certificate::from_der(certificate).ok()?.tbs_certificate().validity().not_after.to_unix_duration().try_into().ok()?).ok()
-}
-
-// --- [PRESENTATION]
+// --- [RESULTS]
 
 #[cfg(feature = "opentelemetry")]
 impl Check<'_> {
@@ -353,4 +279,56 @@ impl fmt::Display for Check<'_> {
         certificate_expires.iter().try_for_each(|expires| write!(out, " · certificate expires {expires}"))?;
         failure.iter().try_for_each(|Failure { kind, message }| write!(out, " · failed {kind} · {message}"))
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn http_client(setting: &'static str, endpoint: &Url, certificates: &[CertificateDer<'static>], configure: impl FnOnce(ClientBuilder) -> ClientBuilder) -> Result<Client, InvalidSetting> {
+    let client = Client::builder().user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"))).redirect(Policy::none());
+    let is_loopback = match endpoint.host() {
+        Some(Host::Domain(domain)) => domain == "localhost",
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    };
+    let client = if is_loopback { client.no_proxy() } else { client };
+    let client = match endpoint.scheme() {
+        "http" => Ok(match tls_config(certificates) {
+            Ok(config) => client.tls_backend_preconfigured(config),
+            Err(_) => client.tls_certs_only([]),
+        }),
+        "https" => Ok(client.tls_backend_preconfigured(tls_config(certificates)?)),
+        _ => Err(InvalidSetting::new(setting, "is no HTTP or HTTPS address")),
+    }?;
+    configure(client).build().map_err(|source| InvalidSetting::new(setting, Report::new(source).to_string()))
+}
+
+fn tls_config(certificates: &[CertificateDer<'static>]) -> Result<ClientConfig, InvalidSetting> {
+    let invalid_certificate = |source: rustls::Error| InvalidSetting::new("certificates", source.to_string());
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let verifier = Verifier::new_with_extra_roots(certificates.iter().cloned(), Arc::clone(&provider)).map_err(invalid_certificate)?;
+    let versions = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_err(invalid_certificate)?;
+    let mut config = versions.dangerous().with_custom_certificate_verifier(Arc::new(verifier)).with_no_client_auth();
+    config.resumption = Resumption::disabled();
+    Ok(config)
+}
+
+async fn connect(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+    const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+    let (preferred, other) = addresses.iter().copied().partition::<Vec<_>, _>(|address| addresses.first().is_some_and(|first| first.is_ipv6() == address.is_ipv6()));
+    let mut pending_addresses = preferred.into_iter().interleave(other);
+    let (mut attempts, mut last_error) = (FuturesUnordered::new(), io::ErrorKind::AddrNotAvailable.into());
+    loop {
+        attempts.extend(pending_addresses.next().map(TcpStream::connect));
+        match timeout(ATTEMPT_DELAY, attempts.next()).await {
+            Ok(Some(Ok(stream))) => break Ok(stream),
+            Ok(Some(Err(source))) => last_error = source,
+            Ok(None) => break Err(last_error),
+            Err(_) => {}
+        }
+    }
+}
+
+fn certificate_expiry(certificate: impl AsRef<[u8]>) -> Option<Timestamp> {
+    Timestamp::from_duration(Certificate::from_der(certificate.as_ref()).ok()?.tbs_certificate().validity().not_after.to_unix_duration().try_into().ok()?).ok()
 }

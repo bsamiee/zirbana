@@ -1,9 +1,6 @@
-use core::iter;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{iter, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-use std::sync::nonpoison::Mutex;
+use std::{path::PathBuf, sync::nonpoison::Mutex};
 
 use futures::future::OptionFuture;
 use futures::stream::{self, StreamExt};
@@ -16,17 +13,18 @@ use crate::connection::{Server, execute, identifier};
 #[cfg(feature = "docker")]
 use crate::docker::Container;
 use crate::errors::PostgresError;
-use crate::extensions::ExtensionChange;
+use crate::extensions::{self, ExtensionChange};
 use crate::hazards::HazardKind;
 use crate::installation::{MAX_IDENTIFIER_LENGTH, RoleNames};
 use crate::maintenance::refresh_collations;
-use crate::ownership::{Cluster, HeldDatabase, Mark, unowned};
-use crate::pgbouncer::PoolerLimits;
-use crate::roles::connection_limits::ConnectionLimits;
-use crate::roles::privileges::Reach;
+use crate::ownership::{ClusterCatalog, DatabaseEntry, OwnershipComment, unowned};
 use crate::roles::{self, LoginSpec, Role, RoleChange, RoleState};
 use crate::schema::{Comparison, Declaration, Desired, Pending};
-use crate::{database_settings, extensions};
+use crate::{pgbouncer::PoolerLimits, roles::connection_limits::ConnectionLimits, roles::privileges::PrivilegeScope};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub(crate) mod settings;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -65,6 +63,57 @@ impl<'spec> DatabaseSpec<'spec> {
     }
 
     fn adopts(&self, held: &Database) -> bool { self.acquisition == Acquisition::Adopt && held.claim != Claim::Own }
+
+    fn refusals(&self, server: &ServerSpec<'_>, found: Option<&Database>) -> impl Iterator<Item = Refusal> {
+        let is_created = server.databases.iter().any(|spec| spec.name == self.name && spec.acquisition == Acquisition::Create);
+        let schema = self.schema.filter(|_| self.acquisition != Acquisition::Read);
+        let is_kept = |held: &Database| self.acquisition == Acquisition::Read || self.adopts(held) || held.schema == SchemaState::Empty || held.schema.is_managed() == schema.is_some();
+        let state = match (found, schema) {
+            (None, _) => (!is_created || matches!(schema, Some(Desired::Applied(_)))).then_some(Refusal::Absent),
+            (Some(held), Some(Desired::Applied(expected))) if held.schema.digest() != Some(expected) =>
+                Some(Refusal::SchemaChanged { expected: expected.to_owned(), found: held.schema.digest().map(str::to_owned) }),
+            (Some(held), _) => (!is_kept(held)).then_some(Refusal::SchemaManagement),
+        };
+        let long = iter::once(self.name).chain(self.roles.iter()).filter(|name| name.len() > MAX_IDENTIFIER_LENGTH).map(|name| Refusal::LongName { name: name.to_owned() });
+        let misplaced = self.declared().into_iter().flat_map(Declaration::ordered).filter_map(Result::err).map(|path| Refusal::SchemaFile { path: path.clone() });
+        long.chain(state).chain(misplaced)
+    }
+
+    fn changes(&self, observed: &LiveState, temp_file_limit: Option<i32>) -> impl Iterator<Item = DatabaseChange> {
+        let Self { name, roles, extensions, settings, schema, .. } = *self;
+        let found = observed.databases.get(name);
+        let owner = if schema.is_some() { &roles.owner } else { &roles.writer };
+        let reowned = found.is_some_and(|held| held.owner != *owner);
+        let extended = observed.extension_changes.get(name).is_some_and(|changes| !changes.is_empty());
+        let configured = found.map_or(!settings.is_empty(), |held| held.settings_drifted) || extended && settings.keys().any(|setting| setting.contains('.'));
+        let granted = reowned || extended || !observed.grants(name, roles) || found.is_some_and(|held| held.claim != Claim::Own);
+        let limit = match self.setting("temp_file_limit") {
+            Some(_) => Some(None),
+            None => temp_file_limit.map(Some),
+        };
+        let limited = limit.filter(|limit| found.map_or(&[None][..], |held| &held.temp_file_limits) != [limit.map(|kibibytes| kibibytes.to_string())]);
+        let library_path = |path: &str| self.setting(path).or_else(|| observed.library_paths.get(path)).map(|value| (path.to_owned(), value.clone()));
+        let changes = [
+            found.is_none().then(|| DatabaseChange::Create { owner: owner.clone() }),
+            reowned.then(|| DatabaseChange::AlterOwner { owner: owner.clone() }),
+            found.is_some_and(|held| held.outdated_collation.is_some()).then_some(DatabaseChange::RefreshCollation),
+            extended.then(|| DatabaseChange::UpdateExtensions { extensions: extensions.clone(), library_paths: extensions::PATHS.into_iter().filter_map(library_path).collect() }),
+            granted.then(|| DatabaseChange::GrantPrivileges { roles: roles.clone(), declared_schema: schema.is_some(), adopts: found.is_some_and(|held| self.adopts(held)) }),
+            configured.then(|| DatabaseChange::Configure { settings: settings.clone() }),
+            limited.map(|kibibytes| DatabaseChange::SetTempFileLimit { roles: roles.runtime().map(str::to_owned).to_vec(), kibibytes }),
+            self.declared().map(|declared| {
+                DatabaseChange::ApplySchema(DeclaredSchema {
+                    roles: roles.clone(),
+                    files: declared.ordered().filter_map(Result::ok).map(|(path, bytes)| (path.clone(), bytes.clone())).collect(),
+                    allowed_hazards: declared.allowed_hazards.clone(),
+                    digest: declared.digest(),
+                    lock_timeout: declared.lock_timeout,
+                    compared: None,
+                })
+            }),
+        ];
+        changes.into_iter().flatten()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -83,6 +132,28 @@ impl ServerSpec<'_> {
     fn users(&self, role: &str) -> BTreeSet<&str> {
         let named = self.known().filter(|(_, roles)| roles.iter().any(|held| held == role)).map(|(name, _)| name);
         named.chain(self.logins.iter().filter(|login| login.role == role).flat_map(|login| login.pooled_clients.keys().copied())).collect()
+    }
+
+    #[must_use]
+    pub fn plan(&self, observed: &LiveState, concurrency: NonZero<usize>) -> (ServerPlan, Vec<DatabaseRefusal>) {
+        let limits = ConnectionLimits::divide(self, observed, concurrency);
+        let (reading, managing): (Vec<&DatabaseSpec<'_>>, Vec<_>) = self.databases.iter().partition(|spec| spec.acquisition == Acquisition::Read);
+        let unpooled = self.databases.iter().filter(|spec| limits.pooled.get(spec.roles.writer.as_str()) == Some(&0));
+        let unpooled = unpooled.map(|spec| (spec.name, Refusal::Connections { available: limits.available }));
+        let repeated = managing.iter().map(|spec| spec.name).duplicates().map(|name| (name, Refusal::Repeated));
+        let stated = self.databases.iter().flat_map(|spec| spec.refusals(self, observed.databases.get(spec.name)).map(move |reason| (spec.name, reason)));
+        let refusals = unpooled.chain(repeated).chain(stated).map(|(name, reason)| DatabaseRefusal { database: name.to_owned(), reason }).collect::<Vec<_>>();
+        let is_declared = |name: &str| managing.iter().any(|spec| spec.name == name && spec.declared().is_some());
+        let reading = reading.into_iter().filter(|spec| is_declared(spec.name) || !observed.grants(spec.name, spec.roles));
+        let reading = reading.map(|spec| (spec.name.to_owned(), DatabaseChange::GrantAccess { roles: spec.roles.clone() }));
+        let managed = managing.iter().flat_map(|spec| spec.changes(observed, limits.temp_files.get(spec.roles.writer.as_str()).copied()).map(move |change| (spec.name.to_owned(), change)));
+        let is_active = observed.open_files.is_none() || observed.pooler.as_ref().is_some_and(|active| active.includes(&limits.pooler));
+        let plan = ServerPlan {
+            roles: roles::changes(&limits.roles, &observed.roles),
+            databases: managed.chain(reading).into_group_map().into_iter().collect(),
+            pooler_limits: (!is_active).then_some(limits.pooler),
+        };
+        (plan.without(self, |database| refusals.iter().any(|refusal| refusal.database == database)), refusals)
     }
 }
 
@@ -143,6 +214,10 @@ pub struct LiveState {
     pub extension_changes: BTreeMap<String, Vec<ExtensionChange>>,
     pub roles: BTreeMap<String, Role>,
     pub databases: BTreeMap<String, Database>,
+}
+
+impl LiveState {
+    fn grants(&self, database: &str, roles: &RoleNames) -> bool { self.databases.get(database).is_some_and(|held| held.granted_writers.contains(&roles.writer)) }
 }
 
 // --- [CHANGES]
@@ -249,87 +324,6 @@ impl ServerPlan {
 
 // --- [PLANNING]
 
-impl ServerSpec<'_> {
-    #[must_use]
-    pub fn plan(&self, observed: &LiveState, concurrency: NonZero<usize>) -> (ServerPlan, Vec<DatabaseRefusal>) {
-        let limits = ConnectionLimits::divide(self, observed, concurrency);
-        let (reading, managing): (Vec<&DatabaseSpec<'_>>, Vec<_>) = self.databases.iter().partition(|spec| spec.acquisition == Acquisition::Read);
-        let unpooled = self.databases.iter().filter(|spec| limits.pooled.get(spec.roles.writer.as_str()) == Some(&0));
-        let unpooled = unpooled.map(|spec| (spec.name, Refusal::Connections { available: limits.available }));
-        let repeated = managing.iter().map(|spec| spec.name).duplicates().map(|name| (name, Refusal::Repeated));
-        let stated = self.databases.iter().flat_map(|spec| spec.refusals(self, observed.databases.get(spec.name)).map(move |reason| (spec.name, reason)));
-        let refusals = unpooled.chain(repeated).chain(stated).map(|(name, reason)| DatabaseRefusal { database: name.to_owned(), reason }).collect::<Vec<_>>();
-        let is_declared = |name: &str| managing.iter().any(|spec| spec.name == name && spec.declared().is_some());
-        let reading = reading.into_iter().filter(|spec| is_declared(spec.name) || !observed.grants(spec.name, spec.roles));
-        let reading = reading.map(|spec| (spec.name.to_owned(), DatabaseChange::GrantAccess { roles: spec.roles.clone() }));
-        let managed = managing.iter().flat_map(|spec| spec.changes(observed, limits.temp_files.get(spec.roles.writer.as_str()).copied()).map(move |change| (spec.name.to_owned(), change)));
-        let is_active = observed.open_files.is_none() || observed.pooler.as_ref().is_some_and(|active| active.includes(&limits.pooler));
-        let plan = ServerPlan {
-            roles: roles::changes(&limits.roles, &observed.roles),
-            databases: managed.chain(reading).into_group_map().into_iter().collect(),
-            pooler_limits: (!is_active).then_some(limits.pooler),
-        };
-        (plan.without(self, |database| refusals.iter().any(|refusal| refusal.database == database)), refusals)
-    }
-}
-
-impl LiveState {
-    fn grants(&self, database: &str, roles: &RoleNames) -> bool { self.databases.get(database).is_some_and(|held| held.granted_writers.contains(&roles.writer)) }
-}
-
-impl DatabaseSpec<'_> {
-    fn refusals(&self, server: &ServerSpec<'_>, found: Option<&Database>) -> impl Iterator<Item = Refusal> {
-        let is_created = server.databases.iter().any(|spec| spec.name == self.name && spec.acquisition == Acquisition::Create);
-        let schema = self.schema.filter(|_| self.acquisition != Acquisition::Read);
-        let is_kept = |held: &Database| self.acquisition == Acquisition::Read || self.adopts(held) || held.schema == SchemaState::Empty || held.schema.is_managed() == schema.is_some();
-        let state = match (found, schema) {
-            (None, _) => (!is_created || matches!(schema, Some(Desired::Applied(_)))).then_some(Refusal::Absent),
-            (Some(held), Some(Desired::Applied(expected))) if held.schema.digest() != Some(expected) =>
-                Some(Refusal::SchemaChanged { expected: expected.to_owned(), found: held.schema.digest().map(str::to_owned) }),
-            (Some(held), _) => (!is_kept(held)).then_some(Refusal::SchemaManagement),
-        };
-        let long = iter::once(self.name).chain(self.roles.iter()).filter(|name| name.len() > MAX_IDENTIFIER_LENGTH).map(|name| Refusal::LongName { name: name.to_owned() });
-        let misplaced = self.declared().into_iter().flat_map(Declaration::ordered).filter_map(Result::err).map(|path| Refusal::SchemaFile { path: path.clone() });
-        long.chain(state).chain(misplaced)
-    }
-
-    fn changes(&self, observed: &LiveState, temp_file_limit: Option<i32>) -> impl Iterator<Item = DatabaseChange> {
-        let Self { name, roles, extensions, settings, schema, .. } = *self;
-        let found = observed.databases.get(name);
-        let owner = if schema.is_some() { &roles.owner } else { &roles.writer };
-        let reowned = found.is_some_and(|held| held.owner != *owner);
-        let extended = observed.extension_changes.get(name).is_some_and(|changes| !changes.is_empty());
-        let configured = found.map_or(!settings.is_empty(), |held| held.settings_drifted) || extended && settings.keys().any(|setting| setting.contains('.'));
-        let granted = reowned || extended || !observed.grants(name, roles) || found.is_some_and(|held| held.claim != Claim::Own);
-        let limit = match self.setting("temp_file_limit") {
-            Some(_) => Some(None),
-            None => temp_file_limit.map(Some),
-        };
-        let limited = limit.filter(|limit| found.map_or(&[None][..], |held| &held.temp_file_limits) != [limit.map(|kibibytes| kibibytes.to_string())]);
-        let library_path = |path: &str| self.setting(path).or_else(|| observed.library_paths.get(path)).map(|value| (path.to_owned(), value.clone()));
-        let changes = [
-            found.is_none().then(|| DatabaseChange::Create { owner: owner.clone() }),
-            reowned.then(|| DatabaseChange::AlterOwner { owner: owner.clone() }),
-            found.is_some_and(|held| held.outdated_collation.is_some()).then_some(DatabaseChange::RefreshCollation),
-            extended.then(|| DatabaseChange::UpdateExtensions { extensions: extensions.clone(), library_paths: extensions::PATHS.into_iter().filter_map(library_path).collect() }),
-            granted.then(|| DatabaseChange::GrantPrivileges { roles: roles.clone(), declared_schema: schema.is_some(), adopts: found.is_some_and(|held| self.adopts(held)) }),
-            configured.then(|| DatabaseChange::Configure { settings: settings.clone() }),
-            limited.map(|kibibytes| DatabaseChange::SetTempFileLimit { roles: roles.runtime().map(str::to_owned).to_vec(), kibibytes }),
-            self.declared().map(|declared| {
-                DatabaseChange::ApplySchema(DeclaredSchema {
-                    roles: roles.clone(),
-                    files: declared.ordered().filter_map(Result::ok).map(|(path, bytes)| (path.clone(), bytes.clone())).collect(),
-                    allowed_hazards: declared.allowed_hazards.clone(),
-                    digest: declared.digest(),
-                    lock_timeout: declared.lock_timeout,
-                    compared: None,
-                })
-            }),
-        ];
-        changes.into_iter().flatten()
-    }
-}
-
 impl Server<'_> {
     pub async fn plan(&self, spec: &ServerSpec<'_>, observed: &LiveState, unread: BTreeMap<String, PostgresError>) -> (ServerPlan, BTreeMap<String, PostgresError>) {
         let (plan, refusals) = spec.plan(observed, self.concurrency);
@@ -355,7 +349,7 @@ impl Server<'_> {
         for change in changes {
             compared.extend(match change {
                 DatabaseChange::ApplySchema(schema) => {
-                    let altered = Box::pin(self.compared(database, schema, observed.databases.get(database), pending, is_early)).await?;
+                    let altered = Box::pin(self.plan_schema(database, schema, observed.databases.get(database), pending, is_early)).await?;
                     is_altered = altered.is_some();
                     altered.map(DatabaseChange::ApplySchema)
                 }
@@ -384,7 +378,7 @@ impl Server<'_> {
     pub async fn observe(&self, spec: &ServerSpec<'_>, credentials: &BTreeMap<String, &SecretString>) -> Result<(LiveState, BTreeMap<String, PostgresError>), PostgresError> {
         let known_databases = spec.known().map(|(name, _)| name).unique().collect::<Vec<_>>();
         let known_roles = spec.known().flat_map(|(_, roles)| roles.iter()).chain(spec.logins.iter().map(|login| login.role)).unique().collect::<Vec<_>>();
-        let reading = self.endpoints.with_session(self.endpoints.database, async |connection| Ok(Cluster::read(connection, self.endpoints.superuser, (&known_databases, &known_roles)).await?));
+        let reading = self.endpoints.with_session(self.endpoints.database, async |connection| Ok(ClusterCatalog::read(connection, self.endpoints.superuser, (&known_databases, &known_roles)).await?));
         let measuring = async {
             #[cfg(feature = "docker")]
             if let Some(container) = self.endpoints.container {
@@ -398,24 +392,25 @@ impl Server<'_> {
 
         let own = spec.databases.iter().flat_map(|database| database.roles.runtime().into_iter().chain(database.schema.map(|_| database.roles.owner.as_str())));
         let required = own.chain(spec.logins.iter().map(|login| login.role)).collect::<BTreeSet<_>>();
-        let is_unmarked = |name: &str| cluster.databases.get(name).is_some_and(|held| held.mark(self.owner).0 == Claim::Nobody);
+        let is_unmarked = |name: &str| cluster.databases.get(name).is_some_and(|held| held.ownership_comment(self.owner).0 == Claim::Nobody);
         let adopting = spec.databases.iter().filter(|database| database.acquisition == Acquisition::Adopt && is_unmarked(database.name));
         let adopted = adopting.flat_map(|database| database.roles.iter()).filter(|role| *role != self.endpoints.administrator).collect::<BTreeSet<_>>();
         let withheld = spec.databases.iter().filter(|database| cluster.withholds_database((database.name, database.roles), self.owner, database.acquisition));
         let withheld = withheld.map(|database| database.name).collect::<BTreeSet<_>>();
         let is_inspected = |name: &str| spec.databases.iter().any(|database| database.name == name) && !withheld.contains(name);
         let inspecting = stream::iter(&cluster.databases).map(async |(name, held)| {
-            let inspecting = OptionFuture::from(is_inspected(name).then(|| self.database(spec, &cluster, (name, held))));
-            let (database, failure) = inspecting.await.unwrap_or_else(|| (held.database(self.owner), None));
+            let inspecting = OptionFuture::from(is_inspected(name).then(|| self.observe_database(spec, &cluster, (name, held))));
+            let (database, failure) = inspecting.await.unwrap_or_else(|| (held.observation(self.owner), None));
             ((name.clone(), database), failure.map(|failure| (name.clone(), failure)))
         });
         let (databases, unread): (BTreeMap<_, _>, Vec<_>) = inspecting.buffer_unordered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().unzip();
         let resolvable = spec.databases.iter().filter(|database| database.acquisition != Acquisition::Read && !withheld.contains(database.name)).copied().collect::<Vec<_>>();
         let (extension_changes, unresolved) = self.extension_changes(&resolvable, &databases).await?;
         let identifying = stream::iter(&cluster.roles).map(async |(role, held)| {
-            let identity = self.role(role, held, credentials.get(role).copied(), (&required, &adopted, &spec.users(role))).await;
+            let role_databases = spec.users(role);
+            let identity = self.role(role, held, credentials.get(role).copied(), (&required, &adopted, &role_databases)).await;
             let (known, failure) = identity.map_or_else(|failure| (Role { state: RoleState::Unmanaged, connection_limit: None, .. }, Some(failure)), |known| (known, None));
-            ((role.clone(), known), failure.map(|failure| blamed(role, failure, spec.users(role))))
+            ((role.clone(), known), failure.map(|failure| blamed(role, failure, role_databases)))
         });
         let (roles, unidentified): (BTreeMap<_, _>, Vec<_>) = identifying.buffer_unordered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().unzip();
         let unidentified = unidentified.into_iter().flatten().collect::<Result<Vec<_>, _>>()?;
@@ -436,7 +431,7 @@ impl Server<'_> {
         Ok((live, by_database(failures)))
     }
 
-    async fn database(&self, spec: &ServerSpec<'_>, cluster: &Cluster, (name, held): (&str, &HeldDatabase)) -> (Database, Option<PostgresError>) {
+    async fn observe_database(&self, spec: &ServerSpec<'_>, cluster: &ClusterCatalog, (name, held): (&str, &DatabaseEntry)) -> (Database, Option<PostgresError>) {
         #[derive(FromRow)]
         struct Row {
             temp_file_limits: Vec<Option<String>>,
@@ -452,16 +447,16 @@ impl Server<'_> {
             let Row { temp_file_limits, extensions, outdated_collation, has_objects } = query.fetch_one(&mut *connection).await?;
             let mut granted_writers = BTreeSet::new();
             for DatabaseSpec { roles, acquisition, .. } in declared() {
-                let reach = if *acquisition == Acquisition::Read { Reach::Access } else { Reach::Managed };
+                let scope = if *acquisition == Acquisition::Read { PrivilegeScope::Access } else { PrivilegeScope::Managed };
                 let exist = roles.runtime().iter().all(|role| cluster.roles.contains_key(*role));
-                if exist && self.pending_privileges(&mut *connection, roles, reach).await?.is_empty() {
+                if exist && self.pending_privileges(&mut *connection, roles, scope).await?.is_empty() {
                     granted_writers.insert(roles.writer.clone());
                 }
             }
-            let drifted = OptionFuture::from(managed.map(|database| database_settings::pending(connection, name, database.settings))).await.transpose();
-            let (is_drifted, refusal) = drifted.map_or_else(|failure| (false, Some(failure.within(self.endpoints.administrator, name))), |changes| (changes.flatten().is_some(), None));
-            let is_owned = managed.is_some_and(|database| database.roles.owner == held.owner) && cluster.is_own(&held.owner, self.owner);
-            let marked = held.database(self.owner);
+            let drifted = OptionFuture::from(managed.map(|database| settings::pending(connection, name, database.settings))).await.transpose();
+            let (is_drifted, refusal) = drifted.map_or_else(|failure| (false, Some(failure.with_session_context(self.endpoints.administrator, name))), |changes| (changes.flatten().is_some(), None));
+            let is_owned = managed.is_some_and(|database| database.roles.owner == held.owner) && cluster.owns_role(&held.owner, self.owner);
+            let marked = held.observation(self.owner);
             let schema = match (marked.schema, has_objects) {
                 (SchemaState::Empty, true) if is_owned => SchemaState::Pending,
                 (SchemaState::Empty, true) => SchemaState::Unmanaged,
@@ -469,13 +464,13 @@ impl Server<'_> {
             };
             Ok((Database { settings_drifted: is_drifted || marked.settings_drifted, outdated_collation, schema, granted_writers, temp_file_limits, extensions, ..marked }, refusal))
         });
-        inspecting.await.unwrap_or_else(|failure| (held.database(self.owner), Some(failure)))
+        inspecting.await.unwrap_or_else(|failure| (held.observation(self.owner), Some(failure)))
     }
 }
 
-impl HeldDatabase {
-    fn database(&self, owner: &str) -> Database {
-        let (claim, mark) = self.mark(owner);
+impl DatabaseEntry {
+    fn observation(&self, owner: &str) -> Database {
+        let (claim, mark) = self.ownership_comment(owner);
         let (schema, schema_basis, settings_drifted) = mark.map_or_default(|mark| (mark.schema.unwrap_or_default(), mark.schema_basis, mark.settings_pending));
         Database { owner: self.owner.clone(), claim, settings_drifted, schema, schema_basis, ..Database::default() }
     }
@@ -522,7 +517,7 @@ impl Server<'_> {
             WHERE rolname = ANY($1) AND datname IS DISTINCT FROM $2
               AND NOT (classid = 'pg_catalog.pg_database'::regclass AND objid IN (SELECT oid FROM pg_catalog.pg_database WHERE datname = $2)) GROUP BY 1";
         let dropping = self.endpoints.with_session(self.endpoints.database, async |connection| {
-            let cluster = Cluster::read(&mut *connection, false, (&[database], &roles.iter().collect::<Vec<_>>())).await?;
+            let cluster = ClusterCatalog::read(&mut *connection, false, (&[database], &roles.iter().collect::<Vec<_>>())).await?;
             let (owned, unmarked): (Vec<_>, Vec<_>) = cluster.roles.iter().partition_map(|(role, held)| match held.claim(self.owner) {
                 Claim::Own => Either::Left(role.as_str()),
                 Claim::Nobody | Claim::Another => Either::Right(role.as_str()),
@@ -609,7 +604,7 @@ impl Server<'_> {
                     Ok::<_, PostgresError>(())
                 };
                 if let Err(failure) = applied.await {
-                    failed.push((role.as_str(), failure.within(self.endpoints.administrator, self.endpoints.database)));
+                    failed.push((role.as_str(), failure.with_session_context(self.endpoints.administrator, self.endpoints.database)));
                     if connection.ping().await.is_err() {
                         break;
                     }
@@ -632,7 +627,7 @@ impl Server<'_> {
                 }
                 let is_configured = steps.iter().any(|change| matches!(change, DatabaseChange::Configure { .. } | DatabaseChange::SetTempFileLimit { .. }));
                 if is_configured && self.endpoints.reconnect_pooler(Some(within), self.drain).await? {
-                    Mark::update(connection, (within, self.owner), |mark| Mark { settings_pending: false, ..mark }).await?;
+                    OwnershipComment::update(connection, (within, self.owner), |mark| OwnershipComment { settings_pending: false, ..mark }).await?;
                 }
                 Ok(())
             });
@@ -655,8 +650,8 @@ impl Server<'_> {
             DatabaseChange::RefreshCollation => refresh_collations(connection, database).await?,
             DatabaseChange::UpdateExtensions { extensions, library_paths } => extensions::apply(connection, database, extensions, library_paths).await?,
             DatabaseChange::GrantPrivileges { roles, declared_schema, adopts } => self.grant_privileges(connection, database, roles, (*declared_schema, *adopts)).await?,
-            DatabaseChange::GrantAccess { roles } => self.reconcile_privileges(connection, roles, Reach::Access).await?,
-            DatabaseChange::Configure { settings } => self.configure(connection, database, async |session| database_settings::apply(session, database, settings).await).await?,
+            DatabaseChange::GrantAccess { roles } => self.reconcile_privileges(connection, roles, PrivilegeScope::Access).await?,
+            DatabaseChange::Configure { settings } => self.configure(connection, database, async |session| settings::apply(session, database, settings).await).await?,
             DatabaseChange::SetTempFileLimit { roles, kibibytes } => {
                 let limit = kibibytes.map_or_else(|| "RESET temp_file_limit".to_owned(), |limit| format!("SET temp_file_limit = {limit}"));
                 let limited = roles.iter().map(|role| format!("ALTER ROLE {} IN DATABASE {} {limit}", identifier(role), identifier(database))).join("; ");
@@ -670,7 +665,7 @@ impl Server<'_> {
     async fn configure(&self, connection: &mut PgConnection, database: &str, change: impl AsyncFnOnce(&mut PgConnection) -> Result<(), PostgresError>) -> Result<(), PostgresError> {
         let mut transaction = connection.begin().await?;
         change(&mut transaction).await?;
-        Mark::update(&mut transaction, (database, self.owner), |mark| Mark { settings_pending: self.endpoints.pooler.is_some(), ..mark }).await?;
+        OwnershipComment::update(&mut transaction, (database, self.owner), |mark| OwnershipComment { settings_pending: self.endpoints.pooler.is_some(), ..mark }).await?;
         Ok(transaction.commit().await?)
     }
 }

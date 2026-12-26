@@ -1,5 +1,4 @@
-use core::error::Error;
-use core::time::Duration;
+use core::{error::Error, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -9,13 +8,13 @@ use uuid::Uuid;
 use zirbana_virtual_networks::topology::{NetworkSpec, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
-use crate::cloud::started;
+use crate::ec2::account;
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_subnet_names_the_machines_and_the_interfaces_of_others_in_it() -> Result<(), Box<dyn Error>> {
-    let account = started().await?;
+    let account = account().await?;
     let (client, networks) = (Client::new(account.config()), Arc::new(account) as Arc<dyn Networks>);
     let subnet = || SubnetSpec { location: Some("us-west-2a".to_owned()), ..SubnetSpec::default() };
     let spec = NetworkSpec {
@@ -39,6 +38,6 @@ async fn a_subnet_names_the_machines_and_the_interfaces_of_others_in_it() -> Res
 
     let inside = async |held: &str| Ok::<_, Box<dyn Error>>(networks.occupants(&network, held).await?.into_iter().map(|found| found.to_string()).sorted().collect::<Vec<_>>());
     assert_eq!(inside(&used).await?, [format!("{interface} (a share of files)"), format!("machine {machine}")]);
-    assert_eq!(inside(&free).await?, [""; 0], "the subnet beside it");
+    assert_eq!(inside(&free).await?, Vec::<String>::new(), "the subnet beside it");
     Ok(())
 }

@@ -1,24 +1,22 @@
-use core::num::NonZero;
-use core::time::Duration;
+use core::{num::NonZero, time::Duration};
 use std::collections::BTreeSet;
 
 use futures::FutureExt;
-use proptest::prelude::prop_assert_eq;
-use proptest::property_test;
-use proptest::sample::Index;
+use proptest::{prelude::prop_assert_eq, property_test, sample::Index};
 use rstest::rstest;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use zirbana_accounts::{Observation, Recorded, Replay};
 use zirbana_faults::{Broken, Fault, interleaved, order, paused, sweep};
-use zirbana_provisioning::execution::{ChangeError, Execution, Failure, Fault as Refused, Outputs, Run};
+use zirbana_provisioning::execution::{self, ChangeError, Execution, Failure, Outputs, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph, Input, Output};
-use zirbana_provisioning::record::{Record, Request};
-use zirbana_state::{Claim, Environment, Scope, StateFailure};
+use zirbana_provisioning::record::Record;
+use zirbana_state::{Environment, Scope, StateFailure};
 use zirbana_state_tests::{Memory, holder, over};
 
-use crate::{Alteration, Cloud, Failed, Server, Servers, change, cloud};
+use crate::servers::{Server, Servers, Update};
+use crate::{TestError, change};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,30 +28,28 @@ enum Stage {
 }
 
 impl Stage {
-    fn graph(self, state: &zirbana_state::Snapshot<String, Record<String>>) -> Result<Graph<String, Self>, Failed> {
-        let [disk, server] = ["disk", "server"].map(str::to_owned);
-        let planned = |address: &String| Change {
-            basis: state.get(address).and_then(Record::basis),
-            outputs: if self == Self::Remove { [].into() } else { [("made".to_owned(), Output::of::<Recorded>())].into() },
-            scope: Some("account".to_owned()),
-            ..change(
-                address.clone(),
-                match self {
-                    Self::Create => Action::Create,
-                    Self::Resize => Action::Update,
-                    Self::Remove => Action::Remove,
-                },
-                self,
-            )
+    async fn plan(self, environment: &Environment) -> Result<Graph<String, Self>, TestError> {
+        let state = environment.inspect::<String, Record<String>>().await?.state;
+        let action = match self {
+            Self::Create => Action::Create,
+            Self::Resize => Action::Update,
+            Self::Remove => Action::Remove,
         };
-        let inputs = if self == Self::Remove { [].into() } else { [("disk".to_owned(), Input::of::<Recorded>(disk.clone(), "made"))].into() };
-        Ok(Graph::new([Change { inputs, ..planned(&server) }, planned(&disk)], state.iter())?)
+        let resource = |address: String| Change {
+            basis: state.get(&address).and_then(Record::basis),
+            scope: Some("account".to_owned()),
+            outputs: (self != Self::Remove).then(|| ("resource".to_owned(), Output::of::<Recorded>())).into_iter().collect(),
+            ..change(address, action, self)
+        };
+        let disk = resource("disk".to_owned());
+        let inputs = (self != Self::Remove).then(|| ("disk".to_owned(), Input::of::<Recorded>(disk.address.clone(), "resource"))).into_iter().collect();
+        Ok(Graph::new([Change { inputs, ..resource("server".to_owned()) }, disk], state.iter())?)
     }
 
-    fn leaves(self) -> Vec<Server> {
+    fn expected_servers(self) -> Vec<Server> {
         match self {
-            Self::Create => vec![Server::made(1); 2],
-            Self::Resize => vec![Server::made(2); 2],
+            Self::Create => vec![Server::new(1); 2],
+            Self::Resize => vec![Server::new(2); 2],
             Self::Remove => Vec::new(),
         }
     }
@@ -61,104 +57,105 @@ impl Stage {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-type Ended = Execution<String, Failed>;
-
-type Held = Claim<String, Record<String>>;
-
-async fn planned(environment: &Environment, stage: Stage) -> Result<Graph<String, Stage>, Failed> { stage.graph(&environment.inspect().await?.state) }
-
-async fn run(environment: &Environment, cloud: &Cloud, graph: &Graph<String, Stage>, stop: &CancellationToken) -> Result<Ended, StateFailure> {
-    let claim: Held = environment.claim(Scope::everything(), &holder("ann")).await?;
-    let (run, cloud) = (Run { limit: NonZero::<usize>::MIN, stop: stop.clone(), records: Some(&claim), .. }, &Servers(cloud.clone()));
+async fn run(environment: &Environment, servers: &Servers, graph: &Graph<String, Stage>, stop: &CancellationToken) -> Result<Execution<String, TestError>, StateFailure> {
+    let claim = environment.claim::<String, Record<String>>(Scope::everything(), &holder("ann")).await?;
+    let run = Run { limit: NonZero::<usize>::MIN, stop: stop.clone(), records: Some(&claim), .. };
     let execution = graph.clone().execute(&run, async |step, stage| {
-        let held = step.standing().and_then(|outputs| Recorded::deserialize(outputs.values.get("made")?).ok());
-        let made = match (stage, held) {
-            (Stage::Create, _) => Recorded { identity: step.create(cloud, 1).await?.identity, owner: Some(step.request.id), account: None },
-            (Stage::Resize, Some(held)) => {
-                step.change(cloud, &held, Alteration::Stop, None).await?;
-                step.change(cloud, &held, Alteration::Resize(2), None).await?;
-                step.change(cloud, &held, Alteration::Start, None).await?;
-                held
+        let previous = step.standing().and_then(|outputs| outputs.values.get("resource")).map(Recorded::deserialize).transpose()?;
+        let output = |resource: &Recorded| Outputs::default().with("resource", resource).map_err(TestError::from);
+        match (stage, previous) {
+            (Stage::Create, _) => output(&Recorded { identity: step.create(servers, 1).await?.identity, owner: Some(step.request.id), account: None }),
+            (Stage::Resize, Some(recorded)) => {
+                for update in [Update::Stop, Update::Resize(2), Update::Start] {
+                    step.change(servers, &recorded, update, None).await?;
+                }
+                output(&recorded)
             }
-            (Stage::Remove, Some(held)) => return Ok(step.remove(cloud, &held).await.map(|()| Outputs::default())?),
-            (Stage::Resize | Stage::Remove, None) => return Err(Failed::Drawn),
-        };
-        Ok(Outputs::default().with("made", &made)?)
+            (Stage::Remove, Some(recorded)) => step.remove(servers, &recorded).await.map(|()| Outputs::default()).map_err(TestError::from),
+            (Stage::Resize | Stage::Remove, None) => Err(TestError::Fixture),
+        }
     });
-    let ended = execution.await;
+    let result = execution.await;
     claim.release().await?;
-    Ok(ended)
+    Ok(result)
 }
 
-async fn finished(environment: &Environment, cloud: &Cloud, graph: &Graph<String, Stage>) -> Result<(), Failed> {
+async fn recover(environment: &Environment, servers: &Servers, graph: &Graph<String, Stage>) -> Result<(), TestError> {
     let running = CancellationToken::new();
-    let mut ended = run(environment, cloud, graph, &running).await?;
-    let lost = ended.failed.values().filter_map(|failure| match failure {
-        Failed::Supplier(Failure::Change(ChangeError { address, request: Some(request), fault: Refused::Unresolved(_) })) => Some((address.clone(), *request)),
-        _ => None,
-    });
-    let lost = lost.collect::<Vec<_>>();
-    if !lost.is_empty() {
-        assert_eq!(cloud.replay, Replay::Mark, "an order that can be repeated is never left to an operator");
-        let claim: Held = environment.claim(Scope::everything(), &holder("eve")).await?;
-        for (address, request) in lost {
-            let made = cloud.objects().into_iter().find(|found| found.is_owned_by(request)).map(|found| found.identity.id);
-            let mut record = claim.state().get(&address).cloned().unwrap_or_default();
-            record.decide(request, made.as_deref()).map_err(|fault| Failed::Change(ChangeError { address: address.clone(), request: Some(request), fault }))?;
-            claim.set(address, Some(record)).await?;
+    let initial = run(environment, servers, graph, &running).await?;
+    let mut unresolved = initial
+        .failed
+        .values()
+        .filter_map(|failure| match failure {
+            TestError::Supplier(Failure::Change(ChangeError { address, request: Some(request), fault: execution::Fault::Unresolved(_) })) => Some((address, *request)),
+            _ => None,
+        })
+        .peekable();
+    let result = if unresolved.peek().is_some() {
+        assert_eq!(servers.replay, Replay::Mark, "repeatable requests require no operator decision");
+        let claim = environment.claim::<String, Record<String>>(Scope::everything(), &holder("eve")).await?;
+        for (address, request) in unresolved {
+            let object_id = servers.objects().into_iter().find(|found| found.is_owned_by(request)).map(|found| found.identity.id);
+            let mut record = claim.state().get(address).cloned().unwrap_or_default();
+            record.decide(request, object_id.as_deref()).map_err(|fault| TestError::Change(ChangeError { address: address.clone(), request: Some(request), fault }))?;
+            claim.set(address.clone(), Some(record)).await?;
         }
         claim.release().await?;
-        ended = run(environment, cloud, graph, &running).await?;
-    }
-    assert!(ended.failed.is_empty() && ended.withheld.is_empty(), "the next run ends what a cut one began: {ended:?}");
-    let stands = async || Ok::<_, Failed>((cloud.sent().len(), environment.inspect::<String, Record<String>>().await?.state.basis()?));
-    let before = stands().await?;
-    let again = run(environment, cloud, graph, &running).await?;
-    assert_eq!((again.completed.len(), stands().await?), (2, before.clone()), "the same graph again sends and records nothing");
-    checked(environment).await?;
-    assert_eq!(stands().await?, before, "a check that finds everything as recorded writes nothing");
+        run(environment, servers, graph, &running).await?
+    } else {
+        initial
+    };
+    assert!(result.failed.is_empty() && result.withheld.is_empty(), "recovery failed: {result:?}");
+    let snapshot = async || Ok::<_, TestError>((servers.sent().len(), environment.inspect::<String, Record<String>>().await?.state.basis()?));
+    let before = snapshot().await?;
+    let replay = run(environment, servers, graph, &running).await?;
+    assert_eq!((replay.completed.len(), &snapshot().await?), (2, &before), "replaying the graph must preserve requests and records");
+    check_records(environment).await?;
+    assert_eq!(snapshot().await?, before, "unchanged resources require no writes");
     Ok(())
 }
 
-async fn checked(environment: &Environment) -> Result<(), Failed> {
-    let claim: Held = environment.claim(Scope::everything(), &holder("ann")).await?;
+async fn check_records(environment: &Environment) -> Result<(), TestError> {
+    let claim = environment.claim::<String, Record<String>>(Scope::everything(), &holder("ann")).await?;
     let state = claim.state();
-    let standing = state.iter().filter_map(|(address, record)| Some((address, record.standing.as_ref()?)));
-    let check = |(address, held): (&String, &Request<String>)| Change { action: Action::Check, basis: Some(held.id), dependencies: held.dependencies.clone(), ..held.resumed(address.clone()) };
+    let changes = state.iter().filter_map(|(address, record)| {
+        let request = record.standing.as_ref()?;
+        Some(Change { action: Action::Check, basis: Some(request.id), dependencies: request.dependencies.clone(), ..request.resumed(address.clone()) })
+    });
     let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. };
-    let execution = Graph::new(standing.map(check), state.iter())?.execute(&run, async |step, _| step.standing().cloned().ok_or(Failed::Drawn)).await;
+    let execution = Graph::new(changes, state.iter())?.execute(&run, async |step, _| step.standing().cloned().ok_or(TestError::Fixture)).await;
     assert!(execution.failed.is_empty() && execution.withheld.is_empty(), "{execution:?}");
     Ok(claim.release().await?)
 }
 
-async fn reached(stage: Stage, replay: Replay) -> Result<(Memory, Cloud), Failed> {
-    let (memory, cloud) = (Memory::default(), cloud(replay));
+async fn prepare(stage: Stage, replay: Replay) -> Result<(Memory, Servers), TestError> {
+    let (memory, servers) = (Memory::default(), Servers::new(replay));
+    let environment = over(memory.clone());
     for earlier in [Stage::Create, Stage::Resize].into_iter().filter(|earlier| *earlier < stage) {
-        let environment = over(memory.clone());
-        finished(&environment, &cloud, &planned(&environment, earlier).await?).await?;
+        recover(&environment, &servers, &earlier.plan(&environment).await?).await?;
     }
-    Ok((memory, cloud))
+    Ok((memory, servers))
 }
 
-fn observed(cloud: &Cloud) -> Vec<Server> { cloud.objects().into_iter().map(|found| found.observed).collect() }
+fn observed(servers: &Servers) -> Vec<Server> { servers.objects().into_iter().map(|found| found.observed).collect() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_graph_cut_at_any_effect_ends_as_an_uninterrupted_one_and_buys_once(
+async fn interrupted_changes_recover_without_duplicate_servers(
     #[values(Stage::Create, Stage::Resize, Stage::Remove)] stage: Stage,
     #[values(Replay::Name, Replay::Mark)] replay: Replay,
     #[values(Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
-) -> Result<(), Broken<Failed>> {
+) -> Result<(), Broken<TestError>> {
     sweep(fault, 1, async |line| {
-        let (memory, cloud) = reached(stage, replay).await?;
+        let (memory, servers) = prepare(stage, replay).await?;
         let environment = over(memory.clone());
-        let graph = planned(&environment, stage).await?;
-        drop(line.until_killed(run(&over(memory.behind(line)), &cloud.behind(line), &graph, &CancellationToken::new())).await);
+        let graph = stage.plan(&environment).await?;
+        drop(line.until_killed(run(&over(memory.behind(line)), &servers.behind(line), &graph, &CancellationToken::new())).await);
         sleep(environment.lease * 2).await;
-        finished(&environment, &cloud, &graph).await?;
-        assert_eq!(observed(&cloud), stage.leaves(), "{line}");
+        recover(&environment, &servers, &graph).await?;
+        assert_eq!(observed(&servers), stage.expected_servers(), "{line}");
         Ok(())
     })
     .await
@@ -167,27 +164,27 @@ async fn a_graph_cut_at_any_effect_ends_as_an_uninterrupted_one_and_buys_once(
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_run_stopped_at_any_second_sends_nothing_more_and_keeps_the_late_answer(#[values(Stage::Create, Stage::Resize, Stage::Remove)] stage: Stage) -> Result<(), Failed> {
+async fn cancellation_stops_submissions_and_records_late_replies(#[values(Stage::Create, Stage::Resize, Stage::Remove)] stage: Stage) -> Result<(), TestError> {
     for seconds in 0.. {
-        let (memory, cloud) = reached(stage, Replay::Mark).await?;
-        let (environment, slow) = (over(memory), cloud.slowed(Duration::from_secs(2), Duration::from_secs(5)));
-        let (graph, stop, before) = (planned(&environment, stage).await?, CancellationToken::new(), cloud.sent().len());
+        let (memory, servers) = prepare(stage, Replay::Mark).await?;
+        let (environment, slow) = (over(memory), servers.delayed(Duration::from_secs(2), Duration::from_secs(5)));
+        let (graph, stop, before) = (stage.plan(&environment).await?, CancellationToken::new(), servers.sent().len());
         let stopped = Instant::now() + Duration::from_millis(seconds * 1_000 + 500);
         let stopping = async {
             tokio::time::sleep_until(stopped).await;
             stop.cancel();
         };
-        let (ended, ()) = tokio::join!(run(&environment, &slow, &graph, &stop), stopping);
-        let (ended, sent) = (ended?, cloud.sent());
-        assert!(sent.iter().all(|at| *at < stopped), "stopped after {seconds} s: {ended:?}");
+        let (result, ()) = tokio::join!(run(&environment, &slow, &graph, &stop), stopping);
+        let result = result?;
+        assert!(servers.sent().iter().all(|at| *at < stopped), "stopped after {seconds} s: {result:?}");
         let records = environment.inspect::<String, Record<String>>().await?.state;
-        let kept = records.iter().map(|(_, record)| serde_json::to_string(record)).collect::<Result<String, _>>()?;
-        assert!(cloud.objects().iter().all(|found| kept.contains(&found.identity.id)), "stopped after {seconds} s, an answer is missing in {kept}");
-        let is_done = ended.failed.is_empty() && ended.withheld.is_empty();
-        finished(&environment, &slow, &graph).await?;
-        assert_eq!((observed(&cloud), is_done || cloud.sent().len() > before), (stage.leaves(), true), "stopped after {seconds} s");
+        let serialized = records.iter().map(|(_, record)| serde_json::to_string(record)).collect::<Result<String, _>>()?;
+        assert!(servers.objects().iter().all(|found| serialized.contains(&found.identity.id)), "stopped after {seconds} s, an answer is missing in {serialized}");
+        let is_done = result.failed.is_empty() && result.withheld.is_empty();
+        recover(&environment, &slow, &graph).await?;
+        assert_eq!((observed(&servers), is_done || servers.sent().len() > before), (stage.expected_servers(), true), "stopped after {seconds} s");
         if is_done {
-            assert!(seconds > 7, "the graph ended within {seconds} s");
+            assert!(seconds > 7, "graph completed within {seconds} s");
             break;
         }
     }
@@ -195,19 +192,19 @@ async fn a_run_stopped_at_any_second_sends_nothing_more_and_keeps_the_late_answe
 }
 
 #[property_test]
-fn two_runs_of_one_graph_buy_once_when_the_second_takes_over_at_any_moment(#[strategy = order()] order: Vec<Index>, is_repeatable: bool) {
-    let cloud = paused(async {
-        let (memory, cloud) = reached(Stage::Create, if is_repeatable { Replay::Name } else { Replay::Mark }).await?;
-        let (environment, running) = (over(memory), CancellationToken::new());
-        let graph = planned(&environment, Stage::Create).await?;
-        let taking = async {
+fn claim_takeover_creates_each_server_once(#[strategy = order()] order: Vec<Index>, is_repeatable: bool) {
+    let servers = paused(async {
+        let servers = Servers::new(if is_repeatable { Replay::Name } else { Replay::Mark });
+        let (environment, running) = (over(Memory::default()), CancellationToken::new());
+        let graph = Stage::Create.plan(&environment).await?;
+        let takeover = async {
             environment.take_over(&Scope::everything()).await?;
-            run(&environment, &cloud, &graph, &running).await
+            run(&environment, &servers, &graph, &running).await
         };
-        interleaved(&order, [run(&environment, &cloud, &graph, &running).boxed_local(), taking.boxed_local()]).await;
-        finished(&environment, &cloud, &graph).await?;
-        Ok::<_, Failed>(cloud)
+        interleaved(&order, [run(&environment, &servers, &graph, &running).boxed_local(), takeover.boxed_local()]).await;
+        recover(&environment, &servers, &graph).await?;
+        Ok::<_, TestError>(servers)
     })??;
-    let owners = cloud.objects().iter().filter_map(Observation::owning_request).collect::<BTreeSet<_>>();
-    prop_assert_eq!((observed(&cloud), owners.len()), (Stage::Create.leaves(), 2));
+    let owners = servers.objects().iter().filter_map(Observation::owning_request).collect::<BTreeSet<_>>();
+    prop_assert_eq!((observed(&servers), owners.len()), (Stage::Create.expected_servers(), 2));
 }

@@ -85,4 +85,4 @@ Other programs that share a stream keep its blocking mode. If one of them takes 
 
 Feature `program` adds `program::run`, the `main` of a command line tool. It parses arguments with `clap`, prints an error with its causes and the next command, and returns an exit status of `sysexits`.
 
-`process::detach` starts a new session, so a daemon outlives its terminal. Call it in a child process, because it fails in a program that a shell started.
+`process::detach` starts a session without a controlling terminal. Call it in a child before it becomes a process group leader.

@@ -1,23 +1,18 @@
-use core::error;
-use core::time::Duration;
+use core::{error, time::Duration};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{Stream, stream};
 use google_cloud_auth::credentials::{self, CacheableResource, Credentials, external_account, service_account};
-use google_cloud_gax::client_builder::ClientBuilder;
-use google_cloud_gax::client_builder::internal::ClientFactory;
 use google_cloud_gax::error::rpc::{Code, StatusDetails};
 use google_cloud_gax::error::{CredentialsError, Error};
-use google_cloud_gax::paginator::ItemPaginator;
-use google_cloud_gax::paginator::internal::PageableResponse;
 use google_cloud_gax::retry_policy::{Aip194Strict, LimitedElapsedTime, RetryPolicy, RetryPolicyExt};
-use google_cloud_gax::retry_result::RetryResult;
-use google_cloud_gax::retry_state::RetryState;
 use google_cloud_gax::retry_throttler::{AdaptiveThrottler, RetryThrottler};
 use google_cloud_gax::throttle_result::ThrottleResult;
-use reqwest::StatusCode;
-use reqwest::header::AUTHORIZATION;
+use google_cloud_gax::{client_builder::ClientBuilder, client_builder::internal::ClientFactory};
+use google_cloud_gax::{paginator::ItemPaginator, paginator::internal::PageableResponse};
+use google_cloud_gax::{retry_result::RetryResult, retry_state::RetryState};
+use reqwest::{StatusCode, header::AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -25,7 +20,7 @@ use uuid::Uuid;
 #[cfg(feature = "google-compute")]
 use crate::compute_engine;
 use crate::errors::{Answer, ProviderError, causes, is_unconnected, present};
-use crate::http::{REPEATS, look, parse, reached, retry_after, unreached};
+use crate::http::{REPEATS, parse, reachability, record_reachable, record_unreachable, retry_after};
 use crate::provider::{Operation, Progress, Provider};
 use crate::resource::Location;
 use crate::supplier::{Cache, Scope};
@@ -46,37 +41,39 @@ pub enum Credential<'credential> {
 }
 
 #[derive(Debug, Clone)]
-enum Login {
-    Ambient,
-    Stated(Option<String>),
+enum AccountIdentity {
+    DefaultCredentials,
+    Configured(Option<String>),
 }
 
 #[derive(Debug, Clone)]
 pub struct Client {
     credentials: Credentials,
-    login: Login,
-    desk: Arc<str>,
+    account_identity: AccountIdentity,
+    credential_key: Arc<str>,
     pub cache: Cache,
 }
 
 impl Client {
     pub fn connect(credential: Credential<'_>) -> Result<Self, ProviderError> {
         let decode = |json: &str| parse::<Value>(json.as_bytes()).map_err(ProviderError::sdk(Provider::Google, "decode credential"));
-        let (built, login) = match credential {
+        let (built, account_identity) = match credential {
             Credential::ServiceAccount(json) => {
                 let key = decode(json)?;
                 let email = key.get("client_email").and_then(Value::as_str).map(str::to_owned);
-                (service_account::Builder::new(key).with_access_specifier(service_account::AccessSpecifier::from_scopes([SCOPE])).build(), Login::Stated(email))
+                (service_account::Builder::new(key).with_access_specifier(service_account::AccessSpecifier::from_scopes([SCOPE])).build(), AccountIdentity::Configured(email))
             }
             Credential::ExternalAccount(json) => {
                 let source = decode(json)?;
                 let impersonated =
                     source.get("service_account_impersonation_url").and_then(|url| url.as_str()?.rsplit_once("/serviceAccounts/")?.1.strip_suffix(":generateAccessToken")).map(str::to_owned);
-                (external_account::Builder::new(source).with_scopes([SCOPE]).build(), Login::Stated(impersonated))
+                (external_account::Builder::new(source).with_scopes([SCOPE]).build(), AccountIdentity::Configured(impersonated))
             }
-            Credential::ApplicationDefault => (credentials::Builder::default().with_scopes([SCOPE]).build(), Login::Ambient),
+            Credential::ApplicationDefault => (credentials::Builder::default().with_scopes([SCOPE]).build(), AccountIdentity::DefaultCredentials),
         };
-        built.map(|credentials| Self { credentials, login, desk: Uuid::new_v4().to_string().into(), cache: Cache::default() }).map_err(ProviderError::sdk(Provider::Google, "build credential"))
+        built
+            .map(|credentials| Self { credentials, account_identity, credential_key: Uuid::new_v4().to_string().into(), cache: Cache::default() })
+            .map_err(ProviderError::sdk(Provider::Google, "build credential"))
     }
 
     pub async fn token(&self) -> Result<String, ProviderError> { bearer(&self.credentials).await }
@@ -91,9 +88,9 @@ impl Client {
             }
             signer => signer.map_err(ProviderError::sdk(Provider::Google, NAME))?.client_email().await.map(Some).map_err(ProviderError::sdk(Provider::Google, NAME)),
         };
-        match &self.login {
-            Login::Ambient => self.cache.get("account", ambient).await,
-            Login::Stated(account) => Ok(account.clone()),
+        match &self.account_identity {
+            AccountIdentity::DefaultCredentials => self.cache.get("account", ambient).await,
+            AccountIdentity::Configured(account) => Ok(account.clone()),
         }
     }
 
@@ -102,43 +99,45 @@ impl Client {
         F: ClientFactory<Client = T, Credentials = Credentials>,
         T: Clone + Send + Sync + 'static,
     {
-        [HOST, &self.desk].into_iter().filter_map(look).collect::<Result<(), _>>()?;
-        let retries = Looking { desk: Arc::clone(&self.desk), policy: Unthrottled.with_time_limit(Duration::from_mins(2)) };
-        let builder = builder.with_credentials(self.credentials.clone()).with_retry_policy(retries).with_retry_throttler(Answered(AdaptiveThrottler::default()));
+        [HOST, &self.credential_key].into_iter().filter_map(reachability).collect::<Result<(), _>>()?;
+        let retries = ReachabilityRetry { credential_key: Arc::clone(&self.credential_key), policy: RetryThrottling.with_time_limit(Duration::from_mins(2)) };
+        let builder = builder.with_credentials(self.credentials.clone()).with_retry_policy(retries).with_retry_throttler(ReachabilityThrottler(AdaptiveThrottler::default()));
         self.cache.get("", async || builder.build().await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"))).await
     }
 }
 
-#[derive(Debug)]
-struct Unthrottled;
+// --- [RETRIES]
 
-impl RetryPolicy for Unthrottled {
+#[derive(Debug)]
+struct RetryThrottling;
+
+impl RetryPolicy for RetryThrottling {
     fn on_error(&self, state: &RetryState, error: Error) -> RetryResult {
         if status(&error) == Some(StatusCode::TOO_MANY_REQUESTS) { RetryResult::Continue(error) } else { Aip194Strict.on_error(state, error) }
     }
 }
 
 #[derive(Debug)]
-struct Looking {
-    desk: Arc<str>,
-    policy: LimitedElapsedTime<Unthrottled>,
+struct ReachabilityRetry {
+    credential_key: Arc<str>,
+    policy: LimitedElapsedTime<RetryThrottling>,
 }
 
-impl RetryPolicy for Looking {
+impl RetryPolicy for ReachabilityRetry {
     fn on_error(&self, state: &RetryState, error: Error) -> RetryResult {
-        let host = if error.is_authentication() { &*self.desk } else { HOST };
+        let host = if error.is_authentication() { self.credential_key.as_ref() } else { HOST };
         let is_unsent = error.is_connect() || causes(&error).any(is_unconnected);
         let is_silent = || error.is_timeout() || causes(&error).filter_map(<dyn error::Error>::downcast_ref).any(reqwest::Error::is_request);
         let is_unanswered = is_unsent || state.idempotent && is_silent();
         if error.http_status_code().is_some() || error.status().is_some() {
-            reached(host);
+            record_reachable(host);
         }
-        match (look(host), self.policy.on_error(state, error)) {
+        match (reachability(host), self.policy.on_error(state, error)) {
             (Some(Ok(())), flow) => flow,
             (_, flow) if !is_unanswered => flow,
             (None, RetryResult::Continue(unanswered)) if usize::try_from(state.attempt_count).is_ok_and(|attempts| attempts <= REPEATS) => RetryResult::Continue(unanswered),
             (_, RetryResult::Continue(unanswered) | RetryResult::Exhausted(unanswered) | RetryResult::Permanent(unanswered)) => {
-                let failure = unreached(Provider::Google, host, ProviderError::sdk(Provider::Google, "connect")(unanswered));
+                let failure = record_unreachable(Provider::Google, host, ProviderError::sdk(Provider::Google, "connect")(unanswered));
                 RetryResult::Permanent(if is_unsent { Error::connect(failure) } else { Error::timeout(failure) })
             }
         }
@@ -150,18 +149,20 @@ impl RetryPolicy for Looking {
 }
 
 #[derive(Debug)]
-struct Answered(AdaptiveThrottler);
+struct ReachabilityThrottler(AdaptiveThrottler);
 
-impl RetryThrottler for Answered {
+impl RetryThrottler for ReachabilityThrottler {
     fn throttle_retry_attempt(&self) -> bool { self.0.throttle_retry_attempt() }
 
     fn on_retry_failure(&mut self, flow: &RetryResult) { self.0.on_retry_failure(flow); }
 
     fn on_success(&mut self) {
-        reached(HOST);
+        record_reachable(HOST);
         self.0.on_success();
     }
 }
+
+// --- [PROJECT_OPERATIONS]
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

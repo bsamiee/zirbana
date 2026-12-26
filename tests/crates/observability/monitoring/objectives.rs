@@ -1,21 +1,16 @@
-use core::iter;
-use core::time::Duration;
+use core::{iter, time::Duration};
 
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
-use proptest::collection::vec;
-use proptest::prelude::*;
-use proptest::property_test;
+use proptest::{collection::vec, prop_assert, prop_assert_eq, prop_oneof, property_test, strategy::Just};
 use rust_decimal::Decimal;
-use zirbana_monitoring::ServiceLevelObjective;
-use zirbana_monitoring::objectives::Availability;
-use zirbana_monitoring::probes::{CheckResult, ProbeIdentity};
+use zirbana_monitoring::{ServiceLevelObjective, objectives::Availability, probes::CheckResult};
+
+use crate::PROBE;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(crate) const PROBE: ProbeIdentity<'static> = ProbeIdentity { namespace: "shop", environment: "production", name: "cart", location: "external" };
-
-fn checked(at: Timestamp, failure: Option<&str>) -> CheckResult { CheckResult { started: at, elapsed: Duration::ZERO, failure: failure.map(str::to_owned), certificate_expires: None } }
+fn check_result(at: Timestamp, failure: Option<&str>) -> CheckResult { CheckResult { started: at, elapsed: Duration::ZERO, failure: failure.map(str::to_owned), certificate_expires: None } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -28,7 +23,7 @@ fn an_objective_is_decided_once_no_missing_check_can_change_it(
     let (slots, spare) = window;
     let at = |slot: i64, second: i64| Timestamp::UNIX_EPOCH + SignedDuration::from_secs(720_000 + 60 * slot + second);
     let objective = ServiceLevelObjective::new("pages".to_owned(), Decimal::new(target, 3), Duration::from_secs(60 * slots.cast_unsigned() + spare), Duration::from_mins(1), [])?;
-    let report = objective.evaluate(PROBE, checks.iter().map(|&(slot, second, failure)| checked(at(slot, second), failure)), at(slots, 30));
+    let report = objective.evaluate(PROBE, checks.iter().map(|&(slot, second, failure)| check_result(at(slot, second), failure)), at(slots, 30));
 
     let decided = (0..slots).filter_map(|slot| {
         let (is_up, second) = checks.iter().filter(|(stated, ..)| *stated == slot).map(|(_, second, failure)| (failure.is_none(), *second)).min()?;

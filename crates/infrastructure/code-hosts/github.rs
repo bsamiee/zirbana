@@ -1,33 +1,39 @@
-use core::iter;
-use core::num::NonZero;
+use core::{iter, num::NonZero};
 use std::path::Path;
 
 use gix::ObjectId;
-use gix::bstr::ByteSlice;
-use gix::remote::Direction;
-use gix::url::Scheme;
 use http::{Method, StatusCode};
 use jiff::Timestamp;
 use secrecy::SecretString;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use serde_with::{DisplayFromStr, serde_as};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_with::{As, DisplayFromStr};
 use tempfile::TempDir;
 use url::Url;
-use zirbana_accounts::ProviderError;
-use zirbana_accounts::http::Client;
+use zirbana_accounts::{ProviderError, http::Client};
 use zirbana_terminal::process::CommandError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[serde_as]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Commit {
     pub repository: NonZero<u64>,
-    #[serde_as(as = "DisplayFromStr")]
-    #[serde(rename = "commit")]
+    #[serde(rename = "commit", with = "As::<DisplayFromStr>")]
     pub id: ObjectId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct Origin {
+    pub id: NonZero<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Revision {
+    #[serde(rename = "ref")]
+    pub branch: String,
+    pub sha: String,
+    #[serde(rename = "repo")]
+    pub repository: Option<Origin>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -43,33 +49,11 @@ pub struct PullRequest {
     pub head: Revision,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct Revision {
-    #[serde(rename = "ref")]
-    pub branch: String,
-    pub sha: String,
-    #[serde(rename = "repo")]
-    pub repository: Option<Origin>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub struct Origin {
-    pub id: NonZero<u64>,
-}
-
-fn is_open<'de, D: serde::Deserializer<'de>>(state: D) -> Result<bool, D::Error> { String::deserialize(state).map(|state| state == "open") }
-
 #[derive(Debug, Deserialize)]
 struct Repository {
     id: NonZero<u64>,
     default_branch: String,
     clone_url: Url,
-}
-
-#[derive(Debug)]
-pub struct GitHub {
-    client: Client,
-    repository: Repository,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -84,7 +68,7 @@ pub enum GitHubError {
     #[error("GitHub takes no further requests from this caller until {until}")]
     Limited { until: Timestamp, source: ProviderError },
     #[error("the commit {sha} has an invalid object ID")]
-    Commit { sha: String, source: <ObjectId as core::str::FromStr>::Err },
+    Commit { sha: String, source: gix::Error },
     #[error("source belongs to repository {source_id}, but the selected repository is {available}")]
     WrongOrigin { source_id: NonZero<u64>, available: NonZero<u64> },
     #[error("Git could not check out {commit}")]
@@ -93,12 +77,16 @@ pub enum GitHubError {
     Io(#[from] std::io::Error),
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+#[derive(Debug)]
+pub struct GitHub {
+    client: Client,
+    repository: Repository,
+}
 
 impl GitHub {
     pub async fn open(client: Client, owner: &str, name: &str) -> Result<Self, GitHubError> {
-        let repository = read(&client, ["repos", owner, name]).await?;
-        Ok(Self { client, repository })
+        let repository = get::<Repository>(&client, ["repos", owner, name]).await?;
+        Ok(Self { client: client.at(["repositories", &repository.id.to_string()])?, repository })
     }
 
     #[must_use]
@@ -116,34 +104,28 @@ impl GitHub {
         struct Object {
             sha: String,
         }
-        let Reference { object } = self.read(&iter::chain(["git", "ref", "heads"], branch.split('/')).collect::<Vec<_>>()).await?;
+        let Reference { object } = get(&self.client, iter::chain(["git", "ref", "heads"], branch.split('/'))).await?;
         self.commit(&object.sha)
     }
 
-    pub async fn pull(&self, number: NonZero<u64>) -> Result<PullRequest, GitHubError> { self.read(&["pulls", &number.to_string()]).await }
+    pub async fn pull(&self, number: NonZero<u64>) -> Result<PullRequest, GitHubError> { get(&self.client, ["pulls", &number.to_string()]).await }
 
-    pub fn commit(&self, sha: &str) -> Result<Commit, GitHubError> {
-        let id = ObjectId::from_hex(sha.as_bytes()).map_err(|source| GitHubError::Commit { sha: sha.to_owned(), source })?;
-        Ok(Commit { repository: self.repository.id, id })
-    }
+    pub fn commit(&self, sha: &str) -> Result<Commit, GitHubError> { sha.parse().map(|id| Commit { repository: self.id(), id }).map_err(|source| GitHubError::Commit { sha: sha.to_owned(), source }) }
 
     pub async fn checkout(&self, source: Commit, credential: Option<&SecretString>, scratch: &Path) -> Result<TempDir, GitHubError> {
-        (source.repository == self.repository.id).ok_or(GitHubError::WrongOrigin { source_id: source.repository, available: self.repository.id })?;
-        crate::checkout::clone(&self.repository.clone_url, source.id, credential, scratch).await
-    }
-
-    async fn read<T>(&self, path: &[&str]) -> Result<T, GitHubError>
-    where T: DeserializeOwned {
-        read(&self.client, iter::chain(["repositories", &self.id().to_string()], path.iter().copied())).await
+        let available = self.id();
+        (source.repository == available).ok_or(GitHubError::WrongOrigin { source_id: source.repository, available })?;
+        crate::checkout::create(&self.repository.clone_url, source.id, credential, scratch).await
     }
 }
 
-async fn read<'path, T>(client: &Client, path: impl IntoIterator<Item = &'path str>) -> Result<T, GitHubError>
-where T: DeserializeOwned {
-    let answer = client.send(client.request(Method::GET, path)?).await?;
-    let stated = |name: &str| answer.headers.get(name)?.to_str().ok()?.parse::<i64>().ok();
-    let reset = stated("x-ratelimit-remaining").filter(|left| *left == 0).and_then(|_| Timestamp::from_second(stated("x-ratelimit-reset")?).ok());
-    answer.decode().map_err(|source| {
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn get<'path, T: DeserializeOwned>(client: &Client, path: impl IntoIterator<Item = &'path str>) -> Result<T, GitHubError> {
+    let response = client.send(client.request(Method::GET, path)?).await?;
+    let header = |name: &str| response.headers.get(name)?.to_str().ok()?.parse::<i64>().ok();
+    let reset = header("x-ratelimit-remaining").filter(|left| *left == 0).and_then(|_| Timestamp::from_second(header("x-ratelimit-reset")?).ok());
+    response.decode().map_err(|source| {
         let until = source.retry_after().and_then(|after| Timestamp::now().checked_add(after).ok()).or(reset);
         match (source.status(), until) {
             (Some(StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS), Some(until)) => GitHubError::Limited { until, source },
@@ -152,16 +134,4 @@ where T: DeserializeOwned {
     })
 }
 
-pub fn origin(root: &Path) -> Result<(String, String), GitHubError> {
-    let checkout = gix::discover(root)?;
-    let origin = checkout.find_remote("origin")?;
-    let is_hosted = |url: &&gix::Url| match url.host() {
-        Some(host) if host.eq_ignore_ascii_case("github.com") => matches!(url.scheme, Scheme::Https | Scheme::Ssh | Scheme::Git),
-        Some(host) if host.eq_ignore_ascii_case("ssh.github.com") => url.scheme == Scheme::Ssh,
-        _ => false,
-    };
-    let url = origin.url(Direction::Fetch).filter(is_hosted).ok_or(GitHubError::Origin)?;
-    let path = url.path_query_fragment().path.to_str().map_err(|_| GitHubError::Origin)?.trim_matches('/');
-    let (owner, name) = path.split_once('/').filter(|(_, name)| !name.contains('/')).ok_or(GitHubError::Origin)?;
-    Ok((owner.to_owned(), name.strip_suffix(".git").unwrap_or(name).to_owned()))
-}
+fn is_open<'de, D: serde::Deserializer<'de>>(state: D) -> Result<bool, D::Error> { String::deserialize(state).map(|state| state == "open") }

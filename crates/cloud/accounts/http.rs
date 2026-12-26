@@ -1,7 +1,4 @@
-use core::cell::RefCell;
-use core::convert::identity;
-use core::fmt::Debug;
-use core::time::Duration;
+use core::{cell::RefCell, convert::identity, fmt::Debug, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -10,18 +7,13 @@ use backon::{ExponentialBuilder, Retryable};
 use bytes::Bytes;
 use futures::future::{BoxFuture, OptionFuture};
 use futures::{FutureExt, Stream, TryStreamExt, stream};
-use jiff::Timestamp;
-use jiff::fmt::rfc2822::DateTimeParser;
+use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, LOCATION};
-use reqwest::redirect::Policy;
-use reqwest::{ClientBuilder, Method, Request, RequestBuilder, StatusCode, Url};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use reqwest::{ClientBuilder, Method, Request, RequestBuilder, StatusCode, Url, redirect::Policy};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use serde_path_to_error::Track;
-use tokio::sync::Mutex;
-use tokio::task_local;
-use tokio::time::Instant;
+use tokio::{sync::Mutex, task_local, time::Instant};
 use uuid::Uuid;
 
 use crate::errors::{Answer, Call, ProviderError, causes, is_unconnected, present};
@@ -32,7 +24,7 @@ use crate::provider::Provider;
 pub(crate) const REPEATS: usize = 3;
 
 task_local! {
-    static LOOKS: RefCell<BTreeMap<String, Result<(), (Provider, Arc<ProviderError>)>>>;
+    static HOST_REACHABILITY: RefCell<BTreeMap<String, Result<(), (Provider, Arc<ProviderError>)>>>;
 }
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -59,24 +51,24 @@ pub trait Issuer: Debug + Send + Sync {
 #[derive(Debug, Default)]
 struct Login {
     issuer: Option<(String, Arc<dyn Issuer>)>,
-    held: Mutex<Option<Grant>>,
+    cached_grant: Mutex<Option<Grant>>,
 }
 
 impl Login {
     async fn authorization(&self, provider: Provider, refused: Option<&HeaderValue>) -> Result<Option<HeaderValue>, ProviderError> {
-        let mut held = self.held.lock().await;
-        let is_over = |grant: &Grant| grant.until.is_some_and(|until| until <= Instant::now()) || refused == Some(&grant.authorization);
-        if let Some((desk, issuer)) = &self.issuer
-            && held.as_ref().is_none_or(is_over)
+        let mut cached_grant = self.cached_grant.lock().await;
+        let needs_refresh = |grant: &Grant| grant.until.is_some_and(|until| until <= Instant::now()) || refused == Some(&grant.authorization);
+        if let Some((credential_key, issuer)) = &self.issuer
+            && cached_grant.as_ref().is_none_or(needs_refresh)
         {
-            look(desk).transpose()?;
+            reachability(credential_key).transpose()?;
             let unissued = |error| match ProviderError::Unissued(Box::new(error)) {
-                error if causes(&error).any(is_unconnected) => unreached(provider, desk, error),
+                error if causes(&error).any(is_unconnected) => record_unreachable(provider, credential_key, error),
                 error => error,
             };
-            *held = Some(issuer.issue().await.map_err(unissued)?);
+            *cached_grant = Some(issuer.issue().await.map_err(unissued)?);
         }
-        Ok(held.as_ref().map(|grant| grant.authorization.clone()))
+        Ok(cached_grant.as_ref().map(|grant| grant.authorization.clone()))
     }
 }
 
@@ -98,14 +90,14 @@ impl Client {
     pub fn hosted(provider: Provider, endpoint: &str) -> Result<Self, ProviderError> { Self::new(provider, client()?, Url::parse(endpoint).map_err(ProviderError::sdk(provider, "address the API"))?) }
 
     pub fn authorized(self, scheme: &str, token: &str) -> Result<Self, ProviderError> {
-        let held = Mutex::new(Some(Grant::new(self.provider, scheme, token, None)?));
-        Ok(Self { login: Arc::new(Login { issuer: None, held }), ..self })
+        let cached_grant = Mutex::new(Some(Grant::new(self.provider, scheme, token, None)?));
+        Ok(Self { login: Arc::new(Login { issuer: None, cached_grant }), ..self })
     }
 
     #[must_use]
     pub fn issued(self, issuer: Arc<dyn Issuer>) -> Self {
-        let held = Arc::into_inner(self.login).map_or_default(|login| login.held);
-        Self { login: Arc::new(Login { issuer: Some((Uuid::new_v4().to_string(), issuer)), held }), ..self }
+        let cached_grant = Arc::into_inner(self.login).map_or_default(|login| login.cached_grant);
+        Self { login: Arc::new(Login { issuer: Some((Uuid::new_v4().to_string(), issuer)), cached_grant }), ..self }
     }
 
     pub fn url<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Url, ProviderError> {
@@ -150,22 +142,17 @@ impl Client {
     async fn exchanged(&self, client: &reqwest::Client, request: &Request, authorization: Option<&HeaderValue>, is_query: bool) -> Result<Response, ProviderError> {
         let is_safe = matches!(*request.method(), Method::GET | Method::HEAD) && request.body().is_none();
         let is_read = is_query || is_safe;
-        look(&self.host).transpose()?;
+        reachability(&self.host).transpose()?;
         let hop = async |address: &Url| {
             let mut copy = request.try_clone().ok_or_else(|| self.provider.refuse(address, "a streamed body cannot be sent again"))?;
             copy.url_mut().clone_from(address);
             copy.headers_mut().extend(authorization.map(|held| (AUTHORIZATION, held.clone())));
-            let answered = async {
-                let mut response = client.execute(copy).await?;
-                let (status, headers) = (response.status(), core::mem::take(response.headers_mut()));
-                let body = response.bytes().await.or_else(|broken| status.is_client_error().then(Bytes::new).ok_or(broken))?;
-                Ok((status, headers, body))
-            };
-            let call = Call { provider: self.provider, endpoint: Box::new(address.clone()) };
-            match answered.await {
-                Ok((status, headers, body)) => Ok(Response { call, status, headers, body }),
-                Err(source) => Err(ProviderError::Exchange { call, source }),
-            }
+            let call = || Call { provider: self.provider, endpoint: Box::new(address.clone()) };
+            let exchange_error = |source| ProviderError::Exchange { call: call(), source };
+            let mut response = client.execute(copy).await.map_err(exchange_error)?;
+            let (status, headers) = (response.status(), core::mem::take(response.headers_mut()));
+            let body = response.bytes().await.or_else(|broken| status.is_client_error().then(Bytes::new).ok_or(broken)).map_err(exchange_error)?;
+            Ok(Response { call: call(), status, headers, body })
         };
         let attempt = async || {
             let answer = hop(request.url()).await.map_err(Err)?;
@@ -178,7 +165,7 @@ impl Client {
         let is_repeatable = |failure: &reqwest::Error| is_read || Answer::of(failure).is_unsent;
         let is_due = |left: &Result<Response, ProviderError>| match left {
             Ok(_) => true,
-            Err(ProviderError::Exchange { source, .. }) => !source.is_builder() && is_repeatable(source) && !matches!(look(&self.host), Some(Err(_))),
+            Err(ProviderError::Exchange { source, .. }) => !source.is_builder() && is_repeatable(source) && !matches!(reachability(&self.host), Some(Err(_))),
             Err(_) => false,
         };
         let wait = |left: &Result<Response, ProviderError>, planned: Option<Duration>| match left.as_ref().ok().and_then(Response::retry_after) {
@@ -186,8 +173,9 @@ impl Client {
             None => planned,
         };
         match attempt.retry(ExponentialBuilder::default().with_max_times(REPEATS).with_jitter()).when(is_due).adjust(wait).await.or_else(identity) {
-            Err(ProviderError::Exchange { call, source }) if source.is_request() && is_repeatable(&source) => Err(unreached(self.provider, &self.host, ProviderError::Exchange { call, source })),
-            answer => answer.inspect(|_| reached(&self.host)),
+            Err(ProviderError::Exchange { call, source }) if source.is_request() && is_repeatable(&source) =>
+                Err(record_unreachable(self.provider, &self.host, ProviderError::Exchange { call, source })),
+            answer => answer.inspect(|_| record_reachable(&self.host)),
         }
     }
 
@@ -223,11 +211,11 @@ impl Client {
         Row: Send + 'static,
     {
         pages(self.provider, String::from(first), move |link: String| {
-            let answered = async move {
+            async move {
                 let (rows, next) = read(self.send(self.to(Method::GET, &link)?).await?.decode()?);
-                Ok((rows, Ok(next.filter(|stated| !stated.is_empty()))))
-            };
-            answered.boxed()
+                Ok((rows, next.filter(|stated| !stated.is_empty()).map(|href| self.within(&href).map(String::from)).transpose()))
+            }
+            .boxed()
         })
     }
 }
@@ -330,27 +318,29 @@ pub async fn gather<T>(rows: impl Stream<Item = Result<T, ProviderError>>) -> (V
     (held, read.err())
 }
 
-// --- [REACH]
+// --- [REACHABILITY]
 
-pub async fn look_once<T>(work: impl Future<Output = T>) -> T { LOOKS.scope(RefCell::default(), work).await }
+pub async fn look_once<T>(work: impl Future<Output = T>) -> T { HOST_REACHABILITY.scope(RefCell::default(), work).await }
 
-pub(crate) fn look(host: &str) -> Option<Result<(), ProviderError>> {
-    let found = LOOKS.try_with(|looks| looks.borrow().get(host).cloned()).unwrap_or(Some(Ok(())))?;
+pub(crate) fn reachability(host: &str) -> Option<Result<(), ProviderError>> {
+    let found = HOST_REACHABILITY.try_with(|hosts| hosts.borrow().get(host).cloned()).unwrap_or(Some(Ok(())))?;
     Some(found.map_err(|(provider, source)| ProviderError::Unreachable { provider, source }))
 }
 
-pub(crate) fn reached(host: &str) { settle(host, Ok(())); }
+pub(crate) fn record_reachable(host: &str) { record_reachability(host, Ok(())); }
 
-pub(crate) fn unreached(provider: Provider, host: &str, failure: ProviderError) -> ProviderError {
-    match look(host) {
+pub(crate) fn record_unreachable(provider: Provider, host: &str, failure: ProviderError) -> ProviderError {
+    match reachability(host) {
         Some(Err(earlier)) => earlier,
         Some(Ok(())) => failure,
         None => {
             let source = Arc::new(failure);
-            settle(host, Err((provider, Arc::clone(&source))));
+            record_reachability(host, Err((provider, Arc::clone(&source))));
             ProviderError::Unreachable { provider, source }
         }
     }
 }
 
-fn settle(host: &str, found: Result<(), (Provider, Arc<ProviderError>)>) { LOOKS.try_with(|looks| drop(looks.borrow_mut().insert(host.to_owned(), found))).unwrap_or_default(); }
+fn record_reachability(host: &str, found: Result<(), (Provider, Arc<ProviderError>)>) {
+    HOST_REACHABILITY.try_with(|hosts| drop(hosts.borrow_mut().insert(host.to_owned(), found))).unwrap_or_default();
+}

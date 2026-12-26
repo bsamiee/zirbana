@@ -2,21 +2,17 @@ use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use opentelemetry_proto::tonic::logs::v1::LogRecord;
-use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, Metric, Sum, metric};
 use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{Span, Status};
-use proptest::collection::vec;
-use proptest::prelude::*;
-use proptest::sample::select;
-use proptest::{option, property_test};
+use opentelemetry_proto::{tonic::logs::v1::LogRecord, tonic::metrics::v1::number_data_point::Value};
+use proptest::{collection::vec, option, prop_assert_eq, property_test, sample::select};
 use rstest::rstest;
 use zirbana_telemetry::Batch;
 use zirbana_telemetry::metrics::{Instrument, Point, Series, number, points};
 use zirbana_telemetry::storage::{Query, QueryKind};
 
-use crate::fixtures::{Failure, INSTRUMENTS, SECOND, at, attributes, history, line, logs, request, traces};
+use crate::fixtures::{Failure, INSTRUMENTS, SECOND, at, attributes, line, logs, request, temporary_store, traces};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -25,6 +21,8 @@ const SHOP: [(&str, &str); 1] = [("service.name", "shop")];
 fn refused() -> Batch { logs(&SHOP, vec![LogRecord { severity_number: 17, attributes: attributes(&[("release", "r7")]), ..line(1, "first\nsecond") }]) }
 
 fn late() -> Batch { traces(&SHOP, vec![Span { status: Some(Status { message: "late".to_owned(), code: StatusCode::Error.into() }), ..request(0, "/cart", 40, true) }]) }
+
+// --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [POINTS]
 
@@ -65,7 +63,7 @@ fn every_known_state_is_sent_beside_the_one_held(#[case] held: &str, #[case] exp
     assert_eq!(sent, expected.iter().map(|(state, count)| (attributes(&[("state", *state)]), Some(Value::AsInt(*count)))).collect::<Vec<_>>());
 }
 
-// --- [TESTS] ---------------------------------------------------------------------------
+// --- [DISPLAY]
 
 #[rstest]
 #[case::log_of_two_lines(QueryKind::Batches, refused(), r#"    1970-01-01T00:00:01Z · shop · ERROR · "first\nsecond" release="r7""#)]
@@ -73,7 +71,7 @@ fn every_known_state_is_sent_beside_the_one_held(#[case] held: &str, #[case] exp
 #[case::route(QueryKind::Services, late(), "  shop http GET /cart · 1 of 1 requests failed · p50 40ms, p95 40ms, p99 40ms")]
 #[tokio::test]
 async fn a_printed_record_states_what_it_holds_on_one_line(#[case] kind: QueryKind, #[case] batch: Batch, #[case] expected: &str) -> Result<(), Failure> {
-    let (_folder, store) = history()?;
+    let (_folder, store) = temporary_store()?;
     store.record(&batch, at(2), None, &[]).await?;
     let text = store.search(kind, &Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::default() }, at(2)).await?.to_string();
     assert!(text.lines().any(|held| held == expected), "{text}");

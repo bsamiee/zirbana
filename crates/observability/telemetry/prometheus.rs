@@ -1,23 +1,17 @@
-use core::iter;
-use core::num::NonZero;
-use core::ops::RangeInclusive;
-use core::time::Duration;
-use std::borrow::Cow;
-use std::collections::BTreeMap;
+use core::{iter, num::NonZero, ops::RangeInclusive, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap};
 
 use http_body_util::{BodyExt, Collected, Limited};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValue};
-use opentelemetry_proto::tonic::metrics::v1::metric::Data;
-use opentelemetry_proto::tonic::metrics::v1::summary_data_point::ValueAtQuantile;
 use opentelemetry_proto::tonic::metrics::v1::{
     AggregationTemporality, DataPointFlags, Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics,
     ScopeMetrics, Sum, Summary, SummaryDataPoint, exemplar, exponential_histogram_data_point, number_data_point,
 };
-use opentelemetry_proto::tonic::resource::v1::Resource;
-use opentelemetry_proto::transform::common::tonic::Attributes;
+use opentelemetry_proto::{tonic::metrics::v1::metric::Data, tonic::metrics::v1::summary_data_point::ValueAtQuantile};
+use opentelemetry_proto::{tonic::resource::v1::Resource, transform::common::tonic::Attributes};
 use opentelemetry_semantic_conventions::attribute::{SERVICE_INSTANCE_ID, SERVICE_NAME};
 use prometheus_scraper::borrowed::{self, BucketCount, LabelPair, MetricFamily, MetricValue, NativeHistogram};
 use prometheus_scraper::owned::{self, BucketSpan, MetricType, NativeCounts, Number, UnsignedNumber};
@@ -27,8 +21,18 @@ use reqwest::{Body, Client, StatusCode, Url};
 use tokio::task::{JoinError, spawn_blocking};
 use tokio::time::Instant;
 
-use crate::metrics::number;
-use crate::signals::{Batch, excerpt, instrumentation_scope, metric_points, text, unix_nanos};
+use crate::metrics::{metric_data_points, number};
+use crate::signals::{Batch, excerpt, instrumentation_scope, text, unix_nanos};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const FORMATS: [(&str, Format); 5] = [
+    ("application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited", Format::Protobuf),
+    ("application/openmetrics-text;version=1.0.0", Format::Text(TextFormat::OpenMetrics)),
+    ("application/openmetrics-text;version=0.0.1", Format::Text(TextFormat::OpenMetrics)),
+    ("text/plain;version=1.0.0", Format::Text(TextFormat::Prometheus)),
+    ("text/plain;version=0.0.4", Format::Text(TextFormat::Prometheus)),
+];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -85,14 +89,6 @@ pub enum SeriesFault {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const FORMATS: [(&str, Format); 5] = [
-    ("application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited", Format::Protobuf),
-    ("application/openmetrics-text;version=1.0.0", Format::Text(TextFormat::OpenMetrics)),
-    ("application/openmetrics-text;version=0.0.1", Format::Text(TextFormat::OpenMetrics)),
-    ("text/plain;version=1.0.0", Format::Text(TextFormat::Prometheus)),
-    ("text/plain;version=0.0.4", Format::Text(TextFormat::Prometheus)),
-];
-
 pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_bytes: NonZero<u64>, mut resource: Resource) -> Result<Scrape, ScrapeError> {
     let (started, [_, texts @ ..]) = (Instant::now(), &FORMATS);
     let address = endpoint.authority().rsplit('@').next().filter(|_| resource.attributes.iter().all(|held| held.key != SERVICE_INSTANCE_ID));
@@ -117,7 +113,7 @@ pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_byte
         let format = format.transpose()?;
         let exposition = body.map_err(|error| error.downcast::<reqwest::Error>().map_or(ScrapeError::Size(max_bytes.get()), |error| error.without_url().into()))?;
         let described = resource.clone();
-        Ok::<_, ScrapeError>((format, spawn_blocking(move || converted(&exposition, format, received, &described)).await?))
+        Ok::<_, ScrapeError>((format, spawn_blocking(move || convert_exposition(&exposition, format, received, &described)).await?))
     };
     Ok(match exposed(&FORMATS).await? {
         (Some(Format::Protobuf), read) if read.refused.iter().any(|lost| matches!(lost, FamilyError::Syntax(_))) => exposed(texts).await.map_or(read, |(_, stated)| stated),
@@ -125,19 +121,24 @@ pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_byte
     })
 }
 
-fn converted(exposition: &[u8], announced: Option<Format>, received: u64, resource: &Resource) -> Scrape {
+fn convert_exposition(exposition: &[u8], announced: Option<Format>, received: u64, resource: &Resource) -> Scrape {
     let format = announced.unwrap_or_else(|| Format::Text(if exposition.trim_ascii_end().ends_with(b"# EOF") { TextFormat::OpenMetrics } else { TextFormat::Prometheus }));
-    let typed = if let Format::Text(dialect) = format { declared(exposition, dialect) } else { exposition.into() };
+    let typed = if let Format::Text(dialect) = format { declare_untyped_families(exposition, dialect) } else { exposition.into() };
     let (families, malformed): (Vec<_>, Vec<_>) = parse_payload(&typed, format).partition_result();
     let (targets, families): (Vec<_>, Vec<_>) = families.into_iter().partition(|family| family.name == "target_info" || (family.name == "target" && family.r#type == MetricType::Info));
-    let targets = targets.iter().flat_map(|family| &family.metric).map(|sample| origin(sample, resource)).map(|([target, _], labels)| (target, labels)).into_group_map();
-    let (metrics, lost): (Vec<_>, Vec<_>) = families.iter().map(|family| family_metrics(family, format, received, resource)).unzip();
+    let targets = targets.iter().flat_map(|family| &family.metric).map(|sample| split_labels(sample, resource)).map(|([target, _], labels)| (target, labels)).into_group_map();
     let mut grouped = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
-    metrics.into_iter().flatten().for_each(|([target, scope], metric)| grouped.entry(target).or_default().entry(scope).or_default().push(metric));
+    let mut refused = malformed.into_iter().map(FamilyError::Syntax).collect::<Vec<_>>();
+    families.iter().for_each(|family| {
+        let (metrics, failures) = family_metrics(family, format, received, resource);
+        metrics.into_iter().for_each(|([target, scope], metric)| grouped.entry(target).or_default().entry(scope).or_default().push(metric));
+        refused.extend(failures);
+    });
     let resource_metrics = grouped.into_iter().map(|(target, scopes)| {
         let stated = iter::chain(&target, targets.get(&target).into_iter().flatten().flatten()).map(|(name, value)| (*name, *value)).collect::<BTreeMap<_, _>>();
-        let kept = resource.attributes.iter().filter(|held| !stated.contains_key(held.key.as_str())).cloned().collect::<Vec<_>>();
-        let resource = Resource { attributes: iter::chain(kept, attributes(stated)).collect(), ..resource.clone() };
+        let mut resource = resource.clone();
+        resource.attributes.retain(|attribute| !stated.contains_key(attribute.key.as_str()));
+        resource.attributes.extend(attributes(stated));
         let scope_metrics = scopes.into_iter().map(|(mut labels, held)| {
             let is_stated = !labels.is_empty();
             let [name, version, schema_url] = ["name", "version", "schema_url"].map(|label| labels.remove(label).unwrap_or_default().to_owned());
@@ -147,16 +148,16 @@ fn converted(exposition: &[u8], announced: Option<Format>, received: u64, resour
         ResourceMetrics { resource: Some(resource), scope_metrics: scope_metrics.collect(), ..ResourceMetrics::default() }
     });
     let batch = Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: resource_metrics.collect() });
-    Scrape { batch, refused: malformed.into_iter().map(FamilyError::Syntax).chain(lost.into_iter().flatten()).collect() }
+    Scrape { batch, refused }
 }
 
-fn declared(exposition: &[u8], dialect: TextFormat) -> Cow<'_, [u8]> {
+fn declare_untyped_families(exposition: &[u8], dialect: TextFormat) -> Cow<'_, [u8]> {
     let mut family = (Cow::Borrowed(""), MetricType::Untyped);
     let lines = exposition.split_inclusive(|byte| *byte == b'\n').flat_map(|line| {
         let read = str::from_utf8(line).ok().and_then(|text| text_parse_family(text, dialect).ok()).filter(|read| !read.name.is_empty());
         let unstated = read.and_then(|MetricFamily { name, r#type, metric, .. }| {
             let is_sample = !metric.is_empty();
-            let is_known = if is_sample { name.strip_prefix(&*family.0).is_some_and(|suffix| naming(family.1).2.contains(&suffix)) } else { r#type == MetricType::Untyped && name == family.0 };
+            let is_known = if is_sample { name.strip_prefix(&*family.0).is_some_and(|suffix| metric_type(family.1).2.contains(&suffix)) } else { r#type == MetricType::Untyped && name == family.0 };
             let stated = (is_sample && !is_known).then(|| format!("# TYPE {} unknown\n", serde_json::Value::from(&*name)));
             if !is_known {
                 family = (name, r#type);
@@ -168,7 +169,7 @@ fn declared(exposition: &[u8], dialect: TextFormat) -> Cow<'_, [u8]> {
     lines.collect::<Vec<_>>().concat().into()
 }
 
-const fn naming(kind: MetricType) -> (&'static str, &'static str, &'static [&'static str]) {
+const fn metric_type(kind: MetricType) -> (&'static str, &'static str, &'static [&'static str]) {
     match kind {
         MetricType::Counter => ("counter", "_total", &["", "_total", "_created"]),
         MetricType::Gauge => ("gauge", "", &[""]),
@@ -189,7 +190,7 @@ const UNITS: [&[(&str, &str)]; 4] = [
 ];
 
 fn family_metrics<'scrape>(family: &'scrape MetricFamily<'_>, format: Format, received: u64, resource: &Resource) -> (Vec<([BTreeMap<&'scrape str, &'scrape str>; 2], Metric)>, Vec<FamilyError>) {
-    let (kind, suffix, _) = naming(family.r#type);
+    let (kind, suffix, _) = metric_type(family.r#type);
     let suffix = if format == Format::Text(TextFormat::OpenMetrics) { suffix } else { "" };
     let unit = family.unit.as_deref().unwrap_or_default();
     let described = Metric {
@@ -200,14 +201,14 @@ fn family_metrics<'scrape>(family: &'scrape MetricFamily<'_>, format: Format, re
         data: None,
     };
     let converted = family.metric.iter().map(|sample| {
-        let (origin, labels) = origin(sample, resource);
-        let is_unique = stated_labels(sample).iter().map(|label| &label.name).all_unique();
+        let (origin, labels) = split_labels(sample, resource);
+        let is_unique = sample_labels(sample).iter().map(|label| &label.name).all_unique();
         let data = is_unique.ok_or(SeriesFault::Labels).and_then(|()| sample_data(&described.name, sample, received, &labels));
-        data.map(|data| (origin, data)).map_err(|fault| (fault, stated_labels(sample).iter().map(|label| (label.name.to_string(), label.value.to_string())).collect()))
+        data.map(|data| (origin, data)).map_err(|fault| (fault, sample_labels(sample).iter().map(|label| (label.name.to_string(), label.value.to_string())).collect()))
     });
     let (mut points, lost): (Vec<_>, Vec<_>) = converted.partition_result();
     points.sort_by(|(first, one), (second, other)| first.cmp(second).then(matches!(one, Data::ExponentialHistogram(_)).cmp(&matches!(other, Data::ExponentialHistogram(_)))));
-    points.dedup_by(|(origin, more), (kept, data)| origin == kept && metric_points!(held = data, next = more => { held.data_points.append(&mut next.data_points); true }, _ => false));
+    points.dedup_by(|(origin, more), (kept, data)| origin == kept && metric_data_points!(held = data, next = more => { held.data_points.append(&mut next.data_points); true }, _ => false));
     let metrics = points.into_iter().map(|(origin, data)| (origin, Metric { data: Some(data), ..described.clone() })).collect();
     let lost = lost.into_iter().into_group_map().into_iter().sorted_by_key(|(fault, _)| *fault);
     (metrics, lost.map(|(source, series)| FamilyError::Series { metric: described.name.clone(), series, source }).collect())
@@ -215,15 +216,15 @@ fn family_metrics<'scrape>(family: &'scrape MetricFamily<'_>, format: Format, re
 
 // --- [LABELS]
 
-fn stated_labels<'scrape, 'text>(sample: &'scrape borrowed::Metric<'text>) -> &'scrape [LabelPair<'text>] {
+fn sample_labels<'scrape, 'text>(sample: &'scrape borrowed::Metric<'text>) -> &'scrape [LabelPair<'text>] {
     match &sample.value {
         MetricValue::Info(info) => &info.labels,
         _ => &sample.label,
     }
 }
 
-fn origin<'scrape>(sample: &'scrape borrowed::Metric<'_>, resource: &Resource) -> ([BTreeMap<&'scrape str, &'scrape str>; 2], BTreeMap<&'scrape str, &'scrape str>) {
-    let stated = stated_labels(sample).iter().map(|label| (&*label.name, &*label.value)).filter(|(name, value)| *name != "__name__" && !value.is_empty());
+fn split_labels<'scrape>(sample: &'scrape borrowed::Metric<'_>, resource: &Resource) -> ([BTreeMap<&'scrape str, &'scrape str>; 2], BTreeMap<&'scrape str, &'scrape str>) {
+    let stated = sample_labels(sample).iter().map(|label| (&*label.name, &*label.value)).filter(|(name, value)| *name != "__name__" && !value.is_empty());
     let (scope, mut labels): (_, BTreeMap<_, _>) = stated.partition_map(|(name, value)| name.strip_prefix("otel_scope_").map_or(Either::Right((name, value)), |name| Either::Left((name, value))));
     let target = [("job", SERVICE_NAME), ("instance", SERVICE_INSTANCE_ID)].into_iter().filter_map(|(label, attribute)| Some((attribute, labels.remove(label)?)));
     ([target.filter(|(attribute, value)| text(&resource.attributes, attribute) != Some(*value)).collect(), scope], labels)
@@ -236,7 +237,7 @@ fn attributes<'label>(labels: impl IntoIterator<Item = (&'label str, &'label str
 // --- [POINTS]
 
 fn sample_data(name: &str, sample: &borrowed::Metric<'_>, received: u64, labels: &BTreeMap<&str, &str>) -> Result<Data, SeriesFault> {
-    let time = sample.timestamp.as_ref().map_or(Some(received), nanos).ok_or(SeriesFault::Time)?;
+    let time = sample.timestamp.as_ref().map_or(Some(received), timestamp_nanos).ok_or(SeriesFault::Time)?;
     let is_marker = |value: f64| value.to_bits() == 0x7FF0_0000_0000_0002;
     let aggregation_temporality = AggregationTemporality::Cumulative.into();
     let point = |value| NumberDataPoint { value: Some(value), ..NumberDataPoint::default() };
@@ -273,13 +274,13 @@ fn sample_data(name: &str, sample: &borrowed::Metric<'_>, received: u64, labels:
         }
     };
     let is_stale = measured.is_some_and(is_marker);
-    metric_points!(series = &mut data => series.data_points.iter_mut().for_each(|held| {
+    metric_data_points!(series = &mut data => series.data_points.iter_mut().for_each(|held| {
         if is_stale {
             *held = <_>::default();
         }
         held.attributes.extend(attributes(labels.iter().map(|(label, value)| (*label, *value))));
         held.time_unix_nano = time;
-        held.start_time_unix_nano = created.and_then(nanos).filter(|start| *start <= time).unwrap_or_default();
+        held.start_time_unix_nano = created.and_then(timestamp_nanos).filter(|start| *start <= time).unwrap_or_default();
         held.flags = u32::from(is_stale) * DataPointFlags::NoRecordedValueMask as u32;
     }));
     Ok(data)
@@ -297,8 +298,8 @@ fn classic_point(histogram: &borrowed::Histogram<'_>, time: u64) -> Result<Histo
     let (count, stated) = match &histogram.counts {
         BucketCount::Int { sample_count, buckets } => (*sample_count, buckets.iter().map(|held| (held.upper_bound, held.cumulative_count, held.exemplar.as_ref())).collect::<Vec<_>>()),
         BucketCount::Float { sample_count, buckets } => {
-            let counted = buckets.iter().map(|held| Ok((held.upper_bound, whole(held.cumulative_count)?, held.exemplar.as_ref())));
-            (sample_count.map(whole).transpose()?, counted.collect::<Result<_, SeriesFault>>()?)
+            let counted = buckets.iter().map(|held| Ok((held.upper_bound, integer_count(held.cumulative_count)?, held.exemplar.as_ref())));
+            (sample_count.map(integer_count).transpose()?, counted.collect::<Result<_, SeriesFault>>()?)
         }
     };
     let count = count.ok_or(SeriesFault::Count)?;
@@ -318,7 +319,9 @@ fn classic_point(histogram: &borrowed::Histogram<'_>, time: u64) -> Result<Histo
 }
 
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "Only exact nonnegative integers strictly below 2^64 are converted")]
-fn whole(value: f64) -> Result<u64, SeriesFault> { (value >= 0.0 && value < 2.0_f64.powi(u64::BITS.cast_signed()) && value.fract() == 0.0).then_some(value as u64).ok_or(SeriesFault::Fraction) }
+fn integer_count(value: f64) -> Result<u64, SeriesFault> {
+    (value >= 0.0 && value < 2.0_f64.powi(u64::BITS.cast_signed()) && value.fract() == 0.0).then_some(value as u64).ok_or(SeriesFault::Fraction)
+}
 
 const SCHEMAS: RangeInclusive<i32> = -4..=8;
 
@@ -377,10 +380,10 @@ fn exemplars<'scrape, 'text: 'scrape>(stated: impl IntoIterator<Item = &'scrape 
             _ => Either::Right((name, value)),
         });
         let [trace_id, span_id] = ["trace_id", "span_id"].map(|name| identifiers.remove(name).unwrap_or_default());
-        let time_unix_nano = held.timestamp.as_ref().and_then(nanos).unwrap_or(time);
+        let time_unix_nano = held.timestamp.as_ref().and_then(timestamp_nanos).unwrap_or(time);
         Exemplar { trace_id, span_id, filtered_attributes: attributes(others), time_unix_nano, value: Some(exemplar::Value::AsDouble(held.value)) }
     };
     stated.into_iter().map(converted).collect()
 }
 
-fn nanos(time: &owned::Timestamp) -> Option<u64> { u64::try_from(i128::from(time.seconds) * 1_000_000_000 + i128::from(time.nanos)).ok() }
+fn timestamp_nanos(time: &owned::Timestamp) -> Option<u64> { u64::try_from(i128::from(time.seconds) * 1_000_000_000 + i128::from(time.nanos)).ok() }

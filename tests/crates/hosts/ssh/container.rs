@@ -1,15 +1,10 @@
-use core::error::Error;
-use core::time::Duration;
-use std::io;
-use std::sync::Arc;
+use core::{error::Error, net::SocketAddr, num::NonZero, time::Duration};
+use std::{io, sync::Arc};
 
-use rand::rand_core::UnwrapErr;
-use rand::rngs::SysRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use zirbana_docker_tests::{docker, named};
-use zirbana_ssh::authentication::Auth;
-use zirbana_ssh::host_keys::HostKeyPolicy;
-use zirbana_ssh::{Client, ClientConfig, SshError};
+use zirbana_ssh::{Client, ClientConfig, SshError, authentication::Auth, host_keys::HostKeyPolicy};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -42,8 +37,9 @@ impl Container {
         docker(&["run", "--detach", "--name", &name, "--privileged", "--cgroupns=private", "--tmpfs=/run", "--tmpfs=/run/lock", "--tmpfs=/tmp", "--publish=127.0.0.1::22", &name], "")?;
         let login = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
         let host_key = PublicKey::from_openssh(&docker(&["exec", "--interactive", &name, "sh", "-c", ENROLL], &login.public_key().to_openssh()?)?)?;
-        let port = docker(&["port", &name, "22/tcp"], "")?.rsplit(':').next().ok_or("docker published no port")?.parse()?;
-        let options = ClientConfig::new("127.0.0.1".into(), port, "trial".into(), Auth::Key(Arc::new(login)), HostKeyPolicy { keys: vec![host_key.clone()], ..HostKeyPolicy::default() });
+        let address = docker(&["port", &name, "22/tcp"], "")?.parse::<SocketAddr>()?;
+        let policy = HostKeyPolicy { keys: vec![host_key.clone()], ..HostKeyPolicy::default() };
+        let options = ClientConfig::new(address.ip().to_string().into(), NonZero::try_from(address.port())?, "trial".into(), Auth::Key(Arc::new(login)), policy);
         let container = Self { name, options: ClientConfig { timeout: Some(Duration::from_secs(10)), ..options }, host_key };
         let client = container.connect().await?;
         Ok((container, client))
@@ -56,7 +52,7 @@ impl Container {
         self.exec(&["sh", "-c", CONFIGURE, "sh", setting, authority]).map(drop)
     }
 
-    pub fn pause(&self) -> io::Result<()> { docker(&["pause", &self.name], "").map(drop) }
-
     pub fn exec(&self, command: &[&str]) -> io::Result<String> { docker(&[&["exec", self.name.as_str()], command].concat(), "") }
+
+    pub fn pause(&self) -> io::Result<()> { docker(&["pause", &self.name], "").map(drop) }
 }

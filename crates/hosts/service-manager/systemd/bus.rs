@@ -1,7 +1,4 @@
-use core::future::ready;
-use core::iter;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{future::ready, iter, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 use std::os::fd::{BorrowedFd, OwnedFd};
@@ -9,8 +6,7 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use backon::{ExponentialBuilder, Retryable};
-use futures::future::OptionFuture;
-use futures::{FutureExt, StreamExt, future, stream};
+use futures::{FutureExt, StreamExt, future, future::OptionFuture, stream};
 use jiff::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::sleep;
@@ -28,8 +24,7 @@ use zirbana_terminal::process::{ExitStatus, Process, is_closed};
 use crate::errors::ServiceError;
 use crate::manager::{Control, Supervisor};
 use crate::status::{ActiveState, ProcessState, ServiceStatus};
-use crate::supervision::Scope;
-use crate::systemd::target;
+use crate::{supervision::Scope, systemd::install_target};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -85,9 +80,9 @@ impl Reader {
 
 #[async_trait]
 impl WriteHalf for Writer {
-    async fn sendmsg(&mut self, buffer: &[u8], _: &[BorrowedFd<'_>]) -> io::Result<usize> { unless_closed(self.0.write(buffer).await, buffer.len()) }
+    async fn sendmsg(&mut self, buffer: &[u8], _: &[BorrowedFd<'_>]) -> io::Result<usize> { ignore_closed(self.0.write(buffer).await, buffer.len()) }
 
-    async fn flush(&mut self) -> io::Result<()> { unless_closed(self.0.flush().await, ()) }
+    async fn flush(&mut self) -> io::Result<()> { ignore_closed(self.0.flush().await, ()) }
 
     async fn close(&mut self) -> io::Result<()> { self.0.shutdown().await }
 }
@@ -96,11 +91,10 @@ impl WriteHalf for Writer {
 
 #[derive(Debug, DeserializeDict, Type)]
 #[zbus(signature = "a{sv}", rename_all = "PascalCase")]
-struct Unit {
+struct UnitProperties {
     load_state: String,
     active_state: String,
-    #[zbus(rename = "UnitFileState")]
-    enrollment: String,
+    unit_file_state: String,
     fragment_path: String,
     drop_in_paths: Vec<PathBuf>,
     need_daemon_reload: bool,
@@ -121,7 +115,7 @@ struct Unit {
     last_trigger: Option<u64>,
 }
 
-impl Unit {
+impl UnitProperties {
     fn process(&self) -> ProcessState {
         match (self.main_pid.and_then(NonZero::new), self.exec_main_code, self.exec_main_status) {
             (Some(pid), ..) => ProcessState::Running { pid },
@@ -140,13 +134,13 @@ impl Unit {
     }
 }
 
-impl From<Unit> for ServiceStatus {
-    fn from(unit: Unit) -> Self {
+impl From<UnitProperties> for ServiceStatus {
+    fn from(unit: UnitProperties) -> Self {
         Self {
             process: unit.process(),
             active: Some(unit.active()),
-            since: instant(unit.inactive_exit_timestamp),
-            enabled: match unit.enrollment.as_str() {
+            since: timestamp(unit.inactive_exit_timestamp),
+            enabled: match unit.unit_file_state.as_str() {
                 "enabled" => Some(true),
                 "enabled-runtime" | "linked" | "linked-runtime" | "disabled" | "static" | "indirect" => Some(false),
                 _ => None,
@@ -155,8 +149,8 @@ impl From<Unit> for ServiceStatus {
             finished: unit.is_finished(),
             needs_reload: unit.need_daemon_reload,
             masked: unit.load_state == "masked",
-            next: unit.next_elapse.and_then(instant),
-            last: unit.last_trigger.and_then(instant),
+            next: unit.next_elapse.and_then(timestamp),
+            last: unit.last_trigger.and_then(timestamp),
             fragment: Some(unit.fragment_path).filter(|path| !path.is_empty()).map(PathBuf::from),
             drop_ins: unit.drop_in_paths,
         }
@@ -190,28 +184,28 @@ impl Bus {
                 _ => builder,
             };
             let connecting = async { ManagerProxy::builder(&routed.build().await?).cache_properties(CacheProperties::No).build().await };
-            connecting.await.map(Some).map_err(failed("answer its message interface"))
+            connecting.await.map(Some).map_err(bus_error("answer its message interface"))
         };
         let reloading = ExponentialBuilder::default().with_min_delay(Duration::from_millis(100)).with_max_times(5);
         let Some(manager) = opening.retry(reloading).when(|error| matches!(error, ServiceError::Bus { .. })).await? else { return Ok(None) };
-        let searched = manager.unit_path().await.map_err(failed("name the folders it reads units from"))?;
+        let searched = manager.unit_path().await.map_err(bus_error("name the folders it reads units from"))?;
         Ok(searched.iter().any(|read| Path::new(read) == folder).then_some(Self { manager, scope }))
     }
 
-    async fn unit(&self, unit: &str) -> Result<Option<Unit>, ServiceError> {
+    async fn unit_properties(&self, unit: &str) -> Result<Option<UnitProperties>, ServiceError> {
         let read = async {
             let manager = self.manager.inner();
             let path = format!("{}/unit/{}", manager.path(), bus_label_escape(unit));
-            manager.connection().call_method(Some(manager.destination()), path, Some("org.freedesktop.DBus.Properties"), "GetAll", &("",)).await?.body().deserialize::<Unit>()
+            manager.connection().call_method(Some(manager.destination()), path, Some("org.freedesktop.DBus.Properties"), "GetAll", &("",)).await?.body().deserialize::<UnitProperties>()
         };
         match read.await {
             Err(zbus::Error::FDO(refused)) if matches!(refused.as_ref(), fdo::Error::InvalidArgs(_)) => Ok(None),
-            read => read.map(|held| Some(held).filter(|held| held.load_state != "not-found" || held.active() != ActiveState::Inactive)).map_err(failed(format!("read {unit}"))),
+            read => read.map(|held| Some(held).filter(|held| held.load_state != "not-found" || held.active() != ActiveState::Inactive)).map_err(bus_error(format!("read {unit}"))),
         }
     }
 
-    async fn read(&self, name: &str, is_present: impl Fn(&str) -> bool) -> Result<Option<ServiceStatus>, ServiceError> {
-        let [service, timer] = units(name).map(async |unit| OptionFuture::from(is_present(&unit).then(|| self.unit(&unit))).await.transpose());
+    async fn read_status(&self, name: &str, is_present: impl Fn(&str) -> bool) -> Result<Option<ServiceStatus>, ServiceError> {
+        let [service, timer] = units(name).map(async |unit| OptionFuture::from(is_present(&unit).then(|| self.unit_properties(&unit))).await.transpose());
         let (service, timer) = future::join(service, timer).await;
         Ok(match (service?.flatten().map(ServiceStatus::from), timer?.flatten().map(ServiceStatus::from)) {
             (Some(service), Some(timer)) => Some(ServiceStatus {
@@ -226,7 +220,7 @@ impl Bus {
         })
     }
 
-    async fn job(&self, operation: &str, unit: &str, queueing: impl Future<Output = zbus::Result<OwnedObjectPath>> + Send) -> Result<(), ServiceError> {
+    async fn run_job(&self, operation: &str, unit: &str, queueing: impl Future<Output = zbus::Result<OwnedObjectPath>> + Send) -> Result<(), ServiceError> {
         let run = async {
             let ended = || zbus::Error::from(io::Error::from(ErrorKind::UnexpectedEof));
             let manager = self.manager.inner();
@@ -244,40 +238,41 @@ impl Bus {
             };
             stream::iter(earlier).chain(removed).filter_map(|signal| ready(result(signal).transpose())).next().await.unwrap_or_else(|| Err(ended()))
         };
-        let result = run.await.map_err(failed(format!("{operation} {unit}")))?;
+        let result = run.await.map_err(bus_error(format!("{operation} {unit}")))?;
         if matches!(result.as_str(), "done" | "skipped") {
             return Ok(());
         }
-        let held = self.unit(unit).await?;
-        let process = held.as_ref().map_or_default(Unit::process);
+        let held = self.unit_properties(unit).await?;
+        let process = held.as_ref().map_or_default(UnitProperties::process);
         Err(ServiceError::Job { operation: format!("{operation} {unit}"), result, process, cause: held.and_then(|held| held.result).unwrap_or_default() })
     }
 
-    async fn activated(&self, name: &str) -> Result<String, ServiceError> {
+    async fn activation_unit(&self, name: &str) -> Result<String, ServiceError> {
         let [service, timer] = units(name);
-        Ok(if self.unit(&timer).await?.is_some() { timer } else { service })
+        Ok(if self.unit_properties(&timer).await?.is_some() { timer } else { service })
     }
 
     async fn activate(&self, unit: &str, restart: bool) -> Result<(), ServiceError> {
         let (queued, mode) = (unit.to_owned(), "replace".to_owned());
-        let starting = async { if restart { self.job("restart", unit, self.manager.restart_unit(queued, mode)).await } else { self.job("start", unit, self.manager.start_unit(queued, mode)).await } };
-        let (reset, started) = future::join(self.reset(unit), starting).await;
+        let starting =
+            async { if restart { self.run_job("restart", unit, self.manager.restart_unit(queued, mode)).await } else { self.run_job("start", unit, self.manager.start_unit(queued, mode)).await } };
+        let (reset, started) = future::join(self.reset_failed(unit), starting).await;
         reset.and(started)
     }
 
-    async fn halt(&self, name: &str) -> Result<(), ServiceError> {
-        let [service, timer] = units(name).map(async |unit| self.job("stop", &unit, self.manager.stop_unit(unit.clone(), "replace".to_owned())).await);
+    async fn stop_units(&self, name: &str) -> Result<(), ServiceError> {
+        let [service, timer] = units(name).map(async |unit| self.run_job("stop", &unit, self.manager.stop_unit(unit.clone(), "replace".to_owned())).await);
         let (scheduled, running) = future::join(timer, service).await;
-        unless_absent(scheduled).and(running)
+        ignore_absence(scheduled).and(running)
     }
 
-    async fn reset(&self, unit: &str) -> Result<(), ServiceError> { unless_absent(self.manager.reset_failed_unit(unit.to_owned()).await.map_err(failed(format!("reset {unit}")))) }
+    async fn reset_failed(&self, unit: &str) -> Result<(), ServiceError> { ignore_absence(self.manager.reset_failed_unit(unit.to_owned()).await.map_err(bus_error(format!("reset {unit}")))) }
 
-    async fn enroll(&self, unit: &str) -> zbus::Result<()> {
+    async fn enable(&self, unit: &str) -> zbus::Result<()> {
         let files = vec![unit.to_owned()];
         match self.manager.enable_unit_files(files.clone(), false, true).await? {
             (true, _) => Ok(()),
-            (false, _) => self.manager.add_dependency_unit_files(files, target(Path::new(unit), self.scope).to_owned(), "Wants".to_owned(), false, true).await.map(drop),
+            (false, _) => self.manager.add_dependency_unit_files(files, install_target(Path::new(unit), self.scope).to_owned(), "Wants".to_owned(), false, true).await.map(drop),
         }
     }
 }
@@ -287,15 +282,15 @@ impl Supervisor for Bus {
     async fn services(&self, prefix: &str, _: BTreeSet<String>) -> Result<BTreeMap<String, ServiceStatus>, ServiceError> {
         let patterns = || units(&format!("{prefix}*")).into();
         let listed = future::join(self.manager.list_units_by_patterns(Vec::new(), patterns()), self.manager.list_unit_files_by_patterns(Vec::new(), patterns())).await;
-        let (loaded, files) = (listed.0.map_err(failed("list its services"))?, listed.1.map_err(failed("list its unit files"))?);
+        let (loaded, files) = (listed.0.map_err(bus_error("list its services"))?, listed.1.map_err(bus_error("list its unit files"))?);
         let files = files.iter().filter_map(|(path, _)| Path::new(path).file_name()?.to_str());
         let present = loaded.iter().map(|(unit, ..)| unit.as_str()).chain(files).collect::<BTreeSet<_>>();
         let names = present.iter().filter_map(|unit| Some(unit.rsplit_once('.')?.0)).collect::<BTreeSet<_>>();
-        let read = names.into_iter().map(async |name| self.read(name, |unit| present.contains(unit)).await.map(|status| status.map(|status| (name.to_owned(), status))));
+        let read = names.into_iter().map(async |name| self.read_status(name, |unit| present.contains(unit)).await.map(|status| status.map(|status| (name.to_owned(), status))));
         future::join_all(read).await.into_iter().filter_map(Result::transpose).collect()
     }
 
-    async fn status(&self, name: &str) -> Result<ServiceStatus, ServiceError> { Ok(self.read(name, |_| true).await?.unwrap_or_default()) }
+    async fn status(&self, name: &str) -> Result<ServiceStatus, ServiceError> { Ok(self.read_status(name, |_| true).await?.unwrap_or_default()) }
 
     async fn ended(&self, name: &str) {
         while !matches!(self.status(name).await, Ok(ServiceStatus { active: Some(ActiveState::Failed | ActiveState::Inactive), .. })) {
@@ -304,31 +299,31 @@ impl Supervisor for Bus {
     }
 
     async fn open_file_limit(&self) -> Result<Option<u64>, ServiceError> {
-        let files = self.manager.default_limit_nofile().await.map_err(failed("read its limits"))?;
+        let files = self.manager.default_limit_nofile().await.map_err(bus_error("read its limits"))?;
         Ok(Some(files).filter(|&files| files < u64::MAX))
     }
 
-    async fn reload(&self) -> Result<(), ServiceError> { self.manager.reload().await.map_err(failed("reload its units")) }
+    async fn reload(&self) -> Result<(), ServiceError> { self.manager.reload().await.map_err(bus_error("reload its units")) }
 
-    async fn start(&self, name: &str, restart: bool) -> Result<(), ServiceError> { self.activate(&self.activated(name).await?, restart).await }
+    async fn start(&self, name: &str, restart: bool) -> Result<(), ServiceError> { self.activate(&self.activation_unit(name).await?, restart).await }
 
     async fn stop(&self, name: &str, retired: bool) -> Result<(), ServiceError> {
-        unless_absent(self.halt(name).await)?;
+        ignore_absence(self.stop_units(name).await)?;
         let [service, timer] = units(name);
-        let retiring = retired.then(|| future::join3(self.reset(&timer), self.reset(&service), self.manager.clean_unit(timer.clone(), vec!["state".to_owned()])));
-        OptionFuture::from(retiring).await.map_or(Ok(()), |(scheduled, running, cleaned)| scheduled.and(running).and(unless_absent(cleaned.map_err(failed(format!("clean {timer}"))))))
+        let retiring = retired.then(|| future::join3(self.reset_failed(&timer), self.reset_failed(&service), self.manager.clean_unit(timer.clone(), vec!["state".to_owned()])));
+        OptionFuture::from(retiring).await.map_or(Ok(()), |(scheduled, running, cleaned)| scheduled.and(running).and(ignore_absence(cleaned.map_err(bus_error(format!("clean {timer}"))))))
     }
 
     async fn control(&self, name: &str, action: Control) -> Result<(), ServiceError> {
         let [service, _] = units(name);
         match action {
             Control::Start | Control::Restart => self.activate(&service, action == Control::Restart).await,
-            Control::Signal(signal) => self.manager.kill_unit(service.clone(), "main".to_owned(), signal as i32).await.map_err(failed(format!("signal {service}"))),
-            Control::Stop => self.halt(name).await,
+            Control::Signal(signal) => self.manager.kill_unit(service.clone(), "main".to_owned(), signal as i32).await.map_err(bus_error(format!("signal {service}"))),
+            Control::Stop => self.stop_units(name).await,
             Control::Enable | Control::Disable => {
-                let unit = self.activated(name).await?;
-                let enrolled = if action == Control::Enable { self.enroll(&unit).await } else { self.manager.disable_unit_files(vec![unit.clone()], false).await.map(drop) };
-                enrolled.map_err(failed(format!("change the enrollment of {unit} in {} scope", self.scope)))?;
+                let unit = self.activation_unit(name).await?;
+                let changed = if action == Control::Enable { self.enable(&unit).await } else { self.manager.disable_unit_files(vec![unit.clone()], false).await.map(drop) };
+                changed.map_err(bus_error(format!("change enablement of {unit} in {} scope", self.scope)))?;
                 self.reload().await
             }
         }
@@ -339,9 +334,9 @@ impl Supervisor for Bus {
 
 fn units(name: &str) -> [String; 2] { ["service", "timer"].map(|kind| format!("{name}.{kind}")) }
 
-fn failed(operation: impl Into<String>) -> impl FnOnce(zbus::Error) -> ServiceError { move |error| ServiceError::Bus { operation: operation.into(), error: Box::new(error) } }
+fn bus_error(operation: impl Into<String>) -> impl FnOnce(zbus::Error) -> ServiceError { move |error| ServiceError::Bus { operation: operation.into(), error: Box::new(error) } }
 
-fn unless_absent(outcome: Result<(), ServiceError>) -> Result<(), ServiceError> {
+fn ignore_absence(outcome: Result<(), ServiceError>) -> Result<(), ServiceError> {
     let is_absent = |name: &str| matches!(name, "org.freedesktop.systemd1.NoSuchUnit" | "org.freedesktop.systemd1.NothingToClean");
     match outcome {
         Err(ServiceError::Bus { error, .. }) if matches!(error.as_ref(), zbus::Error::MethodError(name, ..) if is_absent(name.as_str())) => Ok(()),
@@ -349,6 +344,6 @@ fn unless_absent(outcome: Result<(), ServiceError>) -> Result<(), ServiceError> 
     }
 }
 
-fn unless_closed<Written>(outcome: io::Result<Written>, written: Written) -> io::Result<Written> { outcome.or_else(|closed| is_closed(&closed).then_some(written).ok_or(closed)) }
+fn ignore_closed<Written>(outcome: io::Result<Written>, written: Written) -> io::Result<Written> { outcome.or_else(|closed| is_closed(&closed).then_some(written).ok_or(closed)) }
 
-fn instant(microseconds: u64) -> Option<Timestamp> { i64::try_from(microseconds).ok().and_then(|time| Timestamp::from_microsecond(time).ok()).filter(|time| *time > Timestamp::UNIX_EPOCH) }
+fn timestamp(microseconds: u64) -> Option<Timestamp> { i64::try_from(microseconds).ok().and_then(|time| Timestamp::from_microsecond(time).ok()).filter(|time| *time > Timestamp::UNIX_EPOCH) }

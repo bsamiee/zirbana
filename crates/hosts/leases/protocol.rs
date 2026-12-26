@@ -5,17 +5,16 @@ use bytes::BytesMut;
 use futures::{Stream, StreamExt};
 use jsonrpsee_types::error::{OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG};
 use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id, InvalidRequest, Request, Response, ResponsePayload, TwoPointZero};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::{RawValue, to_raw_value};
 use tokio_util::codec::{Decoder, Encoder, LinesCodec, LinesCodecError};
 
-use crate::{LeaseError, Refusal};
+use crate::{Handle, LeaseError, LeaseKey, Refusal, ReleaseMode};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const FRAME_LIMIT: NonZero<usize> = NonZero::<usize>::MIN.saturating_add((1 << 20) - 1);
-pub(crate) const PENDING: NonZero<usize> = NonZero::<usize>::MIN.saturating_add((1 << 10) - 1);
+pub(crate) const DEFAULT_FRAME_LIMIT: NonZero<usize> = NonZero::new(1 << 20).unwrap();
+pub(crate) const DEFAULT_MAX_PENDING: NonZero<usize> = NonZero::new(1 << 10).unwrap();
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,7 +26,8 @@ pub(crate) enum Method {
     Release,
     Status,
     Ping,
-    Fixture,
+    #[strum(serialize = "fixture")]
+    Acquire,
     #[strum(serialize = "$/cancel")]
     Cancel,
 }
@@ -42,6 +42,28 @@ pub(crate) struct Incoming<'line> {
     pub(crate) method: Cow<'line, str>,
     #[serde(borrow, default)]
     pub(crate) params: Option<&'line RawValue>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Hold {
+    pub(crate) key: LeaseKey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ttl_ms: Option<NonZero<u64>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReleaseShared {
+    pub(crate) key: LeaseKey,
+    #[serde(default)]
+    pub(crate) mode: ReleaseMode,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReleaseExclusive {
+    pub(crate) handle: Handle,
 }
 
 #[derive(Debug)]

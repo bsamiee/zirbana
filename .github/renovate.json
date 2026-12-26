@@ -7,7 +7,7 @@
     {
       "customType": "regex",
       "managerFilePatterns": [
-        "crates/*/*/images.toml"
+        "crates/*/*/**/images.toml"
       ],
       "matchStrings": [
         "\"(?<depName>[^:\"\\s]+):(?<currentValue>[^@\"]+)@(?<currentDigest>sha256:[0-9a-f]+)\""

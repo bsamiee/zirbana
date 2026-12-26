@@ -1,16 +1,13 @@
-use core::net::IpAddr;
-use core::num::NonZero;
+use core::{net::IpAddr, num::NonZero};
 
 use futures::future::{OptionFuture, join};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zirbana::environment::Environment;
-use zirbana::machine::Machine;
 use zirbana::machine::assets::{AddressFamily, Asset, DiskPlacement, DiskSlot, ReservedAddress};
-use zirbana::names::Name;
-use zirbana::quantities::Size;
 use zirbana::reference::{self, Id, Kind, Origin, Segment};
+use zirbana::{environment::Environment, machine::Machine};
+use zirbana::{names::Name, quantities::Size};
 use zirbana_accounts::{Lookup, Observation, ProviderError, Recorded, is_same};
 use zirbana_compute::addresses::{self, Address};
 use zirbana_compute::disks::{self, Disk, Image, Placement, Snapshot};
@@ -20,12 +17,17 @@ use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::supplier::Native;
 
 use crate::accounts::compute::kind;
-use crate::accounts::providers::{Account, Stocked};
+use crate::accounts::providers::{Account, ComputeResource};
 use crate::accounts::{Accounts, AssetDetails};
-use crate::changes::{joined, stated};
+use crate::changes::{overlay, resource_settings};
 use crate::inventory::each;
 use crate::suppliers::{Identities, obtain};
 use crate::{DeploymentError, state};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ATTACHMENT: &str = "attachment";
+const OBSERVED: &str = "observed";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -133,7 +135,7 @@ impl<'definition> AssetWork<'definition> {
     }
 
     async fn quotas(&self) -> Vec<Result<Quota, ProviderError>> {
-        let read = async |order: Order<'_>| self.provider.stock().quotas(order, Timestamp::now()).await.unwrap_or_else(|error| vec![Err(error)]);
+        let read = async |order: Order<'_>| self.provider.compute().quotas(order, Timestamp::now()).await.unwrap_or_else(|error| vec![Err(error)]);
         match self.asset {
             Asset::Disk(disk) if let Some(Size(bytes)) = disk.size => read(Order::Disk(disks::Request { bytes, kind: kind(disk).as_ref(), snapshot: None })).await,
             Asset::Snapshot(_) => read(Order::Snapshot).await,
@@ -213,7 +215,7 @@ impl<'definition> AssetWork<'definition> {
         Ok(state::object(step, &held, origin)?.with(OBSERVED, &found.observed)?)
     }
 
-    async fn obtained<T: Native + Stocked>(
+    async fn obtained<T: Native + ComputeResource>(
         &self,
         step: &mut Step<'_, reference::Address, DeploymentError>,
         create: impl AsyncFnOnce(&mut Step<'_, reference::Address, DeploymentError>) -> Result<Observation<T>, DeploymentError>,
@@ -289,13 +291,9 @@ impl<'definition> AssetWork<'definition> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const ATTACHMENT: &str = "attachment";
-
 fn attached(address: &reference::Address, state: &state::Snapshot) -> Result<Option<Attached>, DeploymentError> { state.output(&address.child(Segment::Attachment), ATTACHMENT) }
 
 fn target(asset: Asset<'_>) -> Option<&Id<{ Kind::Machine }>> { if let Asset::Image(_) = asset { asset.machine() } else { asset.attachment() } }
-
-const OBSERVED: &str = "observed";
 
 pub(crate) fn reserved<'stated>(environment: &'stated Environment, machine: &'stated Id<{ Kind::Machine }>) -> impl Iterator<Item = reference::Address> + 'stated {
     environment.assets().filter(move |asset| matches!(asset, Asset::Address(_)) && asset.attachment() == Some(machine)).map(Asset::address)
@@ -307,7 +305,7 @@ pub(crate) fn acquired_ip(state: &state::Snapshot, address: &reference::Address)
 
 pub(crate) fn work(asset: Asset<'_>, environment: &Environment) -> Result<Value, serde_json::Error> {
     let location = asset.machine().and_then(|id| environment.machines.iter().find(|machine| machine.id == *id)).and_then(|machine| machine.capacity.provider_scope());
-    Ok(joined(stated(&asset, &["id", "aliases", "protect"])?, json!({ "location": serde_json::to_value(location)? })))
+    Ok(overlay(resource_settings(&asset, &["id", "aliases", "protect"])?, json!({ "location": serde_json::to_value(location)? })))
 }
 
 pub(crate) async fn observe(environment: &Environment, accounts: &Accounts, state: &state::Snapshot, bound: NonZero<usize>) -> Vec<(reference::Address, Result<Observed, DeploymentError>)> {

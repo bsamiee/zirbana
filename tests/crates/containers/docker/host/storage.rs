@@ -4,12 +4,9 @@ use futures::{StreamExt, TryStreamExt};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use tokio::time::timeout;
-use zirbana_docker::containers::exec::Limits;
-use zirbana_docker::expiry::Lifetime;
-use zirbana_docker::projects::plan::Plan;
-use zirbana_docker::{ContainerSpec, Docker, DockerError};
+use zirbana_docker::{ContainerSpec, Docker, DockerError, containers::exec::Limits, expiry::Lifetime, projects::plan::Plan};
 
-use crate::{BOUND, ENDING, ORDERS, Outcome, STORED, changes, echoing, engine, imported, orders, project, refusal, shown, stated};
+use crate::{BOUND, ENDING, ORDERS, Outcome, STORED, changes, echoing, engine, images::imported, orders, project, refusal, shown, with_settings};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -18,7 +15,7 @@ async fn volumes(engine: &Docker, id: &str) -> Outcome<Vec<String>> { Ok(engine.
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn data_in_the_volume_of_an_image_outlives_each_new_version() -> Outcome<()> {
+async fn image_volume_data_survives_renames_and_mount_path_changes() -> Outcome<()> {
     let (engine, project) = (engine()?, project("storage")?);
     let storing = async |version: &str, path| Outcome::Ok(imported(&engine, &format!("{}/{version}", project.namespace), &[path]).await?.1.reference());
     let first = ContainerSpec { image: storing("first", "/data").await?, started: false, ..echoing(&project, "store") };
@@ -45,7 +42,7 @@ async fn data_in_the_volume_of_an_image_outlives_each_new_version() -> Outcome<(
 }
 
 #[tokio::test]
-async fn a_container_starts_after_the_one_that_leaves_released_what_both_store_in() -> Outcome<()> {
+async fn a_successor_starts_after_its_predecessor_releases_shared_storage() -> Outcome<()> {
     let (engine, project) = (engine()?, project("storage")?);
     let volume = project.container_name("data");
     let mounted = json!({ "Mounts": [{ "Type": "volume", "Source": volume, "Target": "/data" }] });
@@ -61,7 +58,7 @@ async fn a_container_starts_after_the_one_that_leaves_released_what_both_store_i
     let runs = async {
         for (name, storage) in versions {
             let body = json!({ "Entrypoint": ["sh", "-c", "trap '' TERM; sleep 600"], "StopTimeout": 3, "HostConfig": storage });
-            let spec = stated(ContainerSpec { identity: "store".to_owned(), ..echoing(&project, name) }, &body)?;
+            let spec = with_settings(ContainerSpec { identity: "store".to_owned(), ..echoing(&project, name) }, body)?;
             let observed = engine.observe_project(&project, BOUND).await.map_err(shown)?;
             engine.apply_plan(&project, Plan::new(&project, &[spec], &[], &observed)?, BOUND).await.map_err(shown)?;
         }
@@ -74,12 +71,12 @@ async fn a_container_starts_after_the_one_that_leaves_released_what_both_store_i
 }
 
 #[tokio::test]
-async fn a_removed_container_leaves_its_volume_for_the_one_that_states_it_and_one_that_ends_takes_it() -> Outcome<()> {
+async fn removal_keeps_named_volumes_and_deletes_temporary_volumes() -> Outcome<()> {
     let (engine, project) = (engine()?, project("storage")?);
     let image = imported(&engine, &format!("{}/stores", project.namespace), &["/data/"]).await?.1.reference();
     let [dropped, named, ended, single] = ["dropped", "named", "ended", "single"].map(|name| ContainerSpec { image: image.clone(), started: false, ..echoing(&project, name) });
     let labels = Lifetime::new(SignedDuration::from_hours(1), false)?.labels(&project.namespace, Timestamp::now());
-    let ended = stated(ended, &json!({ "Labels": labels }))?;
+    let ended = with_settings(ended, json!({ "Labels": labels }))?;
     let stored = async |id: String| Outcome::Ok((volumes(&engine, &id).await?.pop().ok_or("the container stores in no volume")?, id));
     let [dropped_first, named_first] = [stored(engine.converge(&dropped).await.map_err(shown)?).await?, stored(engine.converge(&named).await.map_err(shown)?).await?];
     let [ended_first, single_first] = [stored(engine.converge(&ended).await.map_err(shown)?).await?, stored(engine.create(&single).await?).await?];
@@ -95,11 +92,11 @@ async fn a_removed_container_leaves_its_volume_for_the_one_that_states_it_and_on
     }
     assert_eq!(left, [(false, true), (false, true), (false, false), (false, false)], "whether container and volume stand after a plan without it, a removal by ID, its deadline and its only run");
     let mounted = json!({ "HostConfig": { "Mounts": [{ "Type": "volume", "Source": dropped_first.0, "Target": "/data" }] } });
-    let returned = stated(ContainerSpec { name: project.container_name("returned"), ..dropped }, &mounted)?;
+    let returned = with_settings(ContainerSpec { name: project.container_name("returned"), ..dropped }, mounted)?;
     let again = engine.converge(&returned).await.map_err(shown)?;
     assert_eq!(volumes(&engine, &again).await?, [dropped_first.0.as_str()], "the container returns to the volume its caller mounts by name");
     for covering in [json!({ "Binds": ["/tmp:/data"] }), json!({ "Tmpfs": { "/data": "" } })] {
-        let covered = engine.converge(&stated(returned.clone(), &json!({ "HostConfig": covering }))?).await.map_err(shown)?;
+        let covered = engine.converge(&with_settings(returned.clone(), json!({ "HostConfig": covering }))?).await.map_err(shown)?;
         assert_eq!(volumes(&engine, &covered).await?, [""; 0], "a version that mounts {covering} at the path of the volume");
     }
     for (volume, _) in all {

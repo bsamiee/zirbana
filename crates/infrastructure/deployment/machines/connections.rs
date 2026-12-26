@@ -1,17 +1,10 @@
-use core::iter;
-use core::net::IpAddr;
-use core::num::NonZero;
-use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::io;
-use std::path::Path;
-use std::sync::Arc;
+use core::{iter, net::IpAddr, num::NonZero};
+use std::{borrow::Cow, collections::BTreeMap, io, path::Path, sync::Arc};
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
-use russh::Preferred;
-use russh::keys::agent::AgentIdentity;
 use russh::keys::{Certificate, PublicKey};
+use russh::{Preferred, keys::agent::AgentIdentity};
 use secrecy::SecretString;
 use tokio::sync::{Mutex, OnceCell};
 use tokio::time::timeout;
@@ -23,15 +16,11 @@ use zirbana_accounts::Observation;
 use zirbana_compute::machines::{self, PowerState};
 use zirbana_docker::Project;
 use zirbana_ssh::authentication::{Auth, agent_identities, private_key};
-use zirbana_ssh::host_keys::HostKeyPolicy;
-use zirbana_ssh::{Client, ClientConfig, ConnectionGroup, SshError};
+use zirbana_ssh::{Client, ClientConfig, ConnectionGroup, SshError, host_keys::HostKeyPolicy};
 
-use crate::DeploymentError;
-use crate::accounts::Accounts;
-use crate::accounts::credentials::machine_variable;
 use crate::machines::servers::{located, unsupported};
-use crate::state::Snapshot;
-use crate::suppliers::Identities;
+use crate::{DeploymentError, accounts::Accounts, accounts::credentials::machine_variable};
+use crate::{state::Snapshot, suppliers::Identities};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -90,7 +79,7 @@ impl<'environment> Connections<'environment> {
         (observed.power == PowerState::Running).ok_or_else(|| unsupported(machine, format!("server {reference} is {}", observed.state)))?;
         let policy = login(machine)?;
         let account = self.accounts.compute(&machine.capacity, None).await?;
-        let user = account.stock().user(instance, &self.public_key(machine).await?).await?.map(|user| user.parse::<UserName>()).transpose()?;
+        let user = account.compute().user(instance, &self.public_key(machine).await?).await?.map(|user| user.parse::<UserName>()).transpose()?;
         let is_routable = |ip: &IpAddr| {
             let is_link_local = match ip {
                 IpAddr::V4(ip) => ip.is_link_local(),

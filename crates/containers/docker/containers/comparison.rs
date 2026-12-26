@@ -8,9 +8,10 @@ use itertools::Itertools;
 use oci_spec::image::Digest;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use zirbana_registry::canonical_digest;
 
 use crate::containers::ports::requested;
-use crate::containers::{ContainerSpec, fingerprint, labels};
+use crate::containers::{ContainerSpec, labels};
 use crate::errors::{DockerError, decode};
 use crate::projects::Label;
 
@@ -83,17 +84,17 @@ impl ContainerSpec {
 
     fn setting_changes(&self, held: &ContainerInspectResponse) -> Result<Vec<String>, DockerError> {
         let stated = fields(&self.image.digest, &self.request())?;
-        let live = sections(held.image.as_deref(), &held.config, held.host_config.as_ref())?;
+        let live = serialized_settings(held.image.as_deref(), &held.config, held.host_config.as_ref())?;
         let inherits_command = self.body.entrypoint.as_ref().is_none_or(Vec::is_empty);
         let differs = |field: &str| {
             let [stated, live] = [&stated, &live].map(|settings| settings.get(field).unwrap_or(&Value::Null));
             match field.split_once("Config.").map_or(field, |(_, name)| name) {
                 "CpuPercent" | "Env" | "ExposedPorts" | "Labels" | "Links" | "MemorySwappiness" | "NetworkingConfig" | "OomKillDisable" | "PortBindings" => false,
-                "MaskedPaths" | "ReadonlyPaths" | "ShmSize" if empty(stated) => false,
-                "Cmd" if inherits_command && empty(stated) => false,
+                "MaskedPaths" | "ReadonlyPaths" | "ShmSize" if is_empty_setting(stated) => false,
+                "Cmd" if inherits_command && is_empty_setting(stated) => false,
                 "Entrypoint" if stated.is_null() => false,
-                "Cmd" | "Entrypoint" | "Shell" => stated != live && !(empty(stated) && empty(live)),
-                "Healthcheck" => stated.as_object().into_iter().flatten().any(|(key, setting)| !empty(setting) && live.get(key) != Some(setting)),
+                "Cmd" | "Entrypoint" | "Shell" => stated != live && !(is_empty_setting(stated) && is_empty_setting(live)),
+                "Healthcheck" => stated.as_object().into_iter().flatten().any(|(key, setting)| !is_empty_setting(setting) && live.get(key) != Some(setting)),
                 "LogConfig" | "Ulimits" | "Volumes" => !agrees(stated, live),
                 _ => !agrees(stated, live) || extends(stated, live),
             }
@@ -103,7 +104,7 @@ impl ContainerSpec {
 
     fn changes_environment(&self, held: &ContainerInspectResponse) -> Result<bool, DockerError> {
         let (stated, live) = (self.body.env.as_deref(), held.config.as_ref().and_then(|config| config.env.as_deref()));
-        let is_own = |entry: &str| states(stated, entry) && !self.provenance.variables.contains_key(variable(entry));
+        let is_own = |entry: &str| declares_variable(stated, entry) && !self.provenance.variables.contains_key(variable(entry));
         let [wanted, current] = [stated, live].map(|entries| entries.into_iter().flatten().filter(|entry| is_own(entry)));
         let supplied = self.project.namespace.value(labels(held), Label::Inherited);
         let is_supplied = supplied.map(|supplied| fingerprint(&inherited(live, stated)).map(|digest| supplied == digest)).transpose()?;
@@ -113,15 +114,17 @@ impl ContainerSpec {
 
 // --- [FIELDS]
 
+pub(super) fn fingerprint(value: &impl Serialize) -> Result<String, DockerError> { Ok(canonical_digest(value)?.digest().to_owned()) }
+
 pub(super) fn fields(image: &Digest, body: &ContainerCreateBody) -> Result<BTreeMap<String, Value>, DockerError> {
     let mut config = ContainerCreateBody { image: None, labels: None, host_config: None, ..body.clone() };
     config.networking_config.iter_mut().flat_map(|config| config.endpoints_config.iter_mut().flat_map(HashMap::values_mut)).for_each(|endpoint| endpoint.network_id = None);
     let labelled = body.labels.iter().flat_map(HashMap::keys).collect::<BTreeSet<_>>();
     let labelled = (!labelled.is_empty()).then(|| ("Config.Labels".to_owned(), json!(labelled)));
-    Ok(sections(Some(image.as_ref()), &config, body.host_config.as_ref())?.into_iter().chain(labelled).collect())
+    Ok(serialized_settings(Some(image.as_ref()), &config, body.host_config.as_ref())?.into_iter().chain(labelled).collect())
 }
 
-fn sections(image: Option<&str>, config: &impl Serialize, host: Option<&HostConfig>) -> Result<BTreeMap<String, Value>, DockerError> {
+fn serialized_settings(image: Option<&str>, config: &impl Serialize, host: Option<&HostConfig>) -> Result<BTreeMap<String, Value>, DockerError> {
     let limits = object(&host.map(limits))?;
     let host = object(&host)?.into_iter().filter(|(field, _)| !limits.contains_key(field)).map(|(field, value)| (format!("HostConfig.{field}"), value));
     let config = object(config)?.into_iter().map(|(field, value)| (format!("Config.{field}"), value));
@@ -138,10 +141,10 @@ fn object(settings: &impl Serialize) -> Result<Map<String, Value>, DockerError> 
 // --- [ENVIRONMENT]
 
 pub(super) fn inherited<'env>(environment: Option<&'env [String]>, stated: Option<&[String]>) -> BTreeSet<&'env String> {
-    environment.into_iter().flatten().filter(|entry| !states(stated, entry)).collect()
+    environment.into_iter().flatten().filter(|entry| !declares_variable(stated, entry)).collect()
 }
 
-fn states(stated: Option<&[String]>, entry: &str) -> bool { stated.into_iter().flatten().any(|own| variable(own) == variable(entry)) }
+fn declares_variable(stated: Option<&[String]>, entry: &str) -> bool { stated.into_iter().flatten().any(|own| variable(own) == variable(entry)) }
 
 pub(super) fn variable(entry: &str) -> &str { entry.split_once('=').map_or(entry, |(name, _)| name) }
 
@@ -150,17 +153,18 @@ pub(super) fn variable(entry: &str) -> &str { entry.split_once('=').map_or(entry
 pub(crate) fn agrees(stated: &Value, live: &Value) -> bool {
     match (stated, live) {
         (Value::Null, _) => true,
-        (_, Value::Null) => empty(stated),
+        (_, Value::Null) => is_empty_setting(stated),
         (Value::String(text), _) if text.is_empty() => true,
         (Value::String(stated), Value::String(live)) => stated == live || is_rewritten(stated, live),
-        (Value::Object(stated), Value::Object(live)) => stated.iter().all(|(key, value)| live.get(key).map_or_else(|| empty(value), |live| agrees(value, live))),
+        (Value::Object(stated), Value::Object(live)) => stated.iter().all(|(key, value)| live.get(key).map_or_else(|| is_empty_setting(value), |live| agrees(value, live))),
         (Value::Array(stated), Value::Array(live)) => stated.iter().all(|value| live.iter().any(|live| agrees(value, live))),
         _ => stated == live,
     }
 }
 
 fn extends(stated: &Value, live: &Value) -> bool {
-    let is_supplied = |entry: &Value| empty(entry) || entry.pointer("/VolumeOptions/NoCopy") == Some(&Value::Bool(true)) || entry.as_str().is_some_and(|option| option.starts_with("label="));
+    let is_supplied =
+        |entry: &Value| is_empty_setting(entry) || entry.pointer("/VolumeOptions/NoCopy") == Some(&Value::Bool(true)) || entry.as_str().is_some_and(|option| option.starts_with("label="));
     match live {
         Value::Bool(is_set) => *is_set && stated.is_null(),
         Value::Array(entries) => entries.iter().any(|entry| !is_supplied(entry) && !stated.as_array().into_iter().flatten().any(|stated| agrees(stated, entry))),
@@ -176,12 +180,12 @@ fn is_rewritten(stated: &str, live: &str) -> bool {
         || Path::new(stated).normalize_lexically().is_ok_and(|path| path == Path::new(live))
 }
 
-fn empty(value: &Value) -> bool {
+fn is_empty_setting(value: &Value) -> bool {
     match value {
         Value::Null | Value::Bool(false) => true,
         Value::String(text) => text.is_empty(),
-        Value::Array(items) => items.iter().all(empty),
-        Value::Object(entries) => entries.values().all(empty),
+        Value::Array(items) => items.iter().all(is_empty_setting),
+        Value::Object(entries) => entries.values().all(is_empty_setting),
         _ => value.as_i64() == Some(0),
     }
 }
@@ -223,13 +227,12 @@ fn limit_changes(wanted: &HostConfig, held: &HostConfig) -> Result<(Vec<String>,
         _ => limit.saturating_mul(2),
     });
     let update = ContainerUpdateBody { memory_swap: wanted.memory_swap.filter(|&limit| limit != 0).or(default), ..limits(wanted) };
-    let [stated, live] = [object(&update)?, object(&limits(held))?].map(|limits| limits.into_iter().filter(|(_, limit)| !empty(limit)).collect::<Map<_, _>>());
+    let [stated, live] = [object(&update)?, object(&limits(held))?].map(|limits| limits.into_iter().filter(|(_, limit)| !is_empty_setting(limit)).collect::<Map<_, _>>());
     let changed = stated.keys().chain(live.keys()).unique().filter(|field| stated.get(*field) != live.get(*field)).collect::<Vec<_>>();
-    let devices = |limits: Option<&Value>| limits.and_then(Value::as_array).into_iter().flatten().map(|device| device["Path"].clone()).collect::<Vec<_>>();
     let applies = |field: &str| match stated.get(field) {
         None => false,
         Some(limit) if field == "MemorySwap" => *limit != UNLIMITED,
-        limit => devices(live.get(field)).iter().all(|path| devices(limit).contains(path)),
+        Some(limit) => live.get(field).and_then(Value::as_array).into_iter().flatten().all(|device| limit.as_array().into_iter().flatten().any(|candidate| candidate["Path"] == device["Path"])),
     };
     let fixed = changed.iter().filter(|field| !applies(field)).map(|field| format!("HostConfig.{field}")).collect();
     Ok((fixed, (!changed.is_empty()).then_some(update)))

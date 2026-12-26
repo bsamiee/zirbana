@@ -1,15 +1,11 @@
-use core::any::Any;
-use core::fmt;
-use core::net::IpAddr;
-use core::num::NonZero;
+use core::{any::Any, fmt, net::IpAddr, num::NonZero};
 
 use bytesize::ByteSize;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::http::stated;
-use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing, is_same};
+use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing, http::stated, is_same};
 
-use crate::disks::{DiskKind, is_busy};
+use crate::disks::{DiskKind, is_pending};
 use crate::hardware::Hardware;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -57,7 +53,7 @@ impl Resource for Machine {
             (_, PowerState::Deleting | PowerState::Deleted) => Standing::Refused(Refusal::State("it is being deleted")),
             (Change::Power(Power::Off | Power::Cut), PowerState::Unknown) if found.failure.is_some() => Standing::Settled,
             (Change::Power(Power::Cut), PowerState::Starting | PowerState::Running | PowerState::Stopping | PowerState::Halted | PowerState::Suspended) => Standing::Differs,
-            (_, power) if power.is_settled() && is_busy(found) => Standing::Underway,
+            (_, power) if power.is_settled() && is_pending(found) => Standing::Underway,
             (Change::Retain(disposition), _) if found.observed.disks.iter().all(|disk| disk.retention == disposition.for_disk(disk)) => Standing::Settled,
             (Change::Resize(size), _) if size.matches(&found.observed, provider) => Standing::Settled,
             (Change::Power(Power::On), PowerState::Running) | (Change::Power(Power::Off | Power::Cut), PowerState::Stopped) => Standing::Settled,
@@ -75,7 +71,7 @@ impl Resource for Machine {
         match found.observed.power {
             PowerState::Deleted => Standing::Settled,
             PowerState::Deleting | PowerState::Stopping => Standing::Underway,
-            PowerState::Stopped if is_busy(found) => Standing::Underway,
+            PowerState::Stopped if is_pending(found) => Standing::Underway,
             PowerState::Stopped => Standing::Differs,
             PowerState::Starting | PowerState::Running | PowerState::Halted | PowerState::Suspended if found.observed.removal != Removal::Stopped => Standing::Differs,
             PowerState::Unknown if found.failure.is_some() => Standing::Differs,
@@ -156,7 +152,7 @@ impl<'input> Request<'input> {
     }
 
     #[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "incus"))]
-    pub(crate) fn joins(&self, provider: Provider, declared: Option<&'input str>, attached: fn(&NetworkAttachment) -> &str) -> Result<Option<&'input str>, ProviderError> {
+    pub(crate) fn resolve_network_reference(&self, provider: Provider, declared: Option<&'input str>, attached: fn(&NetworkAttachment) -> &str) -> Result<Option<&'input str>, ProviderError> {
         let names = |one: &str, other: &str| one.rsplit('/').zip(other.rsplit('/')).all(|(left, right)| is_same(provider, left, right));
         match (declared, self.network.map(attached)) {
             (Some(declared), Some(prepared)) if !names(declared, prepared) => Err(provider.refuse(declared, "the declared network differs from the prepared one")),
@@ -174,12 +170,12 @@ impl<'input> Request<'input> {
                 "sudo": "ALL=(ALL) NOPASSWD:ALL",
                 "ssh_authorized_keys": [self.public_key]
             }],
-            "runcmd": self.listens().map(|script| [script]),
+            "runcmd": self.ssh_port_script().map(|script| [script]),
         }));
         format!("#cloud-config\n{settings}\n")
     }
 
-    pub(crate) fn listens(&self) -> Option<String> {
+    pub(crate) fn ssh_port_script(&self) -> Option<String> {
         let port = self.port?;
         Some(format!(
             r"echo '(allow sshd_t port_type (tcp_socket (name_bind)))' > /run/sshd-port.cil

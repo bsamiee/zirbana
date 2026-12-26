@@ -1,7 +1,4 @@
-use core::fmt;
-use core::ops::Range;
-use core::str::FromStr;
-use core::time::Duration;
+use core::{fmt, ops::Range, str::FromStr, time::Duration};
 use std::collections::BTreeSet;
 
 use itertools::Itertools;
@@ -9,8 +6,9 @@ use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::Serialize;
 
-use crate::alerts::{Alert, duration, rule};
-use crate::probes::{CheckResult, Interval, InvalidSetting, ProbeIdentity, shown};
+use crate::alerts::{Alert, parse_rule};
+use crate::probes::{CheckResult, InvalidSetting, ProbeIdentity};
+use crate::timing::{Interval, format_duration, parse_duration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -26,7 +24,7 @@ pub struct ServiceLevelObjective {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
-#[display("{name}={budget}:{}:{}", shown(*short), shown(*long))]
+#[display("{name}={budget}:{}:{}", format_duration(*short), format_duration(*long))]
 pub struct BurnRateRule {
     pub name: String,
     #[serde(with = "rust_decimal::serde::float")]
@@ -39,9 +37,9 @@ impl FromStr for BurnRateRule {
     type Err = InvalidSetting;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        rule(text, "name=budget:short-window:long-window, such as page=0.02:5m:1h", |name, stated| {
-            let &[budget, short, long] = stated.as_array()?;
-            Some(Self { name, budget: budget.parse().ok()?, short: duration(short)?, long: duration(long)? })
+        parse_rule(text, "name=budget:short-window:long-window, such as page=0.02:5m:1h", |name, fields| {
+            let &[budget, short, long] = fields.as_array()?;
+            Some(Self { name: name.to_owned(), budget: budget.parse().ok()?, short: parse_duration(short)?, long: parse_duration(long)? })
         })
     }
 }
@@ -88,8 +86,6 @@ pub struct Outage {
     pub causes: BTreeSet<String>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 // --- [EVALUATION]
 
 impl ServiceLevelObjective {
@@ -98,11 +94,12 @@ impl ServiceLevelObjective {
         (Decimal::ZERO < target && target < Decimal::ONE).ok_or_else(|| InvalidSetting::new("target", format!("is {target}, outside zero to one")))?;
         (1..u32::MAX).contains(&objective.interval.count(window)).ok_or_else(|| InvalidSetting::new("window", format!("holds no check or more than {}", u32::MAX - 1)))?;
         objective.alerts.iter().try_for_each(|BurnRateRule { name: rule, budget, short, long }| {
-            [interval, *short, *long, window]
-                .is_sorted()
-                .ok_or_else(|| InvalidSetting::new("alert", format!("{rule} has windows {} and {} out of order between {} and {}", shown(*short), shown(*long), shown(interval), shown(window))))?;
-            (Decimal::ZERO < *budget && *budget <= Decimal::ONE && objective.errors(*budget) < objective.interval.count(*long).into())
-                .ok_or_else(|| InvalidSetting::new("alert", format!("{rule} spends {budget} of the budget, more than {} can spend", shown(*long))))
+            [interval, *short, *long, window].is_sorted().ok_or_else(|| {
+                let [short, long, interval, window] = [*short, *long, interval, window].map(format_duration);
+                InvalidSetting::new("alert", format!("{rule} has windows {short} and {long} out of order between {interval} and {window}"))
+            })?;
+            (Decimal::ZERO < *budget && *budget <= Decimal::ONE && objective.allowed_failures(*budget) < objective.interval.count(*long).into())
+                .ok_or_else(|| InvalidSetting::new("alert", format!("{rule} spends {budget} of the budget, more than {} can spend", format_duration(*long))))
         })?;
         objective.alerts.iter().map(|rule| &rule.name).all_unique().ok_or_else(|| InvalidSetting::new("alert", "names more than one rule alike"))?;
         Ok(objective)
@@ -121,8 +118,11 @@ impl ServiceLevelObjective {
         checks.dedup_by_key(|(slot, _)| *slot);
         let measure = |until: Timestamp, length: Duration| {
             let position = |time| checks.partition_point(|(slot, _)| *slot < time);
-            let held = checks.get(position(until.saturating_sub(length).unwrap_or(Timestamp::MIN))..position(until)).unwrap_or_default();
-            let [available, failed] = [false, true].map(|is_failed| held.iter().map(|(_, check)| u32::from(check.failure.is_some() == is_failed)).sum::<u32>());
+            let observed = checks.get(position(until.saturating_sub(length).unwrap_or(Timestamp::MIN))..position(until)).unwrap_or_default();
+            let (available, failed) = observed.iter().fold((0, 0), |(available, failed), (_, check)| match check.failure {
+                Some(_) => (available, failed + 1),
+                None => (available + 1, failed),
+            });
             Availability { available, failed, unobserved: self.interval.count(length).saturating_sub(available + failed) }
         };
         let outages = checks
@@ -143,13 +143,13 @@ impl ServiceLevelObjective {
         let burn_rate = |measured: Availability| Decimal::from(measured.failed) / (Decimal::from(measured.expected()) * error_budget);
         let alerts = self.alerts.iter().map(|rule| {
             let [long, short] = [rule.long, rule.short].map(|window| measure(range.end, window));
-            let (errors, expected) = (self.errors(rule.budget), Decimal::from(long.expected()));
-            let firing = match (long.within(errors), short.within(errors * Decimal::from(short.expected()) / expected)) {
+            let (allowed, expected) = (self.allowed_failures(rule.budget), Decimal::from(long.expected()));
+            let firing = match (long.within(allowed), short.within(allowed * Decimal::from(short.expected()) / expected)) {
                 (Some(false), Some(false)) => Some(true),
                 (Some(true), _) | (_, Some(true)) => Some(false),
                 _ => None,
             };
-            BurnRateState { rule: rule.clone(), limit: errors / (expected * error_budget), burn_rate: burn_rate(long).min(burn_rate(short)), long, short, firing }
+            BurnRateState { rule: rule.clone(), limit: allowed / (expected * error_budget), burn_rate: burn_rate(long).min(burn_rate(short)), long, short, firing }
         });
         let measured = measure(range.end, self.window);
         ObjectiveReport {
@@ -158,14 +158,14 @@ impl ServiceLevelObjective {
             through,
             measured,
             availability: Decimal::from(measured.available).checked_div(Decimal::from(measured.available + measured.failed)),
-            met: measured.within(self.errors(Decimal::ONE)),
+            met: measured.within(self.allowed_failures(Decimal::ONE)),
             budget_consumed: burn_rate(measured),
             outages,
             alerts: alerts.collect(),
         }
     }
 
-    fn errors(&self, share: Decimal) -> Decimal { share * (Decimal::ONE - self.target) * Decimal::from(self.interval.count(self.window)) }
+    fn allowed_failures(&self, share: Decimal) -> Decimal { share * (Decimal::ONE - self.target) * Decimal::from(self.interval.count(self.window)) }
 }
 
 impl Availability {
@@ -193,14 +193,14 @@ impl ObjectiveReport<'_> {
 
 impl fmt::Display for ObjectiveReport<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let decided = |state, held, missed| match state {
-            Some(true) => held,
+        let verdict = |state, met, missed| match state {
+            Some(true) => met,
             Some(false) => missed,
             None => "undetermined",
         };
-        let met = decided(self.met, "met", "missed");
+        let met = verdict(self.met, "met", "missed");
         let ServiceLevelObjective { name, target, window, .. } = self.objective;
-        writeln!(out, "{} through {} · objective {name} of {}% {met} over {}", self.probe, self.through, (Decimal::ONE_HUNDRED * target).normalize(), shown(*window))?;
+        writeln!(out, "{} through {} · objective {name} of {}% {met} over {}", self.probe, self.through, (Decimal::ONE_HUNDRED * target).normalize(), format_duration(*window))?;
         writeln!(out, "{} available, {} failed, {} unobserved", self.measured.available, self.measured.failed, self.measured.unobserved)?;
         self.availability.iter().try_for_each(|availability| writeln!(out, "Availability {:.3}%", Decimal::ONE_HUNDRED * availability))?;
         self.outages.iter().try_for_each(|outage| {
@@ -210,7 +210,7 @@ impl fmt::Display for ObjectiveReport<'_> {
             writeln!(out)
         })?;
         self.alerts.iter().try_for_each(|BurnRateState { rule, burn_rate, firing, .. }| {
-            writeln!(out, "Alert {} over {} and {} · {} · burn {burn_rate:.2}×", rule.name, shown(rule.short), shown(rule.long), decided(*firing, "firing", "clear"))
+            writeln!(out, "Alert {} over {} and {} · {} · burn {burn_rate:.2}×", rule.name, format_duration(rule.short), format_duration(rule.long), verdict(*firing, "firing", "clear"))
         })
     }
 }

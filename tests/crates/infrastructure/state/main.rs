@@ -1,23 +1,19 @@
+use std::sync::Arc;
+
+use secrecy::ExposeSecret;
+use zirbana_state::{Environment, Snapshot, StateFailure, StateKey};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
 mod claims;
 mod readers;
-mod records;
-mod recovery;
+mod releases;
 mod transfers;
-
-use core::time::Duration;
-
-use zirbana_state::{Environment, StateFailure};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const LEASE: Duration = Duration::from_secs(60);
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-type Claim = zirbana_state::Claim<String, String>;
+fn entries(state: &Snapshot<String, String>) -> Vec<(&str, &str)> { state.iter().map(|(address, value)| (address.as_str(), value.as_str())).collect() }
 
-type Snapshot = zirbana_state::Snapshot<String, String>;
+fn key() -> Result<Arc<StateKey>, StateFailure> { StateKey::generate().expose_secret().parse().map(Arc::new) }
 
-fn held(state: &Snapshot) -> Vec<(&str, &str)> { state.iter().map(|(address, value)| (address.as_str(), value.as_str())).collect() }
-
-async fn objects(environment: &Environment) -> Result<usize, StateFailure> { Ok(environment.store.list(&environment.root).await?.len()) }
+async fn object_count(environment: &Environment) -> Result<usize, StateFailure> { Ok(environment.store.list(&environment.root).await?.len()) }

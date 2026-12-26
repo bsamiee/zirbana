@@ -1,9 +1,9 @@
 use core::time::Duration;
-use std::io;
-use std::sync::{Arc, OnceLock};
+#[cfg(feature = "ssh")]
+use std::sync::OnceLock;
+use std::{io, sync::Arc};
 
-use bollard::errors::Error;
-use bollard::{API_DEFAULT_VERSION, BollardRequest};
+use bollard::{API_DEFAULT_VERSION, BollardRequest, errors::Error};
 use futures::TryFutureExt;
 use futures::future::{BoxFuture, OptionFuture};
 use http::{Method, Uri};
@@ -25,14 +25,14 @@ use crate::errors::{ConnectionError, DockerError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(super) trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {
+pub(super) trait EngineStream: AsyncRead + AsyncWrite + Send + Unpin {
     fn connected(&self) -> Connected { Connected::new() }
 }
 
-impl Duplex for UnixStream {}
+impl EngineStream for UnixStream {}
 
 #[cfg(feature = "ssh")]
-impl<Channel, Process> Duplex for Either<Channel, Process>
+impl<Channel, Process> EngineStream for Either<Channel, Process>
 where Self: AsyncRead + AsyncWrite + Send + Unpin
 {
     fn connected(&self) -> Connected {
@@ -45,24 +45,24 @@ where Self: AsyncRead + AsyncWrite + Send + Unpin
 }
 
 #[derive(Default, derive_more::Debug)]
-pub(super) struct Terms {
-    pub(super) limit: Option<Duration>,
+pub(super) struct RequestPolicy {
+    pub(super) timeout: Option<Duration>,
     #[debug(skip)]
     pub(super) fence: Option<Arc<dyn Fn() -> BoxFuture<'static, Result<(), Box<dyn core::error::Error + Send + Sync>>> + Send + Sync>>,
 }
 
-impl Connection for Box<dyn Duplex> {
-    fn connected(&self) -> Connected { Duplex::connected(&**self) }
+impl Connection for Box<dyn EngineStream> {
+    fn connected(&self) -> Connected { EngineStream::connected(&**self) }
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Dialer {
+pub(super) struct Connector {
     pub(super) host: Host,
     #[cfg(feature = "ssh")]
     is_direct: Arc<OnceLock<bool>>,
 }
 
-impl Dialer {
+impl Connector {
     pub(super) fn new(host: Host) -> Self {
         Self {
             host,
@@ -71,7 +71,7 @@ impl Dialer {
         }
     }
 
-    pub(super) async fn dial(&self) -> Result<Box<dyn Duplex>, ConnectionError> {
+    pub(super) async fn open(&self) -> Result<Box<dyn EngineStream>, ConnectionError> {
         match &self.host {
             Host::Socket(socket) | Host::VirtualMachine(socket) => {
                 let stream = UnixStream::connect(socket).await.map_err(|source| ConnectionError::Socket { socket: socket.to_path_buf(), source: Arc::new(source) })?;
@@ -112,13 +112,13 @@ impl Dialer {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn connect(dialer: Dialer) -> Result<bollard::Docker, Error> {
+pub(super) fn connect(connector: Connector) -> Result<bollard::Docker, Error> {
     let client = Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).build(service_fn(move |_: Uri| {
-        let dialer = dialer.clone();
-        Box::pin(async move { dialer.dial().await.map(TokioIo::new) })
+        let connector = connector.clone();
+        Box::pin(async move { connector.open().await.map(TokioIo::new) })
     }));
     let send = move |request: BollardRequest| {
-        let (limit, fence) = request.extensions().get::<Arc<Terms>>().map_or_default(|terms| (terms.limit, terms.fence.clone()));
+        let (limit, fence) = request.extensions().get::<Arc<RequestPolicy>>().map_or_default(|policy| (policy.timeout, policy.fence.clone()));
         let (writes, path) = (!matches!(*request.method(), Method::GET | Method::HEAD), request.uri().path().to_owned());
         let sent = client.request(request).map_err(|error| Error::from(io::Error::other(error)));
         async move {

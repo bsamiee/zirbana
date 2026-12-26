@@ -1,5 +1,4 @@
-import { spawn } from 'node:child_process';
-import type { ChildProcessByStdio, SpawnOptions, StdioOptions, StdioPipe } from 'node:child_process';
+import { type ChildProcessByStdio, spawn, type SpawnOptions, type StdioOptions, type StdioPipe } from 'node:child_process';
 import { addAbortListener, once } from 'node:events';
 import { realpathSync } from 'node:fs';
 import type { Readable, Writable } from 'node:stream';
@@ -59,7 +58,15 @@ export class Engine {
 
     /** Path of the engine its commands run. Throws when none is installed for this platform. */
     get executable(): string {
-        return this.#executable ?? installed(manifest);
+        if (this.#executable !== undefined) return this.#executable;
+        const { name, optionalDependencies } = manifest;
+        if (!('version' in manifest)) return name;
+        const engine = `@${name}/cli-${process.platform}-${process.arch}`;
+        try {
+            return fileURLToPath(import.meta.resolve(`${engine}/${name}`));
+        } catch (cause) {
+            throw new Error(`${engine} is not installed. The engines of ${name} are its optional dependencies: ${Object.keys(optionalDependencies).join(', ')}`, { cause });
+        }
     }
 
     /** Starts a command and returns its process, for logs and for commands that need a terminal. */
@@ -73,7 +80,7 @@ export class Engine {
         const child = this.start(args, { stdio: ['ignore', 'pipe', 'pipe'], timeout });
         using _stopping = signal && addAbortListener(signal, () => { child.kill(); });
         await once(child, 'spawn');
-        const [stdout, stderr] = [flowing(child.stdout), flowing(child.stderr)];
+        const [stdout, stderr] = [collectOutput(child.stdout), collectOutput(child.stderr)];
         await once(child, 'exit');
         await setImmediate();
         await setImmediate();
@@ -86,18 +93,8 @@ export class Engine {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const flowing = (stream: Readable): readonly string[] => {
+const collectOutput = (stream: Readable): readonly string[] => {
     const chunks: string[] = [];
     stream.setEncoding('utf8').on('data', (chunk: string) => { chunks.push(chunk); });
     return chunks;
-};
-
-const installed = ({ name, version, optionalDependencies }: { readonly name: string; readonly version?: string; readonly optionalDependencies: object }): string => {
-    if (version === undefined) return name;
-    const engine = `@${name}/cli-${process.platform}-${process.arch}`;
-    try {
-        return fileURLToPath(import.meta.resolve(`${engine}/${name}`));
-    } catch (cause) {
-        throw new Error(`${engine} is not installed. The engines of ${name} are its optional dependencies: ${Object.keys(optionalDependencies).join(', ')}`, { cause });
-    }
 };

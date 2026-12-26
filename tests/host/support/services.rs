@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::project::{Document, Project as Definition};
+use zirbana::project::{self, Document};
 use zirbana::reference::LOCAL;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
@@ -83,7 +83,9 @@ impl LocalServices {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn decoded(document: &Value) -> io::Result<Document> { Ok(Definition::from_json(document.to_string().as_bytes()).map_err(|error| io::Error::other(format!("{error:?}")))?.into_document()) }
+pub(crate) fn decoded(document: &Value) -> io::Result<Document> {
+    Ok(project::Project::from_json(document.to_string().as_bytes()).map_err(|error| io::Error::other(format!("{error:?}")))?.into_document())
+}
 
 pub(crate) fn shared(service: ResourceKind, self_hosted: &[SelfHostedService]) -> Value {
     json!({"selfHosted": self_hosted, "instances": [{"service": service, "id": format!("instance:{}", instance(service.into()))}]})

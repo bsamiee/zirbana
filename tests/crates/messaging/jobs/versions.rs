@@ -1,5 +1,4 @@
-use core::num::NonZero;
-use core::time::Duration;
+use core::{num::NonZero, time::Duration};
 
 use serde_json::value::to_raw_value;
 use tokio::time::timeout;
@@ -18,15 +17,14 @@ pub async fn an_older_version_finishes_its_runs_and_takes_no_new_job(store: &imp
     older.complete(started.completion(Outcome::Retry { delay: Some(Duration::ZERO), reason: None })).await?;
     store.send(&NewJob::new(&"fresh")?).await?;
     let newer = worker("v2");
-    let fresh = work(&newer).await?;
-    assert_eq!(fresh.decode::<&str>()?, "fresh", "the newest version passes a run of an older one that is present");
+    assert_eq!(work(&newer).await?.decode::<&str>()?, "fresh", "new workers skip jobs assigned to an active older version");
     let resumed = work(&older).await?;
-    assert_eq!((resumed.lease.id, resumed.lease.attempt.get()), (started.id, 2), "the older version goes on with its run");
-    assert!(older.step(&resumed.lease, "charge", NonZero::<u32>::MIN, None).await?.is_some(), "the run reads its step back");
+    assert_eq!((resumed.lease.id, resumed.lease.attempt.get()), (started.id, 2), "old worker retries the original job");
+    assert!(older.step(&resumed.lease, "charge", NonZero::<u32>::MIN, None).await?.is_some(), "retry reads the recorded charge");
     older.complete(resumed.lease.completion(Outcome::Completed)).await?;
     store.send(&NewJob::new(&"later")?).await?;
-    let taken = timeout(Duration::from_millis(500), work(&older)).await;
-    assert!(taken.is_err(), "{taken:?} went to an older version, which has to run empty");
+    let unexpected = timeout(Duration::from_millis(500), work(&older)).await;
+    assert!(unexpected.is_err(), "old worker received a new job {unexpected:?}");
     assert_eq!(work(&newer).await?.decode::<&str>()?, "later");
     Ok(())
 }

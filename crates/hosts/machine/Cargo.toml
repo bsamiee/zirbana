@@ -21,6 +21,7 @@ path = "../../../tests/crates/hosts/machine/main.rs"
 [[test]]
 name = "host"
 path = "../../../tests/crates/hosts/machine/host/main.rs"
+required-features = ["ssh"]
 test = false
 
 [features]
@@ -69,7 +70,7 @@ proptest.workspace = true
 rstest.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "sync"] }
+tokio = { workspace = true, features = ["net", "sync"] }
 zirbana-faults.workspace = true
 zirbana-ssh-tests.workspace = true
 

@@ -1,5 +1,4 @@
-use core::iter;
-use core::time::Duration;
+use core::{iter, time::Duration};
 
 use nonempty_collections::NEVec;
 
@@ -44,8 +43,6 @@ pub struct Startup<'names> {
     pub resolver: Option<Resolver<'names>>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl Startup<'_> {
     pub const CERTIFICATES: &str = "acme.json";
 
@@ -66,19 +63,19 @@ impl Startup<'_> {
         let entry_points = self.entry_points.iter().copied().filter(|entry| !entry.is_administration());
         ["--global.checkNewVersion=false".to_owned(), "--log.format=json".to_owned(), format!("--providers.file.directory={routes}"), "--providers.providersThrottleDuration=0s".to_owned()]
             .into_iter()
-            .chain(self.internal())
+            .chain(self.management_arguments())
             .chain(entry_points.flat_map(EntryPoint::arguments))
             .chain(resolver)
     }
 
     #[must_use]
-    pub fn healthcheck(&self) -> NEVec<String> { NEVec::from(("traefik".to_owned(), iter::once("healthcheck".to_owned()).chain(self.internal()).collect())) }
+    pub fn healthcheck(&self) -> NEVec<String> { NEVec::from(("traefik".to_owned(), iter::once("healthcheck".to_owned()).chain(self.management_arguments()).collect())) }
 
-    fn internal(&self) -> impl Iterator<Item = String> + '_ {
+    fn management_arguments(&self) -> impl Iterator<Item = String> + '_ {
         let ping = self.ping.filter(|entry| !entry.is_administration());
-        let listens = format!("--entryPoints.{}.address={}", Administration::ENTRY_POINT, self.administration.address());
-        let answers = format!("--ping.entryPoint={}", ping.map_or(Administration::ENTRY_POINT, |entry| entry.name));
-        let stated = ["--api.insecure=true".to_owned(), "--api.dashboard=false".to_owned(), listens, "--ping=true".to_owned(), answers];
-        stated.into_iter().chain(ping.into_iter().flat_map(EntryPoint::arguments))
+        let address = format!("--entryPoints.{}.address={}", Administration::ENTRY_POINT, self.administration.address());
+        let ping_entry_point = format!("--ping.entryPoint={}", ping.map_or(Administration::ENTRY_POINT, |entry| entry.name));
+        let flags = ["--api.insecure=true".to_owned(), "--api.dashboard=false".to_owned(), address, "--ping=true".to_owned(), ping_entry_point];
+        flags.into_iter().chain(ping.into_iter().flat_map(EntryPoint::arguments))
     }
 }

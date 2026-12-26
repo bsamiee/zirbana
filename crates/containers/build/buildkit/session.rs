@@ -1,33 +1,25 @@
 use core::future::ready;
-use std::collections::BTreeMap;
-use std::error::Report;
-use std::io;
-use std::sync::Arc;
+use std::{collections::BTreeMap, error::Report, io, sync::Arc};
 
 use bollard_buildkit_proto::moby::buildkit::secrets::v1::secrets_server::{Secrets, SecretsServer};
 use bollard_buildkit_proto::moby::buildkit::secrets::v1::{GetSecretRequest, GetSecretResponse};
-use bollard_buildkit_proto::moby::buildkit::v1::BytesMessage;
-use bollard_buildkit_proto::moby::buildkit::v1::control_client::ControlClient;
 use bollard_buildkit_proto::moby::filesync::v1::auth_server::{Auth, AuthServer};
 use bollard_buildkit_proto::moby::filesync::v1::file_sync_server::{FileSyncServer, SERVICE_NAME};
 use bollard_buildkit_proto::moby::filesync::v1::{
     CredentialsRequest, CredentialsResponse, FetchTokenRequest, FetchTokenResponse, GetTokenAuthorityRequest, GetTokenAuthorityResponse, VerifyTokenAuthorityRequest, VerifyTokenAuthorityResponse,
 };
+use bollard_buildkit_proto::{moby::buildkit::v1::BytesMessage, moby::buildkit::v1::control_client::ControlClient};
 use bytes::Bytes;
-use futures::channel::mpsc;
-use futures::{SinkExt, TryFutureExt, TryStreamExt};
+use futures::{SinkExt, TryFutureExt, TryStreamExt, channel::mpsc};
 use hyper::server::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
 use secrecy::{ExposeSecret, SecretString};
 use tokio_util::io::{CopyToBytes, SinkWriter, StreamReader};
-use tonic::service::Routes;
-use tonic::transport::Channel;
-use tonic::{Request, Response, Status};
-use zirbana_registry::credentials::InvalidHost;
-use zirbana_registry::{AuthConfig, Credential, Host};
+use tonic::{Request, Response, Status, service::Routes, transport::Channel};
+use zirbana_registry::{AuthConfig, Credential, Host, credentials::InvalidHost};
 
-use crate::buildkit::file_sync::FileTree;
+use super::file_sync::FileTree;
 use crate::errors::BuildError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -50,11 +42,11 @@ impl Auth for Session {
         Ok(Response::new(CredentialsResponse { username, secret: secret.expose_secret().to_owned() }))
     }
 
-    async fn fetch_token(&self, _: Request<FetchTokenRequest>) -> Result<Response<FetchTokenResponse>, Status> { Err(unserved()) }
+    async fn fetch_token(&self, _: Request<FetchTokenRequest>) -> Result<Response<FetchTokenResponse>, Status> { Err(unsupported_token_rpc()) }
 
-    async fn get_token_authority(&self, _: Request<GetTokenAuthorityRequest>) -> Result<Response<GetTokenAuthorityResponse>, Status> { Err(unserved()) }
+    async fn get_token_authority(&self, _: Request<GetTokenAuthorityRequest>) -> Result<Response<GetTokenAuthorityResponse>, Status> { Err(unsupported_token_rpc()) }
 
-    async fn verify_token_authority(&self, _: Request<VerifyTokenAuthorityRequest>) -> Result<Response<VerifyTokenAuthorityResponse>, Status> { Err(unserved()) }
+    async fn verify_token_authority(&self, _: Request<VerifyTokenAuthorityRequest>) -> Result<Response<VerifyTokenAuthorityResponse>, Status> { Err(unsupported_token_rpc()) }
 }
 
 #[tonic::async_trait]
@@ -65,8 +57,6 @@ impl Secrets for Session {
         Ok(Response::new(GetSecretResponse { data: value.expose_secret().as_bytes().to_vec() }))
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Session {
     pub(super) async fn serve(self, id: &str, files: FileTree, mut client: ControlClient<Channel>) -> Result<impl Future<Output = ()>, BuildError> {
@@ -89,4 +79,6 @@ impl Session {
     }
 }
 
-fn unserved() -> Status { Status::unimplemented("BuildKit fetches registry tokens itself") }
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn unsupported_token_rpc() -> Status { Status::unimplemented("BuildKit fetches registry tokens itself") }

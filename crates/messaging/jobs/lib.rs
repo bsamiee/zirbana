@@ -1,5 +1,7 @@
 #![feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison)]
 
+// --- [MODULES] -------------------------------------------------------------------------
+
 #[cfg(feature = "bindings")]
 pub mod bindings;
 #[cfg(feature = "postgres")]
@@ -13,6 +15,8 @@ mod memory;
 mod schedule;
 mod worker;
 mod workflow;
+
+// --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use errors::{ErrorCode, JobsError, StepError};
 pub use job::{

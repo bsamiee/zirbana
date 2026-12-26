@@ -1,19 +1,15 @@
 use core::iter;
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::nonpoison::Mutex;
+use std::{collections::HashMap, sync::Arc, sync::nonpoison::Mutex};
 
-use futures::future::BoxFuture;
-use futures::{FutureExt, future};
+use futures::{FutureExt, future, future::BoxFuture};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, Digest};
 use tokio::sync::OnceCell;
 
-use crate::client::PinnedImage;
-use crate::credentials::Host;
 use crate::errors::{RegistryError, digest};
-use crate::index::{Content, Document, Manifest, all};
+use crate::manifest::{ContentSource, Manifest, ManifestDocument, all};
 use crate::repository::Repository;
+use crate::{client::PinnedImage, credentials::Host};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -21,54 +17,56 @@ pub(crate) struct Transfer<'copy, S> {
     source: &'copy S,
     origin: Option<&'copy Reference>,
     target: &'copy Repository<'copy>,
-    placed: Mutex<HashMap<Digest, Arc<OnceCell<()>>>>,
+    copied_blobs: Mutex<HashMap<Digest, Arc<OnceCell<()>>>>,
 }
 
-impl<'copy, S: Content> Transfer<'copy, S> {
-    pub(crate) async fn publish(source: &'copy S, target: &'copy Repository<'copy>, document: &Document) -> Result<PinnedImage, RegistryError> {
+impl<'copy, S: ContentSource> Transfer<'copy, S> {
+    pub(crate) async fn publish(source: &'copy S, target: &'copy Repository<'copy>, document: &ManifestDocument) -> Result<PinnedImage, RegistryError> {
         let reference = &target.reference;
         if let Some(expected) = reference.digest().filter(|expected| *expected != document.digest.as_ref()) {
             return Err(RegistryError::Content { expected: digest(&reference.whole(), expected)?, found: document.digest.clone() });
         }
         let origin = source.reference().filter(|from| Host::from(*from) == Host::from(reference));
         if origin.is_none_or(|from| from.repository() != reference.repository()) {
-            let transfer = Self { source, origin, target, placed: Mutex::default() };
-            let (parts, referrers) = future::join(transfer.parts(document), transfer.referrers(&document.digest)).await;
-            parts.and(referrers)?;
+            let transfer = Self { source, origin, target, copied_blobs: Mutex::default() };
+            let (dependencies, referrers) = future::join(transfer.dependencies(document), transfer.copy_referrers(&document.digest)).await;
+            dependencies.and(referrers)?;
         }
-        target.write(reference.tag(), document).await?;
-        Ok(target.pinned(document.digest.clone()))
+        target.write_manifest(reference.tag(), document).await?;
+        Ok(target.pin(document.digest.clone()))
     }
 
-    fn manifest<'part>(&'part self, id: &'part Digest) -> BoxFuture<'part, Result<(), RegistryError>> {
-        let placing = async {
+    fn copy_manifest<'part>(&'part self, id: &'part Digest) -> BoxFuture<'part, Result<(), RegistryError>> {
+        let copying = async {
             let document = self.source.manifest(id).await?;
-            self.parts(&document).await?;
-            let is_placed = matches!(document.manifest, Manifest::Image(_)) && self.target.identify(&self.target.at(id)).await?.is_some();
-            if is_placed { Ok(()) } else { self.target.write(None, &document).await }
+            self.dependencies(&document).await?;
+            match &document.manifest {
+                Manifest::Image(_) if self.target.manifest_digest(&self.target.at_digest(id)).await?.is_some() => Ok(()),
+                Manifest::Image(_) | Manifest::Index(_) => self.target.write_manifest(None, &document).await,
+            }
         };
-        future::join(placing, self.referrers(id)).map(|(placed, referred)| placed.and(referred)).boxed()
+        future::join(copying, self.copy_referrers(id)).map(|(manifest, referrers)| manifest.and(referrers)).boxed()
     }
 
-    async fn parts(&self, document: &Document) -> Result<(), RegistryError> {
+    async fn dependencies(&self, document: &ManifestDocument) -> Result<(), RegistryError> {
         match &document.manifest {
-            Manifest::Image(image) => all(iter::chain([image.config()], image.layers()).map(|part| self.blob(part))).await,
-            Manifest::Index(index) => all(index.manifests().iter().map(|child| self.manifest(child.digest()))).await,
+            Manifest::Image(image) => all(iter::chain([image.config()], image.layers()).map(|part| self.copy_blob(part))).await,
+            Manifest::Index(index) => all(index.manifests().iter().map(|child| self.copy_manifest(child.digest()))).await,
         }
         .map(drop)
     }
 
-    async fn referrers(&self, subject: &Digest) -> Result<(), RegistryError> {
+    async fn copy_referrers(&self, subject: &Digest) -> Result<(), RegistryError> {
         let artifacts = self.source.referrers(subject, None).await?;
-        all(artifacts.iter().map(|artifact| self.manifest(artifact.digest()))).await?;
+        all(artifacts.iter().map(|artifact| self.copy_manifest(artifact.digest()))).await?;
         match artifacts.as_slice() {
             [] => Ok(()),
-            listed => self.target.refer(subject, listed).await,
+            listed => self.target.index_referrers(subject, listed).await,
         }
     }
 
-    async fn blob(&self, descriptor: &Descriptor) -> Result<(), RegistryError> {
-        let shared = Arc::clone(self.placed.lock().entry(descriptor.digest().clone()).or_default());
-        shared.get_or_try_init(|| self.target.place(descriptor, self.source, self.origin)).await.copied()
+    async fn copy_blob(&self, descriptor: &Descriptor) -> Result<(), RegistryError> {
+        let shared = Arc::clone(self.copied_blobs.lock().entry(descriptor.digest().clone()).or_default());
+        shared.get_or_try_init(|| self.target.copy_blob(descriptor, self.source, self.origin)).await.copied()
     }
 }

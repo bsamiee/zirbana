@@ -1,26 +1,22 @@
-use core::iter::empty;
-use core::net::IpAddr;
-use core::time::Duration;
+use core::{iter::empty, net::IpAddr, time::Duration};
 use std::collections::BTreeSet;
 
 use hickory_resolver::proto::rr::rdata::TXT;
 use hickory_resolver::proto::rr::{Name, RData};
 use itertools::Itertools;
 use jiff::Timestamp;
-use proptest::collection::vec;
-use proptest::prelude::any;
 use proptest::sample::{Index, select, subsequence};
+use proptest::{collection::vec, prelude::any};
 use proptest::{option, prop_assert_eq, property_test};
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::Observation;
 use zirbana_dns::records::{RecordSet, Ttl};
-use zirbana_dns::zones::Zone;
-use zirbana_dns::{DnsError, Publication};
+use zirbana_dns::{DnsError, Publication, zones::Zone};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const OWNER: &str = "www.example.com.";
+const RECORD_NAME: &str = "www.example.com.";
 const TTL: Ttl = Ttl::Seconds(120);
 
 const PARAMETERS: [(&str, [&str; 2]); 5] =
@@ -35,7 +31,7 @@ fn published(desired: Vec<RecordSet>) -> Publication {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [VALUES]
+// --- [RECORD_SETS]
 
 #[property_test]
 fn a_decimal_escape_is_its_octet_in_names_and_text(#[strategy = vec(vec(any::<u8>(), 1..64), 1..4)] labels: Vec<Vec<u8>>, #[strategy = vec(vec(any::<u8>(), 0..6), 1..4)] strings: Vec<Vec<u8>>) {
@@ -56,7 +52,7 @@ fn service_bindings_are_one_value_exactly_when_every_parameter_agrees(
     let first = parameters.iter().map(|(key, [value, _])| format!("{key}={value}")).join(" ");
     let second = parameters.iter().enumerate().rev().map(|(at, (key, [value, other]))| format!("{key}={}", if changed == Some(at) { other } else { value })).join(" ");
     let texts = [format!("1 . {first}"), format!("1 . {second}")];
-    let set = RecordSet::parse(OWNER, kind, TTL, texts.iter().map(String::as_str))?;
+    let set = RecordSet::parse(RECORD_NAME, kind, TTL, texts.iter().map(String::as_str))?;
     let peer = texts.iter().map(|text| RData::try_from_str(set.key().kind, text)).collect::<Result<Vec<_>, _>>()?;
     prop_assert_eq!(&RecordSet::new(set.key().name.clone(), TTL, peer)?, &set, "as another reader finds {:?}", texts);
     prop_assert_eq!(set.values().len(), 1 + usize::from(changed.is_some()), "{:?}", texts);
@@ -72,22 +68,22 @@ fn a_name_is_held_absolute_in_lower_case_ascii(#[case] written: &str, #[case] he
 }
 
 #[rstest]
-#[case::no_value(|| RecordSet::parse(OWNER, "A", TTL, []), OWNER)]
-#[case::two_aliases(|| RecordSet::parse(OWNER, "CNAME", TTL, ["a.example.", "b.example."]), "www.example.com. CNAME")]
+#[case::no_value(|| RecordSet::parse(RECORD_NAME, "A", TTL, []), RECORD_NAME)]
+#[case::two_aliases(|| RecordSet::parse(RECORD_NAME, "CNAME", TTL, ["a.example.", "b.example."]), "www.example.com. CNAME")]
 #[case::two_types(|| RecordSet::new(Name::root(), TTL, [RData::from(IpAddr::from([192, 0, 2, 1])), RData::from(IpAddr::from([0_u16; 8]))]), ". A")]
 #[case::text_without_a_string(|| RecordSet::new(Name::root(), TTL, TXT::try_new(empty::<Vec<u8>>()).map(RData::TXT)), ". TXT")]
-#[case::ttl_of_a_proxied_set(|| RecordSet::parse(OWNER, "A", TTL, ["192.0.2.1"])?.proxied()?.with_ttl(TTL), "www.example.com. A")]
-#[case::proxied_text(|| RecordSet::parse(OWNER, "TXT", TTL, ["a"])?.proxied(), "www.example.com. TXT")]
+#[case::ttl_of_a_proxied_set(|| RecordSet::parse(RECORD_NAME, "A", TTL, ["192.0.2.1"])?.proxied()?.with_ttl(TTL), "www.example.com. A")]
+#[case::proxied_text(|| RecordSet::parse(RECORD_NAME, "TXT", TTL, ["a"])?.proxied(), "www.example.com. TXT")]
 fn a_set_no_zone_can_serve_is_refused(#[case] set: fn() -> Result<RecordSet, DnsError>, #[case] want: &str) {
     let refused = set();
     assert!(matches!(&refused, Err(DnsError::Refused { subject, .. }) if subject == want), "{refused:?} names {want}");
 }
 
-// --- [CACHES]
+// --- [CACHE_EXPIRY]
 
 #[property_test]
 fn a_moved_address_stays_cached_as_long_as_any_ttl_it_was_served_with(#[strategy = 1_u32..200_000] first: u32, #[strategy = 1_u32..200_000] lowered: u32, #[strategy = 0_u32..200_000] waited: u32) {
-    let served = |address, seconds| RecordSet::parse(OWNER, "A", Ttl::Seconds(seconds), [address]).map(|set| vec![set]);
+    let served = |address, seconds| RecordSet::parse(RECORD_NAME, "A", Ttl::Seconds(seconds), [address]).map(|set| vec![set]);
     let publication = published(served("192.0.2.1", first)?).next(served("192.0.2.1", lowered)?).settled(after(0));
     prop_assert_eq!(publication.cached_until(), None, "resolvers hold the address that is still served");
     let moved = publication.next(served("192.0.2.2", lowered)?).settled(after(waited));
@@ -96,8 +92,8 @@ fn a_moved_address_stays_cached_as_long_as_any_ttl_it_was_served_with(#[strategy
 
 #[property_test]
 fn an_answer_stays_cached_after_a_name_moves_behind_the_proxy_or_out_of_it(#[strategy = 1_u32..200_000] seconds: u32, #[strategy = 0_u32..200_000] waited: u32) {
-    let direct = vec![RecordSet::parse(OWNER, "A", Ttl::Seconds(seconds), ["192.0.2.1"])?];
-    let proxied = |target| RecordSet::parse(OWNER, "CNAME", Ttl::Automatic, [target])?.proxied().map(|set| vec![set]);
+    let direct = vec![RecordSet::parse(RECORD_NAME, "A", Ttl::Seconds(seconds), ["192.0.2.1"])?];
+    let proxied = |target| RecordSet::parse(RECORD_NAME, "CNAME", Ttl::Automatic, [target])?.proxied().map(|set| vec![set]);
     let behind = published(direct.clone()).next(proxied("one.example.net")?).settled(after(0));
     prop_assert_eq!(behind.cached_until(), Some(after(seconds)), "resolvers hold the address of the origin");
     let retargeted = behind.next(proxied("two.example.net")?).settled(after(seconds + waited));

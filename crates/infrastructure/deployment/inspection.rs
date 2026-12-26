@@ -1,5 +1,4 @@
-use core::fmt;
-use core::num::NonZero;
+use core::{fmt, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{OptionFuture, join_all};
@@ -7,28 +6,20 @@ use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use secrecy::SecretSlice;
 use serde::Serialize;
-use zirbana::environment::Environment;
-use zirbana::errors::grouped;
 use zirbana::hosting::{HostedService, ServiceKind};
-use zirbana::names::Name;
-use zirbana::project::Document;
-use zirbana::provider::Store;
 use zirbana::reference::{Address, Kind, LOCAL, Segment};
+use zirbana::{environment::Environment, errors::grouped};
+use zirbana::{names::Name, project::Document, provider::Store};
 use zirbana_placement::services::hosted_service;
-use zirbana_state::records::Fingerprint;
-use zirbana_state::{Holder, Readers, Scope, StateFailure};
+use zirbana_state::{Holder, Readers, Scope, StateFailure, records::Fingerprint};
 
-use crate::DeploymentError;
-use crate::accounts::Secrets;
-use crate::disclosure::Withheld;
 use crate::host::{Host, Run};
 use crate::state::{ClaimStore, Committed, DeploymentIdentity, Snapshot, state_key};
+use crate::{DeploymentError, accounts::Secrets, disclosure::Withheld};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod repair;
-
-pub use repair::{Adoption, Decision, RepairReport, adopt, decide, repair};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -277,3 +268,7 @@ fn secret_configuration<'document>(document: &'document Document, named: Option<
     let is_managed = matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject {}));
     is_managed.then(|| named.secret_configuration())
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use repair::{Adoption, Decision, RepairReport, adopt, decide, repair};

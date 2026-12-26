@@ -15,10 +15,6 @@ doctest = false
 bench = false
 
 [[test]]
-name = "changes"
-path = "../../../tests/crates/cloud/compute/changes.rs"
-
-[[test]]
 name = "google"
 path = "../../../tests/crates/cloud/compute/google.rs"
 required-features = ["google"]
@@ -27,6 +23,10 @@ required-features = ["google"]
 name = "inventory"
 path = "../../../tests/crates/cloud/compute/inventory.rs"
 required-features = ["digitalocean"]
+
+[[test]]
+name = "machines"
+path = "../../../tests/crates/cloud/compute/machines.rs"
 
 [[test]]
 name = "offers"

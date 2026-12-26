@@ -34,9 +34,11 @@ mod resource;
 mod supplier;
 mod survey;
 
+// --- [EXPORTS] -------------------------------------------------------------------------
+
 pub use errors::{Call, ProviderError, Refusal, present};
 pub use http::look_once;
-pub use provider::{Company, Looks, Operation, Progress, Provider, Replay, Submission, Writes, uncontended};
+pub use provider::{Company, MutationBatch, Operation, PollingBackoff, Progress, Provider, Replay, Submission, uncontended};
 pub use resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded, is_same};
 pub use supplier::{CONCURRENT_READS, Cache, Fixed, Kind, Natives, Resource, Scope, Standing, Supplier, observed};
 pub use survey::{Declaration, Holder, Records, Survey, Surveyed};

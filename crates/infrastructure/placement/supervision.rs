@@ -2,9 +2,9 @@ use core::num::NonZero;
 
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana::app::process::{Lifecycle, Ready, Supervision};
+use zirbana::app::process::{Lifecycle, Ready};
 use zirbana::container::Container;
-use zirbana::daemon::Daemon;
+use zirbana::daemon::{Daemon, Supervision};
 use zirbana::errors::{Refusal, Site};
 use zirbana_service_manager::supervision::{Attempts, Field, Limits, Manager, Restart, Scope, Signal, Start};
 
@@ -12,9 +12,9 @@ use crate::resources::Os;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn container(stated: &Container) -> Container<Lifecycle<NonZero<u16>>> { Container { keep: stated.keep.clone().at(stated.port), ..stated.clone() } }
+pub(crate) fn resolve_container(stated: &Container) -> Container<Lifecycle<NonZero<u16>>> { Container { keep: stated.keep.clone().at(stated.port), ..stated.clone() } }
 
-pub(crate) fn daemon(stated: &Daemon, os: Os, default: Scope) -> Validated<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>, Refusal> {
+pub(crate) fn resolve_daemon(stated: &Daemon, os: Os, default: Scope) -> Validated<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>, Refusal> {
     let Daemon { after, logs, limits: Limits { memory, cpus, files }, .. } = stated;
     let manager = match os {
         Os::Macos => Manager::Launchd,

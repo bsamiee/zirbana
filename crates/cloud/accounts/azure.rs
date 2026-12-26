@@ -1,17 +1,13 @@
-use core::error;
-use core::time::Duration;
-use std::env;
-use std::path::Path;
-use std::sync::Arc;
+use core::{error, time::Duration};
+use std::{env, path::Path, sync::Arc};
 
 use async_trait::async_trait;
-use azure_core::cloud::CloudConfiguration;
-use azure_core::cloud::resource_manager::CloudConfigurationExt;
 use azure_core::credentials::{AccessToken, Secret, TokenCredential, TokenRequestOptions};
 use azure_core::error::{Error, ErrorKind};
 use azure_core::http::poller::PollerStatus;
 use azure_core::http::{ClientOptions, Method, StatusCode, Url};
 use azure_core::time::OffsetDateTime;
+use azure_core::{cloud::CloudConfiguration, cloud::resource_manager::CloudConfigurationExt};
 use azure_identity::{
     ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions, DeveloperToolsCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions, UserAssignedId,
     WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
@@ -19,8 +15,8 @@ use azure_identity::{
 use backon::{ExponentialBuilder, Retryable};
 use futures::Stream;
 use reqwest::header::{ETAG, IF_MATCH, IF_NONE_MATCH};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use resources::Page;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -32,14 +28,6 @@ use crate::supplier::Cache;
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod resources;
-mod subscription;
-
-use resources::Page;
-pub use resources::{
-    COMPUTE_API, DISK_API, DeleteOption, InterfaceAddress, InterfaceSettings, NETWORK_API, NETWORK_INTERFACES, NetworkInterface, NetworkProfile, PUBLIC_ADDRESSES, Reference, Resource, ResourceId,
-    Revision, Sku, VIRTUAL_MACHINES,
-};
-pub use subscription::{ResourceType, Subscription, failure};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -120,7 +108,7 @@ impl Client {
             Credential::Environment => DeveloperToolsCredential::new(None).map_err(ProviderError::sdk(PROVIDER, "use Azure developer credentials"))?,
         };
         let login = Arc::new(Login { credential, scope });
-        let api = http::Client::new(PROVIDER, http::client()?, endpoint)?.issued(Arc::clone(&login) as Arc<dyn Issuer>);
+        let api = http::Client::new(PROVIDER, http::client()?, endpoint)?.issued(login.clone());
         Ok(Self { api, login, cache: Cache::default() })
     }
 
@@ -193,7 +181,7 @@ impl TokenCredential for IssuedToken {
 }
 
 #[derive(Default, Deserialize)]
-struct Report {
+struct OperationResponse {
     status: Option<PollerStatus>,
     #[serde(default)]
     properties: Value,
@@ -201,7 +189,7 @@ struct Report {
     error: Value,
 }
 
-impl Report {
+impl OperationResponse {
     fn of(response: &Response) -> Result<Self, ProviderError> {
         if response.body.is_empty() { Ok(Self::default()) } else { parse(&response.body).map_err(ProviderError::sdk(PROVIDER, "decode the Azure operation")) }
     }
@@ -225,7 +213,7 @@ fn started(method: Method, response: &Response) -> Result<Option<Operation>, Pro
     }
     let is_accepted = response.status == reqwest::StatusCode::ACCEPTED;
     match method {
-        Method::Put | Method::Patch if is_accepted || Report::of(response)?.state().as_ref().is_some_and(is_pending) => Ok(followed(request)),
+        Method::Put | Method::Patch if is_accepted || OperationResponse::of(response)?.state().as_ref().is_some_and(is_pending) => Ok(followed(request)),
         _ if is_accepted => Err(ProviderError::sdk(PROVIDER, "read the Azure operation")(format!("{request} named no operation to follow"))),
         _ => Ok(None),
     }
@@ -257,3 +245,10 @@ fn cloud(authority: &str) -> Result<CloudConfiguration, ProviderError> {
         host => Err(PROVIDER.refuse(host, "it names no known Azure authority host")),
     }
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use resources::{
+    COMPUTE_API, DISK_API, DeleteOption, InterfaceAddress, InterfaceSettings, NETWORK_API, NETWORK_INTERFACES, NetworkInterface, NetworkProfile, PUBLIC_ADDRESSES, Reference, Resource, ResourceId,
+    ResourceType, Revision, Sku, Subscription, VIRTUAL_MACHINES, failure,
+};

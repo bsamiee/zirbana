@@ -1,8 +1,5 @@
 use core::fmt;
-use std::collections::HashMap;
-use std::error::Report;
-use std::path::Path;
-use std::sync::Arc;
+use std::{collections::HashMap, error::Report, path::Path, sync::Arc};
 
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -10,11 +7,10 @@ use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, percent_decode_str,
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use uuid::Uuid;
-use zirbana_accounts::ProviderError;
-use zirbana_accounts::http::parse;
+use zirbana_accounts::{ProviderError, http::parse};
 
 use crate::repository::RepositoryError;
-use crate::stores::{Hold, Object};
+use crate::stores::{Hold, ObjectMetadata};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,6 +18,20 @@ use crate::stores::{Hold, Object};
 pub struct Subject {
     pub service: String,
     pub name: String,
+}
+
+impl Subject {
+    pub(crate) fn object_prefix(&self) -> String {
+        const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_');
+        format!("{}/{}/", utf8_percent_encode(&self.service, ESCAPED), utf8_percent_encode(&self.name, ESCAPED)).replace('%', "=")
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<(Self, Uuid)> {
+        let [service, name, id] = key.split('/').collect_array()?;
+        let decode = |part: &str| String::from_utf8(percent_decode_str(&part.replace('=', "%")).collect()).ok();
+        let (subject, id) = (Self { service: decode(service)?, name: decode(name)? }, id.parse::<Uuid>().ok()?);
+        (format!("{}{id}", subject.object_prefix()) == key).then_some((subject, id))
+    }
 }
 
 impl fmt::Display for Subject {
@@ -54,6 +64,42 @@ pub struct Archive {
     pub description: Value,
 }
 
+impl Archive {
+    pub(crate) const fn capture_order(&self) -> (Timestamp, Uuid) { (self.captured, self.id) }
+
+    pub fn read_description<'archive, Description: Deserialize<'archive>>(&'archive self) -> Result<Description, RepositoryError> {
+        serde_path_to_error::deserialize(&self.description).map_err(|source| RepositoryError::Description { subject: self.subject.clone(), id: self.id, source })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveFormat {
+    pub content_type: &'static str,
+    pub metadata_name: &'static str,
+}
+
+impl ArchiveFormat {
+    pub(crate) fn encode_metadata(&self, Archive { captured, is_scheduled, sha256, .. }: &Archive, description: &str) -> [(&'static str, String); 4] {
+        const ESCAPED: &AsciiSet = &CONTROLS.add(b'%');
+        [(self.metadata_name, utf8_percent_encode(description, ESCAPED).to_string()), ("sha256", sha256.clone()), ("captured", captured.to_string()), ("scheduled", is_scheduled.to_string())]
+    }
+
+    pub(crate) fn decode_metadata(&self, subject: &Subject, id: Uuid, ObjectMetadata { version, bytes, content_type, metadata, hold }: ObjectMetadata) -> Result<Archive, RepositoryError> {
+        let subject = subject.clone();
+        let fields = || {
+            (content_type.as_deref() == Some(self.content_type)).ok_or("content-type")?;
+            let captured = metadata_field(&metadata, "captured", |text| text.parse().ok())?;
+            let is_scheduled = metadata_field(&metadata, "scheduled", |text| text.parse().ok())?;
+            let description = metadata_field(&metadata, self.metadata_name, |text| parse(&percent_decode_str(text).collect::<Vec<_>>()).ok())?;
+            Ok((captured, is_scheduled, metadata_field(&metadata, "sha256", |text| Some(text.to_owned()))?, description))
+        };
+        match fields() {
+            Ok((captured, is_scheduled, sha256, description)) => Ok(Archive { subject, id, captured, is_scheduled, version, bytes, sha256, hold, description }),
+            Err(field) => Err(RepositoryError::Unread(Box::new(Unread { subject, id, defect: Defect::Field { version, bytes, hold, field } }))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, thiserror::Error)]
 #[error("cannot read the archive for `{subject}` ({id}), as {defect}")]
 pub struct Unread {
@@ -76,66 +122,15 @@ pub enum Defect {
     },
     #[error("the store refuses to describe it: {}. Check what the login may read, as the archive can be whole", Report::new(.refusal))]
     Undescribed {
-        #[serde(serialize_with = "reported")]
+        #[serde(serialize_with = "serialize_refusal")]
         refusal: Arc<ProviderError>,
     },
 }
 
-fn reported<S: Serializer>(refusal: &Arc<ProviderError>, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&Report::new(refusal)) }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArchiveFormat {
-    pub content_type: &'static str,
-    pub metadata_name: &'static str,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Subject {
-    pub(crate) fn path(&self) -> String {
-        const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_');
-        format!("{}/{}/", utf8_percent_encode(&self.service, ESCAPED), utf8_percent_encode(&self.name, ESCAPED)).replace('%', "=")
-    }
+fn serialize_refusal<S: Serializer>(refusal: &Arc<ProviderError>, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&Report::new(refusal)) }
 
-    pub(crate) fn from_key(key: &str) -> Option<(Self, Uuid)> {
-        let [service, name, id] = key.split('/').collect_array()?;
-        let decoded = |part: &str| String::from_utf8(percent_decode_str(&part.replace('=', "%")).collect()).ok();
-        let (subject, id) = (Self { service: decoded(service)?, name: decoded(name)? }, id.parse::<Uuid>().ok()?);
-        (format!("{}{id}", subject.path()) == key).then_some((subject, id))
-    }
-}
-
-impl Archive {
-    pub(crate) const fn order(&self) -> (Timestamp, Uuid) { (self.captured, self.id) }
-
-    pub fn read_description<'archive, Description: Deserialize<'archive>>(&'archive self) -> Result<Description, RepositoryError> {
-        serde_path_to_error::deserialize(&self.description).map_err(|source| RepositoryError::Description { subject: self.subject.clone(), id: self.id, source })
-    }
-}
-
-impl ArchiveFormat {
-    pub(crate) fn metadata(&self, Archive { captured, is_scheduled, sha256, .. }: &Archive, description: &str) -> [(&'static str, String); 4] {
-        const UNPRINTABLE: &AsciiSet = &CONTROLS.add(b'%');
-        let description = utf8_percent_encode(description, UNPRINTABLE).to_string();
-        [(self.metadata_name, description), ("sha256", sha256.clone()), ("captured", captured.to_string()), ("scheduled", is_scheduled.to_string())]
-    }
-
-    pub(crate) fn read(&self, subject: &Subject, id: Uuid, Object { version, bytes, content_type, metadata, hold }: Object) -> Result<Archive, RepositoryError> {
-        let subject = subject.clone();
-        let fields = || {
-            (content_type.as_deref() == Some(self.content_type)).ok_or("content-type")?;
-            let captured = stated(&metadata, "captured", |text| text.parse().ok())?;
-            let is_scheduled = stated(&metadata, "scheduled", |text| text.parse().ok())?;
-            let description = stated(&metadata, self.metadata_name, |text| parse(&percent_decode_str(text).collect::<Vec<_>>()).ok())?;
-            Ok((captured, is_scheduled, stated(&metadata, "sha256", |text| Some(text.to_owned()))?, description))
-        };
-        match fields() {
-            Ok((captured, is_scheduled, sha256, description)) => Ok(Archive { subject, id, captured, is_scheduled, version, bytes, sha256, hold, description }),
-            Err(field) => Err(RepositoryError::Unread(Box::new(Unread { subject, id, defect: Defect::Field { version, bytes, hold, field } }))),
-        }
-    }
-}
-
-fn stated<T>(metadata: &HashMap<String, String>, name: &'static str, read: impl FnOnce(&str) -> Option<T>) -> Result<T, &'static str> {
-    metadata.iter().find(|(held, _)| held.eq_ignore_ascii_case(name)).and_then(|(_, text)| read(text)).ok_or(name)
+fn metadata_field<T>(metadata: &HashMap<String, String>, name: &'static str, decode: impl FnOnce(&str) -> Option<T>) -> Result<T, &'static str> {
+    metadata.iter().find(|(field, _)| field.eq_ignore_ascii_case(name)).and_then(|(_, text)| decode(text)).ok_or(name)
 }

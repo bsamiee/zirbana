@@ -1,16 +1,13 @@
 use std::collections::BTreeMap;
 
 use jiff::Timestamp;
-use opentelemetry_proto::tonic::common::v1::KeyValue;
-use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
-use opentelemetry_proto::tonic::trace::v1::Span;
-use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
+use opentelemetry_proto::{tonic::common::v1::KeyValue, tonic::common::v1::any_value::Value};
+use opentelemetry_proto::{tonic::trace::v1::Span, tonic::trace::v1::status::StatusCode};
 use opentelemetry_semantic_conventions::attribute::{CODE_FILE_PATH, CODE_FUNCTION_NAME, EXCEPTION_MESSAGE, EXCEPTION_STACKTRACE, EXCEPTION_TYPE, HTTP_RESPONSE_STATUS_CODE};
 use serde::Serialize;
 
-use super::database::UnixNanos;
-use super::{Page, Query, ServiceIdentity, StoreError, TelemetryStore};
+use super::{Page, Query, ServiceIdentity, StoreError, TelemetryStore, database::UnixNanos};
 use crate::signals::{attribute, text, timestamp};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -64,18 +61,19 @@ impl ErrorRow {
         let thrown = Exception::read(&log.attributes, &[]);
         (thrown.is_some() || log.severity_number >= SeverityNumber::Error.into()).then(|| {
             let exception = thrown.unwrap_or_default();
-            Self { at: at.into(), name: stated(&log.event_name), exception: Exception { message: exception.message.or_else(|| body.and_then(stated)), ..exception } }
+            Self { at: at.into(), name: nonempty(&log.event_name), exception: Exception { message: exception.message.or_else(|| body.and_then(nonempty)), ..exception } }
         })
     }
 
     pub(super) fn from_span(span: &Span, ended: Timestamp) -> Vec<Self> {
-        let thrown = span.events.iter().filter(|event| event.name == "exception");
-        let thrown = thrown.filter_map(|event| Some((timestamp(event.time_unix_nano).unwrap_or(ended), Exception::read(&event.attributes, &span.attributes)?)));
-        let mut failures = thrown.collect::<Vec<_>>();
+        let failure = |at: Timestamp, exception| Self { at: at.into(), name: nonempty(&span.name), exception };
+        let exceptions = span.events.iter().filter(|event| event.name == "exception");
+        let mut failures = exceptions.filter_map(|event| Some(failure(timestamp(event.time_unix_nano).unwrap_or(ended), Exception::read(&event.attributes, &span.attributes)?))).collect::<Vec<_>>();
         if failures.is_empty() && is_failed(span) {
-            failures.push((ended, Exception { message: span.status.as_ref().and_then(|status| stated(&status.message)), ..Exception::default() }));
+            let message = span.status.as_ref().and_then(|status| nonempty(&status.message));
+            failures.push(failure(ended, Exception { message, ..Exception::default() }));
         }
-        failures.into_iter().map(|(at, exception)| Self { at: at.into(), name: stated(&span.name), exception }).collect()
+        failures
     }
 }
 
@@ -90,7 +88,7 @@ impl Exception {
     }
 }
 
-fn stated(name: &str) -> Option<String> { (!name.is_empty()).then(|| name.to_owned()) }
+fn nonempty(name: &str) -> Option<String> { (!name.is_empty()).then(|| name.to_owned()) }
 
 fn first_frame(stacktrace: &str) -> Option<&str> {
     let mut lines = stacktrace.lines().map(str::trim);

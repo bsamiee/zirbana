@@ -1,8 +1,5 @@
-use core::net::IpAddr;
-use core::num::NonZero;
-use core::time::Duration;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use core::{net::IpAddr, num::NonZero, time::Duration};
+use std::{collections::BTreeSet, sync::Arc};
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryFutureExt, stream};
@@ -21,7 +18,7 @@ use crate::peers::{EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers, Rou
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CLIENTS]
+// --- [AUTHENTICATION]
 
 #[derive(Debug, Clone, Copy)]
 pub enum Credential<'credential> {
@@ -37,7 +34,7 @@ impl Client {
         let api = http::Client::hosted(Provider::Tailscale, "https://api.tailscale.com/api/v2/")?;
         match credential {
             Credential::AccessToken(token) => api.authorized("Bearer", token).map(Self),
-            Credential::OauthClient { id, secret } => Ok(Self(api.clone().issued(Arc::new(Login { api, id: id.to_owned(), secret: secret.into() })))),
+            Credential::OauthClient { id, secret } => Ok(Self(api.clone().issued(Arc::new(OauthClient { api, id: id.to_owned(), secret: secret.into() })))),
         }
     }
 
@@ -46,23 +43,61 @@ impl Client {
 }
 
 #[derive(Debug)]
-struct Login {
+struct OauthClient {
     api: http::Client,
     id: String,
     secret: SecretString,
 }
 
 #[async_trait]
-impl Issuer for Login {
+impl Issuer for OauthClient {
     async fn issue(&self) -> Result<Grant, ProviderError> {
         #[derive(Deserialize)]
-        struct Answer {
+        struct TokenResponse {
             access_token: SecretString,
             expires_in: u64,
         }
         let fields = [("grant_type", "client_credentials"), ("client_id", self.id.as_str()), ("client_secret", self.secret.expose_secret())];
-        let Answer { access_token, expires_in } = self.api.query(self.api.request(Method::POST, ["oauth", "token"])?.form(&fields)).await?.decode()?;
+        let TokenResponse { access_token, expires_in } = self.api.query(self.api.request(Method::POST, ["oauth", "token"])?.form(&fields)).await?.decode()?;
         Grant::new(Provider::Tailscale, "Bearer", access_token.expose_secret(), Some(Duration::from_secs(expires_in)))
+    }
+}
+
+// --- [DEVICES]
+
+#[serde_as]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Device {
+    node_id: String,
+    hostname: String,
+    addresses: BTreeSet<IpAddr>,
+    tags: Option<BTreeSet<String>>,
+    connected_to_control: Option<bool>,
+    authorized: Option<bool>,
+    key_expiry_disabled: Option<bool>,
+    #[serde(default)]
+    #[serde_as(as = "NoneAsEmptyString")]
+    expires: Option<Timestamp>,
+    #[serde(default)]
+    #[serde_as(as = "NoneAsEmptyString")]
+    tailnet_lock_error: Option<String>,
+    advertised_routes: Option<BTreeSet<IpNet>>,
+    enabled_routes: Option<BTreeSet<IpNet>>,
+}
+
+impl Device {
+    fn into_observation(self) -> Observation<Peer> {
+        let peer = Peer {
+            addresses: self.addresses,
+            groups: self.tags.unwrap_or_default(),
+            connected: self.connected_to_control,
+            approved: self.authorized != Some(false),
+            expires: self.expires.filter(|_| self.key_expiry_disabled != Some(true)),
+            routes: Some(Routes { advertised: self.advertised_routes.unwrap_or_default(), enabled: self.enabled_routes.unwrap_or_default() }),
+        };
+        let ready = peer.connected != Some(false) && peer.approved && self.tailnet_lock_error.is_none();
+        Observation { name: Some(self.hostname), failure: self.tailnet_lock_error, ..Observation::new(self.node_id.clone(), self.node_id, None, ready, peer) }
     }
 }
 
@@ -85,16 +120,18 @@ impl Scope for Tailnet {
 impl Supplier<Peer> for Tailnet {
     fn list(&self) -> Discovery<'_, Peer> {
         #[derive(Deserialize)]
-        struct Listing {
+        struct Devices {
             devices: Vec<Device>,
         }
-        let listed = self.api.get::<Listing>(["tailnet", &self.name, "devices"], &[("fields", "all")]);
-        listed.map_ok(|listing| stream::iter(listing.devices.into_iter().map(|device| Ok(device.observed())))).try_flatten_stream().boxed()
+        let devices = self.api.get::<Devices>(["tailnet", &self.name, "devices"], &[("fields", "all")]);
+        devices.map_ok(|Devices { devices }| stream::iter(devices.into_iter().map(|device| Ok(device.into_observation())))).try_flatten_stream().boxed()
     }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Peer>>, ProviderError> {
-        let Lookup::Id(id) = lookup else { return Ok(None) };
-        Ok(present(self.api.get(["device", id], &[("fields", "all")]).await)?.map(Device::observed))
+        match lookup {
+            Lookup::Id(id) => Ok(present(self.api.get(["device", id], &[("fields", "all")]).await)?.map(Device::into_observation)),
+            Lookup::Owner(_) => Ok(None),
+        }
     }
 
     fn marks(&self) -> bool { false }
@@ -111,12 +148,12 @@ impl Supplier<Peer> for Tailnet {
 impl Peers for Tailnet {
     async fn enrollment_keys(&self) -> Result<Vec<EnrollmentKey>, ProviderError> {
         #[derive(Deserialize)]
-        struct Listing {
-            keys: Vec<Listed>,
+        struct Keys {
+            keys: Vec<KeyDetails>,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct Listed {
+        struct KeyDetails {
             id: String,
             key_type: String,
             #[serde(default)]
@@ -125,9 +162,9 @@ impl Peers for Tailnet {
             #[serde(default)]
             invalid: bool,
         }
-        let listing = self.api.get::<Listing>(["tailnet", &self.name, "keys"], &[("all", "true")]).await?;
-        let auth = listing.keys.into_iter().filter(|key| key.key_type == "auth");
-        Ok(auth.map(|Listed { id, description, expires, invalid, .. }| EnrollmentKey { id, name: description, expires, usable: !invalid }).collect())
+        let Keys { keys } = self.api.get(["tailnet", &self.name, "keys"], &[("all", "true")]).await?;
+        let auth = keys.into_iter().filter(|key| key.key_type == "auth");
+        Ok(auth.map(|KeyDetails { id, description, expires, invalid, .. }| EnrollmentKey { id, name: description, expires, usable: !invalid }).collect())
     }
 
     async fn issue_key(&self, spec: &EnrollmentKeySpec<'_>, seconds: NonZero<u64>) -> Result<IssuedKey, ProviderError> {
@@ -137,41 +174,4 @@ impl Peers for Tailnet {
     }
 
     async fn revoke_key(&self, id: &str) -> Result<(), ProviderError> { self.api.delete(["tailnet", &self.name, "keys", id]).await }
-}
-
-#[serde_as]
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Device {
-    #[serde(rename = "nodeId")]
-    id: String,
-    hostname: String,
-    addresses: BTreeSet<IpAddr>,
-    tags: Option<BTreeSet<String>>,
-    connected_to_control: Option<bool>,
-    authorized: Option<bool>,
-    key_expiry_disabled: Option<bool>,
-    #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
-    expires: Option<Timestamp>,
-    #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
-    tailnet_lock_error: Option<String>,
-    advertised_routes: Option<BTreeSet<IpNet>>,
-    enabled_routes: Option<BTreeSet<IpNet>>,
-}
-
-impl Device {
-    fn observed(self) -> Observation<Peer> {
-        let peer = Peer {
-            addresses: self.addresses,
-            groups: self.tags.unwrap_or_default(),
-            connected: self.connected_to_control,
-            approved: self.authorized != Some(false),
-            expires: self.expires.filter(|_| self.key_expiry_disabled != Some(true)),
-            routes: Some(Routes { advertised: self.advertised_routes.unwrap_or_default(), enabled: self.enabled_routes.unwrap_or_default() }),
-        };
-        let ready = peer.connected != Some(false) && peer.approved && self.tailnet_lock_error.is_none();
-        Observation { name: Some(self.hostname), failure: self.tailnet_lock_error, ..Observation::new(&self.id, &self.id, None, ready, peer) }
-    }
 }

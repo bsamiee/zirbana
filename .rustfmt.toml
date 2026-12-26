@@ -13,7 +13,7 @@ use_small_heuristics = "Max"
 # --- [IMPORTS]
 
 group_imports       = "StdExternalCrate"
-imports_granularity = "Module"
+imports_granularity = "Preserve"
 
 # --- [LAYOUT]
 

@@ -1,5 +1,4 @@
-use core::num::NonZero;
-use core::{fmt, iter};
+use core::{fmt, iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -7,9 +6,8 @@ use serde::Serialize;
 use strum::VariantArray;
 use zirbana::quantities::{Days, Duration, Size};
 use zirbana::reference::{Address, Id, Kind, Origin};
-use zirbana::resource::bucket::WebOrigin;
-use zirbana::resource::identity::Identity;
 use zirbana::resource::postgres::{Extension, Limits, Setting, Structure};
+use zirbana::{resource::bucket::WebOrigin, resource::identity::Identity};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 
 use super::sender_role;
@@ -94,7 +92,7 @@ impl ShareKind {
 
 impl fmt::Display for ShareKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let lines = match self {
+        match self {
             Self::Database { extensions, settings, structure, limits: Limits { reserved_connections, temp_file_percent }, .. } => {
                 let releases = extensions.iter().map(|extension| iter::chain([extension.name()], extension.version()).format(" "));
                 let extended = (!extensions.is_empty()).then(|| format!("extensions {}", releases.format(", ")));
@@ -106,16 +104,16 @@ impl fmt::Display for ShareKind {
                     iter::chain([format!("structure at {}", folder.display())], permitted).join(", ")
                 });
                 let messages = self.messages().map(|message| format!("{} {message}", message.name.kind()));
-                extended.into_iter().chain(configured).chain([limited]).chain(structured).chain(messages).collect_vec()
+                extended.into_iter().chain(configured).chain([limited]).chain(structured).chain(messages).try_for_each(|line| writeln!(f, "    {line}"))
             }
             Self::Bucket(BucketPolicy { public, expire, lock, origins }) => {
                 let access = [if *public { "public" } else { "private" }, if *lock { "locked" } else { "unlocked" }].map(str::to_owned);
                 let answered = origins.iter().map(|origin| format!("answers pages of {origin}"));
-                vec![format!("bucket {}", iter::chain(access, expire.map(|expire| format!("expires after {expire}"))).chain(answered).format(", "))]
+                let policies = iter::chain(access, expire.map(|expire| format!("expires after {expire}"))).chain(answered);
+                writeln!(f, "    bucket {}", policies.format(", "))
             }
-            Self::Prefix | Self::Identity(_) => Vec::new(),
-        };
-        lines.iter().try_for_each(|line| writeln!(f, "    {line}"))
+            Self::Prefix | Self::Identity(_) => Ok(()),
+        }
     }
 }
 

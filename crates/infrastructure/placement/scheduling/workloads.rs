@@ -1,6 +1,4 @@
-use core::iter;
-use core::num::NonZero;
-use core::ops::RangeInclusive;
+use core::{iter, num::NonZero, ops::RangeInclusive};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
@@ -11,7 +9,7 @@ use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_service_manager::supervision::Logs;
 
-use super::evidence::{Compute, Evidence, Limits, Resource};
+use super::inventory::{Compute, Evidence, Limits, Resource};
 use crate::catalog::{Routing, ServiceEngine, interface, ports, service_memory};
 use crate::dependencies::Relation;
 use crate::placement::{Candidates, Intent};
@@ -36,7 +34,7 @@ impl Demand {
     pub(super) fn server(workload: Address, category: ServiceKind, engine: ServiceEngine) -> Self {
         let front = service_memory(ServiceKind::ReverseProxy, ServiceEngine::Traefik).filter(|_| interface(category).routing == Routing::Proxied);
         let memory = service_memory(category, engine).into_iter().chain(front).map(|Size(bytes)| bytes).reduce(|own, front| own.saturating_add(front.get())).map(Size);
-        let compute = Compute { memory, disk_bytes: ports(engine).iter().map(|_| written(Logs::default())).sum(), .. };
+        let compute = Compute { memory, disk_bytes: ports(engine).iter().map(|_| log_bytes(Logs::default())).sum(), .. };
         Self { workload, compute, elastic: !matches!(engine, ServiceEngine::Valkey | ServiceEngine::Redis), .. }
     }
 
@@ -55,7 +53,9 @@ impl Demand {
 
     pub(super) fn amount(&self, limits: &Limits, resource: Resource) -> u64 { limits.capacity(resource).map_or(self.stated, |_| self.compute).amount(resource) }
 
-    pub(super) fn hosts(&self) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, usize)> { self.machines.iter().map(|(machine, copies)| (machine, *copies.start())).filter(|(_, copies)| *copies > 0) }
+    pub(super) fn hosts(&self) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, usize)> + Clone {
+        self.machines.iter().map(|(machine, copies)| (machine, *copies.start())).filter(|(_, copies)| *copies > 0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -76,7 +76,7 @@ pub(crate) struct Workloads {
 impl Workloads {
     pub(super) fn get(&self, workload: &Address) -> Option<&Demand> { self.requested.get(workload).or_else(|| self.held.get(workload)) }
 
-    pub(super) fn hosts(&self, workload: &Address) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, usize)> { self.get(workload).into_iter().flat_map(Demand::hosts) }
+    pub(super) fn hosts(&self, workload: &Address) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, usize)> + Clone { self.get(workload).into_iter().flat_map(Demand::hosts) }
 
     pub(super) fn machine(&self, workload: &Address) -> Option<Id<{ Kind::Machine }>> { self.hosts(workload).next().map(|(machine, _)| machine.clone()) }
 
@@ -87,7 +87,7 @@ impl Workloads {
         here.map(|(demand, copies)| demand.compute.amount(Resource::Memory).saturating_mul(copies as u64)).fold(0, u64::saturating_add)
     }
 
-    pub(super) fn yielding(mut self, evidence: &Evidence, running: &BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>>) -> Self {
+    pub(super) fn apportion_memory(mut self, evidence: &Evidence, running: &BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>>) -> Self {
         let staying = self.held.values().flat_map(|demand| demand.hosts().map(move |(machine, copies)| (demand, machine, copies)));
         let changing = self.requested.values().flat_map(|demand| running.get(&demand.workload).into_iter().flatten().map(move |(machine, &copies)| (demand, machine, copies)));
         let here = staying.chain(changing).map(|(demand, machine, copies)| (machine, [(demand, u128::from(demand.compute.amount(Resource::Memory)) * copies as u128)]));
@@ -105,7 +105,7 @@ impl Workloads {
         self
     }
 
-    pub(super) fn around(&self, demand: Demand) -> Self {
+    pub(super) fn with_adjacent_workloads(&self, demand: Demand) -> Self {
         let edges = self.prerequisites.iter().filter(|edge| [&edge.workload, &edge.target].contains(&&demand.workload)).cloned().collect::<BTreeSet<_>>();
         let ends = || edges.iter().flat_map(|edge| [&edge.workload, &edge.target]);
         let linked = |held: &BTreeMap<Address, Demand>| ends().filter_map(|end| Some((end.clone(), held.get(end)?.clone()))).collect::<BTreeMap<_, _>>();
@@ -118,7 +118,7 @@ impl Workloads {
             Kind::Machine => (&edge.target, &edge.workload),
             _ => (&edge.workload, &edge.target),
         });
-        ends.flat_map(|(source, target)| self.hosts(source).cartesian_product(self.hosts(target).collect_vec())).map(|((source, _), (target, _))| (source, target))
+        ends.flat_map(|(source, target)| self.hosts(source).cartesian_product(self.hosts(target))).map(|((source, _), (target, _))| (source, target))
     }
 }
 
@@ -137,9 +137,9 @@ impl Intent {
             let workload = Address::from(&run.process);
             let ports = run.published.into_iter().collect();
             let stated = Compute { cpus: run.cpus, memory: run.memory, gpus: run.gpus, .. };
-            Demand { stated, ports, ..spread(workload, &run.on, Compute { disk_bytes: written(Logs::default()), ..stated }) }
+            Demand { stated, ports, ..spread(workload, &run.on, Compute { disk_bytes: log_bytes(Logs::default()), ..stated }) }
         });
-        let containers = self.resources.containers.iter().map(move |container| spread((&container.id).into(), &container.on, Compute { disk_bytes: written(container.logs), .. }));
+        let containers = self.resources.containers.iter().map(move |container| spread((&container.id).into(), &container.on, Compute { disk_bytes: log_bytes(container.logs), .. }));
         let daemons = self.resources.daemons.iter().map(move |daemon| {
             let stated = Compute { cpus: daemon.limits.cpus.map(Cpus::from), memory: daemon.limits.memory, .. };
             Demand { stated, ..spread((&daemon.id).into(), &daemon.on, stated) }
@@ -178,4 +178,4 @@ impl Intent {
     }
 }
 
-fn written(Logs { max_size: Size(size), max_files }: Logs<Size>) -> u64 { size.get().saturating_mul(max_files.get().into()) }
+fn log_bytes(Logs { max_size: Size(size), max_files }: Logs<Size>) -> u64 { size.get().saturating_mul(max_files.get().into()) }

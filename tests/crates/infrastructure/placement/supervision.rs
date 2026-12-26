@@ -1,11 +1,10 @@
-use core::iter;
-use core::num::NonZero;
+use core::{iter, num::NonZero};
 
 use http::uri::PathAndQuery;
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use zirbana::app::process::{Http, Lifecycle, Probe, Ready, Supervision};
-use zirbana::errors::Refusal;
+use zirbana::app::process::{Http, Lifecycle, Probe, Ready};
+use zirbana::{daemon::Supervision, errors::Refusal};
 use zirbana_placement::PlanError;
 use zirbana_placement::resources::{Os, Resources, resolved, runs};
 use zirbana_placement::services::NativeNames;
@@ -20,16 +19,16 @@ const NODE: &str = r#"{"node":{"path":"shop"}}"#;
 
 const FILES: &str = r#"{"files":{"folder":"shop"}}"#;
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn program(name: &str, source: &str, processes: &str) -> String { format!(r#"{{"id":"app:{name}","source":{source},"processes":{processes}}}"#) }
 
-fn computer(stated: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, Failure> {
+fn local_resources(stated: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, Failure> {
     let document = checked(&format!(r#"{{"schema":"<version>","backend":"studio",{stated}}}"#))?;
     Ok(document.and_then(|document| resolved(&document, system, &NativeNames::default())))
 }
 
-fn asked(probe: Option<Probe<NonZero<u16>>>) -> Lifecycle<NonZero<u16>> { Lifecycle { ready: probe.map(|probe| Ready::Probe { probe, within: Ready::within() }), stop: Stop::default(), .. } }
+fn lifecycle(probe: Option<Probe<NonZero<u16>>>) -> Lifecycle<NonZero<u16>> { Lifecycle { ready: probe.map(|probe| Ready::Probe { probe, within: Ready::within() }), stop: Stop::default(), .. } }
 
 const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { port, path: PathAndQuery::from_static("/health") }) }
 
@@ -45,10 +44,10 @@ const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { 
 )]
 #[case::log_files(r#","logs":{"maxFiles":1}"#, &[], &["`daemon:sync` logs"])]
 #[case::order_within_a_scope(r#","after":["daemon:net"]"#, &["`daemon:sync` after"], &[])]
-fn a_supervisor_refuses_what_it_cannot_keep(#[case] fields: &str, #[case] launchd: &[&str], #[case] systemd: &[&str]) -> Result<(), Failure> {
+fn supervisors_report_unsupported_daemon_settings(#[case] fields: &str, #[case] launchd: &[&str], #[case] systemd: &[&str]) -> Result<(), Failure> {
     let stated = format!(r#""local":{{"daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}},{{"id":"daemon:net","command":["net"]}}]}}"#);
     for (system, want) in [(Os::Macos, launchd), (Os::Linux, systemd)] {
-        assert_refused(computer(&stated, system)?, want, &format!("{fields} on {system:?}"));
+        assert_refused(local_resources(&stated, system)?, want, &format!("{fields} on {system:?}"));
     }
     Ok(())
 }
@@ -56,9 +55,9 @@ fn a_supervisor_refuses_what_it_cannot_keep(#[case] fields: &str, #[case] launch
 #[rstest]
 #[case::unstated("", [(Scope::User, Start::Login), (Scope::System, Start::Boot)])]
 #[case::stated_system(r#","scope":"system""#, [(Scope::System, Start::Boot); 2])]
-fn a_daemon_is_its_users_on_this_computer_and_the_systems_on_a_machine(#[case] fields: &str, #[case] want: [(Scope, Start); 2]) -> Result<(), Failure> {
+fn daemon_scope_and_start_depend_on_deployment_target(#[case] fields: &str, #[case] want: [(Scope, Start); 2]) -> Result<(), Failure> {
     let daemons = format!(r#""daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}}]"#);
-    let here = computer(&format!(r#""local":{{{daemons}}}"#), Os::Linux)?.map_err(PlanError::Refused)?.daemons;
+    let here = local_resources(&format!(r#""local":{{{daemons}}}"#), Os::Linux)?.map_err(PlanError::Refused)?.daemons;
     let there = realized(&production(&[], &format!(",{daemons}")))?.resources.daemons;
     let got = iter::chain(here.into_iter().map(|daemon| (daemon.scope, daemon.keep)), there.into_iter().map(|daemon| (daemon.scope, daemon.keep)));
     assert_eq!(got.collect::<Vec<_>>(), want.map(|(scope, start)| (scope, Supervision { start, restart: Restart::OnFailure, stop: Stop::default(), .. })), "{fields}");
@@ -69,9 +68,9 @@ fn a_daemon_is_its_users_on_this_computer_and_the_systems_on_a_machine(#[case] f
 #[case::unstated("", None)]
 #[case::on_the_port_it_states(r#","port":8743,"keep":{"ready":{"http":"/health"}}"#, NonZero::new(8743).map(health))]
 #[case::on_the_port_of_its_probe(r#","lifetime":{"expiring":{"time":"2d"}},"port":8743,"keep":{"ready":{"http":":8744/health"}}"#, NonZero::new(8744).map(health))]
-fn a_container_is_asked_on_its_own_port_unless_its_probe_states_one(#[case] fields: &str, #[case] want: Option<Probe<NonZero<u16>>>) -> Result<(), Failure> {
+fn readiness_probe_defaults_to_container_port(#[case] fields: &str, #[case] want: Option<Probe<NonZero<u16>>>) -> Result<(), Failure> {
     let containers = realized(&production(&[], &format!(r#","containers":[{{"id":"container:search","image":"busybox:1.37.0"{fields}}}]"#)))?.resources.containers;
-    assert_eq!(containers.into_iter().map(|container| container.keep).collect::<Vec<_>>(), [asked(want)], "{fields}");
+    assert_eq!(containers.into_iter().map(|container| container.keep).collect::<Vec<_>>(), [lifecycle(want)], "{fields}");
     Ok(())
 }
 
@@ -79,14 +78,14 @@ fn a_container_is_asked_on_its_own_port_unless_its_probe_states_one(#[case] fiel
 #[case::task(NODE, r#"{"migrate":{"run":"release"}}"#, None, None)]
 #[case::continuous(NODE, r#"{"web":{"port":3000,"keep":{"ready":{"http":"/health"}}}}"#, NonZero::new(3000), NonZero::new(3000).map(health))]
 #[case::file_server(FILES, "{}", None, None)]
-fn a_process_publishes_the_port_it_states_and_is_asked_there(
+fn process_port_controls_publication_and_readiness(
     #[case] source: &str,
     #[case] processes: &str,
     #[case] published: Option<NonZero<u16>>,
     #[case] want: Option<Probe<NonZero<u16>>>,
 ) -> Result<(), Failure> {
     let runs = realized(&production(&[program("shop", source, processes)], ""))?.processes;
-    assert_eq!(runs.into_iter().map(|run| (run.published, run.keep)).collect::<Vec<_>>(), [(published, asked(want))], "{source} {processes}");
+    assert_eq!(runs.into_iter().map(|run| (run.published, run.keep)).collect::<Vec<_>>(), [(published, lifecycle(want))], "{source} {processes}");
     Ok(())
 }
 
@@ -94,9 +93,9 @@ fn a_process_publishes_the_port_it_states_and_is_asked_there(
 #[case::within_an_app("{}", r#"{"api":{"port":3000},"web":{"port":3000}}"#, &["`app:shop/process:web` port <- `app:shop/process:api` port"])]
 #[case::across_apps(r#"{"web":{"port":3000}}"#, r#"{"web":{"port":3000}}"#, &["`app:shop/process:web` port <- `app:desk/process:web` port"])]
 #[case::stated_by_none("{}", "{}", &[])]
-fn a_port_of_this_computer_belongs_to_one_process(#[case] desk: &str, #[case] shop: &str, #[case] want: &[&str]) -> Result<(), Failure> {
+fn local_processes_cannot_share_ports(#[case] desk: &str, #[case] shop: &str, #[case] want: &[&str]) -> Result<(), Failure> {
     let apps = [program("desk", r#"{"files":{"folder":"desk"}}"#, desk), program("shop", FILES, shop)].join(",");
-    assert_refused(computer(&format!(r#""apps":[{apps}]"#), Os::Linux)?, want, &apps);
+    assert_refused(local_resources(&format!(r#""apps":[{apps}]"#), Os::Linux)?, want, &apps);
     Ok(())
 }
 
@@ -107,7 +106,7 @@ fn a_port_of_this_computer_belongs_to_one_process(#[case] desk: &str, #[case] sh
 #[case::custom_build_that_installs_no_binary(r#"{"rust":{"path":"shop","bin":"shop","build":["just","build"]}}"#, "{}", Err("`app:shop/process:web`".to_owned()))]
 #[case::left_to_the_file_server(FILES, "{}", Ok(None))]
 #[case::source_without_a_default(r#"{"python":{"path":"shop"}}"#, "{}", Err("`app:shop/process:web`".to_owned()))]
-fn a_process_runs_its_entry_or_the_default_of_its_source(#[case] source: &str, #[case] processes: &str, #[case] want: Result<Option<NEVec<String>>, String>) -> Result<(), Failure> {
+fn process_entry_overrides_source_command(#[case] source: &str, #[case] processes: &str, #[case] want: Result<Option<NEVec<String>>, String>) -> Result<(), Failure> {
     let document = decode(&production(&[program("shop", source, processes)], ""))?;
     let app = document.apps.first().ok_or(Failure::Missing("app"))?;
     let command = runs([app]).next().ok_or(Failure::Missing("process"))?.command(&app.source);

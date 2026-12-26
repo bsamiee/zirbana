@@ -1,46 +1,48 @@
-use core::assert_matches;
-use std::sync::Arc;
+use core::{assert_matches, mem};
 
 use proptest::collection::vec;
 use proptest::prelude::{Strategy, prop_oneof};
 use proptest::property_test;
 use rstest::rstest;
-use secrecy::ExposeSecret;
 use tempfile::TempDir;
 use tokio::time::sleep;
 use zirbana_faults::{Broken, Fault, overtaken, paused, sweep};
-use zirbana_state::{Environment, Files, Scope, StateFailure, StateKey};
+use zirbana_state::{Environment, Files, Scope, StateFailure};
 use zirbana_state_tests::{Memory, holder, over};
 
-use crate::{Claim, LEASE, held, objects};
+use crate::{entries, key, object_count};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const INITIAL: [Option<&str>; 4] = [Some("ann"), Some("bob"), None, None];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 enum Step {
-    Move { from: usize, to: usize },
-    Copy { from: usize, to: usize },
-    Write { at: usize },
+    Move([usize; 2]),
+    Copy([usize; 2]),
+    Write(usize),
 }
 
 #[derive(Debug, Clone)]
-enum Place {
+enum State {
     Empty,
-    Live { moves: Vec<usize>, value: String },
-    Left { by: usize },
+    Active { history: Vec<usize>, value: String },
+    Moved { by: usize },
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn written(environment: &Environment, value: &str) -> Result<(), StateFailure> {
-    let claim: Claim = environment.claim(Scope::everything(), &holder("ann")).await?;
+async fn write_web(environment: &Environment, value: &str) -> Result<(), StateFailure> {
+    let claim = environment.claim::<String, String>(Scope::everything(), &holder("ann")).await?;
     claim.set("web".to_owned(), Some(value.to_owned())).await?;
     claim.release().await
 }
 
-async fn moved(from: &Environment, to: &Environment) -> Result<(), StateFailure> { from.transfer::<String, String>(to, &holder("ann")).await }
+async fn transfer(from: &Environment, to: &Environment) -> Result<(), StateFailure> { from.transfer::<String, String>(to, &holder("ann")).await }
 
-async fn standing(environment: &Environment) -> Result<Option<String>, StateFailure> {
+async fn web_value(environment: &Environment) -> Result<Option<String>, StateFailure> {
     match environment.inspect::<String, String>().await {
         Err(StateFailure::Moved { .. } | StateFailure::Arriving { .. }) => Ok(None),
         found => Ok(found?.state.get(&"web".to_owned()).cloned()),
@@ -48,57 +50,49 @@ async fn standing(environment: &Environment) -> Result<Option<String>, StateFail
 }
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
-    let pair = (0_usize..4, 0_usize..4);
-    vec(
-        prop_oneof![6 => pair.clone().prop_map(|(from, to)| Step::Move { from, to }), 2 => (0_usize..4).prop_map(|at| Step::Write { at }), 1 => pair.prop_map(|(from, to)| Step::Copy { from, to })],
-        1..12,
-    )
+    let store = 0..INITIAL.len();
+    let pair = proptest::array::uniform2(store.clone());
+    vec(prop_oneof![6 => pair.clone().prop_map(Step::Move), 2 => store.prop_map(Step::Write), 1 => pair.prop_map(Step::Copy)], 1..12)
 }
 
-async fn follows(steps: Vec<Step>) -> Result<(), StateFailure> {
-    let mut places = ["ann", "bob"]
-        .map(|value| Place::Live { moves: Vec::new(), value: value.to_owned() })
-        .into_iter()
-        .chain([Place::Empty, Place::Empty])
-        .map(|place| (Memory::default(), place))
-        .collect::<Vec<_>>();
-    for (store, place) in &places {
-        if let Place::Live { value, .. } = place {
-            written(&over(store.clone()), value).await?;
+async fn replay(steps: Vec<Step>) -> Result<(), StateFailure> {
+    let mut stores = INITIAL.map(|initial| (Memory::default(), initial.map_or(State::Empty, |value| State::Active { history: Vec::new(), value: value.to_owned() })));
+    for (store, state) in &stores {
+        if let State::Active { value, .. } = state {
+            write_web(&over(store.clone()), value).await?;
         }
     }
     for (turn, step) in steps.into_iter().enumerate() {
         match step {
-            Step::Write { at } =>
-                if let Some((store, Place::Live { value, .. })) = places.get_mut(at) {
+            Step::Write(at) =>
+                if let Some((store, State::Active { value, .. })) = stores.get_mut(at) {
                     *value = turn.to_string();
-                    written(&over(store.clone()), value).await?;
+                    write_web(&over(store.clone()), value).await?;
                 },
-            Step::Copy { from, to } =>
-                if let Ok([(origin, place @ Place::Live { .. }), (store, copied @ Place::Empty)]) = places.get_disjoint_mut([from, to]) {
-                    (*store, *copied) = (origin.copied().await?, place.clone());
+            Step::Copy(pair) =>
+                if let Ok([(origin, state @ State::Active { .. }), (store, copied @ State::Empty)]) = stores.get_disjoint_mut(pair) {
+                    (*store, *copied) = (origin.copied().await?, state.clone());
                 },
-            Step::Move { from, to } =>
-                if let Ok([(origin, left), (store, place)]) = places.get_disjoint_mut([from, to]) {
-                    let answer = moved(&over(origin.clone()), &over(store.clone())).await;
-                    match (&*left, &*place) {
-                        (Place::Empty, Place::Empty) => return Ok(()),
-                        (Place::Empty, Place::Left { .. }) => assert_matches!(answer, Err(StateFailure::Moved { .. }), "{step:?} from {left:?} onto {place:?}"),
-                        (Place::Empty | Place::Live { .. }, Place::Live { .. }) => assert_matches!(answer, Err(StateFailure::Conflict { .. }), "{step:?} onto {place:?}"),
-                        (Place::Live { moves, .. }, Place::Left { by }) if !moves.contains(by) => assert_matches!(answer, Err(StateFailure::Moved { .. }), "{step:?} from {left:?} onto {place:?}"),
-                        (Place::Live { moves, value }, Place::Empty | Place::Left { .. }) => {
+            Step::Move(pair) =>
+                if let Ok([(origin, source), (store, destination)]) = stores.get_disjoint_mut(pair) {
+                    let answer = transfer(&over(origin.clone()), &over(store.clone())).await;
+                    match (&mut *source, &*destination) {
+                        (State::Empty, State::Empty) => return Ok(()),
+                        (State::Empty | State::Active { .. }, State::Active { .. }) => assert_matches!(answer, Err(StateFailure::Conflict { .. }), "{step:?} onto {destination:?}"),
+                        (State::Active { history, .. }, State::Moved { by }) if !history.contains(by) => assert_matches!(answer, Err(StateFailure::Moved { .. }), "{step:?} stale copy"),
+                        (State::Active { history, .. }, State::Empty | State::Moved { .. }) => {
                             answer?;
-                            *place = Place::Live { moves: moves.iter().copied().chain([turn]).collect(), value: value.clone() };
-                            *left = Place::Left { by: turn };
+                            history.push(turn);
+                            *destination = mem::replace(source, State::Moved { by: turn });
                         }
-                        (Place::Left { by }, Place::Live { moves, .. }) if moves.last() == Some(by) => answer?,
-                        (Place::Left { .. }, _) => assert_matches!(answer, Err(StateFailure::Moved { .. }), "{step:?} from {left:?} onto {place:?}"),
+                        (State::Moved { by }, State::Active { history, .. }) if history.last() == Some(&*by) => answer?,
+                        (State::Empty, State::Moved { .. }) | (State::Moved { .. }, _) => assert_matches!(answer, Err(StateFailure::Moved { .. }), "{step:?} from {source:?} onto {destination:?}"),
                     }
                 },
         }
-        for (store, place) in &places {
-            let value = if let Place::Live { value, .. } = place { Some(value) } else { None };
-            assert_eq!(standing(&over(store.clone())).await?.as_ref(), value, "{place:?} after {step:?} beside {places:?}");
+        for (store, state) in &stores {
+            let value = if let State::Active { value, .. } = state { Some(value) } else { None };
+            assert_eq!(web_value(&over(store.clone())).await?.as_ref(), value, "{state:?} after {step:?} in {stores:?}");
         }
     }
     Ok(())
@@ -108,28 +102,27 @@ async fn follows(steps: Vec<Step>) -> Result<(), StateFailure> {
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_move_cut_at_any_effect_leaves_one_writer_and_ends_when_repeated(
+async fn retrying_an_interrupted_transfer_preserves_the_latest_write(
     #[values(Fault::Unsent, Fault::Unanswered, Fault::Dropped, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
 ) -> Result<(), Broken<StateFailure>> {
     sweep(fault, 1, async |line| {
         let [from, to] = [Memory::default(), Memory::default()];
-        written(&over(from.clone()), "w1").await?;
-        let first = line.until_killed(moved(&over(from.behind(line)), &over(to.behind(line)))).await;
+        write_web(&over(from.clone()), "w1").await?;
+        let first = line.until_killed(transfer(&over(from.behind(line)), &over(to.behind(line)))).await;
         let [from, to] = [over(from), over(to)];
-        sleep(LEASE * 2).await;
-        let writers = [standing(&from).await?, standing(&to).await?].into_iter().flatten().count();
-        assert!(writers <= 1 && (writers == 1 || !matches!(first, Some(Ok(())))), "{line}: {writers} stores hold the state after {first:?}");
-        for store in [&from, &to] {
-            if standing(store).await?.is_some() {
-                written(store, "w2").await?;
-            }
+        sleep(from.lease * 2).await;
+        let values = [web_value(&from).await?, web_value(&to).await?];
+        let writers = values.iter().flatten().count();
+        assert!(writers == 1 || (writers == 0 && !matches!(first, Some(Ok(())))), "{line} left {writers} writers after {first:?}");
+        for (store, _) in [&from, &to].into_iter().zip(values).filter(|(_, value)| value.is_some()) {
+            write_web(store, "w2").await?;
         }
-        moved(&from, &to).await?;
+        transfer(&from, &to).await?;
         let expected = if writers == 1 { "w2" } else { "w1" };
-        assert_eq!((standing(&from).await?, standing(&to).await?.as_deref()), (None, Some(expected)), "{line}: the repeated move carries what was written since");
+        assert_eq!((web_value(&from).await?, web_value(&to).await?.as_deref()), (None, Some(expected)), "{line} latest write after retry");
         assert_matches!(from.claim::<String, String>(Scope::everything(), &holder("bob")).await, Err(StateFailure::Moved { .. }), "{line}");
-        written(&to, "w3").await?;
-        assert_eq!((objects(&from).await?, objects(&to).await?), (1, 2), "{line}: the origin keeps its head, and the destination a head and one checkpoint");
+        write_web(&to, "w3").await?;
+        assert_eq!((object_count(&from).await?, object_count(&to).await?), (1, 2), "{line} source head, destination head and checkpoint");
         Ok(())
     })
     .await
@@ -137,46 +130,46 @@ async fn a_move_cut_at_any_effect_leaves_one_writer_and_ends_when_repeated(
 }
 
 #[tokio::test]
-async fn a_move_waits_for_every_claim_and_keeps_an_earlier_holder_fenced() -> Result<(), Box<dyn core::error::Error>> {
+async fn transfer_requires_exclusive_access_and_fences_previous_holders() -> Result<(), Box<dyn core::error::Error>> {
     let folder = TempDir::new()?;
     let laptop = over(Files::new(folder.path().to_owned()));
-    let team = Environment { key: Some(Arc::new(StateKey::generate().expose_secret().parse()?)), ..over(Memory::default()) };
-    written(&laptop, "w1").await?;
-    let paused: Claim = laptop.claim(Scope::write(["api"]), &holder("eve")).await?;
-    assert_matches!(moved(&laptop, &team).await, Err(StateFailure::Held { holder, .. }) if holder.user == "eve");
+    let team = Environment { key: Some(key()?), ..over(Memory::default()) };
+    write_web(&laptop, "w1").await?;
+    let previous = laptop.claim::<String, String>(Scope::write(["api"]), &holder("eve")).await?;
+    assert_matches!(transfer(&laptop, &team).await, Err(StateFailure::Held { holder, .. }) if holder.user == "eve");
     laptop.take_over(&Scope::everything()).await?;
-    moved(&laptop, &team).await?;
-    assert_matches!(paused.set("api".to_owned(), Some("late".to_owned())).await, Err(StateFailure::Ended { .. }));
+    transfer(&laptop, &team).await?;
+    assert_matches!(previous.set("api".to_owned(), Some("late".to_owned())).await, Err(StateFailure::Ended { .. }));
     assert!(team.readers().await?.is_some(), "a store with a key seals what arrives");
-    moved(&team, &laptop).await?;
+    transfer(&team, &laptop).await?;
     let back = laptop.inspect::<String, String>().await?;
-    assert_eq!((held(&back.state), back.readers), (vec![("web", "w1")], None), "a store without a key holds it in plain text");
+    assert_eq!((entries(&back.state), back.readers), (vec![("web", "w1")], None), "a store without a key holds it in plain text");
     Ok(())
 }
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_half_done_move_is_finished_by_its_own_state_alone(
+async fn only_the_original_state_can_resume_an_interrupted_transfer(
     #[values(Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
     #[values(false, true)] is_older_copy: bool,
 ) -> Result<(), Broken<StateFailure>> {
     sweep(fault, 1, async |line| {
         let [first, bucket] = [Memory::default(), Memory::default()];
-        written(&over(first.clone()), "first").await?;
+        write_web(&over(first.clone()), "first").await?;
         let second = if is_older_copy { first.copied().await? } else { Memory::default() };
-        written(&over(second.clone()), "second").await?;
-        drop(line.until_killed(moved(&over(first.behind(line)), &over(bucket.behind(line)))).await);
-        sleep(LEASE * 2).await;
+        write_web(&over(second.clone()), "second").await?;
+        drop(line.until_killed(transfer(&over(first.behind(line)), &over(bucket.behind(line)))).await);
         let [first, second, bucket] = [first, second, bucket].map(over);
-        let answers = [moved(&second, &bucket).await, moved(&first, &bucket).await];
+        sleep(first.lease * 2).await;
+        let answers = [transfer(&second, &bucket).await, transfer(&first, &bucket).await];
         match answers {
             [Ok(()), Err(StateFailure::Conflict { .. })] | [Err(StateFailure::Conflict { .. }), Ok(())] => (),
-            [Err(StateFailure::Arriving { holder, .. }), Ok(())] => assert_eq!(holder.user, "ann", "{line}: the refusal names who began the move"),
+            [Err(StateFailure::Arriving { holder, .. }), Ok(())] => assert_eq!(holder.user, "ann", "{line} original transfer holder"),
             other => assert_matches!(other, [Ok(()), Ok(())], "{line}"),
         }
-        let mut kept = [standing(&first).await?, standing(&second).await?, standing(&bucket).await?].into_iter().flatten().collect::<Vec<_>>();
+        let mut kept = [web_value(&first).await?, web_value(&second).await?, web_value(&bucket).await?].into_iter().flatten().collect::<Vec<_>>();
         kept.sort_unstable();
-        assert_eq!(kept, ["first", "second"], "{line}: each state stands in one store");
+        assert_eq!(kept, ["first", "second"], "{line} one copy of each state");
         Ok(())
     })
     .await
@@ -184,21 +177,21 @@ async fn a_half_done_move_is_finished_by_its_own_state_alone(
 }
 
 #[property_test]
-fn a_state_lives_in_one_store_whatever_moves_and_a_store_it_left_takes_nothing_older(#[strategy = steps()] steps: Vec<Step>) { paused(follows(steps))??; }
+fn transfers_preserve_one_writer_and_reject_stale_copies(#[strategy = steps()] steps: Vec<Step>) { paused(replay(steps))??; }
 
 #[tokio::test(start_paused = true)]
-async fn a_move_taken_over_at_any_moment_loses_no_write_of_the_next_holder() -> Result<(), StateFailure> {
+async fn transfer_preserves_writes_after_takeover() -> Result<(), StateFailure> {
     for polls in 0.. {
         let [from, to] = [Memory::default(), Memory::default()].map(over);
-        written(&from, "w1").await?;
+        write_web(&from, "w1").await?;
         let taking = async {
             from.take_over(&Scope::everything()).await?;
-            written(&from, "w2").await
+            write_web(&from, "w2").await
         };
-        let (_, taken, is_moved) = overtaken(polls, moved(&from, &to), taking).await;
-        moved(&from, &to).await?;
+        let (_, taken, is_moved) = overtaken(polls, transfer(&from, &to), taking).await;
+        transfer(&from, &to).await?;
         let expected = if taken.is_ok() { "w2" } else { "w1" };
-        assert_eq!((standing(&to).await?.as_deref(), standing(&from).await?), (Some(expected), None), "taken over after {polls} polls");
+        assert_eq!((web_value(&to).await?.as_deref(), web_value(&from).await?), (Some(expected), None), "taken over after {polls} polls");
         if is_moved {
             break;
         }

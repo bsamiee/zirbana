@@ -4,8 +4,7 @@ use core::iter;
 
 use object_store::path::Path;
 
-use crate::claim::Holder;
-use crate::store::Store;
+use crate::{claim::Holder, store::Store};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,7 +37,7 @@ pub enum StateFailure {
     Reader { line: usize },
     #[error("could not seal state")]
     Sealing(#[source] Box<dyn Error + Send + Sync>),
-    #[error("{}", explained(_0))]
+    #[error("{}", display_store_error(_0))]
     Store(object_store::Error),
     #[error("could not write state as JSON")]
     Encode(#[from] serde_json::Error),
@@ -76,7 +75,7 @@ pub enum KeyFault {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn explained(source: &object_store::Error) -> impl Display {
+fn display_store_error(source: &object_store::Error) -> impl Display {
     fmt::from_fn(move |out| {
         let text = source.to_string();
         out.write_str(&text)?;

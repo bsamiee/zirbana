@@ -1,26 +1,20 @@
-use core::fmt;
-use core::num::NonZero;
+use core::{fmt, num::NonZero};
 use std::sync::Arc;
 
 use futures::TryStreamExt;
 use jiff::Timestamp;
-use zirbana::hosting::HostedService;
-use zirbana::machine::Capacity;
-use zirbana::machine::assets::DiskPlacement;
-use zirbana::network;
 use zirbana::provider::{self, DnsZone, ObjectStorage};
+use zirbana::{hosting::HostedService, machine::Capacity, machine::assets::DiskPlacement, network};
 use zirbana_accounts::{Location, Observation, Provider, Resource, Supplier, aws, azure, cloudflare, digitalocean, google, incus};
 use zirbana_compute::addresses::Address;
 use zirbana_compute::disks::{Disk, Image, Snapshot};
-use zirbana_compute::inventory::{Compute, Stock};
+use zirbana_compute::inventory::{Compute, Suppliers};
 use zirbana_compute::machines::{Machine, hostinger};
-use zirbana_dns::zones::Zone;
-use zirbana_dns::{ZoneClient, ZoneProvider};
+use zirbana_dns::{ZoneClient, ZoneProvider, zones::Zone};
 use zirbana_edge::{CacheRules, Tunnels};
 use zirbana_managed_databases::offers::{Catalog, Offer, Terms};
 use zirbana_managed_databases::servers::{self, Engine};
-use zirbana_mesh_networks::peers::Peer;
-use zirbana_mesh_networks::{netbird, tailscale};
+use zirbana_mesh_networks::{netbird, peers::Peer, tailscale};
 use zirbana_virtual_networks::Networks;
 
 use super::credentials::{AWS, AZURE, CredentialSets, DIGITALOCEAN, GOOGLE, HOSTINGER, INCUS, NETBIRD, TAILSCALE};
@@ -121,32 +115,32 @@ impl<Held: Compute + Networks + ZoneProvider + Catalog + servers::Access> Cloud 
 pub(crate) struct Account(Arc<dyn Compute>);
 
 impl Account {
-    pub(crate) fn stock(&self) -> &dyn Compute { &*self.0 }
+    pub(crate) fn compute(&self) -> &dyn Compute { &*self.0 }
 
-    pub(crate) fn machines(&self) -> &dyn Supplier<Machine> { self.0.stock().machines }
+    pub(crate) fn machines(&self) -> &dyn Supplier<Machine> { self.0.suppliers().machines }
 
-    pub(crate) fn storage<T: Stocked>(&self) -> Result<&dyn Supplier<T>, AccountError> {
-        T::among(self.0.stock()).ok_or_else(|| AccountError::Unavailable { target: self.0.provider().to_string(), missing: T::NAME })
+    pub(crate) fn storage<T: ComputeResource>(&self) -> Result<&dyn Supplier<T>, AccountError> {
+        T::among(self.0.suppliers()).ok_or_else(|| AccountError::Unavailable { target: self.0.provider().to_string(), missing: T::NAME })
     }
 }
 
-pub(crate) trait Stocked: Resource {
+pub(crate) trait ComputeResource: Resource {
     const NAME: &'static str;
 
-    fn among(stock: Stock<'_>) -> Option<&dyn Supplier<Self>>;
+    fn among(suppliers: Suppliers<'_>) -> Option<&dyn Supplier<Self>>;
 }
 
-macro_rules! stocked {
+macro_rules! compute_resources {
     ($($kind:ident in $field:ident),+) => {$(
-        impl Stocked for $kind {
+        impl ComputeResource for $kind {
             const NAME: &'static str = concat!("independent ", stringify!($field));
 
-            fn among(stock: Stock<'_>) -> Option<&dyn Supplier<Self>> { stock.$field }
+            fn among(suppliers: Suppliers<'_>) -> Option<&dyn Supplier<Self>> { suppliers.$field }
         }
     )+};
 }
 
-stocked!(Disk in disks, Snapshot in snapshots, Image in images, Address in addresses);
+compute_resources!(Disk in disks, Snapshot in snapshots, Image in images, Address in addresses);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

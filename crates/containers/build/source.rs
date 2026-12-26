@@ -1,3 +1,5 @@
+// --- [MODULES] -------------------------------------------------------------------------
+
 mod git;
 mod jujutsu;
 
@@ -31,7 +33,7 @@ use tokio::task;
 use zirbana_registry::layout::{Files, Layer};
 use zirbana_terminal::process::CommandError;
 
-use crate::ecosystems::{Ecosystem, is_manifest, rust, within};
+use crate::ecosystems::{Ecosystem, is_manifest, within};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -87,7 +89,7 @@ impl Snapshot {
         blocking(move || work(snapshot.git.to_thread_local(), snapshot.tree)).await
     }
 
-    pub(crate) async fn with(self, files: BTreeMap<String, Vec<u8>>) -> Result<Self, SourceError> {
+    pub(crate) async fn with_files(self, files: BTreeMap<String, Vec<u8>>) -> Result<Self, SourceError> {
         let written = self.open(|repository, tree| {
             let mut editor = repository.edit_tree(tree)?;
             files.into_iter().try_for_each(|(path, bytes)| editor.upsert(path, EntryKind::Blob, repository.write_blob(bytes)?).map(drop).map_err(SourceError::from))?;
@@ -109,7 +111,7 @@ impl Snapshot {
                 bytes.as_slice()
             };
             header.set_size(u64::try_from(content.len()).map_err(io::Error::other)?);
-            layer.append_data(&mut header, located(&filepath), content)?;
+            layer.append_data(&mut header, path_from_bytes(&filepath), content)?;
         }
         Ok(())
     }
@@ -139,19 +141,15 @@ pub struct WorkingTree {
     source: Snapshot,
     #[debug(skip)]
     files: Arc<File>,
-    refused: Vec<(BString, Refusal)>,
+    refusals: Vec<(BString, Refusal)>,
     manifests: OnceCell<BTreeMap<String, Vec<u8>>>,
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [CAPTURE]
 
 impl WorkingTree {
     pub async fn read(folder: &Path) -> Result<Self, SourceError> {
         let folder = fs_err::tokio::canonicalize(folder).await?;
-        let jujutsu = jujutsu::checkout(&folder).await?;
-        blocking(move || jujutsu.map_or_else(|| git::checkout(&folder), Ok)?.capture(&folder)).await
+        let checkout = jujutsu::checkout(&folder).await?;
+        blocking(move || checkout.map_or_else(|| git::checkout(&folder), Ok)?.capture(&folder)).await
     }
 
     #[must_use]
@@ -163,7 +161,7 @@ impl WorkingTree {
             self.source.open(move |repository, _| {
                 let held = files.entries().iter().filter(|entry| !entry.mode.is_submodule()).filter_map(|entry| {
                     let path = entry.path(&files).to_str().ok()?;
-                    let bytes = match (is_manifest(Path::new(path)) && !rust::is_source(Path::new(path)), entry.mode) {
+                    let bytes = match (is_manifest(Path::new(path)), entry.mode) {
                         (true, Mode::SYMLINK) => return None,
                         (true, _) => repository.try_find_object(entry.id).transpose().map(|held| held.map(|blob| blob.detach().data)),
                         (false, _) => Some(Ok(Vec::new())),
@@ -178,29 +176,30 @@ impl WorkingTree {
     }
 
     pub async fn checkout(&self, projects: Vec<Ecosystem>) -> Result<TempDir, SourceError> {
-        let folders = self.admit(projects.iter().map(|project| project.folder().to_owned()))?;
+        let folders = self.resolve_paths(projects.iter().map(|project| project.folder().to_owned()))?;
         let files = Arc::clone(&self.files);
-        let writing = self.source.open(move |repository, _| {
-            let (view, mut index) = (tempfile::tempdir()?, State::clone(&files));
-            let is_wanted = |path: &Path, mode: Mode| {
-                !projects.is_empty() && (mode == Mode::SYMLINK || folders.iter().any(|folder| path.starts_with(folder)) || projects.iter().any(|project| project.compiler_input(path)))
-            };
-            for (entry, _) in index.entries_mut_with_paths().filter(|(entry, path)| !is_wanted(located(path), entry.mode)) {
-                entry.flags.insert(Flags::SKIP_WORKTREE);
-            }
-            let options = checkout::Options {
-                validate: component::Options { protect_windows: false, ..component::Options::default() },
-                destination_is_initially_empty: true,
-                ..checkout::Options::new(Pipeline::new(gix::command::Context::default(), repository.object_hash(), pipeline::Options::default()))
-            };
-            checkout(&mut index, view.path(), repository.objects.into_arc()?, &Discard, &Discard, &AtomicBool::new(false), options)?;
-            Ok(view)
-        });
-        writing.await
+        self.source
+            .open(move |repository, _| {
+                let (view, mut index) = (tempfile::tempdir()?, State::clone(&files));
+                let is_wanted = |path: &Path, mode: Mode| {
+                    !projects.is_empty() && (mode == Mode::SYMLINK || folders.iter().any(|folder| path.starts_with(folder)) || projects.iter().any(|project| project.is_compiler_input(path)))
+                };
+                for (entry, _) in index.entries_mut_with_paths().filter(|(entry, path)| !is_wanted(path_from_bytes(path), entry.mode)) {
+                    entry.flags.insert(Flags::SKIP_WORKTREE);
+                }
+                let options = checkout::Options {
+                    validate: component::Options { protect_windows: false, ..component::Options::default() },
+                    destination_is_initially_empty: true,
+                    ..checkout::Options::new(Pipeline::new(gix::command::Context::default(), repository.object_hash(), pipeline::Options::default()))
+                };
+                checkout(&mut index, view.path(), repository.objects.into_arc()?, &Discard, &Discard, &AtomicBool::new(false), options)?;
+                Ok(view)
+            })
+            .await
     }
 
     pub async fn scope(&self, inputs: BTreeSet<PathBuf>) -> Result<Snapshot, SourceError> {
-        let inputs = self.admit(inputs)?;
+        let inputs = self.resolve_paths(inputs)?;
         let selecting = self.source.open(move |repository, tree| {
             if inputs.contains(Path::new("")) {
                 return Ok(tree);
@@ -210,8 +209,8 @@ impl WorkingTree {
             let mut absent = Vec::new();
             for path in inputs {
                 match source.lookup_entry_by_path(&path)? {
-                    Some(entry) => drop(selected.upsert(named(&path), entry.mode().kind(), entry.object_id())?),
-                    None => absent.push((named(&path), Refusal::Absent)),
+                    Some(entry) => drop(selected.upsert(path_bytes(&path), entry.mode().kind(), entry.object_id())?),
+                    None => absent.push((path_bytes(&path), Refusal::Absent)),
                 }
             }
             refuse(absent)?;
@@ -220,15 +219,15 @@ impl WorkingTree {
         Ok(Snapshot { tree: selecting.await?, ..self.source.clone() })
     }
 
-    fn admit(&self, paths: impl IntoIterator<Item = PathBuf>) -> Result<BTreeSet<PathBuf>, SourceError> {
+    fn resolve_paths(&self, paths: impl IntoIterator<Item = PathBuf>) -> Result<BTreeSet<PathBuf>, SourceError> {
         let inputs = paths.into_iter().map(|path| within(&path).unwrap_or(path)).collect::<BTreeSet<_>>();
         let is_read = |path: &Path| inputs.iter().any(|input| path.starts_with(input) || input.starts_with(path));
-        refuse(self.refused.iter().filter(|(path, _)| is_read(located(path))).cloned().collect())?;
+        refuse(self.refusals.iter().filter(|(path, _)| is_read(path_from_bytes(path))).cloned().collect())?;
         Ok(inputs)
     }
 }
 
-// --- [REPOSITORY]
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn bare(hash: Kind) -> Result<(TempDir, ThreadSafeRepository), SourceError> {
     let storage = tempfile::tempdir()?;
@@ -249,8 +248,8 @@ pub(crate) fn permissions(kind: EntryKind) -> u32 { if kind == EntryKind::BlobEx
 
 fn refuse(paths: Vec<(BString, Refusal)>) -> Result<(), SourceError> { NEVec::try_from_vec(paths).map_or(Ok(()), |paths| Err(SourceError::Refused { paths })) }
 
-fn located(path: &[u8]) -> &Path { Path::new(OsStr::from_bytes(path)) }
+fn path_from_bytes(path: &[u8]) -> &Path { Path::new(OsStr::from_bytes(path)) }
 
-fn named(path: &Path) -> BString { BString::from(path.as_os_str().as_bytes()) }
+fn path_bytes(path: &Path) -> BString { BString::from(path.as_os_str().as_bytes()) }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, SourceError> + Send + 'static) -> Result<T, SourceError> { task::spawn_blocking(work).await.map_err(io::Error::from)? }

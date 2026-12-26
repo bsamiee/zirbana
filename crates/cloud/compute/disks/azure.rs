@@ -11,12 +11,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, DISK_API, Resource, ResourceType, Subscription, VIRTUAL_MACHINES};
-use zirbana_accounts::http::stated;
-use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, ProviderError, Refusal, Submission, is_same};
+use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, ProviderError, Refusal, Submission, http::stated, is_same};
 
-use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes, check_source};
+use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes, require_ready_snapshot};
 use crate::machines::Machine;
-use crate::machines::azure::{InstanceView, PROVIDER, VirtualMachine, command, joined, read};
+use crate::machines::azure::{InstanceView, PROVIDER, VirtualMachine, command, enrich_listing, read_resources};
 use crate::offers::azure::STANDARD_DISK;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -74,23 +73,23 @@ impl Kind<Subscription> for Disk {
     const ENDPOINT: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "disks", version: DISK_API };
 
     fn rows<'scope>(subscription: &'scope Subscription, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Resource<Value>, ProviderError>> {
-        let machines = read::<VirtualMachine>(subscription, VIRTUAL_MACHINES, None, None);
+        let machines = read_resources::<VirtualMachine>(subscription, VIRTUAL_MACHINES, None, None);
         let is_attached = |disk: &Resource<Value>| users(disk).next().is_some();
-        joined(subscription.rows(<Self as Kind<Subscription>>::ENDPOINT, lookup), is_attached, machines, |disk, machines| Ok(json!({ "attached": attachments(disk, machines) })))
+        enrich_listing(subscription.rows(<Self as Kind<Subscription>>::ENDPOINT, lookup), is_attached, machines, |disk, machines| Ok(json!({ "attached": attachments(disk, machines) })))
     }
 
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let managed = native.decode::<ManagedDisk>()?;
         let attached = match managed.attached {
             Some(attached) => attached,
-            None => attachments(&native, &read(subscription, VIRTUAL_MACHINES, Some(users(&native).collect()), None).await?),
+            None => attachments(&native, &read_resources(subscription, VIRTUAL_MACHINES, Some(users(&native).collect()), None).await?),
         };
         let kind = native.sku.as_ref().and_then(|sku| Some(DiskKind { name: sku.name.clone()?, iops: managed.iops, throughput: managed.throughput }));
         native.observe(managed.unique_id, Self { bytes: bytes(managed.gibibytes), kind, attached })
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        check_source(subscription, request.snapshot).await?;
+        require_ready_snapshot(subscription, request.snapshot).await?;
         let kind = request.kind;
         let is_zonal = kind.and_then(|kind| kind.name.rsplit_once('_')).is_none_or(|(_, redundancy)| !is_same(PROVIDER, redundancy, "ZRS"));
         let body = json!({

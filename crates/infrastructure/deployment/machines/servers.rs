@@ -1,6 +1,4 @@
-use core::iter;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{iter, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 
 use backon::{ExponentialBuilder, Retryable};
@@ -208,7 +206,7 @@ pub(crate) async fn record_host(claim: &Claim, name: &Name, host_key: String) ->
 
 pub(crate) async fn first_login(connections: &Connections<'_>, machine: &Machine, identities: Identities<'_>) -> Result<zirbana_ssh::Client, DeploymentError> {
     let is_booting = awaits_first_login(machine, identities.state);
-    let end = Instant::now() + changes::within(&changes::machine(machine.id.name(), Some(Segment::Runtime)));
+    let end = Instant::now() + changes::operation_timeout(&changes::machine_address(machine.id.name(), Some(Segment::Runtime)));
     let is_early = |error: &DeploymentError| match error {
         DeploymentError::Ssh(SshError::Login { partial: false, .. }) => is_booting,
         DeploymentError::Ssh(error) => error.is_retryable(),

@@ -1,17 +1,10 @@
-use core::error::Error;
-use core::iter;
-use core::net::SocketAddr;
-use std::collections::BTreeSet;
-use std::os::unix::fs::PermissionsExt;
-use std::sync::OnceLock;
-use std::{env, io, thread};
+use core::{error::Error, iter, net::SocketAddr};
+use std::{collections::BTreeSet, env, io, os::unix::fs::PermissionsExt, sync::OnceLock, thread};
 
 use async_trait::async_trait;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{StreamExt, TryStreamExt, stream};
-use http::StatusCode;
-use http::header::AUTHORIZATION;
+use http::{StatusCode, header::AUTHORIZATION};
 use itertools::Itertools;
 use rstest::rstest;
 use secrecy::ExposeSecret;
@@ -22,12 +15,10 @@ use walkdir::WalkDir;
 use zirbana::reference::LOCAL;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, connected, reply};
 use zirbana_deployment::state::Snapshot;
-use zirbana_provisioning::execution::Outputs;
-use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::{execution::Outputs, graph::Action};
 use zirbana_state::StateKey;
 
-use super::mcp::Client;
-use super::{Answer, Project, answering, parsed};
+use super::{CommandOutput, Project, http_refusal, mcp::Client, parse_json};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -190,15 +181,15 @@ fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
 #[case::json(false, Some("--json"))]
 #[case::shared_store(true, None)]
 fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case] is_shared: bool, #[case] form: Option<&str>) -> Result<(), Box<dyn Error>> {
-    let peer = answering("403 Forbidden")?;
+    let peer = http_refusal("403 Forbidden")?;
     let document = declared(peer, &is_shared.into());
     let is_offered = |name: &str| form.is_none() || !["config", "connect", "exec", "logs"].contains(&name);
     let asked = REQUESTS.into_iter().filter(|(name, _)| is_offered(name)).map(|(name, arguments)| {
         let project = Project::declaring(&format!("...{document}"))?;
         fs_err::write(project.path("readers.txt"), format!("{MARK}reader"))?;
         if !is_shared {
-            project.record("production", recorded)?;
-            project.record(LOCAL, recorded)?;
+            project.update_state("production", recorded)?;
+            project.update_state(LOCAL, recorded)?;
         }
         let streams = [NamedTempFile::new()?, NamedTempFile::new()?];
         let mut command = project.engine(&name.split(' ').collect::<Vec<_>>());
@@ -245,10 +236,10 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
 
 #[rstest]
 fn a_store_that_repeats_the_token_it_refuses_still_says_why(#[values(&["state", "inspect", "production"], &["backup", "list", "production"])] arguments: &[&str]) -> io::Result<()> {
-    let peer = answering("400 Bad Request")?;
+    let peer = http_refusal("400 Bad Request")?;
     let is_shared = arguments.first() == Some(&"state");
     let project = Project::declaring(&format!("...{}", declared(peer, &is_shared.into())))?;
-    let answer = Answer::of(project.engine(arguments).envs(supplied(peer)))?;
+    let answer = CommandOutput::capture(project.engine(arguments).envs(supplied(peer)))?;
     let is_explained = ["BadRequest", "The request is refused."].iter().all(|stated| answer.stderr.contains(stated));
     assert_eq!((is_explained, marked(answer.stderr.as_bytes())), (true, BTreeSet::new()), "{}", answer.stderr);
     Ok(())
@@ -256,7 +247,7 @@ fn a_store_that_repeats_the_token_it_refuses_still_says_why(#[values(&["state", 
 
 #[test]
 fn a_refused_role_login_repeats_no_token_in_the_log_a_command_starts_with() -> io::Result<()> {
-    let peer = answering("403 Forbidden")?;
+    let peer = http_refusal("403 Forbidden")?;
     let project = Project::declaring(r#"state: { "aws.s3": { bucket: "studio", region: "us-west-2" } }"#)?;
     let login = format!(
         "[default]\nrole_arn = arn:aws:iam::123456789012:role/trial\nsource_profile = base\n[profile base]\naws_access_key_id = trial\naws_secret_access_key = {MARK}source\naws_session_token \
@@ -264,7 +255,7 @@ fn a_refused_role_login_repeats_no_token_in_the_log_a_command_starts_with() -> i
     );
     fs_err::create_dir_all(project.home.path().join(".aws"))?;
     fs_err::write(project.home.path().join(".aws/config"), login)?;
-    let answer = Answer::of(project.engine(&["state", "inspect", "production"]).envs([("AWS_ENDPOINT_URL_STS", format!("http://{peer}")), ("ZIRBANA_ROOT_KEY", root_key().to_owned())]))?;
+    let answer = CommandOutput::capture(project.engine(&["state", "inspect", "production"]).envs([("AWS_ENDPOINT_URL_STS", format!("http://{peer}")), ("ZIRBANA_ROOT_KEY", root_key().to_owned())]))?;
     assert_eq!((answer.status, marked(answer.stderr.as_bytes())), (Some(77), BTreeSet::new()), "{}", answer.stderr);
     Ok(())
 }
@@ -282,10 +273,10 @@ fn every_tool_is_asked_with_secrets() -> io::Result<()> {
 #[case::beside_the_key_of_the_state(true)]
 fn a_saved_plan_without_readers_holds_no_recorded_secret_and_applies(#[case] is_recorded: bool) -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(r#"environments: [{ id: "environment:production" }]"#)?;
-    is_recorded.then(|| project.record("production", recorded)).transpose()?;
-    let planned = Answer::of(&mut project.engine(&["plan", "production", "--json", "--out", "release.json"]))?;
+    is_recorded.then(|| project.update_state("production", recorded)).transpose()?;
+    let planned = CommandOutput::capture(&mut project.engine(&["plan", "production", "--json", "--out", "release.json"]))?;
     assert_eq!((planned.status, marked(planned.stdout.as_bytes()), marked(&fs_err::read(project.path("release.json"))?)), (Some(0), BTreeSet::new(), BTreeSet::new()), "{}", planned.stderr);
-    let applied = Answer::of(&mut project.engine(&["apply", "--plan", "release.json"]))?;
+    let applied = CommandOutput::capture(&mut project.engine(&["apply", "--plan", "release.json"]))?;
     assert_eq!(applied.status, Some(0), "{}", applied.stderr);
     Ok(())
 }
@@ -294,8 +285,8 @@ fn a_saved_plan_without_readers_holds_no_recorded_secret_and_applies(#[case] is_
 fn one_secret_in_two_checkouts_has_no_digest_in_common() -> io::Result<()> {
     let digests = || {
         let project = Project::declaring(r#"local: { containers: [{ id: "container:cache", image: "busybox:1.37.0", env: { TOKEN: "guess" } }] }"#)?;
-        let planned = Answer::of(&mut project.engine(&["plan", "--json"]))?;
-        let changes = parsed(&planned.stdout)?.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
+        let planned = CommandOutput::capture(&mut project.engine(&["plan", "--json"]))?;
+        let changes = parse_json(&planned.stdout)?.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
         let work = changes.iter().find(|change| change.get("address").and_then(Value::as_str) == Some("container:cache")).and_then(|change| change.get("work"));
         work.map(Value::to_string).ok_or_else(|| io::Error::other(planned.stdout.clone()))
     };
@@ -308,8 +299,8 @@ fn two_saved_plans_of_one_definition_have_no_digest_of_it_in_common() -> io::Res
     let digest = || {
         let local = r#"local: { containers: [{ id: "container:cache", image: "busybox:1.37.0", env: { TOKEN: "guess" } }] }"#;
         let project = Project::declaring(&format!(r#"{local}, environments: [{{ id: "environment:production" }}]"#))?;
-        let planned = Answer::of(&mut project.engine(&["plan", "production", "--out", "release.json"]))?;
-        let saved = parsed(&fs_err::read_to_string(project.path("release.json"))?)?;
+        let planned = CommandOutput::capture(&mut project.engine(&["plan", "production", "--out", "release.json"]))?;
+        let saved = parse_json(&fs_err::read_to_string(project.path("release.json"))?)?;
         saved.pointer("/deployment/definition").cloned().ok_or_else(|| io::Error::other(planned.stderr))
     };
     assert_ne!(digest()?, digest()?, "whoever knows the rest of the definition can try each value until the digest fits");
@@ -341,7 +332,7 @@ fn two_saved_plans_of_one_definition_have_no_digest_of_it_in_common() -> io::Res
 #[case::duty_of_a_service(json!({}), &["internal", "maintain", "--help"], "ZIRBANA_MAINTENANCE")]
 fn what_is_refused_or_explained_names_the_place_of_a_secret_and_never_its_value(#[case] declared: Value, #[case] arguments: &[&str], #[case] place: &str) -> io::Result<()> {
     let project = Project::declaring(&format!("...{declared}"))?;
-    let answer = Answer::of(project.engine(arguments).args(PROBED.iter().filter(|_| arguments.first() == Some(&"telemetry"))).env("ZIRBANA_MAINTENANCE", "confidential-word"))?;
+    let answer = CommandOutput::capture(project.engine(arguments).args(PROBED.iter().filter(|_| arguments.first() == Some(&"telemetry"))).env("ZIRBANA_MAINTENANCE", "confidential-word"))?;
     let printed = [answer.stdout.as_str(), &answer.stderr].concat();
     assert_eq!((printed.contains(place), marked(printed.as_bytes())), (true, BTreeSet::new()), "{printed}");
     Ok(())

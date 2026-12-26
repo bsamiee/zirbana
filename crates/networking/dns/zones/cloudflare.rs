@@ -5,18 +5,16 @@ use futures::{StreamExt, TryStreamExt, stream};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::{EitherOrBoth, Itertools};
 use reqwest::Method;
-use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::cloudflare::Account;
-use zirbana_accounts::http::stated;
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Replay, Submission, Supplier};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Replay, Submission, Supplier, cloudflare::Account, http::stated};
 
-use super::{Visibility, Zone, ZoneProvider, apex, bare_name, sought_names, unused};
-use crate::changes::{Capabilities, Record, RecordChange, batched, row_changes, sequence};
+use super::record_requests::{batch_by_name, individual_record_changes, record_names, submit_changes};
+use super::{Visibility, Zone, ZoneProvider, apex, bare_name, unused};
+use crate::changes::{Capabilities, Record, RecordChange};
 use crate::errors::DnsError;
-use crate::records::presentation::{TextForm, decode, encode};
+use crate::records::presentation::{PresentationFormat, decode, encode};
 use crate::records::{RecordKey, RecordSet, Ttl};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -131,12 +129,12 @@ impl ZoneProvider for Account {
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let apex = zone.observed.apex()?;
-        let names = keys.map(sought_names).filter(|names| names.len() <= 50).unwrap_or_default();
+        let names = keys.map(record_names).filter(|names| names.len() <= 50).unwrap_or_default();
         let any = (!names.is_empty()).then(|| ("match", "any".to_owned()));
         let filter = names.into_iter().map(|name| ("name", bare_name(name))).chain(any).collect_vec();
         let request = || Ok(self.client.request(Method::GET, ["zones", &zone.identity.id, "dns_records"])?.query(&[("per_page", "5000")]).query(&filter));
         let observe = |row: NativeRecord| {
-            let key = RecordKey::within(&apex, &format!("{}.", row.name), &row.kind, TextForm::ZONE)?;
+            let key = RecordKey::from_provider(&apex, &format!("{}.", row.name), &row.kind, PresentationFormat::ZONE)?;
             let value = row.decode(&key);
             let owner = row.comment.as_deref().and_then(Owner::inscribed);
             Ok(Observation { owner, revision: row.modified_on, ..Record::observe(key, Some(row.id), Some(value), json!(row.comment)) })
@@ -145,7 +143,7 @@ impl ZoneProvider for Account {
     }
 
     async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], owner: Uuid) -> Result<Vec<Operation>, DnsError> {
-        let rows = row_changes(changes, held).into_iter().map(|(name, change)| {
+        let rows = individual_record_changes(changes, held).into_iter().map(|(name, change)| {
             let written = match change {
                 EitherOrBoth::Left(row) => ("deletes", json!({ "id": row.identity.id })),
                 EitherOrBoth::Right(wanted) => ("posts", body(None, wanted, owner)?),
@@ -153,11 +151,11 @@ impl ZoneProvider for Account {
             };
             Ok((name, written))
         });
-        let requests = batched(rows.collect::<Result<Vec<_>, DnsError>>()?, |batch, group| batch.len() + group.len() <= 200).map(async |batch| {
+        let requests = batch_by_name(rows.collect::<Result<Vec<_>, DnsError>>()?, |batch, group| batch.len() + group.len() <= 200).map(async |batch| {
             let request = self.client.request(Method::POST, ["zones", &zone.identity.id, "dns_records", "batch"])?.json(&batch.into_iter().into_group_map());
             self.client.write::<IgnoredAny>(request).await.map(|_| None)
         });
-        sequence([requests]).await
+        submit_changes([requests]).await
     }
 }
 

@@ -1,7 +1,6 @@
 use core::error::Error;
-use std::io;
-use std::os::unix::net::UnixListener;
 use std::process::{Child, Stdio};
+use std::{io, os::unix::net::UnixListener};
 
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
@@ -10,7 +9,7 @@ use zirbana::reference::LOCAL;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_filesystem::locks::{Access, Lock};
 
-use super::{Answer, Lifeline, Project, parsed, released};
+use super::{CommandOutput, ProcessFifo, Project, parse_json, wait_for_eof};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -44,7 +43,7 @@ fn a_command_waiting_on_docker_ends_as_a_temporary_failure_and_hangs_up(
     let engine = project.engine(command).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (_asking, _) = docker.accept()?;
     send(&engine, signal)?;
-    let answer = Answer::from(engine.wait_with_output()?);
+    let answer = CommandOutput::from(engine.wait_with_output()?);
     assert_eq!((answer.status, answer.stdout.as_str()), (Some(75), ""), "{command:?} at {signal:?}: {}", answer.stderr);
     Ok(())
 }
@@ -53,7 +52,7 @@ fn a_command_waiting_on_docker_ends_as_a_temporary_failure_and_hangs_up(
 fn a_command_past_its_time_stops_waiting_on_docker(#[values(&["up"], &["plan"], &["exec", "app:web", "--", "true"], &["prune"], &["rebind", "former"])] command: &[&str]) -> io::Result<()> {
     let project = Project::declaring(HOLDING)?;
     let _docker = UnixListener::bind(project.docker())?;
-    let answer = Answer::of(project.engine(&["--timeout", "2s"]).args(command))?;
+    let answer = CommandOutput::capture(project.engine(&["--timeout", "2s"]).args(command))?;
     assert_eq!((answer.status, answer.stdout.as_str()), (Some(75), ""), "{command:?}: {}", answer.stderr);
     Ok(())
 }
@@ -61,8 +60,8 @@ fn a_command_past_its_time_stops_waiting_on_docker(#[values(&["up"], &["plan"], 
 #[test]
 fn a_command_past_its_time_stops_waiting_for_the_readers_of_its_file() -> io::Result<()> {
     let project = Project::declaring("")?;
-    let _readers = Lifeline::new(project.folder.path())?;
-    let answer = Answer::of(&mut project.engine(&["--timeout", "2s", "state", "share", "alive"]))?;
+    let _readers = ProcessFifo::new(project.folder.path())?;
+    let answer = CommandOutput::capture(&mut project.engine(&["--timeout", "2s", "state", "share", "alive"]))?;
     assert_eq!((answer.status, answer.stdout.as_str()), (Some(75), ""), "{}", answer.stderr);
     Ok(())
 }
@@ -71,22 +70,22 @@ fn a_command_past_its_time_stops_waiting_for_the_readers_of_its_file() -> io::Re
 fn a_command_past_its_time_stops_waiting_to_claim_an_address() -> io::Result<()> {
     let project = Project::declaring(MACHINE)?;
     let _writing = Lock::acquire(&EngineHome::User(project.home.path()).path(Location::Directory(Directory::Store)).join("~lock"), Access::Exclusive)?;
-    let answer = Answer::of(project.engine(&["--timeout", "2s", "state", "adopt", "production", "machine:web"]).env("ZIRBANA_MACHINE_WEB_KEY", "trial"))?;
+    let answer = CommandOutput::capture(project.engine(&["--timeout", "2s", "state", "adopt", "production", "machine:web"]).env("ZIRBANA_MACHINE_WEB_KEY", "trial"))?;
     assert_eq!((answer.status, answer.stdout.as_str(), answer.stderr.contains("`state adopt`")), (Some(75), "", true), "{}", answer.stderr);
     Ok(())
 }
 
 #[rstest]
 fn a_definition_ends_with_the_command_that_evaluates_it(#[values(Signal::INT, Signal::TERM)] signal: Signal) -> io::Result<()> {
-    let source = format!(r#"import {{ spawnSync }} from "node:child_process"; spawnSync("sh", ["-c", "{}"]); export default {{ schema: "<version>", backend: "tools" }};"#, Lifeline::HOLDING);
+    let source = format!(r#"import {{ spawnSync }} from "node:child_process"; spawnSync("sh", ["-c", "{}"]); export default {{ schema: "<version>", backend: "tools" }};"#, ProcessFifo::HOLDING);
     let project = Project::new(&[("backend.ts", &source)])?;
     let scratch = tempfile::TempDir::new()?;
-    let lifeline = Lifeline::new(project.folder.path())?;
+    let fifo = ProcessFifo::new(project.folder.path())?;
     let engine = project.engine(&["config"]).env("TMPDIR", scratch.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let holders = lifeline.held()?;
+    let holders = fifo.wait_for_writer()?;
     send(&engine, signal)?;
-    let answer = Answer::from(engine.wait_with_output()?);
-    released(holders)?;
+    let answer = CommandOutput::from(engine.wait_with_output()?);
+    wait_for_eof(holders)?;
     let left = fs_err::read_dir(scratch.path())?.collect::<Result<Vec<_>, _>>()?;
     assert_eq!((answer.status, answer.stdout.as_str(), left.len()), (Some(75), "", 0), "{signal:?}: {}, left {left:?}", answer.stderr);
     Ok(())
@@ -97,12 +96,12 @@ fn a_definition_ends_with_the_command_that_evaluates_it(#[values(Signal::INT, Si
 #[case::whole_environment(r#"environments: [{ id: "environment:production" }]"#, &["apply", "production"], "error: `production` is claimed")]
 fn the_command_a_refused_claim_advises_names_its_holder_and_ends_nothing(#[case] definition: &str, #[case] claiming: &[&str], #[case] told: &str) -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(definition)?;
-    project.claim("production")?;
-    let refused = Answer::of(&mut project.engine(claiming))?;
+    let _claim = project.claim("production")?;
+    let refused = CommandOutput::capture(&mut project.engine(claiming))?;
     let next = refused.stderr.lines().find_map(|line| line.strip_prefix("next: zirbana ")).unwrap_or_default().split_whitespace().collect::<Vec<_>>();
     assert_eq!((refused.status, next.is_empty(), refused.stderr.starts_with(told)), (Some(75), false, true), "{}", refused.stderr);
-    let advised = Answer::of(&mut project.engine(&next))?;
-    let again = Answer::of(&mut project.engine(claiming))?;
+    let advised = CommandOutput::capture(&mut project.engine(&next))?;
+    let again = CommandOutput::capture(&mut project.engine(claiming))?;
     assert_eq!((advised.status, advised.stdout.contains("Claimed since"), again.status), (Some(0), true, Some(75)), "`{}` answered {advised:?}, and then: {}", next.join(" "), again.stderr);
     Ok(())
 }
@@ -110,8 +109,8 @@ fn the_command_a_refused_claim_advises_names_its_holder_and_ends_nothing(#[case]
 #[test]
 fn a_run_that_died_holds_back_no_later_run_of_its_checkout() -> Result<(), Box<dyn Error>> {
     let project = Project::declaring("")?;
-    project.claim(LOCAL)?;
-    let next = Answer::of(&mut project.engine(&["apply"]))?;
+    drop(project.claim(LOCAL)?);
+    let next = CommandOutput::capture(&mut project.engine(&["apply"]))?;
     assert_eq!(next.status, Some(0), "{}", next.stderr);
     Ok(())
 }
@@ -119,13 +118,13 @@ fn a_run_that_died_holds_back_no_later_run_of_its_checkout() -> Result<(), Box<d
 #[test]
 fn the_claim_of_a_checkout_is_named_and_ended_as_local() -> Result<(), Box<dyn Error>> {
     let project = Project::declaring("")?;
-    project.claim(LOCAL)?;
+    let _claim = project.claim(LOCAL)?;
     let holders = || {
-        let inspected = parsed(&Answer::of(&mut project.engine(&["state", "inspect", LOCAL, "--json"]))?.stdout)?;
+        let inspected = parse_json(&CommandOutput::capture(&mut project.engine(&["state", "inspect", LOCAL, "--json"]))?.stdout)?;
         Ok::<_, io::Error>(inspected.get("holders").and_then(Value::as_array).map(Vec::len))
     };
     let before = holders()?;
-    let ended = Answer::of(&mut project.engine(&["state", "unlock", LOCAL]))?;
+    let ended = CommandOutput::capture(&mut project.engine(&["state", "unlock", LOCAL]))?;
     assert_eq!((before, ended.status, holders()?), (Some(1), Some(0), Some(0)), "{ended:?}");
     Ok(())
 }
@@ -133,18 +132,18 @@ fn the_claim_of_a_checkout_is_named_and_ended_as_local() -> Result<(), Box<dyn E
 #[rstest]
 fn a_command_ends_with_the_exec_that_started_it(#[values(Signal::TERM, Signal::HUP)] signal: Signal) -> io::Result<()> {
     let project = Project::declaring(HOLDING)?;
-    let lifeline = Lifeline::new(&project.path("site"))?;
+    let fifo = ProcessFifo::new(&project.path("site"))?;
     let engine = project.engine(&["exec", "app:site", "--", "sh", "-c", "exec 3>alive; echo holding >&3; exec sleep 600"]).spawn()?;
-    let holders = lifeline.held()?;
+    let holders = fifo.wait_for_writer()?;
     send(&engine, signal)?;
     engine.wait_with_output()?;
-    released(holders)
+    wait_for_eof(holders)
 }
 
 #[test]
 fn an_open_exec_outlives_the_time_its_preparation_may_take() -> io::Result<()> {
     let project = Project::declaring(HOLDING)?;
-    let answer = Answer::of(&mut project.engine(&["--timeout", "3s", "exec", "app:site", "--", "sh", "-c", "sleep 4; echo done"]))?;
-    assert_eq!(answer, Answer { status: Some(0), stdout: "done\n".to_owned(), stderr: String::new() });
+    let answer = CommandOutput::capture(&mut project.engine(&["--timeout", "3s", "exec", "app:site", "--", "sh", "-c", "sleep 4; echo done"]))?;
+    assert_eq!(answer, CommandOutput { status: Some(0), stdout: "done\n".to_owned(), stderr: String::new() });
     Ok(())
 }

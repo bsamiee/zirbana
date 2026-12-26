@@ -6,9 +6,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
 
-use crate::addresses::AddressFamily;
-use crate::disks;
-use crate::machines::Size;
+use crate::{addresses::AddressFamily, disks, machines::Size};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -71,11 +69,10 @@ pub struct QuotaScope {
 
 impl QuotaScope {
     pub fn quota(&self, name: &str, used: Option<u64>, limit: Option<u64>, required: Option<u64>) -> Result<Quota, ProviderError> {
-        let unread = || {
+        let (Some(used), Some(limit), Some(required)) = (used, limit, required) else {
             let [usage, ceiling, demand] = [used, limit, required].map(|count| count.map_or_else(|| "unreported".to_owned(), |count| count.to_string()));
-            ProviderError::sdk(self.provider, "read a quota")(format!("{name} ({self}) has usage {usage}, limit {ceiling} and demand {demand}"))
+            return Err(ProviderError::sdk(self.provider, "read a quota")(format!("{name} ({self}) has usage {usage}, limit {ceiling} and demand {demand}")));
         };
-        let (used, limit, required) = (used.ok_or_else(unread)?, limit.ok_or_else(unread)?, required.ok_or_else(unread)?);
         Ok(Quota { scope: self.clone(), name: name.to_owned(), used, limit, required, observed: None, counts_reservations: false })
     }
 }
@@ -103,23 +100,26 @@ pub struct Charge<'reading, Id> {
 
 #[must_use]
 pub fn charges<'reading, Id: Ord + Clone>(orders: impl IntoIterator<Item = (Id, &'reading [Quota], &'reading [Reservation])>) -> Vec<Charge<'reading, Id>> {
-    let fewest_first = orders.into_iter().sorted_by_key(|(_, _, reservations)| reservations.len());
-    let charged = fewest_first.scan(BTreeMap::<_, u32>::new(), |taken, (id, quotas, reservations)| {
-        let mut slots = reservations.iter().map(|held| ((&held.account, &held.zone, &held.id), held.available));
-        let slot = slots.find_map(|(slot, available)| (taken.get(&slot).copied().unwrap_or_default() < available).then_some(slot));
-        slot.into_iter().for_each(|slot| *taken.entry(slot).or_default() += 1);
-        Some(quotas.iter().filter(move |quota| slot.is_none() || !quota.counts_reservations).map(move |quota| (id.clone(), quota)))
+    let constrained_first = orders.into_iter().sorted_by_key(|(_, _, reservations)| reservations.len());
+    let charged = constrained_first.scan(BTreeMap::<_, u32>::new(), |assigned, (id, quotas, reservations)| {
+        let is_reserved = reservations.iter().any(|reservation| {
+            let used = assigned.entry((&reservation.account, &reservation.zone, &reservation.id)).or_default();
+            (*used < reservation.available).then(|| *used += 1).is_some()
+        });
+        Some(quotas.iter().filter(move |quota| !is_reserved || !quota.counts_reservations).map(move |quota| (id.clone(), quota)))
     });
     let charged = charged.flatten().sorted_by_key(|(_, quota)| (&quota.scope, &quota.name)).collect_vec();
-    let totals = charged.chunk_by(|(_, left), (_, right)| (&left.scope, &left.name) == (&right.scope, &right.name)).filter_map(|readings| {
-        let (_, Quota { scope, name, .. }) = readings.first()?;
-        Some(Charge {
-            scope,
-            name,
-            remaining: readings.iter().map(|(_, quota)| quota.limit.saturating_sub(quota.used)).min()?,
-            is_steady: readings.iter().map(|(_, quota)| (quota.limit, quota.used)).all_equal(),
-            required: readings.iter().map(|(id, quota)| (id.clone(), quota.required)).collect(),
+    charged
+        .chunk_by(|(_, left), (_, right)| (&left.scope, &left.name) == (&right.scope, &right.name))
+        .filter_map(|readings| {
+            let (_, Quota { scope, name, .. }) = readings.first()?;
+            Some(Charge {
+                scope,
+                name,
+                remaining: readings.iter().map(|(_, quota)| quota.limit.saturating_sub(quota.used)).min()?,
+                is_steady: readings.iter().map(|(_, quota)| (quota.limit, quota.used)).all_equal(),
+                required: readings.iter().map(|(id, quota)| (id.clone(), quota.required)).collect(),
+            })
         })
-    });
-    totals.collect()
+        .collect()
 }

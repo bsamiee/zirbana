@@ -16,32 +16,14 @@ use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::SCHEMA_URL;
 use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, HOST_NAME, SERVICE_INSTANCE_ID, SERVICE_NAME, SERVICE_NAMESPACE, SERVICE_VERSION};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use prost::Message;
-use serde::de::DeserializeOwned;
-use serde::ser::Error as _;
 use serde::{Deserialize, Serialize};
 
 use crate::Protocol;
+#[cfg(feature = "storage")]
+use crate::metrics::metric_data_points;
 use crate::metrics::points;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[cfg(any(feature = "prometheus", feature = "storage"))]
-macro_rules! metric_points {
-    ($($metric:ident = $data:expr),+ => $points:expr $(, _ => $apart:expr)?) => {
-        match ($($data,)+) {
-            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::Gauge($metric),)+) => $points,
-            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum($metric),)+) => $points,
-            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram($metric),)+) => $points,
-            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::ExponentialHistogram($metric),)+) => $points,
-            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::Summary($metric),)+) => $points,
-            $(_ => $apart,)?
-        }
-    };
-}
-
-#[cfg(any(feature = "prometheus", feature = "storage"))]
-pub(crate) use metric_points;
 
 macro_rules! signals {
     ($($module:ident: $signal:ident($request:ident, $service:literal) $groups:ident: $group:ident, $scopes:ident: $scope:ident, $records:ident: $record:ident if $kept:expr),+ $(,)?) => {
@@ -65,9 +47,10 @@ macro_rules! signals {
 
             pub fn decode(signal: Signal, protocol: Protocol, bytes: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> {
                 let batch = match signal { $(Signal::$signal => Self::$signal(protocol.decode(bytes)?)),+ };
-                let unread = batch.metrics().find(|(_, metric)| protocol == Protocol::HttpJson && metric.data.is_none());
-                let problem = unread.map(|(_, metric)| format!("metric `{}` holds no data that can be read", metric.name));
-                problem.map_or(Ok(batch), |stated| Err(stated.into()))
+                match (protocol == Protocol::HttpJson).then(|| batch.metrics().find(|(_, metric)| metric.data.is_none())).flatten() {
+                    Some((_, metric)) => Err(format!("metric `{}` holds no data that can be read", metric.name).into()),
+                    None => Ok(batch),
+                }
             }
 
             pub fn encode(&self, protocol: Protocol) -> serde_json::Result<Vec<u8>> { match self { $(Self::$signal(request) => protocol.encode(request)),+ } }
@@ -104,7 +87,7 @@ macro_rules! signals {
 
 signals!(
     metrics: Metrics(ExportMetricsServiceRequest, "MetricsService") resource_metrics: ResourceMetrics, scope_metrics: ScopeMetrics, metrics: Metric if |metric, held| {
-        metric.data.as_mut().is_some_and(|data| metric_points!(series = data => {
+        metric.data.as_mut().is_some_and(|data| metric_data_points!(series = data => {
             series.data_points.retain(|_| held());
             !series.data_points.is_empty()
         }))
@@ -157,10 +140,22 @@ impl ServiceIdentity {
 
 impl Batch {
     #[must_use]
-    pub fn is_empty(&self) -> bool { self.record_count() == 0 }
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Metrics(_) => self.metrics().all(|(_, metric)| points(metric).next().is_none()),
+            Self::Logs(_) => self.log_records().next().is_none(),
+            Self::Traces(_) => self.spans().next().is_none(),
+        }
+    }
 
     #[must_use]
-    pub fn record_count(&self) -> usize { self.metrics().flat_map(|(_, metric)| points(metric)).count() + self.log_records().count() + self.spans().count() }
+    pub fn record_count(&self) -> usize {
+        match self {
+            Self::Metrics(_) => self.metrics().flat_map(|(_, metric)| points(metric)).count(),
+            Self::Logs(_) => self.log_records().count(),
+            Self::Traces(_) => self.spans().count(),
+        }
+    }
 }
 
 pub(crate) fn instrumentation_scope() -> InstrumentationScope {
@@ -190,69 +185,6 @@ pub fn log_record(at: Timestamp, severity: SeverityNumber, event: &str, body: St
 
 fn described(resource: Option<&Resource>) -> &[KeyValue] { resource.map_or(&[], |resource| &resource.attributes) }
 
-// --- [MESSAGES]
-
-impl Protocol {
-    pub(crate) fn encode(self, message: &(impl Message + Serialize)) -> serde_json::Result<Vec<u8>> {
-        match self {
-            Self::Grpc | Self::HttpProtobuf => Ok(message.encode_to_vec()),
-            Self::HttpJson => serde_json::to_vec(&proto_json(ciborium::Value::serialized(message).map_err(serde_json::Error::custom)?)),
-        }
-    }
-
-    pub(crate) fn decode<Decoded: Message + Default + DeserializeOwned>(self, bytes: &[u8]) -> Result<Decoded, Box<dyn Error + Send + Sync>> {
-        match self {
-            Self::Grpc | Self::HttpProtobuf => Ok(Decoded::decode(bytes)?),
-            Self::HttpJson => {
-                let has_spelled = str::from_utf8(bytes).is_ok_and(|text| text.contains("\"NaN\"") || text.contains("Infinity\""));
-                let numbered = has_spelled.then(|| read_json(bytes).ok().and_then(|message| from_proto_json(message, "").deserialized().ok())).flatten();
-                Ok(numbered.map_or_else(|| read_json(bytes), Ok)?)
-            }
-        }
-    }
-}
-
-pub(crate) fn read_json<T: DeserializeOwned>(text: &[u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
-    let mut json = serde_json::Deserializer::from_slice(text);
-    serde_path_to_error::deserialize(&mut json).and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)))
-}
-
-fn proto_json(message: ciborium::Value) -> serde_json::Value {
-    match message {
-        ciborium::Value::Map(members) => members.into_iter().filter(|(_, member)| !member.is_null()).filter_map(|(name, member)| Some((name.into_text().ok()?, proto_json(member)))).collect(),
-        ciborium::Value::Array(items) => items.into_iter().map(proto_json).collect(),
-        ciborium::Value::Text(text) => text.into(),
-        ciborium::Value::Bool(flag) => flag.into(),
-        ciborium::Value::Integer(number) => serde_json::Number::from_i128(number.into()).into(),
-        ciborium::Value::Float(number) => serde_json::Number::from_f64(number).map_or_else(|| spelled(number).into(), Into::into),
-        _ => serde_json::Value::Null,
-    }
-}
-
-fn from_proto_json(message: ciborium::Value, name: &str) -> ciborium::Value {
-    match message {
-        ciborium::Value::Map(members) => members.into_iter().map(|(key, member)| (key.clone(), from_proto_json(member, key.as_text().unwrap_or_default()))).collect::<Vec<_>>().into(),
-        ciborium::Value::Array(items) => items.into_iter().map(|item| from_proto_json(item, name)).collect::<Vec<_>>().into(),
-        scalar if matches!(name, "asDouble" | "doubleValue" | "explicitBounds" | "max" | "min" | "quantile" | "sum" | "value" | "zeroThreshold") => {
-            let number = match &scalar {
-                ciborium::Value::Text(text) => [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].into_iter().find(|number| spelled(*number) == text),
-                ciborium::Value::Integer(whole) => i128::from(*whole).to_string().parse().ok(),
-                _ => None,
-            };
-            number.map_or(scalar, Into::into)
-        }
-        other => other,
-    }
-}
-
-const fn spelled(number: f64) -> &'static str {
-    match number {
-        f64::INFINITY => "Infinity",
-        f64::NEG_INFINITY => "-Infinity",
-        _ => "NaN",
-    }
-}
-
 #[cfg(any(feature = "export", feature = "storage"))]
 pub(crate) fn read(mut source: impl io::Read) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -266,8 +198,6 @@ pub(crate) fn excerpt(text: &str) -> Option<String> {
     let (kept, _) = text.split_at(text.floor_char_boundary(4096));
     (!kept.is_empty()).then(|| kept.to_owned())
 }
-
-// --- [ATTRIBUTES]
 
 pub(crate) fn attribute<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes Value> {
     attributes.iter().find(|candidate| candidate.key == key)?.value.as_ref()?.value.as_ref()

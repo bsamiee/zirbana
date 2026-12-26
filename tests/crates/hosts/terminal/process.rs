@@ -1,20 +1,18 @@
-use core::error::Error;
-use core::future::pending;
-use core::net::Ipv4Addr;
-use core::time::Duration;
+use core::{error::Error, future::pending, net::Ipv4Addr, time::Duration};
 use std::io;
 
 use rstest::rstest;
 use rustix::process::{Pid, getpgid, test_kill_process_group};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex, split};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::Command;
-use tokio::sync::mpsc::unbounded_channel;
-use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
+use tokio::{process::Command, sync::mpsc::unbounded_channel, task::yield_now};
 use zirbana_terminal::capture::Capture;
 use zirbana_terminal::process::{CommandError, ExitStatus, Group, Process, line};
-use zirbana_terminal::pty::Pty;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod foreground;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -111,16 +109,5 @@ async fn input_that_breaks_off_is_the_failure_of_the_command() -> Result<(), Box
     drop(peer);
     let failed = Process::spawn(&mut shell("cat"))?.output(input).await;
     assert_eq!(failed.map_err(|failure| failure.kind()), Err(io::ErrorKind::ConnectionReset));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_pseudoterminal_returns_what_was_queued_when_its_command_exits() -> Result<(), Box<dyn Error>> {
-    let (pty, peer) = Pty::open()?;
-    let mut child = shell("test -t 1 && seq 1 2000").stdout(peer).kill_on_drop(true).spawn()?;
-    let mut output = Vec::new();
-    let exited = async { drop(child.wait().await) };
-    timeout(Duration::from_secs(10), pty.relay(&mut output, exited)).await??;
-    assert_eq!(str::from_utf8(&output)?.lines().map(str::parse).collect::<Result<Vec<u32>, _>>()?, (1..=2000).collect::<Vec<_>>());
     Ok(())
 }

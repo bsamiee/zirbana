@@ -1,32 +1,26 @@
 use core::future::ready;
 
 use async_trait::async_trait;
-use aws_sdk_ec2::Client;
-use aws_sdk_ec2::config::Builder;
 use aws_sdk_ec2::types::{
     Address, Filter, Image, ImageState, Instance, InstanceStateName, InternetGateway, NatGateway, NetworkAcl, NetworkInterface, ResourceType, RouteTable, SecurityGroup, Snapshot, Subnet, Tag,
-    TagSpecification, Volume, VolumeState, Vpc, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode as PeeringCode,
+    TagSpecification, Volume, VolumeState, Vpc, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode,
 };
+use aws_sdk_ec2::{Client, config::Builder};
 use aws_types::SdkConfig;
-use futures::future::BoxFuture;
-use futures::stream::BoxStream;
-use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, stream};
+use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, future::BoxFuture, stream, stream::BoxStream};
 use uuid::Uuid;
 
 use crate::aws::{Account, home_region, items, read_error, write_error};
-use crate::aws_sdk::ThrottledAlone;
-use crate::errors::ProviderError;
 use crate::provider::{Operation, Provider, Submission};
 use crate::resource::{Discovery, Location, Lookup, Observation, Owner};
 use crate::supplier::{Natives, Scope};
+use crate::{aws_sdk::SafeMutationRetries, errors::ProviderError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Aws;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [NATIVES]
 
 pub trait Native: Sized + Send + Sync + 'static {
     fn list(client: &Client, filters: Option<Vec<Filter>>) -> BoxStream<'static, Result<Self, ProviderError>>;
@@ -49,12 +43,6 @@ impl<N: Native> Regional<N> {
     pub fn observation<T>(&self, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
         Ok(Observation { location: Location { region: Some(self.region.clone()), zone: None }, ..observation(&self.native, ready, observed)? })
     }
-}
-
-pub fn observation<T>(native: &impl Native, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
-    let (id, tags) = (native.id().ok_or_else(|| ProviderError::incomplete(PROVIDER, "an EC2 resource"))?, native.marks());
-    let name = marks(tags).find(|(key, name)| *key == "Name" && !name.is_empty()).map(|(_, name)| name.to_owned());
-    Ok(Observation { name, ..Observation::new(id, id, owner(tags), ready, observed) })
 }
 
 macro_rules! paged {
@@ -90,7 +78,7 @@ natives! {
         let answer = client.describe_addresses().set_filters(filters).send().map_err(read_error("call ec2.describe_addresses"));
         answer.map_ok(|answer| stream::iter(answer.addresses.into_iter().flatten().map(Ok))).try_flatten_stream()
     }) [release_address allocation_id];
-    Image image_id tags (paged!(describe_images.include_disabled(|_: Option<&_>| true).set_owners(own))) [deregister_image image_id.delete_associated_snapshots(true)]
+    Image image_id tags (paged!(describe_images.include_disabled(|_: Option<&_>| true).set_owners(self_owned_without_filters))) [deregister_image image_id.delete_associated_snapshots(true)]
         except |held: &Self| held.state() == Some(&ImageState::Deregistered);
     Instance instance_id tags (|client: &Client, filters| {
         paged!(describe_instances)(client, filters).map_ok(|reservation| stream::iter(reservation.instances.into_iter().flatten().map(Ok))).try_flatten()
@@ -103,15 +91,16 @@ natives! {
     NetworkInterface network_interface_id tag_set (paged!(describe_network_interfaces));
     RouteTable route_table_id tags (paged!(describe_route_tables)) [delete_route_table route_table_id];
     SecurityGroup group_id tags (paged!(describe_security_groups));
-    Snapshot snapshot_id tags (paged!(describe_snapshots.set_owner_ids(own))) [delete_snapshot snapshot_id];
+    Snapshot snapshot_id tags (paged!(describe_snapshots.set_owner_ids(self_owned_without_filters))) [delete_snapshot snapshot_id];
     Subnet subnet_id tags (paged!(describe_subnets)) [delete_subnet subnet_id];
     Volume volume_id tags (paged!(describe_volumes)) [delete_volume volume_id] except |held: &Self| matches!(held.state(), Some(VolumeState::Deleted | VolumeState::Deleting));
     Vpc vpc_id tags (paged!(describe_vpcs)) [delete_vpc vpc_id];
     VpcPeeringConnection vpc_peering_connection_id tags (paged!(describe_vpc_peering_connections)) [delete_vpc_peering_connection vpc_peering_connection_id]
-        except |held: &Self| matches!(held.status().and_then(|status| status.code()), Some(PeeringCode::Deleted | PeeringCode::Rejected | PeeringCode::Expired));
+        except |held: &Self| matches!(held.status().and_then(|status| status.code()), Some(VpcPeeringConnectionStateReasonCode::Deleted | VpcPeeringConnectionStateReasonCode::Rejected |
+            VpcPeeringConnectionStateReasonCode::Expired));
 }
 
-fn own(filters: Option<&Vec<Filter>>) -> Option<Vec<String>> { filters.is_none().then(|| vec!["self".to_owned()]) }
+fn self_owned_without_filters(filters: Option<&Vec<Filter>>) -> Option<Vec<String>> { filters.is_none().then(|| vec!["self".to_owned()]) }
 
 fn is_ended(native: &Instance) -> bool {
     let by_request = |code: &str| ["Client.InstanceInitiatedShutdown", "Client.UserInitiatedShutdown", "Server.SpotInstanceTermination"].contains(&code);
@@ -119,11 +108,13 @@ fn is_ended(native: &Instance) -> bool {
     is_terminated && native.state_reason().and_then(|reason| reason.code()).is_none_or(by_request)
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 // --- [ACCOUNTS]
 
 impl Account {
     #[must_use]
-    pub fn writer(&self, location: &Location) -> Client { Client::from_conf(Builder::from(&self.at(location)).retry_classifier(ThrottledAlone).build()) }
+    pub fn writer(&self, location: &Location) -> Client { Client::from_conf(Builder::from(&self.at(location)).retry_classifier(SafeMutationRetries).build()) }
 
     pub fn discover<'scope, T: Send + 'scope>(&'scope self, list: impl Fn(SdkConfig) -> Discovery<'scope, T> + Send + 'scope) -> Discovery<'scope, T> {
         let placed = |Regional { region, native: found }: Regional<Observation<T>>| Observation { location: Location { region: Some(region), ..found.location }, ..found };
@@ -177,7 +168,13 @@ impl<N: Native> Natives<Regional<N>> for Account {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [RESOURCES]
+
+pub fn observation<T>(native: &impl Native, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
+    let (id, tags) = (native.id().ok_or_else(|| ProviderError::incomplete(PROVIDER, "an EC2 resource"))?, native.marks());
+    let name = marks(tags).find(|(key, name)| *key == "Name" && !name.is_empty()).map(|(_, name)| name.to_owned());
+    Ok(Observation { name, ..Observation::new(id, id, owner(tags), ready, observed) })
+}
 
 pub fn made(id: Option<String>, owner: Uuid) -> Result<Submission, ProviderError> {
     id.map(|id| Submission::new(id, None)).ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("the resource created for {owner}")).unconfirmed())

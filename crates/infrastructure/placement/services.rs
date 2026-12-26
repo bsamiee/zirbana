@@ -1,18 +1,16 @@
-use core::iter;
-use core::num::NonZero;
+use core::{iter, num::NonZero};
 
 use serde::Serialize;
 use zirbana::environment::Environment;
 use zirbana::errors::{Site, Subject};
 use zirbana::hosting::{HostedService, ServiceKind};
-use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::{names::Name, project::Document};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 
+use self::names::derived;
 use crate::catalog::{ServiceEngine, instance};
-use crate::placement::Candidates;
-use crate::postgres::installation;
+use crate::{placement::Candidates, postgres::installation};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -20,13 +18,6 @@ mod assignment;
 mod names;
 mod requests;
 mod shares;
-
-pub(crate) use assignment::{instances, local_instances};
-use names::derived;
-pub use names::{NativeNames, resource_name};
-pub(crate) use names::{collisions, sender_role};
-pub(crate) use requests::{connection_copies, owned};
-pub use shares::{BucketPolicy, DeliveryMode, MessageBinding, Share, ShareKind};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -139,3 +130,11 @@ pub fn reverse_proxy<P>(machine: Option<&Name>, placed: impl FnOnce(ServiceEngin
     let name = machine.map_or_else(|| instance(ServiceKind::ReverseProxy), |machine| derived(ServiceKind::ReverseProxy, machine.as_ref()));
     Instance { name, declared: None, category: ServiceKind::ReverseProxy, shares: Vec::new(), placed: placed(ServiceEngine::Traefik) }
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub(crate) use assignment::{instances, local_instances};
+pub use names::{NativeNames, resource_name};
+pub(crate) use names::{collisions, sender_role};
+pub(crate) use requests::{connection_copies, owned};
+pub use shares::{BucketPolicy, DeliveryMode, MessageBinding, Share, ShareKind};

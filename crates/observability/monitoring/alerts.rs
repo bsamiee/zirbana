@@ -1,13 +1,11 @@
-use core::cmp::Ordering;
-use core::fmt;
-use core::str::FromStr;
-use core::time::Duration;
+use core::{cmp::Ordering, fmt, str::FromStr, time::Duration};
 use std::collections::BTreeMap;
 
-use jiff::{Span, SpanRelativeTo, Timestamp};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::probes::{InvalidSetting, shown};
+use crate::probes::InvalidSetting;
+use crate::timing::{format_duration, parse_duration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,35 +39,6 @@ pub enum Bound {
     Absent,
 }
 
-impl FromStr for ThresholdRule {
-    type Err = InvalidSetting;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let grammar = "name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held, such as queue=above:1000:10m:3m";
-        rule(text, grammar, |name, stated| {
-            let finite = |limit: &str| limit.parse::<f64>().ok().filter(|limit| limit.is_finite());
-            let (bound, held) = match *stated {
-                ["above", limit, held, fresh_for] => (Bound::Above { limit: finite(limit)?, fresh_for: duration(fresh_for)? }, held),
-                ["below", limit, held, fresh_for] => (Bound::Below { limit: finite(limit)?, fresh_for: duration(fresh_for)? }, held),
-                ["absent", held] => (Bound::Absent, held),
-                _ => None?,
-            };
-            Some(Self { name, bound, held: duration(held)? })
-        })
-    }
-}
-
-impl fmt::Display for ThresholdRule {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (name, held) = (&self.name, shown(self.held));
-        match self.bound {
-            Bound::Above { limit, fresh_for } => write!(out, "{name}=above:{limit}:{held}:{}", shown(fresh_for)),
-            Bound::Below { limit, fresh_for } => write!(out, "{name}=below:{limit}:{held}:{}", shown(fresh_for)),
-            Bound::Absent => write!(out, "{name}=absent:{held}"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ThresholdState {
     pub rule: ThresholdRule,
@@ -77,15 +46,34 @@ pub struct ThresholdState {
     pub latest: Option<(Timestamp, f64)>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+impl FromStr for ThresholdRule {
+    type Err = InvalidSetting;
 
-pub(crate) fn rule<Rule>(text: &str, grammar: &str, read: impl FnOnce(String, &[&str]) -> Option<Rule>) -> Result<Rule, InvalidSetting> {
-    let stated = text.split_once('=').filter(|(name, _)| !name.is_empty());
-    let rule = stated.and_then(|(name, settings)| read(name.to_owned(), &settings.split(':').collect::<Vec<_>>()));
-    rule.ok_or_else(|| InvalidSetting::new("alert", format!("`{text}` is no {grammar}")))
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let grammar = "name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held, such as queue=above:1000:10m:3m";
+        parse_rule(text, grammar, |name, fields| {
+            let finite = |limit: &str| limit.parse::<f64>().ok().filter(|limit| limit.is_finite());
+            let (bound, held) = match *fields {
+                ["above", limit, held, fresh_for] => Some((Bound::Above { limit: finite(limit)?, fresh_for: parse_duration(fresh_for)? }, held)),
+                ["below", limit, held, fresh_for] => Some((Bound::Below { limit: finite(limit)?, fresh_for: parse_duration(fresh_for)? }, held)),
+                ["absent", held] => Some((Bound::Absent, held)),
+                _ => None,
+            }?;
+            Some(Self { name: name.to_owned(), bound, held: parse_duration(held)? })
+        })
+    }
 }
 
-pub(crate) fn duration(stated: &str) -> Option<Duration> { stated.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())).and_then(Duration::try_from).ok() }
+impl fmt::Display for ThresholdRule {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, held) = (&self.name, format_duration(self.held));
+        match self.bound {
+            Bound::Above { limit, fresh_for } => write!(out, "{name}=above:{limit}:{held}:{}", format_duration(fresh_for)),
+            Bound::Below { limit, fresh_for } => write!(out, "{name}=below:{limit}:{held}:{}", format_duration(fresh_for)),
+            Bound::Absent => write!(out, "{name}=absent:{held}"),
+        }
+    }
+}
 
 impl ThresholdRule {
     #[must_use]
@@ -118,4 +106,13 @@ impl ThresholdRule {
         let evidence = ThresholdState { rule: self.clone(), since: began.map(|(at, _)| at), latest };
         Alert { rule: self.name.clone(), subject, firing, evidence }
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn parse_rule<Rule>(text: &str, grammar: &str, parse: impl FnOnce(&str, &[&str]) -> Option<Rule>) -> Result<Rule, InvalidSetting> {
+    text.split_once('=')
+        .filter(|(name, _)| !name.is_empty())
+        .and_then(|(name, fields)| parse(name, &fields.split(':').collect::<Vec<_>>()))
+        .ok_or_else(|| InvalidSetting::new("alert", format!("`{text}` is no {grammar}")))
 }

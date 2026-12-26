@@ -37,7 +37,7 @@ async fn publish(config: &SdkConfig, owner: Uuid, report: &Path) -> Result<(), B
 
     buckets.create(("acme-reports", &spec), owner).await?;
     let made = buckets.made(&("acme-reports", &spec), owner).await?.ok_or("the bucket is gone")?;
-    let held = Recorded { identity: made.identity, owner: Some(owner) };
+    let held = Recorded { identity: made.identity, owner: Some(owner), account: None };
     buckets.change(&held, &spec, Uuid::new_v4()).await?;
 
     let upload = Upload { content_type: "application/pdf", metadata: &[], create_only: true, lock: None };
@@ -121,7 +121,7 @@ Presigned URLs and everything else come from the SDK client `ObjectStorage::s3`.
 `tenants::Server` gives each user of SeaweedFS or RustFS one bucket and an access key you choose. `Engine` names the server. `observe` reads the server, `Tenant::plan` compares a user with its `Grant`, and `apply` runs the changes and returns those that failed.
 
 - Keys you do not state are deleted once the new one has listed the bucket. State the old one as `Grant::former` until all programs have switched
-- `is_read` shares a bucket that another grant manages. In spite of its name, this user can write and delete as well
+- `manage_bucket: false` leaves bucket settings to another grant. The user can upload objects and, unless `append_only` is set, delete them
 - Without a grant, the user and its keys are deleted. The bucket keeps its objects and holds, and loses public access, expiry and origins
 - Create a key before anybody uses it, and stop its programs before you delete it. RustFS remembers an unknown key for up to a minute
 - Start SeaweedFS with `-s3.allowedOrigins=`. By default, it answers pages of every origin at a bucket without `origins`

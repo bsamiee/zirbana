@@ -1,10 +1,7 @@
-use core::convert::identity;
-use core::iter;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
-use std::collections::BTreeSet;
-use std::io;
-use std::net::TcpListener;
+use core::{convert::identity, iter};
+use std::{collections::BTreeSet, io, net::TcpListener};
 
 use bollard::models::{ContainerInspectResponse, HostConfig, PortBinding, PortMap, PortSummaryTypeEnum};
 use itertools::Itertools;
@@ -70,15 +67,15 @@ pub fn publish(ports: impl IntoIterator<Item = PublishedPort>) -> PortMap {
 pub fn requested(host: Option<&HostConfig>) -> impl Iterator<Item = PublishedPort> {
     const ANY: &[PortBinding] = &[PortBinding { host_ip: None, host_port: None }];
     let ports = host.and_then(|host| host.port_bindings.as_ref()).into_iter().flatten();
-    ports.flat_map(|(container, bindings)| read(container, bindings.as_deref().filter(|bindings| !bindings.is_empty()).unwrap_or(ANY)))
+    ports.flat_map(|(container, bindings)| decode_bindings(container, bindings.as_deref().filter(|bindings| !bindings.is_empty()).unwrap_or(ANY)))
 }
 
 pub fn served(held: &ContainerInspectResponse) -> impl Iterator<Item = PublishedPort> {
     let ports = held.network_settings.as_ref().and_then(|settings| settings.ports.as_ref()).into_iter().flatten();
-    ports.flat_map(|(container, bindings)| read(container, bindings.as_deref().unwrap_or_default()))
+    ports.flat_map(|(container, bindings)| decode_bindings(container, bindings.as_deref().unwrap_or_default()))
 }
 
-fn read(container: &str, bindings: &[PortBinding]) -> impl Iterator<Item = PublishedPort> {
+fn decode_bindings(container: &str, bindings: &[PortBinding]) -> impl Iterator<Item = PublishedPort> {
     let container = ContainerPort::parse(container);
     bindings.iter().filter_map(move |binding| {
         let address = binding.host_ip.as_deref().and_then(|address| address.parse::<IpAddr>().ok());

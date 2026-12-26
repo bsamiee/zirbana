@@ -2,7 +2,7 @@
 name = "zirbana-backup-tests"
 version.workspace = true
 edition.workspace = true
-description = "Archive contract every store keeps, with a run cut at any step"
+description = "Archive identity, retention and recovery after interrupted backups"
 publish = false
 
 [lib]

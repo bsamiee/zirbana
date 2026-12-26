@@ -1,4 +1,5 @@
-#![feature(default_field_values, error_reporter)]
+#![feature(default_field_values)]
+#![cfg_attr(any(feature = "aws", feature = "google"), feature(error_reporter))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 

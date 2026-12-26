@@ -1,21 +1,18 @@
-use core::iter::once;
-use core::num::NonZero;
+use core::{iter::once, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use proptest::collection::vec;
 use proptest::prelude::{Just, TestCaseError, any, prop_assert, prop_assert_eq, prop_oneof};
-use proptest::property_test;
-use proptest::sample::Index;
+use proptest::{property_test, sample::Index};
 use rstest::rstest;
 use zirbana_postgres::databases::{Claim, Database, DatabaseRefusal, LiveState, SchemaState, ServerPlan};
 use zirbana_postgres::pgbouncer::{PoolerLimits, UserLimits};
 use zirbana_postgres::roles::connection_limits::ConnectionLimits;
 use zirbana_postgres::roles::{LoginSpec, Role, RoleChange, RoleState};
-use zirbana_postgres::schema::Declaration;
-use zirbana_postgres::{DatabaseChange, DatabaseSpec, ServerSpec};
+use zirbana_postgres::{DatabaseChange, DatabaseSpec, ServerSpec, schema::Declaration};
 
-use super::fixtures::{requested, roles, server, spec};
+use super::fixtures::{database_spec, observed_server, role_names, server_spec};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -45,8 +42,6 @@ fn limits(plan: &ServerPlan) -> (BTreeMap<&str, i32>, BTreeMap<&str, i32>) {
     });
     (seats.collect(), disk.collect())
 }
-
-// --- [LAWS]
 
 fn sessions_fit(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState, administrators: u64) -> Result<(), TestCaseError> {
     let ((seats, _), (direct, through_pool)) = (limits(plan), demand(wanted));
@@ -126,16 +121,16 @@ fn a_release_takes_its_direct_sessions_from_the_pool(
     #[case] expected: (i32, i32, u64),
     #[case] unserved: [u64; 2],
 ) {
-    let names = ["shop_db", "blog_db", "desk_db"].map(roles);
-    let wanted = names.iter().take(apps).map(|names| DatabaseSpec { replicas, surge: replicas, ..requested(names) }).collect::<Vec<_>>();
-    let observed = LiveState { open_files, ..server(max_connections) };
-    let ConnectionLimits { pooled, unserved: left, .. } = ConnectionLimits::divide(&spec(&wanted), &observed, NonZero::<usize>::MIN);
-    let (plan, refusals) = spec(&wanted).plan(&observed, NonZero::<usize>::MIN);
+    let names = ["shop_db", "blog_db", "desk_db"].map(role_names);
+    let wanted = names.iter().take(apps).map(|names| DatabaseSpec { replicas, surge: replicas, ..database_spec(names) }).collect::<Vec<_>>();
+    let observed = LiveState { open_files, ..observed_server(max_connections) };
+    let ConnectionLimits { pooled, unserved: left, .. } = ConnectionLimits::divide(&server_spec(&wanted), &observed, NonZero::<usize>::MIN);
+    let (plan, refusals) = server_spec(&wanted).plan(&observed, NonZero::<usize>::MIN);
     let (seats, _) = limits(&plan);
     assert_eq!((refusals, seats.get("shop_db"), seats.get("shop_db_read"), pooled.get("shop_db")), (Vec::new(), Some(&expected.0), Some(&expected.1), Some(&expected.2)));
     assert_eq!(["shop_db", "shop_db_read"].map(|login| left.get(login).copied().unwrap_or_default()), unserved, "copies of the writer and the reader without a connection");
-    let is_served = |raised| ConnectionLimits::divide(&spec(&wanted), &LiveState { max_connections: raised, ..observed.clone() }, NonZero::<usize>::MIN).unserved.is_empty();
-    let enough = spec(&wanted).connections_for_release(&observed, NonZero::<usize>::MIN);
+    let is_served = |raised| ConnectionLimits::divide(&server_spec(&wanted), &LiveState { max_connections: raised, ..observed.clone() }, NonZero::<usize>::MIN).unserved.is_empty();
+    let enough = server_spec(&wanted).connections_for_release(&observed, NonZero::<usize>::MIN);
     assert_eq!(enough.map(|enough| (is_served(enough), enough == max_connections || !is_served(enough - 1))), Some((true, true)), "the least `max_connections` that serves every copy: {enough:?}");
 }
 
@@ -150,13 +145,13 @@ fn a_server_admits_no_more_than_it_holds_and_names_each_database_left_without_a_
     #[strategy = 1_usize..9] concurrent: usize,
     drifted: Index,
 ) {
-    let (names, folder) = ((0..shares.len()).map(|index| roles(&format!("app{index}_db"))).collect::<Vec<_>>(), BTreeMap::new());
+    let (names, folder) = ((0..shares.len()).map(|index| role_names(&format!("app{index}_db"))).collect::<Vec<_>>(), BTreeMap::new());
     let databases = names.iter().zip(&shares).map(|(held, &(replicas, reserved, percent, is_structured))| DatabaseSpec {
         replicas,
         reserved_connections: reserved,
         temp_file_percent: NonZero::new(percent),
         schema: is_structured.then_some(Declaration { files: &folder, allowed_hazards: const { &BTreeSet::new() }, .. }.into()),
-        ..requested(held)
+        ..database_spec(held)
     });
     let databases = databases.collect::<Vec<_>>();
     let senders = senders.into_iter().enumerate().map(|(index, sender)| (format!("sender{index}"), sender)).collect::<Vec<_>>();
@@ -166,11 +161,11 @@ fn a_server_admits_no_more_than_it_holds_and_names_each_database_left_without_a_
         pooled_clients: databases.iter().map(|database| database.name).zip(clients.iter().copied()).collect(),
     });
     let logins = logins.collect::<Vec<_>>();
-    let wanted = ServerSpec { logins: &logins, ..spec(&databases) };
+    let wanted = ServerSpec { logins: &logins, ..server_spec(&databases) };
     let (concurrency, administrators) = (NonZero::new(concurrent).unwrap_or(NonZero::<usize>::MIN), concurrent.min(databases.len()) as u64);
     let (direct, pooled) = demand(&wanted);
     let max_connections = u32::try_from(direct.values().sum::<u64>() + pooled + administrators)? + reserved_connections + connections - 1;
-    let observed = LiveState { reserved_connections, open_files: Some(2 * pooled + files - 1), free_bytes, ..server(max_connections) };
+    let observed = LiveState { reserved_connections, open_files: Some(2 * pooled + files - 1), free_bytes, ..observed_server(max_connections) };
 
     let (plan, refusals) = wanted.plan(&observed, concurrency);
     let refused = refusals.iter().map(|DatabaseRefusal { database, .. }| database.as_str()).collect::<BTreeSet<_>>();

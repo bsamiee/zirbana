@@ -1,8 +1,5 @@
-use core::error::Error;
-use core::fmt;
-use core::time::Duration;
-use std::error::Report;
-use std::sync::Arc;
+use core::{error::Error, fmt, time::Duration};
+use std::{error::Report, sync::Arc};
 
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
@@ -14,11 +11,8 @@ use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
 use object_store::{BackoffConfig, ClientOptions, CredentialProvider, ObjectStore, RetryConfig};
 use sqlx::postgres::PgConnectOptions;
 use tokio::sync::Mutex;
-use zirbana::hosting::HostedService;
-use zirbana::provider::Store;
-use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_accounts::object_store::RedactingConnector;
-use zirbana_accounts::{Location, Provider, ProviderError, Supplier, aws, azure, google};
+use zirbana::{hosting::HostedService, provider::Store};
+use zirbana_accounts::{Location, Provider, ProviderError, Supplier, aws, aws_sdk::AccessKey, azure, google, object_store::RedactingConnector};
 use zirbana_backup::{Objects, S3};
 use zirbana_object_storage::buckets::{Bucket, backblaze, cloudflare};
 use zirbana_object_storage::{AddressingStyle, ObjectStorage};
@@ -50,8 +44,6 @@ impl Opened {
         Ok(Self { state: Some(Arc::new(state)), archives: Some(Arc::new(Objects { store: Arc::new(archives), provider })) })
     }
 }
-
-// --- [CREDENTIALS]
 
 #[derive(Debug)]
 struct SharedCredentials {

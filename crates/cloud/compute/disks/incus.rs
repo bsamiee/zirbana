@@ -4,8 +4,7 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
+use futures::{StreamExt, TryFutureExt, TryStreamExt, stream, stream::BoxStream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use reqwest::{Method, Url};
@@ -15,10 +14,9 @@ use uuid::Uuid;
 use zirbana_accounts::incus::{Endpoint, Project, Row, snapshots};
 use zirbana_accounts::{Discovery, Identity, Kind, Lookup, Observation, Operation, Owner, ProviderError, Recorded, Refusal, Replay, Submission, Supplier};
 
-use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, check_stopped};
-use crate::hardware::architecture;
-use crate::machines::Machine;
+use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, require_stopped_machine};
 use crate::machines::incus::{InstanceSnapshot, PROVIDER, Properties, VIRTUAL_MACHINE, edit, is_volume, mark_key, marked, member, tasks, volume};
+use crate::{hardware::architecture, machines::Machine};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -328,7 +326,7 @@ impl Kind<Project> for Image {
     }
 
     async fn create(project: &Project, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
-        check_stopped(&current(project, machine).await?, PROVIDER)?;
+        require_stopped_machine(&current(project, machine).await?, PROVIDER)?;
         publish(project, "instance", &machine.identity.id, owner).await
     }
 

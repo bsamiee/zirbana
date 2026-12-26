@@ -1,13 +1,11 @@
 use core::iter;
 
-use genco::lang::js;
-use genco::quote;
-use genco::tokens::static_literal;
+use genco::{lang::js, quote, tokens::static_literal};
 use itertools::Itertools;
 use serde_json::Value;
 use zirbana_postgres::statements::Description;
 
-use crate::queries::{Query, QueryError, Values};
+use crate::queries::{Query, QueryError, QueryTypes};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -39,7 +37,7 @@ pub(crate) fn render(queries: &[Query<'_>], typed: bool) -> Result<js::Tokens, Q
 
 fn operation(query: &Query<'_>, typed: bool) -> js::Tokens {
     let Description { name, parameters, columns } = &query.description;
-    let listed = |Values { node, is_array, .. }: Values| node.map(|held| if is_array { format!("List<{held}>") } else { held.to_owned() });
+    let listed = |QueryTypes { node, is_array, .. }: QueryTypes| node.map(|held| if is_array { format!("List<{held}>") } else { held.to_owned() });
     let numbered = &(1..=parameters.len()).map(|index| format!("${index}")).collect::<Vec<_>>();
     let statement = query.statement.replace('\\', r"\\").replace('`', r"\`").replace("${", r"\${").replace('\r', r"\r");
     quote! {

@@ -5,8 +5,6 @@ import { exchange } from '#exchange';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-export type { RelationalDatabase } from '#database';
-
 export type DatabaseRequest = Extract<Request, { readonly postgres: unknown }>;
 
 /** A resource `zirbana generate` wrote for an app, such as `fixtures.db`. */
@@ -44,59 +42,57 @@ type Reply =
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const attach = async (engine: Engine) => {
-    const { child, closed, messages, send } = await exchange(engine, 'hold').catch((error: unknown) => {
+const openSession = async (engine: Engine) => {
+    const { child, closed, messages, write } = await exchange(engine, 'hold').catch((error: unknown) => {
         sessions.delete(engine);
         throw error;
     });
-    const waiting = new Map<Reply['id'], (reply: Reply) => void>();
-    const attend = (): void => {
-        const refer = waiting.size > 0 ? process.ref : process.unref;
+    const pending = new Map<Reply['id'], Pick<PromiseWithResolvers<unknown>, 'resolve' | 'reject'>>();
+    const updateReferences = (): void => {
+        const refer = pending.size > 0 ? process.ref : process.unref;
         for (const handle of [child, child.stdout]) refer(handle);
     };
-    attend();
-    let asked = 0;
-    const answer = async (): Promise<never> => {
+    updateReferences();
+    const readReplies = async (): Promise<never> => {
         for await (const reply of messages as AsyncIterable<Reply>) {
             if ('error' in reply && reply.id === null) throw new FixtureError(reply.error);
-            waiting.get(reply.id)?.(reply);
-            waiting.delete(reply.id);
-            attend();
+            const request = pending.get(reply.id);
+            pending.delete(reply.id);
+            updateReferences();
+            if ('error' in reply) request?.reject(new FixtureError(reply.error));
+            else request?.resolve(reply.result);
         }
         throw new Error(`The engine ended with ${await closed}`);
     };
-    const ended = answer().finally(() => {
+    let ended: { readonly cause: unknown } | undefined;
+    void readReplies().catch((cause: unknown) => {
+        ended = { cause };
         sessions.delete(engine);
         child.stdin.end();
+        pending.forEach(({ reject }) => { reject(cause); });
+        pending.clear();
     });
-    return async (method: 'fixture' | 'release', params: object): Promise<unknown> => {
-        const { promise, resolve } = Promise.withResolvers<Reply>();
-        const id = ++asked;
-        send({ jsonrpc: '2.0', id, method, params });
-        waiting.set(id, resolve);
-        attend();
-        const reply = await Promise.race([promise, ended]);
-        if ('error' in reply) throw new FixtureError(reply.error);
-        return reply.result;
-    };
+    let sequence = 0;
+    return (method: 'fixture' | 'release', params: object) => new Promise<unknown>((resolve, reject) => {
+        if (ended) throw ended.cause;
+        const id = ++sequence;
+        write({ jsonrpc: '2.0', id, method, params });
+        pending.set(id, { resolve, reject });
+        updateReferences();
+    });
 };
 
-// --- [COMPOSITION] ---------------------------------------------------------------------
-
 const local = new Engine();
-
-const sessions = new WeakMap<Engine, ReturnType<typeof attach>>();
-
-// --- [ENTRY_POINTS] --------------------------------------------------------------------
+const sessions = new WeakMap<Engine, ReturnType<typeof openSession>>();
 
 /** Gives one scope a real database with the app's schema, extensions and settings, which `await using` releases when the scope ends. */
 export function fixture<Resource extends object>(source: Fixture<Resource>, options?: FixtureOptions): Promise<Resource & AsyncDisposable>;
 /** Gives one scope a real database as `postgres(...)` describes it, which `await using` releases when the scope ends. */
 export function fixture(source: DatabaseRequest, options?: FixtureOptions): Promise<RelationalDatabase & AsyncDisposable>;
 export async function fixture(source: DatabaseRequest | Fixture<object>, { engine = local, instance }: FixtureOptions = {}): Promise<object> {
-    const { request, read } = 'read' in source ? source : { ...fixtures.database, request: source };
-    const ask = await sessions.getOrInsertComputed(engine, attach);
-    const { handle, values } = await ask('fixture', { request, instance }) as { readonly handle: number; readonly values: Readonly<Record<string, string>> };
+    const { request, read } = 'read' in source ? source : { read: fixtures.database.read, request: source };
+    const ask = await sessions.getOrInsertComputed(engine, openSession);
+    const { handle, values } = await ask('fixture', { request, instance }) as { readonly handle: number; readonly values: Parameters<Fixture<object>['read']>[0] };
     let releasing: Promise<unknown> | undefined;
     const release = async (): Promise<void> => {
         await (releasing ??= ask('release', { handle }).catch((cause: unknown) => {
@@ -112,3 +108,7 @@ export async function fixture(source: DatabaseRequest | Fixture<object>, { engin
         throw cause;
     }
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+export type { RelationalDatabase };

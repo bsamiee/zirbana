@@ -1,10 +1,5 @@
-use core::iter;
-use core::ops::RangeInclusive;
-use std::collections::BTreeSet;
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
-use std::process::Command;
+use core::{iter, ops::RangeInclusive};
+use std::{collections::BTreeSet, ffi::OsStr, os::unix::ffi::OsStrExt, path::Path, process::Command};
 
 use heck::{AsShoutySnakeCase, AsSnakeCase};
 use itertools::Itertools;
@@ -13,12 +8,11 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::app::App;
 use zirbana::names::{Key, VariableName};
-use zirbana::resource::Request;
-use zirbana::resource::connection::Encoding;
+use zirbana::{resource::Request, resource::connection::Encoding};
 use zirbana_configuration::{Library, Target};
 use zirbana_resources::{Fault, Reason, Resource, Secret};
 
-use crate::{Failure, ROOT, SHARED_CSHARP, dotnet, extension, passed, write_apps, write_csproj};
+use crate::{Failure, ROOT, SHARED_CSHARP, build_dotnet, extension, run_command, write_apps, write_csproj};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -40,11 +34,11 @@ type Given = Result<String, Option<&'static str>>;
 
 type Row = [String; 4];
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 // --- [INPUTS]
 
-pub(crate) fn apps() -> Result<Vec<App>, Failure> {
+pub(crate) fn app_definitions() -> Result<Vec<App>, Failure> {
     let source = json!({ "node": { "path": "apps/server" } });
     let resources = json!({
         "db": { "postgres": { "extensions": ["vector"], "structure": { "folder": "./sql", "allow": ["drop-column"] } } },
@@ -124,14 +118,14 @@ fn built(folder: &Path, target: &Target, apps: &[App], variables: &[Variable<'_>
                 Library::Embedded => "crate::server",
                 Library::Referenced => {
                     let source = Path::new(ROOT).join("crates/definition/resources/lib.rs");
-                    passed(Command::new("rustc").args(["--edition", "2024", "--crate-type", "rlib", "--crate-name", "zirbana_resources"]).arg(source).current_dir(folder))?;
+                    run_command(Command::new("rustc").args(["--edition", "2024", "--crate-type", "rlib", "--crate-name", "zirbana_resources"]).arg(source).current_dir(folder))?;
                     compiler.args(["--extern", "zirbana_resources=libzirbana_resources.rlib"]);
                     "zirbana_resources"
                 }
             };
             let modules = apps.iter().map(|app| format!("mod {};", app.id.name())).join(" ");
             fs_err::write(folder.join("main.rs"), format!("{modules}\nuse {shared} as shared;\ninclude!(\"{READERS}/reader.rs\");\nfn main() {{ report! {{ {} }} }}\n", rust_fields(variables)))?;
-            passed(&mut compiler)?;
+            run_command(&mut compiler)?;
             Command::new(folder.join("reader"))
         }
         Target::CSharp { library } => {
@@ -145,7 +139,7 @@ fn built(folder: &Path, target: &Target, apps: &[App], variables: &[Variable<'_>
             };
             let project = folder.join("Reader.csproj");
             write_csproj(&project, "Exe", &format!(r#"<ItemGroup><Compile Include="{READERS}/Reader.cs" />{reference}</ItemGroup>"#))?;
-            dotnet(&project)?
+            build_dotnet(&project)?
         }
     };
     program.args(apps.iter().map(|app| app.id.name().to_string())).current_dir(folder);
@@ -209,7 +203,7 @@ fn read(program: &mut Command, held: &[(&Variable<'_>, Given)]) -> Result<BTreeS
             Err(None) => program.env_remove(name),
         };
     }
-    let printed = passed(program)?;
+    let printed = run_command(program)?;
     let rows = printed.split('\x1E').filter_map(|line| line.split('\x1F').collect_array::<4>()).map(|[app, form, name, text]| {
         let is_safe = || {
             let shown = held.iter().filter(|(variable, _)| variable.app == app && (name.is_empty() || spelled(variable.entry) == spelled(name)));
@@ -246,7 +240,7 @@ fn an_app_reads_what_the_engine_supplies_names_what_it_does_not_and_prints_no_se
         Target::TypeScript | Target::JavaScript => (Key::is_javascript_member, -9_007_199_254_740_991..=9_007_199_254_740_991),
         Target::Python | Target::Rust { .. } => (|_| false, i64::MIN..=i64::MAX),
     };
-    let apps = apps()?.into_iter().map(|app| App { settings: app.settings.into_iter().filter(|(key, _)| !is_reserved(key)).collect(), ..app }).collect_vec();
+    let apps = app_definitions()?.into_iter().map(|app| App { settings: app.settings.into_iter().filter(|(key, _)| !is_reserved(key)).collect(), ..app }).collect_vec();
     let variables = variables(&apps);
     let folder = TempDir::new()?;
     let mut program = built(folder.path(), &target, &apps, &variables)?;

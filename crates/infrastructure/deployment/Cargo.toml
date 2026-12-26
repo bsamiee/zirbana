@@ -20,11 +20,14 @@ path = "../../../tests/crates/infrastructure/deployment/main.rs"
 
 [dependencies]
 async-trait.workspace = true
+aws-credential-types.workspace = true
 aws-types.workspace = true
 backon.workspace = true
 base64.workspace = true
 bollard.workspace = true
 bytesize.workspace = true
+clap = { workspace = true, features = ["derive", "env"] }
+derive_more = { workspace = true, features = ["add", "debug", "deref", "display", "from"] }
 erased-serde.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
@@ -32,18 +35,22 @@ heck.workspace = true
 hex.workspace = true
 http.workspace = true
 ignore.workspace = true
-itertools = { workspace = true, features = ["use_std"] }
 ipnet = { workspace = true, features = ["serde"] }
+itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 microlp.workspace = true
 nonempty-collections.workspace = true
 notify = { workspace = true, features = ["macos_fsevent", "tokio"] }
-aws-credential-types.workspace = true
 object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
+oci-spec = { workspace = true, features = ["distribution", "image"] }
+opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
+rand = { workspace = true, features = ["alloc"] }
+reqwest = { workspace = true, features = ["rustls"] }
 russh.workspace = true
 rust_decimal = { workspace = true, features = ["serde-with-float", "std"] }
+rustix = { workspace = true, features = ["process", "system"] }
 schemars = { workspace = true, features = ["derive", "std", "url2", "uuid1"] }
 secrecy = { workspace = true, features = ["serde"] }
 semver.workspace = true
@@ -58,50 +65,43 @@ strum.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
 url.workspace = true
-clap = { workspace = true, features = ["derive", "env"] }
-derive_more = { workspace = true, features = ["add", "debug", "deref", "display", "from"] }
-oci-spec = { workspace = true, features = ["distribution", "image"] }
-opentelemetry = { workspace = true, features = ["trace"] }
-rand = { workspace = true, features = ["alloc"] }
-reqwest = { workspace = true, features = ["rustls"] }
-rustix = { workspace = true, features = ["process", "system"] }
-tokio-util = { workspace = true, features = ["io"] }
 uuid = { workspace = true, features = ["serde", "std", "v4", "v5", "v7"] }
 validated.workspace = true
+zirbana-accounts = { workspace = true, features = ["aws", "aws-pricing", "azure", "cloudflare", "digitalocean", "doppler", "google", "google-compute", "hostinger", "incus", "object-store"] }
+zirbana-backup.workspace = true
+zirbana-build.workspace = true
+zirbana-code-hosts.workspace = true
+zirbana-compute = { workspace = true, features = ["aws", "azure", "digitalocean", "google", "hostinger", "incus"] }
+zirbana-configuration = { workspace = true, features = ["postgres"] }
 zirbana-costs = { workspace = true, features = ["aws", "azure", "digitalocean", "google", "hostinger"] }
-zirbana-managed-databases = { workspace = true, features = ["aws", "azure", "digitalocean", "google"] }
 zirbana-dns = { workspace = true, features = ["aws", "azure", "cloudflare", "digitalocean", "google"] }
 zirbana-docker = { workspace = true, features = ["opentelemetry"] }
 zirbana-edge.workspace = true
-zirbana.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache", "downloads"] }
-zirbana-code-hosts.workspace = true
-zirbana-configuration = { workspace = true, features = ["postgres"] }
-zirbana-build.workspace = true
-zirbana-machine = { workspace = true, features = ["opentelemetry"] }
-zirbana-monitoring = { workspace = true, features = ["opentelemetry", "storage"] }
-zirbana-telemetry = { workspace = true, features = ["export", "prometheus", "storage"] }
-zirbana-lima.workspace = true
-zirbana-placement.workspace = true
-zirbana-provisioning = { workspace = true, features = ["suppliers"] }
-zirbana-registry.workspace = true
 zirbana-jobs = { workspace = true, features = ["postgres"] }
 zirbana-leases.workspace = true
-zirbana-postgres = { workspace = true, features = ["docker", "opentelemetry"] }
-zirbana-reverse-proxy.workspace = true
-zirbana-backup.workspace = true
+zirbana-lima.workspace = true
+zirbana-machine = { workspace = true, features = ["opentelemetry"] }
+zirbana-managed-databases = { workspace = true, features = ["aws", "azure", "digitalocean", "google"] }
+zirbana-mesh-networks = { workspace = true, features = ["netbird", "tailscale"] }
+zirbana-monitoring = { workspace = true, features = ["opentelemetry", "storage"] }
 zirbana-object-storage = { workspace = true, features = ["tenants", "transfers"] }
+zirbana-placement.workspace = true
+zirbana-postgres = { workspace = true, features = ["docker", "opentelemetry"] }
+zirbana-provisioning = { workspace = true, features = ["suppliers"] }
+zirbana-registry.workspace = true
+zirbana-reverse-proxy.workspace = true
+zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true
 zirbana-state = { workspace = true, features = ["postgres"] }
-zirbana-valkey = { workspace = true, features = ["docker", "opentelemetry"] }
-zirbana-service-manager = { workspace = true, features = ["manager"] }
+zirbana-telemetry = { workspace = true, features = ["export", "prometheus", "storage"] }
 zirbana-terminal.workspace = true
-zirbana-accounts = { workspace = true, features = ["aws", "aws-pricing", "azure", "cloudflare", "digitalocean", "doppler", "google", "google-compute", "hostinger", "incus", "object-store"] }
-zirbana-mesh-networks = { workspace = true, features = ["netbird", "tailscale"] }
+zirbana-valkey = { workspace = true, features = ["docker", "opentelemetry"] }
 zirbana-virtual-networks = { workspace = true, features = ["aws", "azure", "digitalocean", "google"] }
-zirbana-compute = { workspace = true, features = ["aws", "azure", "digitalocean", "google", "hostinger", "incus"] }
+zirbana.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }

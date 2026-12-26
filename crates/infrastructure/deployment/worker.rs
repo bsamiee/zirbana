@@ -1,6 +1,4 @@
-use core::convert::identity;
-use core::future::pending;
-use core::num::NonZero;
+use core::{convert::identity, future::pending, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::ContainerSummaryStateEnum;
@@ -10,13 +8,9 @@ use itertools::{Either, Itertools};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
-use sqlx::PgConnection;
-use sqlx::postgres::PgConnectOptions;
-use zirbana::app::process::Supervision;
-use zirbana::daemon::{CommandLine, Daemon, OUTBOX_RELAY};
-use zirbana::errors::grouped;
-use zirbana::names::Name;
-use zirbana::reference::Id;
+use sqlx::{PgConnection, postgres::PgConnectOptions};
+use zirbana::daemon::{CommandLine, Daemon, OUTBOX_RELAY, Supervision};
+use zirbana::{errors::grouped, names::Name, reference::Id};
 use zirbana_docker::{Docker, Project};
 use zirbana_jobs::JobsError;
 use zirbana_jobs::postgres::schema::{Contents, Installed, Schema, StoredQueue};
@@ -25,8 +19,7 @@ use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{DeliveryMode, Instance, Share};
-use zirbana_postgres::Endpoints;
-use zirbana_postgres::installation::PORT;
+use zirbana_postgres::{Endpoints, installation::PORT};
 use zirbana_provisioning::execution::Exposed;
 use zirbana_service_manager::supervision::{Restart, Scope, Start, Stop};
 
@@ -36,10 +29,7 @@ use crate::continuity::{Backups, Database};
 use crate::host::Run;
 use crate::host::paths::{EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
-use crate::requests::Reply;
-use crate::services::ServiceTarget;
-use crate::services::postgres::queues::session;
-use crate::services::postgres::recorded_roles;
+use crate::{requests::Reply, services::ServiceTarget, services::postgres::queues::session, services::postgres::recorded_roles};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -113,7 +103,7 @@ fn historical<'record>(instances: impl IntoIterator<Item = &'record Name>, recor
     })
 }
 
-pub(crate) fn exchanges<P>(instance: &Instance<P>, record: &Record) -> bool {
+pub(crate) fn uses_messaging<P>(instance: &Instance<P>, record: &Record) -> bool {
     instance.shares.iter().any(|share| share.kind.messages().next().is_some()) || historical([instance.name()], record).next().is_some()
 }
 

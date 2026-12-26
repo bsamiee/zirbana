@@ -1,9 +1,7 @@
 use core::{fmt, iter};
-use std::collections::BTreeSet;
-use std::error::Report;
+use std::{collections::BTreeSet, error::Report};
 
-use futures::StreamExt;
-use futures::future::join_all;
+use futures::{StreamExt, future::join_all};
 use itertools::{Either, Itertools};
 use serde::{Serialize, Serializer};
 use uuid::Uuid;
@@ -113,29 +111,27 @@ impl<T: Resource> dyn Supplier<T> + '_ {
 
     pub async fn survey<'input>(&self, records: &Records, declared: &[Declaration<'input, T>]) -> Survey<T>
     where T::Change<'input>: Copy + Into<&'static str> {
-        let (mut listed, unlisted): (Vec<_>, Vec<_>) = self.discover().collect::<Vec<_>>().await.into_iter().partition_result();
-        let stated = declared.iter().map(|wanted| {
-            let sole = listed.iter().positions(|held| is_same(self.provider(), &held.identity.id, wanted.id)).exactly_one().ok();
-            (wanted, sole.and_then(|at| listed.try_remove(at)))
+        let (mut discovered, discovery_failures): (Vec<_>, Vec<_>) = self.discover().collect::<Vec<_>>().await.into_iter().partition_result();
+        let requests = declared.iter().map(|declaration| {
+            let position = discovered.iter().positions(|found| is_same(self.provider(), &found.identity.id, declaration.id)).exactly_one().ok();
+            (declaration, position.and_then(|index| discovered.try_remove(index)))
         });
-        let answered = join_all(stated.map(async |(wanted, held)| match held {
-            Some(found) => Ok((wanted, Some(found))),
-            None => self.read(Lookup::Id(wanted.id)).await.map(|found| (wanted, found)).map_err(ProviderError::unread(wanted.id)),
+        let reads = join_all(requests.map(async |(declaration, known)| match known {
+            Some(found) => Ok((declaration, Some(found))),
+            None => self.read(Lookup::Id(declaration.id)).await.map(|found| (declaration, found)).map_err(ProviderError::unread(declaration.id)),
         }));
-        let (answered, unread): (Vec<_>, Vec<_>) = answered.await.into_iter().partition_result();
-        let (named, absent): (Vec<_>, Vec<_>) = answered.into_iter().partition_map(|(wanted, found)| found.map_or_else(|| Either::Right(wanted.id.to_owned()), |found| Either::Left((wanted, found))));
-        listed.retain(|held| !named.iter().any(|(_, found)| found.is(self.provider(), &held.identity)));
-        let others = listed.into_iter().map(|found| {
+        let (reads, read_failures): (Vec<_>, Vec<_>) = reads.await.into_iter().partition_result();
+        let (matched, absent): (Vec<_>, Vec<_>) =
+            reads.into_iter().partition_map(|(declaration, found)| found.map_or_else(|| Either::Right(declaration.id.to_owned()), |found| Either::Left((Some(declaration), found))));
+        discovered.retain(|found| !matched.iter().any(|(_, existing)| existing.is(self.provider(), &found.identity)));
+        let resources = matched.into_iter().chain(discovered.into_iter().map(|found| (None, found))).map(|(desired, found)| {
             let holder = self.holder(&found, records);
-            Surveyed { found, holder, declared: Vec::new() }
+            let comparisons = desired.map_or_else(Vec::new, |declaration| {
+                iter::chain([("owner", holder.adoption())], declaration.changes.iter().map(|change| ((*change).into(), T::compare(&found, change, self.provider())))).collect()
+            });
+            Surveyed { found, holder, declared: comparisons }
         });
-        let named = named.into_iter().map(|(wanted, found)| {
-            let holder = self.holder(&found, records);
-            let changes = wanted.changes.iter().map(|change| ((*change).into(), T::compare(&found, change, self.provider())));
-            let standings = iter::chain([("owner", holder.adoption())], changes).collect();
-            Surveyed { found, holder, declared: standings }
-        });
-        Survey { managed: T::MANAGED.iter().copied().collect(), resources: named.chain(others).collect(), absent, failures: unlisted.into_iter().chain(unread).collect() }
+        Survey { managed: T::MANAGED.iter().copied().collect(), resources: resources.collect(), absent, failures: discovery_failures.into_iter().chain(read_failures).collect() }
     }
 }
 

@@ -1,6 +1,4 @@
-use core::iter;
-use core::net::Ipv4Addr;
-use core::num::NonZero;
+use core::{iter, net::Ipv4Addr, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -8,15 +6,13 @@ use nonempty_collections::{NonEmptyArrayExt, nev};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::process::{Probe, Ready};
 use zirbana::quantities::Size;
-use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_accounts::{Provider, Refusal};
+use zirbana_accounts::{Provider, Refusal, aws_sdk::AccessKey};
 use zirbana_object_storage::tenants::{Engine, Grant, Server, Tenancy};
 use zirbana_placement::catalog::{Generated, REGION, ServiceEngine, ports};
 use zirbana_placement::services::ShareKind;
 use zirbana_service_manager::supervision::Stop;
 
-use super::containers::ServiceContainer;
-use super::{ServiceTarget, ShareRequest, bucket_spec};
+use super::{ServiceTarget, ShareRequest, bucket_spec, containers::ServiceContainer};
 use crate::{DeploymentError, RecordError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -106,7 +102,7 @@ pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareReques
             let held = observed?;
             let grant = match wanted.get(tenancy.user) {
                 Some((share, _)) if held.bucket.is_none() && share.origin.id().is_some() => return Err(Provider::S3Compatible.refuse(tenancy.bucket, Refusal::Absent).into()),
-                Some((share, spec)) => Some(Grant { key: access_key(|word| target.stored.credential(tenancy.user, word))?, spec, is_read: share.is_read(), .. }),
+                Some((share, spec)) => Some(Grant { key: access_key(|word| target.stored.credential(tenancy.user, word))?, spec, manage_bucket: !share.is_read(), .. }),
                 None => None,
             };
             Ok::<_, DeploymentError>((tenancy, held.plan(tenancy, grant)?))

@@ -30,8 +30,8 @@ name = "records"
 path = "../../../tests/crates/networking/dns/records.rs"
 
 [[test]]
-name = "suppliers"
-path = "../../../tests/crates/networking/dns/suppliers.rs"
+name = "providers"
+path = "../../../tests/crates/networking/dns/providers.rs"
 required-features = ["azure", "cloudflare", "digitalocean", "google"]
 
 [features]

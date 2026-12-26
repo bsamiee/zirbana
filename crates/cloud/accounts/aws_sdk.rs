@@ -1,26 +1,20 @@
 use core::error;
 use std::sync::LazyLock;
 
-use aws_credential_types::Credentials;
-use aws_credential_types::provider::error::CredentialsError;
+use aws_credential_types::{Credentials, provider::error::CredentialsError};
 use aws_runtime::retries::classifiers::THROTTLING_ERRORS;
-use aws_smithy_http_client::proxy::ProxyConfig;
-use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
-use aws_smithy_http_client::{Builder, Connector, tls};
+use aws_smithy_http_client::{Builder, Connector, proxy::ProxyConfig, tls, tls::rustls_provider::CryptoMode};
 use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpClient, SharedHttpConnector, http_client_fn};
 use aws_smithy_runtime_api::client::interceptors::context::InterceptorContext;
 use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse, OrchestratorError};
 use aws_smithy_runtime_api::client::result::{ConnectorError, SdkError};
 use aws_smithy_runtime_api::client::retries::classifiers::{ClassifyRetry, RetryAction, RetryClassifierPriority, RetryReason};
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
-use aws_smithy_types::byte_stream::ByteStream;
-use aws_smithy_types::error::metadata::ProvideErrorMetadata;
-use aws_smithy_types::retry::ErrorKind;
+use aws_smithy_types::{byte_stream::ByteStream, error::metadata::ProvideErrorMetadata, retry::ErrorKind};
 use reqwest::StatusCode;
 
 use crate::errors::{Answer, ProviderError};
-use crate::http::retry_after;
-use crate::provider::Provider;
+use crate::{http::retry_after, provider::Provider};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,9 +31,9 @@ impl AccessKey<'_> {
 }
 
 #[derive(Debug)]
-pub struct ThrottledAlone;
+pub struct SafeMutationRetries;
 
-impl ClassifyRetry for ThrottledAlone {
+impl ClassifyRetry for SafeMutationRetries {
     fn classify_retry(&self, _: &InterceptorContext) -> RetryAction { RetryAction::NoActionIndicated }
 
     fn classify_retry_v2(&self, context: &InterceptorContext, previous: &RetryAction) -> RetryAction {
@@ -51,7 +45,7 @@ impl ClassifyRetry for ThrottledAlone {
         }
     }
 
-    fn name(&self) -> &'static str { "ThrottledAlone" }
+    fn name(&self) -> &'static str { stringify!(SafeMutationRetries) }
 
     fn priority(&self) -> RetryClassifierPriority { RetryClassifierPriority::run_after(RetryClassifierPriority::transient_error_classifier()) }
 }

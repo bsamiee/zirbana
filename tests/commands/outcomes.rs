@@ -1,26 +1,24 @@
 use core::error::Error;
-use std::collections::BTreeSet;
-use std::io;
 #[cfg(target_os = "linux")]
 use std::net::TcpListener;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixListener;
 use std::process::Stdio;
+use std::{collections::BTreeSet, io};
 
 use rstest::rstest;
 use rustix::io::Errno;
 use secrecy::ExposeSecret;
 use uuid::Uuid;
 use walkdir::WalkDir;
-use zirbana::literal;
-use zirbana::reference::Segment;
+use zirbana::{literal, reference::Segment};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::retirement::{Difference, RemovalError, Selection};
 use zirbana_deployment::rollback::RestoreError;
 use zirbana_provisioning::execution::{ChangeError, Fault};
 use zirbana_state::StateKey;
 
-use super::{Answer, Project, answering, parsed};
+use super::{CommandOutput, Project, http_refusal, parse_json};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -50,7 +48,7 @@ fn obsolete(data: &[&str]) -> Selection { Selection::Obsolete { data: data.iter(
 #[case::archive(DeploymentError::IncompleteBackup, "backup list production")]
 fn the_command_a_failure_advises_runs_as_printed(#[case] failure: DeploymentError, #[case] command: &str) -> Result<(), Box<dyn Error>> {
     let advised = failure.at(Segment::Environment(literal!(Name, "production"))).advice().ok_or("no advice")?.to_string();
-    let answer = Answer::of(Project::declaring(HOSTS)?.engine(&[]).args(advised.split(' ')))?;
+    let answer = CommandOutput::capture(Project::declaring(HOSTS)?.engine(&[]).args(advised.split(' ')))?;
     assert_eq!((advised.as_str(), answer.status == Some(64)), (command, false), "{}", answer.stderr);
     Ok(())
 }
@@ -68,10 +66,10 @@ fn the_command_a_failure_advises_runs_as_printed(#[case] failure: DeploymentErro
 #[case::store_without_a_credential(STORE, &["state", "inspect", "production"], 77)]
 fn a_failure_states_its_class_and_reads_alike_as_text_and_as_json(#[case] definition: &str, #[case] arguments: &[&str], #[case] status: i32) -> io::Result<()> {
     let project = Project::declaring(definition)?;
-    let text = Answer::of(&mut project.engine(arguments))?;
+    let text = CommandOutput::capture(&mut project.engine(arguments))?;
     assert_eq!((text.status, text.stderr.starts_with("error: ")), (Some(status), true), "{text:?}");
     if status != 64 && arguments.first() != Some(&"exec") {
-        let json = Answer::of(project.engine(arguments).arg("--json"))?;
+        let json = CommandOutput::capture(project.engine(arguments).arg("--json"))?;
         assert_eq!((json.status, &json.stderr, json.stdout.is_empty()), (text.status, &text.stderr, text.stdout.is_empty()));
     }
     Ok(())
@@ -82,12 +80,12 @@ fn what_a_supplier_answers_decides_the_status_whichever_request_met_it(
     #[values(&["state", "inspect", "production"], &["backup", "list", "production"])] arguments: &[&str],
     #[values(("401 Unauthorized", 77), ("403 Forbidden", 77), ("429 Too Many Requests", 75), ("500 Internal Server Error", 69))] (answer, status): (&'static str, i32),
 ) -> io::Result<()> {
-    let peer = answering(answer)?;
+    let peer = http_refusal(answer)?;
     let store = |bucket: &str| format!(r#"{{ "s3Compatible": {{ bucket: "{bucket}", endpoint: "http://{peer}", region: "here" }} }}"#);
     let state = if arguments.first() == Some(&"state") { format!("state: {},", store("state")) } else { String::new() };
     let project = Project::declaring(&format!(r#"{state} environments: [{{ id: "environment:production", backup: {{ store: {} }} }}]"#, store("archives")))?;
     let asked = project.engine(arguments).envs([("S3_ACCESS_KEY_ID", "trial"), ("S3_SECRET_ACCESS_KEY", "trial"), ("ZIRBANA_ROOT_KEY", StateKey::generate().expose_secret())]).output();
-    let ended = Answer::from(asked?);
+    let ended = CommandOutput::from(asked?);
     assert_eq!(ended.status, Some(status), "{arguments:?} met {answer}: {}", ended.stderr);
     Ok(())
 }
@@ -100,14 +98,14 @@ fn what_a_supplier_answers_decides_the_status_whichever_request_met_it(
 #[case::files(&["generate"])]
 fn standard_output_holds_the_answer_alone(#[case] arguments: &[&str]) -> io::Result<()> {
     let project = Project::declaring(HOSTS)?;
-    let answer = Answer::of(project.engine(arguments).args(["--json", "-vvvv"]))?;
-    parsed(&answer.stdout).map(drop)
+    let answer = CommandOutput::capture(project.engine(arguments).args(["--json", "-vvvv"]))?;
+    parse_json(&answer.stdout).map(drop)
 }
 
 #[test]
 fn a_request_with_a_wrong_argument_evaluates_no_definition() -> io::Result<()> {
     let project = Project::new(&[("backend.ts", r#"import { writeFileSync } from "node:fs"; writeFileSync("evaluated", "");"#)])?;
-    let answer = Answer::of(&mut project.engine(&["plan", "--log", "zirbana=loud"]))?;
+    let answer = CommandOutput::capture(&mut project.engine(&["plan", "--log", "zirbana=loud"]))?;
     assert_eq!((answer.status, fs_err::exists(project.path("evaluated"))?), (Some(64), false), "{}", answer.stderr);
     Ok(())
 }
@@ -117,7 +115,7 @@ fn a_plan_leaves_the_project_and_the_home_as_they_were() -> io::Result<()> {
     let project = Project::declaring(HOSTS)?;
     let held = || [&project.folder, &project.home].into_iter().flat_map(WalkDir::new).map(|entry| Ok(entry?.into_path())).collect::<io::Result<BTreeSet<_>>>();
     let before = held()?;
-    [&["plan"][..], &["plan", "production"], &["apply", "production"]].into_iter().try_for_each(|arguments| Answer::of(&mut project.engine(arguments)).map(drop))?;
+    [&["plan"][..], &["plan", "production"], &["apply", "production"]].into_iter().try_for_each(|arguments| CommandOutput::capture(&mut project.engine(arguments)).map(drop))?;
     assert_eq!(held()?, before);
     Ok(())
 }
@@ -136,10 +134,10 @@ fn a_reader_that_left_ends_a_command_as_a_success_and_a_full_disk_does_not() -> 
     let project = Project::declaring(r#"local: { daemons: [{ id: "daemon:exporter", command: ["exporter", "a".repeat(200_000)] }] }"#)?;
     let (reader, writer) = io::pipe()?;
     drop(reader);
-    let left = Answer::from(project.engine(&["config"]).stdout(writer).stderr(Stdio::piped()).spawn()?.wait_with_output()?);
+    let left = CommandOutput::from(project.engine(&["config"]).stdout(writer).stderr(Stdio::piped()).spawn()?.wait_with_output()?);
     assert_eq!((left.status, left.stderr.as_str()), (Some(0), ""));
     let unwritable = fs_err::File::open(project.path("backend.ts"))?.into_file();
-    let full = Answer::from(project.engine(&["config"]).stdout(unwritable).stderr(Stdio::piped()).spawn()?.wait_with_output()?);
+    let full = CommandOutput::from(project.engine(&["config"]).stdout(unwritable).stderr(Stdio::piped()).spawn()?.wait_with_output()?);
     assert_eq!((full.status, full.stderr.contains(&io::Error::from(Errno::BADF).to_string())), (Some(69), true), "{}", full.stderr);
     Ok(())
 }
@@ -153,7 +151,7 @@ fn local_work_asks_this_computer_and_never_the_engine_docker_host_names(#[values
     let named = format!("{scheme}://{}", elsewhere.local_addr()?);
     let engine = project.engine(&["--timeout", "2s", "plan"]).env("DOCKER_HOST", named).env("XDG_RUNTIME_DIR", project.home.path()).stderr(Stdio::piped()).spawn()?;
     let _asking = here.accept()?;
-    let ended = Answer::from(engine.wait_with_output()?);
+    let ended = CommandOutput::from(engine.wait_with_output()?);
     let asked = elsewhere.accept().map(drop).map_err(|error| error.kind());
     assert_eq!((ended.status, asked), (Some(75), Err(io::ErrorKind::WouldBlock)), "{}", ended.stderr);
     Ok(())

@@ -1,9 +1,4 @@
-use core::future::ready;
-use core::iter::repeat_with;
-use core::num::NonZero;
-use core::ops::ControlFlow;
-use core::pin::pin;
-use core::sync::atomic::AtomicU32;
+use core::{future::ready, iter::repeat_with, num::NonZero, ops::ControlFlow, pin::pin, sync::atomic::AtomicU32};
 use std::sync::Arc;
 
 use futures::future::{BoxFuture, FutureExt, OptionFuture};
@@ -14,11 +9,9 @@ use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::state_machine::{Command, DeliveryChange, Input, LeaseRequest, LeaseStatus, Leased, Occurrence, Recorded, WorkerState};
+use super::state_machine::{Command, DeliveryChange, Input, LeaseRequest, LeaseStatus, Leased, Recorded, ScheduleState, WorkerState};
 use super::{Worker, WorkerConfig};
-use crate::errors::JobsError;
-use crate::job::Lease;
-use crate::workflow::StepRequest;
+use crate::{errors::JobsError, job::Lease, workflow::StepRequest};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,7 +20,7 @@ pub(crate) trait Store: Send + Sync + 'static {
 
     fn update(&self, changes: &[(Lease, DeliveryChange)], config: &WorkerConfig) -> impl Future<Output = Result<Vec<LeaseStatus>, JobsError>> + Send;
 
-    fn enqueue_scheduled(&self, name: &str, due: Option<Timestamp>) -> impl Future<Output = Result<Occurrence, JobsError>> + Send;
+    fn enqueue_scheduled(&self, name: &str, due: Option<Timestamp>) -> impl Future<Output = Result<ScheduleState, JobsError>> + Send;
 
     fn record_step(&self, step: &StepRequest) -> impl Future<Output = Recorded> + Send;
 }
@@ -42,10 +35,10 @@ impl Worker {
         let (slots, mut polls) = watch::channel(None);
         let (settings, stopped) = (Arc::clone(&config), stopping.clone());
         let task = tokio::spawn(async move {
-            let (store, stated) = (&store, &*settings);
+            let (store, worker_config) = (&store, settings.as_ref());
             let lease = move |request: LeaseRequest| {
                 async move {
-                    let result = store.lease(&request, stated).await;
+                    let result = store.lease(&request, worker_config).await;
                     Input::Leased { request, result }
                 }
                 .boxed()
@@ -68,7 +61,7 @@ impl Worker {
                         }
                         Command::RepeatLease(request) => requests.push(lease(request)),
                         Command::Update(changes) => requests.push(Box::pin(async move {
-                            let result = store.update(&changes, stated).await;
+                            let result = store.update(&changes, worker_config).await;
                             Input::Updated { changes, result }
                         })),
                         Command::EnqueueScheduled { schedule, name, due } => requests.push(Box::pin(async move { Input::Scheduled { schedule, result: store.enqueue_scheduled(&name, due).await } })),
@@ -96,7 +89,7 @@ impl Worker {
         });
         Self {
             inputs,
-            requests: AtomicU32::new(1),
+            request_sequence: AtomicU32::new(1),
             slots,
             events: Mutex::new(events),
             stopping,

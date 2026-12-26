@@ -1,10 +1,6 @@
 use core::assert_matches;
 use core::cell::{Cell, RefCell};
-use core::error::Error;
-use core::future::pending;
-use core::mem::DropGuard;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{error::Error, future::pending, mem::DropGuard, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 
@@ -14,8 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex, split};
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 use zirbana_faults::abandoned;
-use zirbana_leases::server::Exclusive;
-use zirbana_leases::{Client, Isolation, LeaseError, LeaseKey, LeaseRequest};
+use zirbana_leases::{Client, Isolation, LeaseError, LeaseKey, LeaseRequest, server::Exclusive};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -29,7 +24,7 @@ fn decode(bytes: &[u8]) -> Result<LeaseRequest<u32>, String> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
-async fn each_request_gets_its_own_answer_and_each_resource_goes_back_once_and_in_time() -> Result<(), Box<dyn Error>> {
+async fn acquired_leases_release_on_return_expiry_or_shutdown() -> Result<(), Box<dyn Error>> {
     let (concurrency, limit) = const { (NonZero::new(2).unwrap(), NonZero::new(4096).unwrap()) };
     let [slow, timed, stuck] = [1_001, 1_002, 1_003];
     let [patience, lifetime, slowness] = [1, 30, 60].map(Duration::from_secs);
@@ -89,7 +84,7 @@ async fn each_request_gets_its_own_answer_and_each_resource_goes_back_once_and_i
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_user_that_ends_its_input_is_answered_and_waits_for_no_acquisition() -> Result<(), Box<dyn Error>> {
+async fn closing_input_cancels_pending_acquisitions_and_releases_held_leases() -> Result<(), Box<dyn Error>> {
     const HELD: u32 = 1;
     let (key, begun, released) = (LeaseKey::try_new("catalog")?, Instant::now(), RefCell::new(Vec::new()));
     let (near, far) = duplex(4096);

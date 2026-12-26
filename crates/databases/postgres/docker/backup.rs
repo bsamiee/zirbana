@@ -1,5 +1,4 @@
-use core::pin::pin;
-use core::time::Duration;
+use core::{pin::pin, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytesize::ByteSize;
@@ -8,22 +7,17 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::nev;
 use serde::{Deserialize, Serialize};
-use sqlx::types::Json;
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, types::Json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::sleep;
-use zirbana_docker::containers::exec::Limits;
-use zirbana_docker::projects::Namespace;
-use zirbana_docker::{Docker, DockerError};
+use zirbana_docker::{Docker, DockerError, containers::exec::Limits, projects::Namespace};
 
-use super::Container;
-use super::containers::upload;
-use super::programs::{Disposable, Session, WORKING_DIRECTORY};
+use super::programs::{Session, TemporaryServer, WORKING_DIRECTORY};
+use super::{Container, containers::upload};
 use crate::backup::{Inventory, Snapshot, VerifiedRestore};
 use crate::configuration;
 use crate::connection::{Server, execute, execute_formatted, identifier, literal};
-use crate::errors::PostgresError;
-use crate::installation::MAX_IDENTIFIER_LENGTH;
+use crate::{errors::PostgresError, installation::MAX_IDENTIFIER_LENGTH};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -60,7 +54,7 @@ pub(super) struct Role {
 
 impl Replica {
     pub(super) async fn read(connection: &mut PgConnection) -> Result<Self, PostgresError> {
-        Ok(sqlx::query_scalar::<_, Json<Self>>(include_str!("../backup/replica.sql")).fetch_one(connection).await?.0)
+        Ok(sqlx::query_scalar::<_, Json<Self>>(include_str!("backup/replica.sql")).fetch_one(connection).await?.0)
     }
 
     pub(super) fn create_roles(&self, held: &BTreeSet<String>) -> String {
@@ -91,7 +85,7 @@ impl Server<'_> {
             bytes: u64,
         }
         let container = self.container()?;
-        let (docker, image) = (container.docker, container.docker.image_of(&container.unit()).await?.portable());
+        let (docker, image) = (container.docker, container.docker.image_of(&container.primary_name()).await?.portable());
         let options = self.endpoints.options(database)?.options([("event_triggers", "off"), ("idle_in_transaction_session_timeout", "0"), ("search_path", "")]);
         let capturing = self.with_client(async |administrator| {
             let session = Session { database, ..administrator };
@@ -103,9 +97,9 @@ impl Server<'_> {
                 );
                 let Json(Held { identity, captured, system, bytes }) = held.fetch_one(&mut *transaction).await?;
                 self.system.filter(|&expected| expected != system).map_or(Ok(()), |expected| Err(PostgresError::ClusterMismatch { expected, found: system }))?;
-                let settings = configuration::stated(&mut transaction).await?;
+                let settings = configuration::configured_settings(&mut transaction).await?;
                 let replica = Replica::read(&mut transaction).await?;
-                let Json(inventory) = sqlx::query_scalar::<_, Json<Inventory>>(include_str!("../backup/inventory.sql")).fetch_one(&mut *transaction).await?;
+                let Json(inventory) = sqlx::query_scalar::<_, Json<Inventory>>(include_str!("backup/inventory.sql")).fetch_one(&mut *transaction).await?;
                 let (jobs, shared) = (format!("--jobs={}", self.concurrency), format!("SET TRANSACTION SNAPSHOT {}", literal(&identity)));
                 let arguments = ["--format=directory", &jobs, "--compress=zstd", "--no-sync", "--statistics", "--snapshot", &identity, "--file", DIRECTORY];
                 let (relations, dumped) = tokio::join!(session.count_rows(1, &shared), session.run("pg_dump", &arguments, None));
@@ -127,7 +121,7 @@ impl Session<'_> {
     async fn count_rows(self, sessions: usize, snapshot: &str) -> Result<BTreeMap<String, u64>, PostgresError> {
         let counting = (0..sessions).map(async |session| {
             let variables = format!("\\set sessions {sessions}\n\\set session {session}\n\\set snapshot {}\n", literal(snapshot));
-            self.read_lines::<Vec<(String, u64)>>(&[variables.as_bytes(), include_bytes!("../backup/relations.sql")].concat()).await
+            self.read_lines::<Vec<(String, u64)>>(&[variables.as_bytes(), include_bytes!("backup/relations.sql")].concat()).await
         });
         let counted = join_all(counting).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(counted.into_iter().flatten().flatten().into_grouping_map().sum().into_iter().collect())
@@ -242,7 +236,7 @@ pub async fn rehearse(docker: &Docker, namespace: &Namespace, image: &str, snaps
         administrator.run("pg_amcheck", &["--database", &database, &jobs, "--install-missing", "--heapallindexed", "--checkunique"], None).await?;
         Ok(restored)
     };
-    Disposable { image, settings: &snapshot.settings, in_memory: false }.with_server(docker, namespace, rehearsing).await
+    TemporaryServer { image, settings: &snapshot.settings, in_memory: false }.with_server(docker, namespace, rehearsing).await
 }
 
 impl Session<'_> {
@@ -292,7 +286,7 @@ impl Manifest {
             Err(PostgresError::Docker(failure)) if matches!(*failure, DockerError::Exited { .. }) => {}
             refreshed => drop(refreshed?),
         }
-        let query = concat!("SET search_path = '';\n", include_str!("../backup/inventory.sql"));
+        let query = concat!("SET search_path = '';\n", include_str!("backup/inventory.sql"));
         let (catalog, relations) = join(session.read::<Inventory>(query.as_bytes()), session.count_rows(jobs, "")).await;
         self.inventory.verify(&Inventory { relations: relations?, ..catalog? })
     }

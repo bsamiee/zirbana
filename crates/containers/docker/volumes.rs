@@ -4,13 +4,13 @@ use bollard::models::{Volume, VolumeCreateRequest};
 use bollard::query_parameters::{ListVolumesOptions, RemoveVolumeOptions};
 
 use crate::client::Docker;
-use crate::errors::{Conflict, ConflictOwner, DockerError, found};
+use crate::errors::{Conflict, ConflictOwner, DockerError, allow_missing};
 use crate::projects::{Namespace, warn};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
-    pub async fn volume(&self, name: &str) -> Result<Option<Volume>, DockerError> { found(self.api().inspect_volume(name).await) }
+    pub async fn volume(&self, name: &str) -> Result<Option<Volume>, DockerError> { allow_missing(self.api().inspect_volume(name).await) }
 
     pub async fn ensure_volume(&self, namespace: &Namespace, request: VolumeCreateRequest) -> Result<Volume, DockerError> {
         let name = request.name.as_deref().filter(|name| !name.is_empty()).ok_or_else(|| DockerError::missing("volume name"))?;
@@ -25,7 +25,7 @@ impl Docker {
         owner.map_or(Ok(observed), |owner| Err(Conflict { name: name.to_owned(), owner }.into()))
     }
 
-    pub async fn remove_volume(&self, name: &str) -> Result<(), DockerError> { found(self.api().remove_volume(name, None::<RemoveVolumeOptions>).await).map(drop) }
+    pub async fn remove_volume(&self, name: &str) -> Result<(), DockerError> { allow_missing(self.api().remove_volume(name, None::<RemoveVolumeOptions>).await).map(drop) }
 
     pub(crate) async fn volumes(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Volume>, DockerError> { Ok(self.volume_inventory(filters).await?.0) }
 

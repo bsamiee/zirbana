@@ -1,21 +1,16 @@
 #![feature(array_try_map, nonpoison_mutex, sync_nonpoison)]
 
-use core::error::Error;
-use core::iter;
 use core::net::{Ipv4Addr, SocketAddr};
-use core::num::NonZero;
-use core::time::Duration;
+use core::{error::Error, iter};
+use core::{num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::TcpListener;
-use std::sync::Arc;
-use std::sync::nonpoison::Mutex;
+use std::{net::TcpListener, sync::Arc, sync::nonpoison::Mutex};
 
-use axum::Router;
-use axum::extract::Request;
 use axum::http::header::{ACCEPT, CONTENT_TYPE};
 use axum::http::{StatusCode, Uri};
 use axum::middleware::{Next, from_fn};
 use axum::response::IntoResponse;
+use axum::{Router, extract::Request};
 use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -25,7 +20,7 @@ use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::logs::v1::SeverityNumber;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
-use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value as Number;
+use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::{AsDouble, AsInt};
 use opentelemetry_proto::tonic::metrics::v1::summary_data_point::ValueAtQuantile;
 use opentelemetry_proto::tonic::metrics::v1::{
     AggregationTemporality, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint, Summary, SummaryDataPoint,
@@ -43,11 +38,9 @@ use zirbana_docker_tests::{docker, named};
 use zirbana_faults::wire::served;
 use zirbana_telemetry::export::{Delivery, Destination, Destinations};
 use zirbana_telemetry::metrics::{Point, points};
-use zirbana_telemetry::prometheus::scrape;
-use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::signals::{log_record, resource_attributes, resource_logs, resource_metrics, resource_spans, text};
-use zirbana_telemetry::storage::Query;
-use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, ServiceIdentity, TelemetryStore};
+use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, ServiceIdentity, TelemetryStore, storage::Query};
+use zirbana_telemetry::{prometheus::scrape, receive::Limits};
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -171,56 +164,6 @@ fn read_by_us(metric: &Metric) -> Result<Vec<(String, String)>, Failure> {
     }
 }
 
-#[tokio::test]
-async fn a_scrape_reads_every_series_that_prometheus_reads() -> Result<(), Failure> {
-    let client = Client::new();
-    let addresses = unused::<{ SOURCES.len() }>()?;
-    let started = SOURCES.iter().zip(addresses).map(async |((name, options, listening), address)| {
-        let options = options.iter().map(|&option| option.to_owned()).chain([format!("{listening}{address}")]).collect();
-        Ok::<_, Failure>((*name, (running(name, options).await?, format!("http://{address}"))))
-    });
-    let started = join_all(started).await.into_iter().collect::<Result<BTreeMap<_, _>, _>>()?;
-    let (judge, prometheus) = started.get("prometheus").cloned().ok_or("the judge")?;
-    let expositions = started.iter().map(|(name, (_, address))| (*name, address)).cartesian_product(FORMATS).map(async |((name, address), format)| {
-        let answer = until(async || asked(&client, &format!("{address}/metrics"), format).await.map(Some)).await?;
-        let media = answer.headers().get(CONTENT_TYPE).ok_or("a content type")?.clone();
-        Ok::<_, Failure>(((name, media.to_str()?.split(';').next().unwrap_or_default().replace(['/', '.'], "-")), (media, answer.bytes().await?)))
-    });
-    let expositions = join_all(expositions).await.into_iter().map(|read| read.map(|((name, media), held)| (format!("{name}-{media}"), held))).collect::<Result<BTreeMap<_, _>, _>>()?;
-    let jobs = expositions.keys().cloned().collect::<Vec<_>>();
-    assert_eq!(jobs.len(), 7, "three servers know protobuf and text, and one text alone: {jobs:?}");
-
-    let answer = async move |uri: Uri| expositions.get(uri.path().trim_start_matches('/')).map(|(media, body)| ([(CONTENT_TYPE, media.clone())], body.clone())).ok_or(StatusCode::NOT_FOUND);
-    let (endpoint, _serving) = served(Router::new().fallback(answer)).await?;
-    let target = endpoint.trim_start_matches("http://");
-    let watched =
-        jobs.iter().map(|job| json!({ "job_name": job, "metrics_path": format!("/{job}"), "honor_labels": true, "scrape_native_histograms": true, "static_configs": [{ "targets": [target] }] }));
-    let config = json!({ "global": { "scrape_interval": "1s", "scrape_timeout": "1s" }, "scrape_configs": watched.collect::<Vec<_>>() }).to_string();
-    spawn_blocking(move || docker(&["exec", "--interactive", "--user=0", &judge, "sh", "-c", "cat > /etc/prometheus/prometheus.yml"], &config)).await??;
-    client.post(format!("{prometheus}/-/reload")).send().await?.error_for_status()?;
-
-    let query = async |stated: &str| Ok::<_, Failure>(client.get(Url::parse_with_params(&format!("{prometheus}/api/v1/query"), [("query", stated)])?).send().await?.json::<Value>().await?);
-    until(async || {
-        let up = query("up == 1").await?;
-        Ok((up.pointer("/data/result").and_then(Value::as_array).is_some_and(|held| held.len() == jobs.len())).then_some(()))
-    })
-    .await?;
-    for job in &jobs {
-        let judged = read_by_prometheus(&query(&format!("{{job=\"{job}\",__name__!~\"up|scrape_(duration|samples|series)_.*\"}}")).await?)?;
-        let read = scrape(&client, &format!("{endpoint}/{job}").parse()?, PATIENCE, NonZero::<u64>::MAX, Resource::default()).await?;
-        let ours = read.batch.metrics().map(|(_, metric)| read_by_us(metric)).flatten_ok().collect::<Result<Vec<_>, _>>()?;
-        let twice = ours.iter().map(|(named, _)| named).duplicates().take(4).collect::<Vec<_>>();
-        assert!(twice.is_empty() && read.refused.is_empty(), "{job}: read twice {twice:?}, refused {:?}", read.refused);
-        let ours = ours.into_iter().collect::<BTreeMap<_, _>>();
-        let apart = |one: &BTreeMap<String, String>, other: &BTreeMap<String, String>| {
-            one.iter().filter(|(named, value)| other.get(*named) != Some(value)).map(|(named, value)| format!("{named} {value}")).take(6).collect::<Vec<_>>()
-        };
-        assert!(judged.len() > 30, "{job} holds {} series", judged.len());
-        assert_eq!((apart(&ours, &judged), apart(&judged, &ours)), (Vec::new(), Vec::new()), "{job}: ours, then those of Prometheus");
-    }
-    Ok(())
-}
-
 // --- [COLLECTOR]
 
 async fn collector(exporters: Value, environment: &str) -> Result<(String, [String; 2]), Failure> {
@@ -246,8 +189,8 @@ async fn collector(exporters: Value, environment: &str) -> Result<(String, [Stri
 
 fn sent(identity: &ServiceIdentity) -> [Batch; 3] {
     let (at, start) = (1_795_592_607_000_000_000, 1_795_592_600_000_000_000);
-    let double = |value| NumberDataPoint { time_unix_nano: at, value: Some(Number::AsDouble(value)), ..NumberDataPoint::default() };
-    let numbers = [1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(double).into_iter().chain([NumberDataPoint { value: Some(Number::AsInt(9_007_199_254_740_993)), ..double(0.0) }]).collect();
+    let double = |value| NumberDataPoint { time_unix_nano: at, value: Some(AsDouble(value)), ..NumberDataPoint::default() };
+    let numbers = [1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(double).into_iter().chain([NumberDataPoint { value: Some(AsInt(9_007_199_254_740_993)), ..double(0.0) }]).collect();
     let classic =
         HistogramDataPoint { start_time_unix_nano: start, time_unix_nano: at, count: 7, sum: Some(17.5), bucket_counts: vec![2, 5], explicit_bounds: vec![0.25], ..HistogramDataPoint::default() };
     let positive = Some(exponential_histogram_data_point::Buckets { offset: -3, bucket_counts: vec![1, 0, 2] });
@@ -318,6 +261,62 @@ async fn deliver(addresses: &[String; 2], protocol: Protocol, compression: &str,
     }
     Ok(())
 }
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [PROMETHEUS]
+
+#[tokio::test]
+async fn a_scrape_reads_every_series_that_prometheus_reads() -> Result<(), Failure> {
+    let client = Client::new();
+    let addresses = unused::<{ SOURCES.len() }>()?;
+    let started = SOURCES.iter().zip(addresses).map(async |((name, options, listening), address)| {
+        let options = options.iter().map(|&option| option.to_owned()).chain([format!("{listening}{address}")]).collect();
+        Ok::<_, Failure>((*name, (running(name, options).await?, format!("http://{address}"))))
+    });
+    let started = join_all(started).await.into_iter().collect::<Result<BTreeMap<_, _>, _>>()?;
+    let (judge, prometheus) = started.get("prometheus").cloned().ok_or("the judge")?;
+    let expositions = started.iter().map(|(name, (_, address))| (*name, address)).cartesian_product(FORMATS).map(async |((name, address), format)| {
+        let answer = until(async || asked(&client, &format!("{address}/metrics"), format).await.map(Some)).await?;
+        let media = answer.headers().get(CONTENT_TYPE).ok_or("a content type")?.clone();
+        Ok::<_, Failure>(((name, media.to_str()?.split(';').next().unwrap_or_default().replace(['/', '.'], "-")), (media, answer.bytes().await?)))
+    });
+    let expositions = join_all(expositions).await.into_iter().map(|read| read.map(|((name, media), held)| (format!("{name}-{media}"), held))).collect::<Result<BTreeMap<_, _>, _>>()?;
+    let jobs = expositions.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(jobs.len(), 7, "three servers know protobuf and text, and one text alone: {jobs:?}");
+
+    let answer = async move |uri: Uri| expositions.get(uri.path().trim_start_matches('/')).map(|(media, body)| ([(CONTENT_TYPE, media.clone())], body.clone())).ok_or(StatusCode::NOT_FOUND);
+    let (endpoint, _serving) = served(Router::new().fallback(answer)).await?;
+    let target = endpoint.trim_start_matches("http://");
+    let watched =
+        jobs.iter().map(|job| json!({ "job_name": job, "metrics_path": format!("/{job}"), "honor_labels": true, "scrape_native_histograms": true, "static_configs": [{ "targets": [target] }] }));
+    let config = json!({ "global": { "scrape_interval": "1s", "scrape_timeout": "1s" }, "scrape_configs": watched.collect::<Vec<_>>() }).to_string();
+    spawn_blocking(move || docker(&["exec", "--interactive", "--user=0", &judge, "sh", "-c", "cat > /etc/prometheus/prometheus.yml"], &config)).await??;
+    client.post(format!("{prometheus}/-/reload")).send().await?.error_for_status()?;
+
+    let query = async |stated: &str| Ok::<_, Failure>(client.get(Url::parse_with_params(&format!("{prometheus}/api/v1/query"), [("query", stated)])?).send().await?.json::<Value>().await?);
+    until(async || {
+        let up = query("up == 1").await?;
+        Ok((up.pointer("/data/result").and_then(Value::as_array).is_some_and(|held| held.len() == jobs.len())).then_some(()))
+    })
+    .await?;
+    for job in &jobs {
+        let judged = read_by_prometheus(&query(&format!("{{job=\"{job}\",__name__!~\"up|scrape_(duration|samples|series)_.*\"}}")).await?)?;
+        let read = scrape(&client, &format!("{endpoint}/{job}").parse()?, PATIENCE, NonZero::<u64>::MAX, Resource::default()).await?;
+        let ours = read.batch.metrics().map(|(_, metric)| read_by_us(metric)).flatten_ok().collect::<Result<Vec<_>, _>>()?;
+        let twice = ours.iter().map(|(named, _)| named).duplicates().take(4).collect::<Vec<_>>();
+        assert!(twice.is_empty() && read.refused.is_empty(), "{job}: read twice {twice:?}, refused {:?}", read.refused);
+        let ours = ours.into_iter().collect::<BTreeMap<_, _>>();
+        let apart = |one: &BTreeMap<String, String>, other: &BTreeMap<String, String>| {
+            one.iter().filter(|(named, value)| other.get(*named) != Some(value)).map(|(named, value)| format!("{named} {value}")).take(6).collect::<Vec<_>>()
+        };
+        assert!(judged.len() > 30, "{job} holds {} series", judged.len());
+        assert_eq!((apart(&ours, &judged), apart(&judged, &ours)), (Vec::new(), Vec::new()), "{job}: ours, then those of Prometheus");
+    }
+    Ok(())
+}
+
+// --- [COLLECTOR]
 
 #[tokio::test]
 async fn a_collector_holds_what_was_sent_over_every_protocol() -> Result<(), Failure> {

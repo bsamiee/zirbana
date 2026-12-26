@@ -1,16 +1,7 @@
-pub(crate) mod driver;
-pub(crate) mod state_machine;
-
-use core::any::Any;
-use core::mem;
-use core::num::NonZero;
-use core::panic::AssertUnwindSafe;
-use core::pin::pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
-use std::collections::BTreeMap;
-use std::error::Report;
-use std::sync::Arc;
+use core::{any::Any, mem, num::NonZero, panic::AssertUnwindSafe, pin::pin};
+use std::{collections::BTreeMap, error::Report, sync::Arc};
 
 use futures::future::{BoxFuture, FutureExt, Shared, TryFutureExt};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -29,12 +20,17 @@ use crate::job::{Cancellation, CancellationReason, Completion, Envelope, Outcome
 use crate::schedule::{PositiveDuration, Schedule};
 use crate::workflow::{Answer, Call, Delivery};
 
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub(crate) mod driver;
+pub(crate) mod state_machine;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Worker {
     inputs: UnboundedSender<Input>,
-    requests: AtomicU32,
+    request_sequence: AtomicU32,
     slots: watch::Sender<Option<u16>>,
     events: Mutex<Receiver<Result<WorkerEvent, JobsError>>>,
     pub(crate) stopping: CancellationToken,
@@ -86,8 +82,6 @@ pub enum WorkerEvent {
     Shutdown,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl Worker {
     pub async fn poll(&self, slots: u16) -> Result<WorkerEvent, JobsError> {
         let mut events = self.events.lock().await;
@@ -104,7 +98,7 @@ impl Worker {
 
     pub async fn complete(&self, Completion { id, delivery, outcome }: Completion) -> Result<(), JobsError> { self.call((id, delivery), Call::Complete(outcome)).await.map(drop) }
 
-    pub(crate) fn request(&self) -> u32 { self.requests.fetch_add(1, Ordering::Relaxed) }
+    pub(crate) fn next_request_id(&self) -> u32 { self.request_sequence.fetch_add(1, Ordering::Relaxed) }
 
     pub(crate) fn call(&self, (id, delivery): (Uuid, Uuid), call: Call) -> impl Future<Output = Result<Answer, JobsError>> {
         let (reply, answer) = oneshot::channel();
@@ -137,7 +131,7 @@ impl Worker {
                 biased;
                 () = &mut stop => self.shutdown(),
                 Some(handled) = handling.next() => {
-                    let (delivery, completion): (Uuid, Option<Completion>) = handled;
+                    let (delivery, completion): (_, Option<Completion>) = handled;
                     cancellations.remove(&delivery);
                     settling.extend(completion.map(|completion| self.settle(completion)));
                 }
@@ -181,9 +175,9 @@ impl Worker {
         if let Err(error) = delivery.envelope.continue_trace(&span) {
             tracing::trace!(error = %Report::new(&error), "Could not attach the sender's trace to the handler span");
         }
-        let handling = AssertUnwindSafe(async { Into::<Outcome>::into(process(&delivery).await) }).catch_unwind().map_err(|payload| panicked(&*payload)).instrument(span);
+        let handling = AssertUnwindSafe(async { Into::<Outcome>::into(process(&delivery).await) }).catch_unwind().map_err(|payload| panic_message(&*payload)).instrument(span);
         let expiring = async {
-            delivery.reason().await;
+            delivery.cancellation_reason().await;
             let mut latest = delivery.cancelled.clone();
             let grace = if delivery.cooperative.load(Ordering::Relaxed) { self.config.grace_period.get() } else { Duration::ZERO };
             tokio::select! {
@@ -216,7 +210,9 @@ impl Worker {
     }
 }
 
-fn panicked(payload: &(dyn Any + Send)) -> String {
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
     let message = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied());
     message.map_or_else(|| "panicked".to_owned(), |message| format!("panicked: {message}"))
 }

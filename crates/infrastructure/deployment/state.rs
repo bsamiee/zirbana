@@ -5,21 +5,18 @@ use std::sync::Arc;
 use itertools::{EitherOrBoth, Itertools};
 use jiff::{SignedDuration, Timestamp};
 use secrecy::{ExposeSecret, SecretString};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_with::{TryFromInto, serde_as, skip_serializing_none};
 use uuid::Uuid;
-use zirbana::environment::Environment;
-use zirbana::machine::assets::Asset;
 use zirbana::machine::{Machine, Reach};
 use zirbana::names::Name;
 use zirbana::network::{INTERNET, Subnet, Vpc};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Route;
+use zirbana::{environment::Environment, machine::assets::Asset};
 use zirbana_accounts::Recorded;
 use zirbana_code_hosts::Commit;
-use zirbana_docker::Project;
-use zirbana_docker::projects::Observation;
+use zirbana_docker::{Project, projects::Observation};
 use zirbana_placement::services::{NativeNames, reverse_proxy};
 use zirbana_provisioning::execution::{ChangeError, Exposed, Outputs, Step};
 use zirbana_provisioning::record::{Record, Request};
@@ -27,19 +24,12 @@ use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 
 use crate::application::task::TaskRun;
-use crate::changes::{Protections, machine};
-use crate::development::checkouts::Checkout;
-use crate::disclosure::Disclose;
-use crate::ownership::units;
-use crate::storage::refused;
-use crate::{DeploymentError, record};
+use crate::changes::{Protections, machine_address};
+use crate::{DeploymentError, development::checkouts::Checkout, disclosure::Disclose, ownership::units, record, storage::refused};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod claims;
-
-pub(crate) use claims::state_key;
-pub use claims::{Claim, ClaimStore};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -310,9 +300,9 @@ impl Snapshot {
 
     pub(crate) fn departed(&self, named: &Environment) -> impl Iterator<Item = Address> {
         let stated = named.machines.iter().map(|machine| &machine.id).chain(named.retire_machines.iter().map(|request| &request.machine)).map(Address::from);
-        let needed = stated.chain(self.former(named).map(|held| Address::from(&held.id))).chain(self.stored().map(|(_, on)| machine(on, None))).collect::<BTreeSet<_>>();
+        let needed = stated.chain(self.former(named).map(|held| Address::from(&held.id))).chain(self.stored().map(|(_, on)| machine_address(on, None))).collect::<BTreeSet<_>>();
         let recorded = self.records.keys().filter(|address| address.kind() == Kind::Machine && self.is_borrowed(address)).cloned();
-        let known = self.hosts.keys().map(|name| machine(name, None)).chain(recorded).unique();
+        let known = self.hosts.keys().map(|name| machine_address(name, None)).chain(recorded).unique();
         known.filter(move |address| !needed.contains(address) && (self.is_borrowed(address) || self.record(address).is_none_or(Record::is_vacant)))
     }
 
@@ -563,3 +553,8 @@ pub(crate) fn object<E>(step: &Step<'_, Address, E>, held: &Recorded, stated: &O
 }
 
 fn sustained(recorded: Option<Origin>, stated: &Origin) -> Origin { recorded.filter(|origin| *stated == Origin::Create && matches!(origin, Origin::Adopt(_))).unwrap_or_else(|| stated.clone()) }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub(crate) use claims::state_key;
+pub use claims::{Claim, ClaimStore};

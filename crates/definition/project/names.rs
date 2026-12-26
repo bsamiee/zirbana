@@ -1,7 +1,5 @@
-use core::net::IpAddr;
-use core::ops::Deref;
-use core::str::FromStr;
-use std::path::{Component, Path};
+use core::{net::IpAddr, ops::Deref, str::FromStr};
+use std::path::{Component, Path, PathBuf};
 
 use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
 use itertools::Itertools;
@@ -12,10 +10,8 @@ use sha2::{Digest, Sha256};
 use strum::VariantArray;
 use url::{Position, Url};
 
-use crate::errors::InvalidValue;
-use crate::quantities::Duration;
-use crate::reference::Kind;
 use crate::resource::connection::{Interface, Property};
+use crate::{errors::InvalidValue, quantities::Duration, reference::Kind};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -144,6 +140,8 @@ impl From<&Key> for VariableName {
 }
 
 impl Folder {
+    pub(crate) fn normalized_path(&self) -> PathBuf { self.components().filter(|&component| component != Component::CurDir).collect() }
+
     #[must_use]
     pub fn join(&self, inner: &Self) -> Self { Self([self, inner].into_iter().flat_map(|folder| folder.0.split('/')).filter(|name| !matches!(*name, "" | ".")).join("/")) }
 
@@ -157,19 +155,17 @@ impl Deref for Folder {
     fn deref(&self) -> &Path { Path::new(&self.0) }
 }
 
-// --- [ENDPOINTS]
-
 macro_rules! endpoint {
     ($($name:ident($($scheme:literal)|+, $expected:literal);)+) => {$(
         #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, Serialize, JsonSchema, derive_more::AsRef, derive_more::Debug, derive_more::Display)]
         #[schemars(with = "Url")]
-        #[display("{}", public(_0))]
+        #[display("{}", redacted_url(_0))]
         #[debug("{self}")]
         pub struct $name(Url);
 
         impl $name {
             #[must_use]
-            pub fn disclosed(&self) -> Self { Self(public(&self.0)) }
+            pub fn disclosed(&self) -> Self { Self(redacted_url(&self.0)) }
         }
 
         impl FromStr for $name {
@@ -213,7 +209,7 @@ fn identifier(name: String, reserved: &str) -> String {
 }
 
 #[expect(clippy::expect_used, reason = "The origin, path and names of an address are an address")]
-pub(crate) fn public(url: &Url) -> Url {
+pub(crate) fn redacted_url(url: &Url) -> Url {
     let stated = format!("{}{}", &url[..Position::BeforeUsername], &url[Position::BeforeHost..Position::AfterPath]);
     let names = url.query_pairs().filter(|(_, value)| !value.is_empty()).map(|(name, _)| (name, "withheld")).collect::<Vec<_>>();
     if names.is_empty() { stated.parse() } else { Url::parse_with_params(&stated, names) }.expect("an address")

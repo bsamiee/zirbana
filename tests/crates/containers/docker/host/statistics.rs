@@ -1,19 +1,16 @@
-use core::assert_matches;
-use core::pin::pin;
-use core::time::Duration;
+use core::{assert_matches, pin::pin, time::Duration};
 
 use bollard::errors::Error;
 use futures::StreamExt;
 use tokio::time::Instant;
-use zirbana_docker::DockerError;
-use zirbana_docker::statistics::ContainerUsage;
+use zirbana_docker::{DockerError, statistics::ContainerUsage};
 
 use crate::{ENDING, Outcome, echoing, engine, project, shown};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_container_is_measured_while_it_runs_and_keeps_its_state_once_it_ended() -> Outcome<()> {
+async fn statistics_report_usage_while_running_and_exit_state_until_removal() -> Outcome<()> {
     let (engine, project) = (engine()?, project("statistics")?);
     let mut spec = echoing(&project, "web");
     spec.body.host_config.get_or_insert_default().memory = Some(64 << 20);

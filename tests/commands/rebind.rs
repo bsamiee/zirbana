@@ -1,22 +1,18 @@
 use core::error::Error;
-use std::io;
-use std::path::Path;
+use std::{io, path::Path};
 
 use axum::Router;
 use axum::http::{StatusCode, Uri};
 use rstest::rstest;
 use serde_json::json;
-use tokio::net::UnixListener;
-use tokio::process::Command;
-use tokio::runtime::Builder;
+use tokio::{net::UnixListener, process::Command, runtime::Builder};
 use tokio_util::task::AbortOnDropHandle;
-use zirbana::literal;
-use zirbana::reference::LOCAL;
+use zirbana::{literal, reference::LOCAL};
 use zirbana_deployment::development::checkouts::{Checkout, CheckoutDocker};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::checkout;
 
-use super::{Answer, Project};
+use super::{CommandOutput, Project};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -46,7 +42,7 @@ impl Engine<'_> {
 
 fn bound(project: &Project) -> Result<(), Box<dyn Error>> {
     let (folder, socket) = (fs_err::canonicalize(&project.folder)?.into_os_string(), project.home.path().join("former.sock"));
-    project.record(LOCAL, |state| {
+    project.update_state(LOCAL, |state| {
         state.checkout = Some(Checkout { folder, disk: None, docker: Some(CheckoutDocker { daemon: FORMER.to_owned(), socket }), guest: None });
         Ok(())
     })
@@ -70,10 +66,10 @@ fn a_checkout_leaves_its_engine_only_when_that_holds_nothing_of_it(#[case] forme
     let answer = Builder::new_current_thread().enable_all().build()?.block_on(async {
         let _current = Engine { id: CURRENT, .. }.serve(&project.docker())?;
         let _former = former.as_ref().map(|engine| engine.serve(&project.home.path().join("former.sock"))).transpose()?;
-        Command::from(project.engine(&["rebind", named])).output().await.map(Answer::from)
+        Command::from(project.engine(&["rebind", named])).output().await.map(CommandOutput::from)
     })?;
     let mut held = None;
-    project.record(LOCAL, |state| {
+    project.update_state(LOCAL, |state| {
         held = state.checkout.as_ref().and_then(|checkout| Some(checkout.docker.as_ref()?.daemon.clone()));
         Ok(())
     })?;
@@ -91,7 +87,7 @@ fn the_command_a_refusal_prints_frees_a_deleted_checkout_for_prune() -> Result<(
         let _current = Engine { id: CURRENT, .. }.serve(&project.docker())?;
         let run = async |arguments: &[&str]| {
             let mut command = Command::from(project.engine(arguments));
-            command.current_dir(project.home.path()).output().await.map(Answer::from)
+            command.current_dir(project.home.path()).output().await.map(CommandOutput::from)
         };
         let refused = run(&["prune"]).await?;
         let printed = refused.stderr.split('`').find_map(|text| shlex::split(text.strip_prefix("zirbana rebind ")?)).ok_or_else(|| io::Error::other(refused.stderr.clone()))?;

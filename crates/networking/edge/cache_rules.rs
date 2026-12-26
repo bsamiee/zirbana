@@ -1,11 +1,9 @@
 use futures::TryFutureExt;
 use reqwest::Method;
-use serde::de::IgnoredAny;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::cloudflare::Client;
-use zirbana_accounts::{Owner, ProviderError};
+use zirbana_accounts::{Owner, ProviderError, cloudflare::Client};
 
 use crate::hostnames::hostname;
 
@@ -32,54 +30,60 @@ impl CacheRules {
 
     pub async fn withdraw(&self, host: &str, owner: Uuid) -> Result<(), ProviderError> {
         let reference = reference(&hostname(host)?, owner);
-        self.remove(&reference).or_else(|_| self.remove(&reference)).await
-    }
-
-    async fn publish(&self, host: &str, owner: Uuid) -> Result<(), ProviderError> {
-        let ruleset = self.ruleset().await?;
-        let held = ruleset.as_ref().map_or_default(|ruleset| ruleset.onwards(&reference(host, owner)));
-        let rule = Rule::respecting_origin(host, owner, held.first().and_then(|held| held.rule.description.as_deref()));
-        let request = match (&ruleset, held) {
-            (_, [held, later @ ..]) if held.rule == rule && !later.iter().any(|later| rule.yields_to(&later.rule)) => None,
-            (Some(ruleset), [held, ..]) => Some((Method::PATCH, vec![ruleset.id.as_str(), "rules", &held.id], json!(Rule { position: Some(json!({ "after": "" })), ..rule }))),
-            (Some(ruleset), []) => Some((Method::POST, vec![ruleset.id.as_str(), "rules"], json!(rule))),
-            (None, _) => Some((Method::POST, Vec::new(), json!({ "name": "Cache rules", "kind": "zone", "phase": PHASE, "rules": [rule] }))),
-        };
-        match request {
-            Some((method, path, body)) => {
-                let stated = self.client.request(method, ["zones", &self.zone, "rulesets"].into_iter().chain(path))?.json(&body);
-                self.client.write::<IgnoredAny>(stated).await.map(drop)
-            }
-            None => Ok(()),
-        }
-    }
-
-    async fn remove(&self, reference: &str) -> Result<(), ProviderError> {
-        let ruleset = self.ruleset().await?;
-        match ruleset.as_ref().map(|ruleset| (ruleset, ruleset.onwards(reference))) {
-            Some((ruleset, [held, ..])) => self.client.delete(["zones", &self.zone, "rulesets", &ruleset.id, "rules", &held.id]).await,
+        let remove = async || match self.ruleset().await?.as_ref() {
+            Some(set) if let Some((current, _)) = set.find(&reference) => self.client.delete(["zones", &self.zone, "rulesets", &set.id, "rules", &current.id]).await,
             _ => Ok(()),
-        }
+        };
+        remove().or_else(|_| remove()).await
     }
 
     async fn ruleset(&self) -> Result<Option<Ruleset>, ProviderError> { self.client.find(["zones", &self.zone, "rulesets", "phases", PHASE, "entrypoint"]).await }
+
+    async fn publish(&self, host: &str, owner: Uuid) -> Result<(), ProviderError> {
+        let ruleset = self.ruleset().await?;
+        let reference = reference(host, owner);
+        let existing = ruleset.as_ref().and_then(|ruleset| ruleset.find(&reference));
+        let description = existing.and_then(|(current, _)| current.rule.description.as_deref());
+        let rule = Rule {
+            reference,
+            description: Some(Owner::inscribe(description, owner)),
+            expression: format!(r#"http.host wildcard "{host}""#),
+            action_parameters: json!({
+                "cache": true,
+                "origin_cache_control": true,
+                "edge_ttl": { "mode": "bypass_by_default" },
+                "browser_ttl": { "mode": "respect_origin" },
+                "vary": { "default": { "action": "passthrough" } }
+            }),
+            enabled: true,
+            position: None,
+        };
+        let endpoint = self.client.at(["zones", &self.zone, "rulesets"])?;
+        let write = async |request| self.client.write::<IgnoredAny>(request).await.map(drop);
+        match (&ruleset, existing) {
+            (_, Some((current, later))) if current.rule == rule && later.iter().all(|next| !next.rule.enabled || next.rule.action_parameters == rule.action_parameters) => Ok(()),
+            (Some(set), Some((current, _))) => write(endpoint.request(Method::PATCH, [set.id.as_str(), "rules", &current.id])?.json(&Rule { position: Some(json!({ "after": "" })), ..rule })).await,
+            (Some(set), None) => write(endpoint.request(Method::POST, [set.id.as_str(), "rules"])?.json(&rule)).await,
+            (None, _) => write(endpoint.request(Method::POST, [])?.json(&json!({ "name": "Cache rules", "kind": "zone", "phase": PHASE, "rules": [rule] }))).await,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 struct Ruleset {
     id: String,
-    rules: Option<Vec<Held>>,
+    rules: Option<Vec<StoredRule>>,
 }
 
 impl Ruleset {
-    fn onwards(&self, reference: &str) -> &[Held] {
-        let rules = self.rules.as_deref().unwrap_or_default();
-        rules.iter().position(|held| held.rule.reference == reference).and_then(|at| rules.get(at..)).unwrap_or_default()
+    fn find(&self, reference: &str) -> Option<(&StoredRule, &[StoredRule])> {
+        let mut rules = self.rules.as_ref()?.iter();
+        Some((rules.find(|entry| entry.rule.reference == reference)?, rules.as_slice()))
     }
 }
 
 #[derive(Deserialize)]
-struct Held {
+struct StoredRule {
     id: String,
     #[serde(flatten)]
     rule: Rule,
@@ -97,27 +101,6 @@ struct Rule {
     enabled: bool,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     position: Option<Value>,
-}
-
-impl Rule {
-    fn respecting_origin(host: &str, owner: Uuid, note: Option<&str>) -> Self {
-        Self {
-            reference: reference(host, owner),
-            description: Some(Owner::inscribe(note, owner)),
-            expression: format!(r#"http.host wildcard "{host}""#),
-            action_parameters: json!({
-                "cache": true,
-                "origin_cache_control": true,
-                "edge_ttl": { "mode": "bypass_by_default" },
-                "browser_ttl": { "mode": "respect_origin" },
-                "vary": { "default": { "action": "passthrough" } }
-            }),
-            enabled: true,
-            position: None,
-        }
-    }
-
-    fn yields_to(&self, later: &Self) -> bool { later.enabled && later.action_parameters != self.action_parameters }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

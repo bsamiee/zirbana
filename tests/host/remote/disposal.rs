@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_deployment::machines::daemons::service_prefix;
-use zirbana_docker_tests::{Store, docker as native, store};
+use zirbana_docker_tests::{Store, docker, store};
 use zirbana_faults::{Broken, Fault, Line, sweep};
 use zirbana_object_storage::{AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::{Generated, REGION, ServiceEngine};
@@ -95,7 +95,7 @@ fn printed(Output { status, stdout, stderr }: &Output) -> String { format!("{sta
 
 fn on_its_volume(unit: &str, script: &str, input: &str) -> Result<String, Box<dyn Error>> {
     let (volume, image) = (format!("--volume={unit}:/var/lib/postgresql"), ServiceEngine::Postgres.image().to_string());
-    Ok(native(&["run", "--rm", "--interactive", "--user=postgres", "--entrypoint=sh", &volume, &image, "-ec", script], input)?)
+    Ok(docker(&["run", "--rm", "--interactive", "--user=postgres", "--entrypoint=sh", &volume, &image, "-ec", script], input)?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -159,7 +159,7 @@ async fn protected_data_of_a_lost_machine_is_given_up_by_name_and_its_app_starts
         machine.docker.remove(&id).await?;
     }
     for volume in &machine.volumes().await? {
-        native(&["volume", "rm", volume], "")?;
+        docker(&["volume", "rm", volume], "")?;
     }
 
     declare("machine:edge", true)?;
@@ -255,10 +255,10 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
         }
     }
     for (unit, (kind, _)) in iter::zip(&units, servers).filter(|(_, (_, beside))| matches!(beside, Beside::MadeByHand | Beside::MadeBeforeAKill)) {
-        native(&["exec", unit, "sh", "-ec", kind.adding_by_hand()], "")?;
+        docker(&["exec", unit, "sh", "-ec", kind.adding_by_hand()], "")?;
     }
     for (unit, _) in iter::zip(&units, servers).filter(|(_, (_, beside))| *beside == Beside::MadeBeforeAKill) {
-        native(&["kill", unit], "")?;
+        docker(&["kill", unit], "")?;
     }
     machine.define(&json!([]), &json!({}))?;
     machine.converge().await?;
@@ -270,7 +270,7 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
             Beside::Nothing | Beside::AnotherApp | Beside::MadeByHand | Beside::MadeBeforeAKill => (),
             Beside::MadeSinceItStopped => drop(on_its_volume(unit, ALONE, "CREATE DATABASE ledger\n")?),
             Beside::Unreadable => drop(on_its_volume(unit, r#"mv "$PGDATA/global/pg_control" "$PGDATA/pg_control""#, "")?),
-            Beside::Replaced => ["rm", "create"].into_iter().try_for_each(|change| native(&["volume", change, unit], "").map(drop))?,
+            Beside::Replaced => ["rm", "create"].into_iter().try_for_each(|change| docker(&["volume", change, unit], "").map(drop))?,
         }
     }
     let observed = async || -> Result<Vec<(Kind, Beside, bool, bool)>, Box<dyn Error>> {
@@ -362,7 +362,7 @@ async fn an_app_reads_a_database_made_elsewhere_and_then_takes_it_over_with_its_
     };
     let asked = |sql: &str| -> io::Result<String> {
         let command = r#"exec psql "$ZIRBANA_DB_URL" -X --quiet --no-align --tuples-only --set=ON_ERROR_STOP=1 --set=VERBOSITY=sqlstate --command "$1""#;
-        native(&["exec", &machine.project.container_name("app.web.serve.1"), "sh", "-c", command, "sh", sql], "")
+        docker(&["exec", &machine.project.container_name("app.web.serve.1"), "sh", "-c", command, "sh", sql], "")
     };
     let owners = async || -> Result<(String, String), Box<dyn Error>> {
         let owners = "SELECT pg_get_userbyid(datdba)::text, tableowner::text FROM pg_database CROSS JOIN pg_tables WHERE datname = current_database() AND tablename = 'entry'";
@@ -502,7 +502,7 @@ async fn a_cache_keeps_its_login_through_a_replacement_and_leaves_nothing_behind
     let password = held.share_secret(user, Generated::Password).ok_or("the login has no password")?.expose_secret();
     let writes = |client: &str| {
         let script = format!("until {client} -e ping > /dev/null; do sleep 0.1; done; {client} --no-auth-warning --user {user} -a {password} SET {user}:entry 1");
-        native(&["exec", &unit, "sh", "-ec", &script], "")
+        docker(&["exec", &unit, "sh", "-ec", &script], "")
     };
     let stored = async || -> Result<(String, String), Box<dyn Error>> {
         let container = machine.docker.container(&unit).await?.ok_or("the cache does not stand")?;
@@ -511,7 +511,7 @@ async fn a_cache_keeps_its_login_through_a_replacement_and_leaves_nothing_behind
     };
 
     let first = stored().await?;
-    native(&["restart", &unit], "")?;
+    docker(&["restart", &unit], "")?;
     assert_eq!(writes("valkey-cli")?.trim(), "OK", "a restart keeps the login of the app");
     declare(&shop, &["redis"])?;
     machine.converge().await?;
@@ -522,7 +522,7 @@ async fn a_cache_keeps_its_login_through_a_replacement_and_leaves_nothing_behind
     declare(&holding("web", &json!({})), &[])?;
     machine.converge().await?;
     let after = machine.state().await?;
-    let volumes = native(&["volume", "ls", "--quiet", "--filter", &format!("name={}", first.1)], "")?;
+    let volumes = docker(&["volume", "ls", "--quiet", "--filter", &format!("name={}", first.1)], "")?;
     let left = (machine.docker.container(&unit).await?.is_some(), volumes, machine.volumes().await?, after.volumes.0, after.services.instances.into_keys().collect::<Vec<_>>());
     assert_eq!(
         left,

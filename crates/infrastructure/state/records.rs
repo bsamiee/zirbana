@@ -7,19 +7,16 @@ use std::sync::Arc;
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use rpds::{RedBlackTreeMapSync, VectorSync};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use serde_with::hex::Hex;
-use serde_with::serde_as;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_with::{hex::Hex, serde_as};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::claim::Scope;
-use crate::errors::StateFailure;
+use crate::{claim::Scope, errors::StateFailure};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CONTENTS]
+// --- [ADDRESSES_AND_VALUES]
 
 pub trait Value: Debug + DeserializeOwned + Send + Serialize + Sync + 'static {}
 
@@ -70,9 +67,12 @@ pub struct Release<A, V> {
 
 impl<A: Address, V> Release<A, V> {
     #[must_use]
-    pub fn covers(&self, address: &A) -> bool { Scope::write(&self.addresses).writes(address) }
+    pub fn covers(&self, address: &A) -> bool {
+        let address = address.to_string();
+        self.addresses.iter().map(ToString::to_string).any(|prefix| prefix.is_empty() || address.strip_prefix(prefix.as_str()).is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/')))
+    }
 
-    fn is(&self, revision: Revision, addresses: &BTreeSet<A>) -> bool { self.revision == revision && self.addresses == *addresses }
+    fn matches_revision(&self, revision: Revision, addresses: &BTreeSet<A>) -> bool { self.revision == revision && self.addresses == *addresses }
 
     fn forgotten(&self) -> Change<A, V> { Change::Forgotten(self.revision, self.addresses.clone()) }
 }
@@ -115,11 +115,9 @@ impl<A: Address, V: Value> Snapshot<A, V> {
 
     #[must_use]
     pub fn within(&self, scope: &Scope) -> Self {
-        let values = self.values.keys().filter(|address| !scope.covers(address)).fold(self.values.clone(), |mut values, address| {
-            values.remove_mut(address);
-            values
-        });
-        let releases = self.releases.iter().filter(|release| release.addresses.iter().any(|address| scope.meets(address))).cloned().collect();
+        let mut values = self.values.clone();
+        self.values.keys().filter(|address| !scope.covers(address)).for_each(|address| _ = values.remove_mut(address));
+        let releases = self.releases.iter().filter(|release| release.addresses.iter().any(|address| scope.overlaps(address))).cloned().collect();
         Self { values, releases, version: self.version }
     }
 
@@ -140,10 +138,9 @@ impl<A: Address, V: Value> Snapshot<A, V> {
     }
 
     pub(crate) fn replay<'log>(changes: impl IntoIterator<Item = &'log Change<A, V>>) -> Self {
-        changes.into_iter().fold(Self::default(), |mut state, change| {
-            state.apply(change);
-            state
-        })
+        let mut state = Self::default();
+        changes.into_iter().for_each(|change| state.apply(change));
+        state
     }
 
     pub(crate) fn changes(&self) -> Vec<Change<A, V>> {
@@ -157,20 +154,18 @@ impl<A: Address, V: Value> Snapshot<A, V> {
             Change::Set(address, Some(value)) => self.values.insert_mut(address.clone(), Arc::clone(value)),
             Change::Set(address, None) => _ = self.values.remove_mut(address),
             Change::Released(release) => self.releases.push_back_mut(Arc::clone(release)),
-            Change::Forgotten(revision, addresses) if self.releases.last().is_some_and(|last| last.is(*revision, addresses)) => _ = self.releases.drop_last_mut(),
-            Change::Forgotten(revision, addresses) => self.releases = self.releases.iter().filter(|release| !release.is(*revision, addresses)).cloned().collect(),
+            Change::Forgotten(revision, addresses) if self.releases.last().is_some_and(|last| last.matches_revision(*revision, addresses)) => _ = self.releases.drop_last_mut(),
+            Change::Forgotten(revision, addresses) => self.releases = self.releases.iter().filter(|release| !release.matches_revision(*revision, addresses)).cloned().collect(),
         }
     }
 
     fn holds(&self, address: &A, value: Option<&Arc<V>>) -> Result<bool, serde_json::Error> {
         match (self.values.get(address), value) {
-            (Some(held), Some(next)) => is_same(held, next),
+            (Some(held), Some(next)) => equivalent_values(held, next),
             (held, next) => Ok(held.is_none() && next.is_none()),
         }
     }
 }
-
-fn is_same<T: Serialize>(held: &Arc<T>, next: &Arc<T>) -> Result<bool, serde_json::Error> { Ok(Arc::ptr_eq(held, next) || serde_json::to_vec(held)? == serde_json::to_vec(next)?) }
 
 // --- [CHANGES]
 
@@ -208,7 +203,7 @@ impl<A: Address, V: Value> Draft<'_, A, V> {
     }
 
     pub fn release(&mut self, revision: Revision, addresses: BTreeSet<A>) -> Result<(), StateFailure> {
-        let is_new = self.releases.iter().all(|held| !held.is(revision, &addresses));
+        let is_new = self.releases.iter().all(|held| !held.matches_revision(revision, &addresses));
         let release = is_new.then(|| {
             let covered = Scope::write(&addresses);
             let values = self.values.iter().filter(|(address, _)| covered.writes(address)).map(|(address, value)| (address.clone(), Arc::clone(value))).collect();
@@ -227,7 +222,7 @@ impl<A: Address, V: Value> Draft<'_, A, V> {
             let stated = next.values.get(address);
             Ok((!self.holds(address, stated)?).then(|| Change::Set(address.clone(), stated.cloned())))
         });
-        let kept = self.releases.iter().zip(&next.releases).map(|(held, stated)| is_same(held, stated)).take_while(|same| !matches!(same, Ok(false))).process_results(|same| same.count())?;
+        let kept = self.releases.iter().zip(&next.releases).map(|(held, stated)| equivalent_values(held, stated)).take_while(|same| !matches!(same, Ok(false))).process_results(|same| same.count())?;
         let forgotten = self.releases.iter().skip(kept).rev().map(|release| release.forgotten());
         let released = next.releases.iter().skip(kept).cloned().map(Change::Released);
         let changes = values.filter_map(Result::transpose).chain(forgotten.chain(released).map(Ok)).collect::<Result<Vec<_>, serde_json::Error>>()?;
@@ -243,3 +238,7 @@ impl<A: Address, V: Value> Draft<'_, A, V> {
         Ok(())
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn equivalent_values<T: Serialize>(held: &Arc<T>, next: &Arc<T>) -> Result<bool, serde_json::Error> { Ok(Arc::ptr_eq(held, next) || serde_json::to_vec(held)? == serde_json::to_vec(next)?) }

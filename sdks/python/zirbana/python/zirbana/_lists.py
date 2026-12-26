@@ -1,4 +1,4 @@
-"""The lists a builder takes."""
+"""Sequence arguments for generated builders."""
 
 from collections.abc import Collection
 from typing import override, Protocol, SupportsIndex
@@ -7,7 +7,7 @@ from typing import override, Protocol, SupportsIndex
 
 
 class ListOf[Item](Collection[Item], Protocol):
-    """A sequence of items. Text is refused, as it is a sequence of its characters."""
+    """An indexed collection with membership tests for arbitrary objects. Strings accept only text."""
 
     @override
     def __contains__(self, item: object, /) -> bool: ...

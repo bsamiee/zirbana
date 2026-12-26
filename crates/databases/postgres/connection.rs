@@ -1,15 +1,11 @@
-use core::net::IpAddr;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{net::IpAddr, num::NonZero, time::Duration};
 use std::{env, io};
 
 use backon::{Backoff, BackoffBuilder, ExponentialBuilder};
-use futures::FutureExt;
-use futures::future::BoxFuture;
+use futures::{FutureExt, future::BoxFuture};
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::{PgArguments, PgConnectOptions, PgSslMode};
-use sqlx::query::QueryScalar;
-use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, query::QueryScalar};
 use tokio::time::{Instant, timeout};
 
 #[cfg(feature = "docker")]
@@ -112,10 +108,10 @@ impl Endpoints<'_> {
             let settled = async {
                 let mut connection = connect(&options).await?;
                 let outcome = run(&mut connection).await;
-                drop(close(connection).await);
+                drop(connection.close().boxed().await);
                 outcome
             };
-            settled.await.map_err(|failure: PostgresError| failure.within(options.get_username(), options.get_database().unwrap_or_default()))
+            settled.await.map_err(|failure: PostgresError| failure.with_session_context(options.get_username(), options.get_database().unwrap_or_default()))
         };
         cfg_select! {
             feature = "docker" => match self.container {
@@ -133,8 +129,6 @@ fn connect(options: &PgConnectOptions) -> BoxFuture<'_, Result<PgConnection, sql
     let connecting = timeout(CONNECT_TIMEOUT, PgConnection::connect_with(options));
     connecting.map(|opened| opened.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, format!("no session opened within {CONNECT_TIMEOUT:?}")).into()))).boxed()
 }
-
-fn close(connection: PgConnection) -> BoxFuture<'static, Result<(), sqlx::Error>> { connection.close().boxed() }
 
 pub(crate) fn pauses(within: Duration) -> impl Backoff {
     let started = Instant::now();

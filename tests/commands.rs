@@ -1,3 +1,23 @@
+use core::{error::Error, net::SocketAddr};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::{env, thread};
+
+use jiff::Timestamp;
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::runtime::Builder;
+use zirbana::{literal, reference::LOCAL};
+use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
+use zirbana_deployment::ownership::checkout;
+use zirbana_deployment::state::{Claim, ClaimStore, Snapshot};
+use zirbana_state::{Files, Holder, Scope};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
 mod definition;
 mod exec;
 mod generate;
@@ -11,27 +31,6 @@ mod rebind;
 mod restores;
 mod secrets;
 mod session;
-
-use core::error::Error;
-use core::mem;
-use core::net::SocketAddr;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::{env, thread};
-
-use jiff::Timestamp;
-use serde_json::Value;
-use tempfile::TempDir;
-use tokio::runtime::Builder;
-use zirbana::literal;
-use zirbana::reference::LOCAL;
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::ownership::checkout;
-use zirbana_deployment::state::{Claim, ClaimStore, Snapshot};
-use zirbana_state::{Files, Holder, Scope};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -78,7 +77,7 @@ impl Project {
         command
     }
 
-    async fn opened(&self, environment: &str) -> Result<Claim, Box<dyn Error>> {
+    async fn open_claim(&self, environment: &str) -> Result<Claim, Box<dyn Error>> {
         let backend = literal!(Name, "tools");
         let checkout = checkout(&backend, &fs_err::canonicalize(&self.folder)?).name;
         let location = if environment == LOCAL { Location::Checkout { project: &checkout } } else { Location::Directory(Directory::Store) };
@@ -87,35 +86,35 @@ impl Project {
         Ok(store.open(&environment.parse()?, Scope::everything(), &holder).await?)
     }
 
-    fn claim(&self, environment: &str) -> Result<(), Box<dyn Error>> { Builder::new_current_thread().enable_all().build()?.block_on(self.opened(environment)).map(mem::forget) }
+    fn claim(&self, environment: &str) -> Result<Claim, Box<dyn Error>> { Builder::new_current_thread().enable_all().build()?.block_on(self.open_claim(environment)) }
 
-    fn record(&self, environment: &str, change: impl FnOnce(&mut Snapshot) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+    fn update_state(&self, environment: &str, change: impl FnOnce(&mut Snapshot) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
         Builder::new_current_thread().enable_all().build()?.block_on(async {
-            let claim = self.opened(environment).await?;
+            let claim = self.open_claim(environment).await?;
             claim.update(change).await?;
             Ok(claim.release().await?)
         })
     }
 }
 
-// --- [ANSWERS]
+// --- [COMMAND_OUTPUT]
 
 #[derive(Debug, PartialEq, Eq)]
-struct Answer {
+struct CommandOutput {
     status: Option<i32>,
     stdout: String,
     stderr: String,
 }
 
-impl From<Output> for Answer {
+impl From<Output> for CommandOutput {
     fn from(Output { status, stdout, stderr }: Output) -> Self { Self { status: status.code(), stdout: String::from_utf8_lossy_owned(stdout), stderr: String::from_utf8_lossy_owned(stderr) } }
 }
 
-impl Answer {
-    fn of(command: &mut Command) -> io::Result<Self> { command.output().map(Self::from) }
+impl CommandOutput {
+    fn capture(command: &mut Command) -> io::Result<Self> { command.output().map(Self::from) }
 }
 
-fn parsed(text: &str) -> io::Result<Value> {
+fn parse_json(text: &str) -> io::Result<Value> {
     let mut document = serde_json::Deserializer::from_str(text);
     let value = serde_path_to_error::deserialize(&mut document).map_err(io::Error::other)?;
     document.end().map_err(|error| io::Error::other(format!("{error}: {text}")))?;
@@ -124,7 +123,7 @@ fn parsed(text: &str) -> io::Result<Value> {
 
 // --- [PEERS]
 
-fn answering(status: &'static str) -> io::Result<SocketAddr> {
+fn http_refusal(status: &'static str) -> io::Result<SocketAddr> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let address = listener.local_addr()?;
     thread::spawn(move || {
@@ -140,11 +139,11 @@ fn answering(status: &'static str) -> io::Result<SocketAddr> {
     Ok(address)
 }
 
-// --- [LIFETIMES]
+// --- [PROCESS_FIFO]
 
-struct Lifeline(PathBuf);
+struct ProcessFifo(PathBuf);
 
-impl Lifeline {
+impl ProcessFifo {
     const HOLDING: &str = "exec 3>alive; sleep 600 & echo holding >&3; exec sleep 600";
 
     fn new(folder: &Path) -> io::Result<Self> {
@@ -153,11 +152,11 @@ impl Lifeline {
         made.success().then_some(Self(path)).ok_or_else(|| io::Error::other(format!("mkfifo {made}")))
     }
 
-    fn held(&self) -> io::Result<BufReader<File>> {
+    fn wait_for_writer(&self) -> io::Result<BufReader<File>> {
         let mut holders = BufReader::new(fs_err::File::open(&self.0)?.into_file());
         holders.read_line(&mut String::new())?;
         Ok(holders)
     }
 }
 
-fn released(mut holders: BufReader<File>) -> io::Result<()> { holders.read_to_end(&mut Vec::new()).map(drop) }
+fn wait_for_eof(mut holders: BufReader<File>) -> io::Result<()> { io::copy(&mut holders, &mut io::sink()).map(drop) }

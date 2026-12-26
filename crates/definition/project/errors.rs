@@ -1,6 +1,5 @@
 use core::fmt;
-use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -151,10 +150,11 @@ where
     V: IntoIterator,
     C: Default + Extend<V::Item>,
 {
-    pairs.into_iter().fold(BTreeMap::new(), |mut groups, (key, values)| {
+    let mut groups = BTreeMap::<K, C>::new();
+    for (key, values) in pairs {
         groups.entry(key).or_default().extend(values);
-        groups
-    })
+    }
+    groups
 }
 
 pub fn repeated<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: impl Fn(&K) -> String) -> Vec<Refusal> { contested(claims, |key, _| reason(key)) }
@@ -164,7 +164,7 @@ pub(crate) fn contested<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, rea
     sites.into_iter().filter_map(|(key, sites)| Refusal::among(sites, |first| reason(&key, first))).collect()
 }
 
-pub(crate) fn led(lead: &str, value: Option<impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |out| value.iter().try_for_each(|value| write!(out, "{lead}{value}"))) }
+pub(crate) fn prefixed(prefix: &str, value: Option<impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |out| value.iter().try_for_each(|value| write!(out, "{prefix}{value}"))) }
 
 pub(crate) fn listed<K: Ord + fmt::Display>(list: &Site, keys: impl IntoIterator<Item = K>) -> Vec<Refusal> {
     contested(keys.into_iter().enumerate().map(|(index, key)| (key, list.index(index))), |key, first| format!("`{key}` is in this list already, at {}", first.field))

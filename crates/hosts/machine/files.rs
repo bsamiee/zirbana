@@ -1,6 +1,4 @@
-use core::error::Error;
-use core::hash::BuildHasher;
-use core::iter;
+use core::{error::Error, hash::BuildHasher, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::hash::RandomState;
@@ -11,18 +9,15 @@ use std::path::{Path, PathBuf};
 use shlex::bytes::try_join;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::task::spawn_blocking;
-use zirbana_filesystem::downloads::Artifact;
-pub use zirbana_filesystem::replacement::{Content, Placement};
-use zirbana_filesystem::{Download, DownloadError, replacement};
+use zirbana_filesystem::{Download, DownloadError, downloads::Artifact, replacement};
 use zirbana_terminal::process::ExitStatus;
 
-use crate::commands::{Privilege, decoded, shell};
-use crate::errors::MachineError;
-use crate::machine::Machine;
+use crate::commands::{Privilege, decode_base64, shell};
+use crate::{errors::MachineError, machine::Machine};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PATHS: &str = r#"
+const FILE_PRIMITIVES: &str = r#"
     command -v sha256sum >/dev/null || sha256sum() { shasum -a 256 "$@"; }
     denied() { printf '%s: Permission denied\n' "$1" >&2; exit 77; }
     absent() {
@@ -42,14 +37,6 @@ pub enum Entry {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn here<T: Send + 'static>(work: impl FnOnce() -> io::Result<T> + Send + 'static) -> Result<T, MachineError> { Ok(spawn_blocking(work).await.map_err(io::Error::from)??) }
-
-fn quoted<'word>(words: impl IntoIterator<Item = &'word OsStr>) -> io::Result<Vec<u8>> {
-    try_join(words.into_iter().map(OsStr::as_bytes)).map_err(|refused| io::Error::new(ErrorKind::InvalidInput, refused))
-}
-
-fn arguments<'word>(words: impl IntoIterator<Item = &'word OsStr>) -> io::Result<Vec<u8>> { Ok([b"{ set -- ".as_slice(), &quoted(words)?, b"\n}"].concat()) }
-
 // --- [READING]
 
 impl Machine {
@@ -57,7 +44,7 @@ impl Machine {
 
     pub async fn read_all(&self, paths: impl IntoIterator<Item = &Path>, privilege: Privilege) -> Result<BTreeMap<PathBuf, Vec<u8>>, MachineError> {
         const FILES: &str = r#"for path do emit "$path" base64; done"#;
-        self.look(FILES, paths, |_, encoded| Ok(decoded(encoded)?), privilege).await
+        self.read_entries(FILES, paths, |_, encoded| Ok(decode_base64(encoded)?), privilege).await
     }
 
     pub async fn read_folders<'path>(&self, folders: impl IntoIterator<Item = &'path Path>, prefix: &'path str, privilege: Privilege) -> Result<BTreeMap<PathBuf, Entry>, MachineError> {
@@ -81,10 +68,10 @@ impl Machine {
                 done
             done"#;
         let decode = |kind: &[u8], encoded: &[u8]| {
-            let bytes = decoded(encoded)?;
+            let bytes = decode_base64(encoded)?;
             Ok(if kind == b"link" { Entry::Link(OsStr::from_bytes(bytes.strip_suffix(b"\n").unwrap_or(&bytes)).into()) } else { Entry::File(bytes) })
         };
-        self.look(FOLDERS, iter::chain([Path::new(prefix)], folders), decode, privilege).await
+        self.read_entries(FOLDERS, iter::chain([Path::new(prefix)], folders), decode, privilege).await
     }
 
     pub async fn digests(&self, paths: impl IntoIterator<Item = &Path>, executable: bool, privilege: Privilege) -> Result<BTreeMap<PathBuf, [u8; 32]>, MachineError> {
@@ -92,24 +79,24 @@ impl Machine {
         const PROGRAMS: &str = r#"for path do absent "$path" || case $(ls -ld -- "$path") in -rwxr-xr-x*) emit "$path" sha256sum;; esac; done"#;
         let decode = |_: &[u8], printed: &[u8]| {
             let mut digest = [0; 32];
-            hex::decode_to_slice(printed.get(..64).unwrap_or(printed), &mut digest)?;
+            hex::decode_to_slice(printed.get(..2 * digest.len()).unwrap_or(printed), &mut digest)?;
             Ok(digest)
         };
-        self.look(if executable { PROGRAMS } else { FILES }, paths, decode, privilege).await
+        self.read_entries(if executable { PROGRAMS } else { FILES }, paths, decode, privilege).await
     }
 
     pub async fn existing(&self, paths: impl IntoIterator<Item = &Path>, privilege: Privilege) -> Result<BTreeSet<PathBuf>, MachineError> {
         const PRESENT: &str = r#"for path do absent "$path" || printf '%s\0present\0\0' "$path"; done"#;
-        Ok(self.look(PRESENT, paths, |_, _| Ok(()), privilege).await?.into_keys().collect())
+        Ok(self.read_entries(PRESENT, paths, |_, _| Ok(()), privilege).await?.into_keys().collect())
     }
 
-    async fn look<Held>(
+    async fn read_entries<T>(
         &self,
         script: &str,
         words: impl IntoIterator<Item = &Path>,
-        decode: fn(&[u8], &[u8]) -> Result<Held, Box<dyn Error + Send + Sync>>,
+        decode: fn(&[u8], &[u8]) -> Result<T, Box<dyn Error + Send + Sync>>,
         privilege: Privilege,
-    ) -> Result<BTreeMap<PathBuf, Held>, MachineError> {
+    ) -> Result<BTreeMap<PathBuf, T>, MachineError> {
         const DENIED: ExitStatus = ExitStatus::Exited(77);
         const EMIT: &str = r#"
             words=$(cat) && eval "$words" || exit
@@ -120,22 +107,25 @@ impl Machine {
                 "$2" < "$1"
                 printf '\0'
             }"#;
-        let (command, input) = (shell(&format!("{PATHS}\n{EMIT}\n{script}"), [""; 0]), arguments(words.into_iter().map(Path::as_os_str))?);
-        let mut output = self.run(&command, &input, Privilege::User).await?;
-        if output.status == DENIED && privilege == Privilege::Root {
-            output = self.run(&command, &input, privilege).await?;
-        }
+        let (command, input) = (shell(&format!("{FILE_PRIMITIVES}\n{EMIT}\n{script}"), [""; 0]), arguments(words.into_iter().map(Path::as_os_str))?);
+        let output = self.run(&command, &input, Privilege::User).await?;
+        let output = match (output.status, privilege) {
+            (DENIED, Privilege::Root) => self.run(&command, &input, privilege).await?,
+            _ => output,
+        };
         if output.status == DENIED {
             let refused = format!("`{}` refused {}", self.host(), String::from_utf8_lossy(output.stderr.trim_ascii()));
             return Err(io::Error::new(ErrorKind::PermissionDenied, refused).into());
         }
         let reply = self.require_success(output, || "read files".to_owned())?;
-        let held = self.records("file listing", &reply)?.into_iter().map(|[path, kind, content]| {
-            let path = Path::new(OsStr::from_bytes(path));
-            let held = decode(kind, content).map_err(|source| self.malformed(format!("contents of `{}`", path.display()), Some(source)))?;
-            Ok((path.to_owned(), held))
-        });
-        held.collect()
+        self.nul_records("file listing", &reply)?
+            .into_iter()
+            .map(|[path, kind, content]| {
+                let path = Path::new(OsStr::from_bytes(path));
+                let entry = decode(kind, content).map_err(|source| self.malformed(format!("contents of `{}`", path.display()), Some(source)))?;
+                Ok((path.to_owned(), entry))
+            })
+            .collect()
     }
 }
 
@@ -148,24 +138,24 @@ impl Machine {
 
     pub async fn upload(&self, source: &Path, path: &Path, mode: u32, privilege: Privilege) -> Result<(), MachineError> {
         let (path, file) = (path.to_owned(), fs_err::tokio::File::open(source).await?);
-        if self.is_own(privilege) {
+        if self.has_local_privilege(privilege) {
             let file = file.into_std().await;
-            here(move || replacement::create(&path, mode, file)).await
+            blocking_io(move || replacement::create(&path, mode, file)).await
         } else {
             let length = file.metadata().await?.len().to_string();
-            self.put([(path, "stream", mode, length.into())], file, privilege).await
+            self.place_via_shell([(path, "stream", mode, length.into())], file, privilege).await
         }
     }
 
     pub async fn install(&self, download: &Download<'_>, path: &Path, privilege: Privilege) -> Result<(), MachineError> {
-        if self.is_own(privilege) {
+        if self.has_local_privilege(privilege) {
             return download.install(Artifact::Executable(path)).await.map_err(|failure| match failure {
                 DownloadError::Io(source) => source.into(),
                 failure => self.failed(format!("install `{}`", path.display()), Some(failure.into())),
             });
         }
         let source = format!("{} {}", hex::encode(download.sha256), download.url);
-        self.put([(path.to_owned(), "fetch", 0o755, source.into())], tokio::io::empty(), privilege).await
+        self.place_via_shell([(path.to_owned(), "fetch", 0o755, source.into())], tokio::io::empty(), privilege).await
     }
 
     pub async fn link(&self, target: &Path, path: &Path, privilege: Privilege) -> Result<(), MachineError> {
@@ -180,8 +170,8 @@ impl Machine {
     }
 
     pub async fn place(&self, placements: Vec<Placement>, privilege: Privilege) -> Result<(), MachineError> {
-        if self.is_own(privilege) {
-            here(move || replacement::place(placements)).await
+        if self.has_local_privilege(privilege) {
+            blocking_io(move || replacement::place(placements)).await
         } else {
             let contents = placements.iter().filter_map(|placement| if let Content::File { bytes, .. } = &placement.content { Some([bytes, b"\n".as_slice()]) } else { None });
             let input = contents.flatten().collect::<Vec<_>>().concat();
@@ -189,14 +179,14 @@ impl Machine {
                 Content::Absent => (path, "absent", 0, OsString::new()),
                 Content::File { bytes, mode } => (path, "bytes", mode, bytes.len().to_string().into()),
                 Content::Link(target) => (path, "link", 0, target.into()),
-                Content::Copy(source) => (path, "copy", 0, dotted(&source).into()),
+                Content::Copy(source) => (path, "copy", 0, with_dot_prefix(&source).into()),
             });
-            self.put(placed, input.as_slice(), privilege).await
+            self.place_via_shell(placed, input.as_slice(), privilege).await
         }
     }
 
-    async fn put(&self, placed: impl IntoIterator<Item = (PathBuf, &'static str, u32, OsString)>, input: impl AsyncRead, privilege: Privilege) -> Result<(), MachineError> {
-        const PUT: &str = r#"
+    async fn place_via_shell(&self, placed: impl IntoIterator<Item = (PathBuf, &'static str, u32, OsString)>, input: impl AsyncRead, privilege: Privilege) -> Result<(), MachineError> {
+        const PLACE: &str = r#"
             words=$(dd bs="$1" count=1 iflag=fullblock status=none) && eval "$words" || exit
             batch=$1
             shift
@@ -296,7 +286,7 @@ impl Machine {
         let batch = format!(".{:016x}", RandomState::new().hash_one(()));
         let mut targets = BTreeSet::new();
         let words = placed.into_iter().map(|(path, kind, mode, detail)| {
-            let path = dotted(&path);
+            let path = with_dot_prefix(&path);
             path.file_name().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("`{}` names no file or folder", path.display())))?;
             let outer = path.ancestors().filter(|held| targets.contains(*held)).last().unwrap_or(Path::new(""));
             let word = quoted([OsStr::new(kind), path.as_os_str(), outer.as_os_str(), OsStr::new(&format!("{:o}", mode & 0o7777)), detail.as_os_str()])?;
@@ -307,11 +297,25 @@ impl Machine {
             [] => Ok(()),
             words => {
                 let words = arguments(iter::chain([OsStr::new(&batch)], words.iter().map(OsString::as_os_str)))?;
-                let output = self.open(shell(&format!("{PATHS}\n{PUT}"), [words.len().to_string()]), privilege).await?.output(words.as_slice().chain(input)).await?;
+                let output = self.open(shell(&format!("{FILE_PRIMITIVES}\n{PLACE}"), [words.len().to_string()]), privilege).await?.output(words.as_slice().chain(input)).await?;
                 self.require_success(output, || "place files".to_owned()).map(drop)
             }
         }
     }
 }
 
-fn dotted(path: &Path) -> PathBuf { Path::new(".").join(path).components().collect() }
+async fn blocking_io<T: Send + 'static>(work: impl FnOnce() -> io::Result<T> + Send + 'static) -> Result<T, MachineError> { Ok(spawn_blocking(work).await.map_err(io::Error::from)??) }
+
+fn with_dot_prefix(path: &Path) -> PathBuf { Path::new(".").join(path).components().collect() }
+
+// --- [SHELL_ARGUMENTS]
+
+fn quoted<'word>(words: impl IntoIterator<Item = &'word OsStr>) -> io::Result<Vec<u8>> {
+    try_join(words.into_iter().map(OsStr::as_bytes)).map_err(|refused| io::Error::new(ErrorKind::InvalidInput, refused))
+}
+
+fn arguments<'word>(words: impl IntoIterator<Item = &'word OsStr>) -> io::Result<Vec<u8>> { Ok([b"{ set -- ".as_slice(), &quoted(words)?, b"\n}"].concat()) }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use zirbana_filesystem::replacement::{Content, Placement};

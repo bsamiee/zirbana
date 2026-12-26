@@ -29,7 +29,7 @@ use secrecy::ExposeSecret;
 use url::Url;
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::{Account, Client};
-use zirbana_accounts::{Lookup, Recorded, Refusal, Scope, Supplier};
+use zirbana_accounts::{Lookup, Refusal, Scope, Supplier};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::{Publication, ZoneClient};
 use zirbana_edge::{Connector, Tunnels};
@@ -37,12 +37,14 @@ use zirbana_edge::{Connector, Tunnels};
 pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<Publication, Box<dyn Error>> {
     let account = Account { client: Client::connect(token)?, id: None };
     let tunnels = Tunnels::open(account.clone()).await?;
-    if tunnels.read(Lookup::Owner(owner)).await?.is_none() {
-        tunnels.create((), owner).await?;
-    }
-    let tunnel = tunnels.read(Lookup::Owner(owner)).await?.ok_or_else(|| tunnels.provider().refuse(owner, Refusal::Absent))?;
-
-    let held = Recorded { identity: tunnel.identity, owner: Some(owner) };
+    let tunnel = match tunnels.read(Lookup::Owner(owner)).await? {
+        Some(tunnel) => tunnel,
+        None => {
+            tunnels.create((), owner).await?;
+            tunnels.read(Lookup::Owner(owner)).await?.ok_or_else(|| tunnels.provider().refuse(owner, Refusal::Absent))?
+        }
+    };
+    let held = tunnels.record(tunnel.identity, Some(owner)).await?;
     let routes = BTreeMap::from([("www.example.com".to_owned(), Some(origin))]);
     let run = async |connector: Connector| -> Result<(), Box<dyn Error>> {
         let environment = connector.environment.iter().map(|(name, value)| (name, value.expose_secret()));
@@ -51,7 +53,7 @@ pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<Publicatio
     };
     let hostname = tunnels.serve(&held, &routes, Duration::from_mins(2), run).await?;
 
-    let zones = Account { id: tunnels.account().await?, ..account };
+    let zones = Account { id: held.account, ..account };
     let zone = ZoneClient::open(Arc::new(zones), "example.com", None).await?;
     let record = RecordSet::parse("www.example.com", "CNAME", Ttl::Automatic, [hostname.as_str()])?.proxied()?;
     let plan = zone.plan(&Publication::new(zone.zone().clone(), owner, vec![record]), false).await?;

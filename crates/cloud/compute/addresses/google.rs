@@ -1,9 +1,7 @@
-use core::future::ready;
-use core::net::IpAddr;
+use core::{future::ready, net::IpAddr};
 
 use async_trait::async_trait;
-use futures::TryStreamExt;
-use futures::future::join;
+use futures::{TryStreamExt, future::join};
 use google_cloud_compute_v1::model::address::{IpVersion, Ipv6EndpointType};
 use google_cloud_compute_v1::model::network_interface::StackType;
 use google_cloud_compute_v1::model::{self, AccessConfig, NetworkInterface, access_config, address, instances};
@@ -12,9 +10,8 @@ use zirbana_accounts::compute_engine::{Native, current, resource_path, zone_of};
 use zirbana_accounts::google::{Mutation, Project};
 use zirbana_accounts::{Discovery, Kind, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Scope, Submission};
 
-use super::{Address, AddressFamily, Change, Endpoint, Request, SubnetRange, selected};
-use crate::disks::google::Instances;
-use crate::machines::google::PROVIDER;
+use super::{Address, AddressFamily, Change, Endpoint, Request, SubnetRange, require_interface};
+use crate::machines::google::{InstanceLookup, PROVIDER};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -25,10 +22,10 @@ impl Kind<Project> for Address {
     const ENDPOINT: &'static str = "resource";
 
     fn discover<'scope>(project: &'scope Project, _: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
-        Instances::joined(model::Address::list(project, Some("addressType = \"EXTERNAL\"".to_owned())), move |native, instances| observed(project, native, instances))
+        InstanceLookup::discover(model::Address::list(project, Some("addressType = \"EXTERNAL\"".to_owned())), move |native, instances| observed(project, native, instances))
     }
 
-    async fn observe(project: &Project, native: model::Address) -> Result<Observation<Self>, ProviderError> { observed(project, native, Instances::unlisted()).await }
+    async fn observe(project: &Project, native: model::Address) -> Result<Observation<Self>, ProviderError> { observed(project, native, InstanceLookup::direct()).await }
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let address = match (request.family, request.machine) {
@@ -47,7 +44,7 @@ impl Kind<Project> for Address {
     async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let ip = found.observed.ip.ok_or_else(|| ProviderError::incomplete(PROVIDER, &found.identity.id))?;
         let (Change::Assign(place) | Change::Move { to: place, .. } | Change::Unassign(place)) = change;
-        let (zone, machine, interface) = (zone_of(project, &place.machine.location)?, &place.machine.identity.id, selected(place, PROVIDER)?);
+        let (zone, machine, interface) = (zone_of(project, &place.machine.location)?, &place.machine.identity.id, require_interface(place, PROVIDER)?);
         let read = async || {
             let (_, instance) = current::<model::Instance, _>(project, place.machine).await?;
             instance.network_interfaces.into_iter().find(|held| held.name.as_deref() == Some(interface)).ok_or_else(|| ProviderError::incomplete(PROVIDER, machine))
@@ -103,13 +100,13 @@ impl Kind<Project> for Address {
     }
 }
 
-async fn observed(project: &Project, native: model::Address, instances: Instances) -> Result<Observation<Address>, ProviderError> {
+async fn observed(project: &Project, native: model::Address, instances: InstanceLookup) -> Result<Observation<Address>, ProviderError> {
     let ip = native.address.as_deref().map(str::parse).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the reserved address"))?;
     let interface = |instance: &model::Instance| {
         let reached = |held: &NetworkInterface| held.access_configs.iter().chain(&held.ipv_6_access_configs).any(|config| ip.is_some_and(|ip| is_at(config, ip)));
         instance.network_interfaces.iter().find(|held| reached(held))?.name.clone()
     };
-    let assigned = instances.attached(project, &native.users, interface).await?;
+    let assigned = instances.attachments(project, &native.users, interface).await?;
     let found = native.observation(matches!(native.status, Some(address::Status::Reserved | address::Status::InUse)), Address { ip, assigned })?;
     let requested = Owner::named(<Address as Kind<Project>>::ENDPOINT, &found.identity.id);
     Ok(Observation { owner: found.owner.or(requested), ..found })

@@ -1,19 +1,21 @@
-use core::ops::Range;
-use core::time::Duration;
-use std::collections::BTreeMap;
-use std::path::Path;
+use core::{ops::Range, time::Duration};
+use std::{collections::BTreeMap, path::Path};
 
 use futures::TryStreamExt;
 use jiff::Timestamp;
-use reqwest::{Client, StatusCode, Url};
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use zirbana_telemetry::storage::{Database, Sample, StoredSeries, UnixNanos};
-pub use zirbana_telemetry::storage::{Queued, StoreError};
 
 use crate::alerts::{Alert, AlertIdentity, Bound, ThresholdRule, ThresholdState};
 use crate::objectives::{ObjectiveReport, ServiceLevelObjective};
-use crate::probes::{Check, CheckResult, InvalidSetting, ProbeIdentity, client, shown};
+use crate::probes::{Check, CheckResult, ProbeIdentity};
+use crate::timing::format_duration;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod webhook;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,12 +41,6 @@ pub struct Notification {
     pub evidence: serde_json::Value,
 }
 
-#[derive(Debug, Clone)]
-pub struct Webhook {
-    client: Client,
-    endpoint: Url,
-}
-
 #[derive(Debug, Default)]
 pub struct Deliveries {
     pub accepted: u64,
@@ -52,24 +48,11 @@ pub struct Deliveries {
     pub failures: Vec<(AlertIdentity, WebhookError)>,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum WebhookError {
-    #[error("send an alert notification")]
-    Transport(#[from] reqwest::Error),
-    #[error("the alert receiver returned HTTP {status}{}", reason.as_ref().map_or_default(|text| format!(": {text}")))]
-    Status { status: StatusCode, reason: Option<String> },
-    #[error("record that a notification arrived")]
-    Store(#[from] StoreError),
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [CHECKS]
-
 impl MonitoringStore {
     #[must_use]
-    pub fn new(path: &Path) -> Self { Self { database: Database::new(path, include_str!("storage.sql")) } }
+    pub fn new(path: &Path) -> Self { Self { database: Database::new(path, include_str!("schema.sql")) } }
+
+    // --- [CHECKS]
 
     pub async fn retain(&self, age: Duration) -> Result<(), StoreError> { self.database.retain("checks", age).await }
 
@@ -117,35 +100,32 @@ impl MonitoringStore {
     pub async fn evaluate<'held>(&self, probe: ProbeIdentity<'held>, objective: &'held ServiceLevelObjective, through: Timestamp, now: Timestamp) -> Result<ObjectiveReport<'held>, StoreError> {
         (through <= now).ok_or_else(|| StoreError::Query(format!("objective end {through} is later than its evaluation at {now}")))?;
         let age = self.retention().await?;
-        (objective.window <= age).ok_or_else(|| StoreError::Query(format!("a window of {} is longer than the {} the store keeps checks", shown(objective.window), shown(age))))?;
+        (objective.window <= age).ok_or_else(|| StoreError::Query(format!("a window of {} is longer than the {} the store keeps checks", format_duration(objective.window), format_duration(age))))?;
         Ok(objective.evaluate(probe, self.results(probe, objective.range(through)).await?, through))
     }
-}
 
-// --- [ALERTS]
+    // --- [ALERTS]
 
-impl MonitoringStore {
     pub async fn evaluate_series(
         &self,
         definition: &str,
         rule: &ThresholdRule,
         series: &[StoredSeries],
-        read: impl Fn(&Sample) -> Option<f64>,
+        value: impl Fn(&Sample) -> Option<f64>,
         through: Timestamp,
     ) -> Result<Vec<Alert<ThresholdState>>, StoreError> {
-        let seen = sqlx::query_as::<_, (Json<BTreeMap<String, String>>, Json<(Timestamp, Option<f64>)>)>(
+        let latest = sqlx::query_as::<_, (Json<BTreeMap<String, String>>, Json<(Timestamp, Option<f64>)>)>(
             "
             SELECT identity -> 'subject', evidence -> 'latest' FROM monitoring_alert
             WHERE identity ->> 'definition' = ? AND identity ->> 'rule' = ? AND through <= ? AND evidence ->> 'latest' IS NOT NULL AND ?
             ",
         );
-        let seen = seen.bind(definition).bind(&rule.name).bind(UnixNanos::from(through)).bind(rule.bound == Bound::Absent).fetch_all(&self.database.reader().await?).await?;
-        let mut subjects = seen.into_iter().map(|(Json(subject), Json((at, value)))| (subject, vec![(at, value.unwrap_or(f64::INFINITY))])).collect::<BTreeMap<_, Vec<_>>>();
-        for held in series {
-            subjects.entry(held.subject()).or_default().extend(held.samples.iter().filter_map(|sample| Some((sample.at, read(sample)?))));
+        let latest = latest.bind(definition).bind(&rule.name).bind(UnixNanos::from(through)).bind(rule.bound == Bound::Absent).fetch_all(&self.database.reader().await?).await?;
+        let mut subjects = latest.into_iter().map(|(Json(subject), Json((at, reading)))| (subject, vec![(at, reading.unwrap_or(f64::INFINITY))])).collect::<BTreeMap<_, Vec<_>>>();
+        for measured in series {
+            subjects.entry(measured.subject()).or_default().extend(measured.samples.iter().filter_map(|sample| value(sample).map(|reading| (sample.at, reading))));
         }
-        let alerts = subjects.into_iter().map(|(subject, samples)| rule.evaluate(subject, samples, through));
-        Ok(alerts.filter(|alert| alert.evidence.latest.is_some()).collect())
+        Ok(subjects.into_iter().map(|(subject, samples)| rule.evaluate(subject, samples, through)).filter(|alert| alert.evidence.latest.is_some()).collect())
     }
 
     pub async fn record_alerts<E: Serialize>(&self, definition: &Definition<'_>, alerts: impl IntoIterator<Item = Alert<E>>, through: Timestamp) -> Result<(), StoreError> {
@@ -160,7 +140,7 @@ impl MonitoringStore {
                 firing = excluded.firing, since = iif(firing = excluded.firing, since, excluded.since), through = excluded.through, evidence = excluded.evidence
             WHERE excluded.through >= through
         ";
-        self.transition(definition, change, alerts.into_iter().collect::<Vec<_>>(), through).await.map(drop)
+        self.update_alerts(definition, change, alerts.into_iter().collect::<Vec<_>>(), through).await.map(drop)
     }
 
     pub async fn end_subject(&self, definition: &str, subject: &BTreeMap<String, String>, through: Timestamp) -> Result<u64, StoreError> {
@@ -168,40 +148,40 @@ impl MonitoringStore {
             UPDATE monitoring_alert SET firing = NULL, since = ?3, through = ?3 WHERE identity ->> 'definition' = ?1 ->> 'name' AND through <= ?3
                 AND NOT EXISTS (SELECT key, value FROM json_each(?2) EXCEPT SELECT key, value FROM json_each(identity, '$.subject'))
         ";
-        self.transition(&Definition { name: definition, rules: &[], destinations: &[] }, change, subject, through).await
+        self.update_alerts(&Definition { name: definition, rules: &[], destinations: &[] }, change, subject, through).await
     }
 
-    async fn transition(&self, definition: &Definition<'_>, change: &'static str, stated: impl Serialize, through: Timestamp) -> Result<u64, StoreError> {
+    async fn update_alerts(&self, definition: &Definition<'_>, statement: &'static str, parameters: impl Serialize, through: Timestamp) -> Result<u64, StoreError> {
         let mut transaction = self.database.writer().await?.begin().await?;
-        let changed = sqlx::query(change).bind(Json(definition)).bind(Json(stated)).bind(UnixNanos::from(through)).execute(&mut *transaction).await?;
-        let notified = sqlx::query(
+        let updated = sqlx::query(statement).bind(Json(definition)).bind(Json(parameters)).bind(UnixNanos::from(through)).execute(&mut *transaction).await?;
+        sqlx::query(
             "
-            WITH stated AS (SELECT value AS destination FROM json_each(?1, '$.destinations')), told AS (
+            WITH configured AS (SELECT value AS destination FROM json_each(?1, '$.destinations')), notified_firing AS (
                 SELECT destination, item -> 'alert' AS alert FROM delivery WHERE topic = 'alerts'
                 GROUP BY destination, alert HAVING max(sequence) = max(sequence) FILTER (WHERE item ->> 'firing')
             )
             INSERT INTO delivery (topic, destination, item)
             SELECT 'alerts', destination, json_object(
                 'delivery', lower(hex(randomblob(16))), 'alert', json(identity), 'firing', json(iif(firing, 'true', 'false')),
-                'since', strftime('%FT%T', since / 1000000000, 'unixepoch') || format('.%09dZ', since % 1000000000),
-                'through', strftime('%FT%T', through / 1000000000, 'unixepoch') || format('.%09dZ', through % 1000000000),
+                'since', strftime('%FT%T', since / 1000000000 - (since % 1000000000 < 0), 'unixepoch') || format('.%09dZ', (since % 1000000000 + 1000000000) % 1000000000),
+                'through', strftime('%FT%T', through / 1000000000 - (through % 1000000000 < 0), 'unixepoch') || format('.%09dZ', (through % 1000000000 + 1000000000) % 1000000000),
                 'evidence', json(evidence)
             )
-            FROM (SELECT destination FROM stated UNION SELECT destination FROM told) CROSS JOIN monitoring_alert
-            WHERE identity ->> 'definition' = ?1 ->> 'name' AND (firing IS TRUE) <> ((destination, identity) IN told) AND (firing IS NOT TRUE OR destination IN stated);
+            FROM (SELECT destination FROM configured UNION SELECT destination FROM notified_firing) CROSS JOIN monitoring_alert
+            WHERE identity ->> 'definition' = ?1 ->> 'name' AND (firing IS TRUE) <> ((destination, identity) IN notified_firing) AND (firing IS NOT TRUE OR destination IN configured);
 
             DELETE FROM monitoring_alert WHERE firing IS NULL;
             ",
-        );
-        notified.bind(Json(definition)).execute(&mut *transaction).await?;
+        )
+        .bind(Json(definition))
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
-        Ok(changed.rows_affected())
+        Ok(updated.rows_affected())
     }
-}
 
-// --- [DELIVERY]
+    // --- [DELIVERY]
 
-impl MonitoringStore {
     pub async fn pending(&self, destination: Option<&str>) -> Result<Vec<Queued<Notification>>, StoreError> { self.database.pending("alerts", destination).await }
 
     pub async fn acknowledge(&self, notification: &Queued<Notification>) -> Result<(), StoreError> {
@@ -233,9 +213,9 @@ impl MonitoringStore {
                 unsent => unsent,
             };
             let Err(error) = settled else { continue };
-            let is_about_alert = matches!(error, WebhookError::Status { status: StatusCode::CONFLICT | StatusCode::INTERNAL_SERVER_ERROR, .. });
+            let can_continue_delivery = matches!(error, WebhookError::Status { status: StatusCode::CONFLICT | StatusCode::INTERNAL_SERVER_ERROR, .. });
             deliveries.failures.push((notification.item.alert, error));
-            if !is_about_alert {
+            if !can_continue_delivery {
                 break;
             }
         }
@@ -243,22 +223,7 @@ impl MonitoringStore {
     }
 }
 
-impl Webhook {
-    pub fn new(endpoint: Url, timeout: Duration) -> Result<Self, InvalidSetting> { Ok(Self { client: client("webhook", &endpoint, &[], |client| client.timeout(timeout))?, endpoint }) }
+// --- [EXPORTS] -------------------------------------------------------------------------
 
-    pub async fn send(&self, notification: &Notification) -> Result<(), WebhookError> {
-        const LIMIT: usize = 4 * 1024;
-        let request = self.client.post(self.endpoint.clone()).header("Idempotency-Key", &notification.delivery).json(notification);
-        let mut answer = request.send().await.map_err(reqwest::Error::without_url)?;
-        let (status, mut text) = (answer.status(), Vec::new());
-        while !status.is_success()
-            && text.len() < LIMIT
-            && let Ok(Some(part)) = answer.chunk().await
-        {
-            text.extend_from_slice(&part);
-        }
-        text.truncate(LIMIT);
-        let reason = Some(String::from_utf8_lossy(&text).trim().to_owned()).filter(|stated| !stated.is_empty());
-        status.is_success().ok_or(WebhookError::Status { status, reason })
-    }
-}
+pub use webhook::{Webhook, WebhookError};
+pub use zirbana_telemetry::storage::{Queued, StoreError};

@@ -7,35 +7,35 @@ use google_cloud_compute_v1::model::firewalls::UpdateRequest;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Supplier, Writes};
+use zirbana_accounts::{Discovery, MutationBatch, Observation, Operation, Owner, ProviderError, Supplier};
 
-use super::{PROVIDER, by_network, insert, mark, remove, within};
+use super::{PROVIDER, discover_by_network, insert, list_in_network, mark, remove};
 use crate::networks::part_name;
-use crate::resources::{Firewall, IngressRule, NativeRule, Perimeter, Protocol};
+use crate::resources::{Firewall, FirewallRequest, IngressRule, NativeRule, Protocol};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Supplier<Firewall> for Project {
     fn list(&self) -> Discovery<'_, Firewall> {
-        by_network(self, |native: &model::Firewall| native.network.as_deref(), |network, natives| vec![firewall(network, natives, None, const { &BTreeSet::new() })])
+        discover_by_network(self, |native: &model::Firewall| native.network.as_deref(), |network, natives| vec![firewall(network, natives, None, const { &BTreeSet::new() })])
     }
 
-    async fn recover(&self, wanted: &Perimeter<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
-        Ok(Some(firewall(wanted.network, &within::<model::Firewall>(self, wanted.network).await?, Some(owner), &wanted.ingress)))
+    async fn recover(&self, wanted: &FirewallRequest<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
+        Ok(Some(firewall(wanted.network, &list_in_network::<model::Firewall>(self, wanted.network).await?, Some(owner), &wanted.ingress)))
     }
 
     fn marks(&self) -> bool { false }
 
-    async fn apply(&self, found: &Observation<Firewall>, wanted: &Perimeter<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(&self, found: &Observation<Firewall>, wanted: &FirewallRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         write(self, wanted.network, PROVIDER.owner(found)?, Some(wanted)).await
     }
 
     async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> { write(self, &found.identity.id, PROVIDER.owner(found)?, None).await }
 }
 
-async fn write(project: &Project, network: &str, owner: Uuid, wanted: Option<&Perimeter<'_>>) -> Result<Option<Operation>, ProviderError> {
-    let natives = within::<model::Firewall>(project, network).await?;
+async fn write(project: &Project, network: &str, owner: Uuid, wanted: Option<&FirewallRequest<'_>>) -> Result<Option<Operation>, ProviderError> {
+    let natives = list_in_network::<model::Firewall>(project, network).await?;
     let held = firewall(network, &natives, Some(owner), const { &BTreeSet::new() }).observed;
     let stated = parts(network, owner, wanted.map_or_default(|wanted| &(&held.ingress - &held.closes(wanted)) | &held.opens(wanted)));
     let own = natives.iter().filter(|native| mark(native.description.as_deref()) == Some(owner));
@@ -43,7 +43,7 @@ async fn write(project: &Project, network: &str, owner: Uuid, wanted: Option<&Pe
     let changed = stated.iter().filter(|(name, native)| own.get(name.as_str()) != Some(&admitted(native))).collect_vec();
     let sent = if changed.is_empty() {
         let dropped = own.keys().filter(|name| wanted.is_none_or(|wanted| wanted.closes) && !stated.contains_key(**name));
-        Writes::default().then(dropped.map(|name| remove::<model::Firewall>(project, name))).await
+        MutationBatch::default().then(dropped.map(|name| remove::<model::Firewall>(project, name))).await
     } else {
         let written = changed.into_iter().map(async |(name, native)| {
             if natives.iter().any(|other| other.name.as_ref() == Some(name)) {
@@ -52,7 +52,7 @@ async fn write(project: &Project, network: &str, owner: Uuid, wanted: Option<&Pe
                 insert(project, name, native.clone()).await
             }
         });
-        Writes::default().then(written).await
+        MutationBatch::default().then(written).await
     };
     sent.map(|sent| sent.operation)
 }

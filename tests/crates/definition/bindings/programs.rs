@@ -1,23 +1,30 @@
-use core::fmt::Display;
-use core::iter;
-use std::collections::BTreeMap;
+use core::{fmt::Display, iter, mem};
+use std::process::{Command, Output};
+use std::{collections::BTreeMap, io, path::Path};
 
 use heck::AsLowerCamelCase;
 use itertools::{Either, Itertools};
 use serde_json::{Value, json};
-use zirbana::names::python_identifier;
-use zirbana::schema::EXTENSION;
+use tempfile::TempDir;
+use zirbana::{names::python_identifier, schema::EXTENSION};
 use zirbana_project_tests::samples::{definition, forms};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+const PYTHON_PACKAGES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks/python/zirbana/python");
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+pub(crate) type Failure = Box<dyn core::error::Error>;
+
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Language {
+pub(crate) enum Runtime {
     TypeScript,
     Python,
 }
 
-impl Language {
+impl Runtime {
     fn function(self, name: &str) -> String {
         let (module, local) = name.split_once('.').map_or((None, name), |(module, local)| (Some(module), local));
         let local = AsLowerCamelCase(local).to_string();
@@ -33,17 +40,72 @@ impl Language {
             Self::Python => format!("typing.cast(typing.Any, {value})"),
         }
     }
+
+    pub(crate) fn filename(self, stem: &str) -> String {
+        match self {
+            Self::TypeScript => format!("{stem}.ts"),
+            Self::Python => format!("{stem}.py"),
+        }
+    }
+
+    pub(crate) fn assert_typed(self, project: &Path, stems: &[impl AsRef<str>]) -> io::Result<()> {
+        let (checker, options): (_, &[&str]) = match self {
+            Self::TypeScript => (concat!(env!("CARGO_MANIFEST_DIR"), "/../../../node_modules/.bin/tsc"), &[
+                "--noEmit",
+                "--strict",
+                "--exactOptionalPropertyTypes",
+                "--module",
+                "nodenext",
+                "--allowImportingTsExtensions",
+                "--types",
+                "node",
+                "--pretty",
+                "false",
+            ]),
+            Self::Python => ("ty", &["check", "--project", ROOT, "--extra-search-path", PYTHON_PACKAGES]),
+        };
+        let output = Command::new(checker).args(options).args(stems.iter().map(|stem| project.join(self.filename(stem.as_ref())))).output()?;
+        assert!(output.status.success(), "{}", output_text(&output));
+        Ok(())
+    }
+
+    pub(crate) fn evaluate(self, project: &Path, stem: &str) -> Result<(Value, BTreeMap<String, (String, usize)>), Failure> {
+        let (runtime, evaluator): (_, &[&str]) = match self {
+            Self::TypeScript => ("node", &[concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks/typescript/zirbana/evaluation.ts")]),
+            Self::Python => ("python3", &["-B", "-m", "zirbana.evaluation"]),
+        };
+        let written = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+        let output = Command::new(runtime).args(evaluator).arg(written.path()).arg(self.filename(stem)).env("PYTHONPATH", PYTHON_PACKAGES).current_dir(project).output()?;
+        if !output.status.success() {
+            return Err(output_text(&output).into());
+        }
+        let document = zirbana::decoding::read(&fs_err::read(written.path().join("document.json"))?)?;
+        let sites = zirbana::decoding::read::<Vec<(Vec<Value>, String, usize)>>(&fs_err::read(written.path().join("positions.json"))?)?;
+        let place = |steps: Vec<Value>| steps.iter().fold(String::new(), |above, step| format!("{above}/{}", step.as_str().map_or_else(|| step.to_string(), str::to_owned)));
+        Ok((document, sites.into_iter().map(|(steps, file, line)| (place(steps), (file, line))).collect()))
+    }
+
+    pub(crate) fn evaluate_statements(self, statements: &str) -> Result<Value, Failure> {
+        let names = "app, backend, environment, local, node, postgres, queue, route";
+        let import = match self {
+            Self::TypeScript => format!("import {{ {names} }} from 'zirbana';"),
+            Self::Python => format!("from zirbana import {names}"),
+        };
+        let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+        fs_err::write(project.path().join(self.filename("backend")), format!("{import}\n{statements}\n"))?;
+        self.evaluate(project.path(), "backend").map(|(document, _)| document)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Order {
     Argument(usize),
-    Part,
+    Declaration,
     Option,
 }
 
 pub(crate) struct Program<'schema> {
-    language: Language,
+    language: Runtime,
     schema: &'schema Value,
     pub(crate) text: String,
     pub(crate) document: Value,
@@ -52,54 +114,59 @@ pub(crate) struct Program<'schema> {
 }
 
 impl<'schema> Program<'schema> {
-    pub(crate) fn new(language: Language, schema: &'schema Value, document: &Value) -> Self {
+    pub(crate) fn new(language: Runtime, schema: &'schema Value, document: &Value) -> Self {
         let mut program = Self { language, schema, text: String::new(), document: document.clone(), calls: 0, lines: BTreeMap::new() };
-        let backend = program.written(schema, document, "", schema.get("title").and_then(Value::as_str).unwrap_or_default());
+        let backend = program.render_value(schema, document, "", schema.get("title").and_then(Value::as_str).unwrap_or_default());
         let text = match language {
-            Language::TypeScript => format!("export default {backend};\n"),
-            Language::Python => format!("import typing, zirbana; true, false = True, False; project = ({backend})\n"),
+            Runtime::TypeScript => format!("export default {backend};\n"),
+            Runtime::Python => format!("import typing, zirbana; true, false = True, False; project = ({backend})\n"),
         };
         Self { text, ..program }
     }
 
-    fn stands(&mut self, place: &str) -> Option<usize> { matches!(self.language, Language::Python).then(|| self.lines.insert(place.to_owned(), self.calls + 1)).flatten() }
+    fn record_python_line(&mut self, place: &str) {
+        match self.language {
+            Runtime::TypeScript => (),
+            Runtime::Python => _ = self.lines.insert(place.to_owned(), self.calls + 1),
+        }
+    }
 
-    fn written(&mut self, node: &'schema Value, value: &Value, place: &str, name: &'schema str) -> String {
+    fn render_value(&mut self, node: &'schema Value, value: &Value, place: &str, name: &'schema str) -> String {
         let (name, target) = definition(self.schema, node).unwrap_or((name, node));
         match value {
             _ if ["reference", "kind"].iter().any(|word| role(node, word).or_else(|| role(target, word)).is_some()) => self.language.unchecked(value),
-            _ if let Some((tag, builder)) = role(node, "copied").and_then(Value::as_str).and_then(|tag| Some((tag, self.tagged(tag)?))) => {
-                let (calls, lines) = (self.calls, self.lines.clone());
-                let copied = self.called(builder, &json!({ tag: value }), place, name);
+            _ if let Some((tag, builder)) = role(node, "copied").and_then(Value::as_str).and_then(|tag| Some((tag, self.find_tagged_variant(tag)?))) => {
+                let (calls, lines) = (self.calls, mem::take(&mut self.lines));
+                let copied = self.render_call(builder, &json!({ tag: value }), place, name);
                 (self.calls, self.lines) = (calls, lines);
                 self.language.unchecked(copied.trim_start())
             }
-            _ if let Some(form) = forms(target).and_then(|forms| forms.iter().find(|form| self.admits(form, value))) => self.written(form, value, place, name),
-            _ if role(target, "builder").is_some() => self.called(target, value, place, name),
+            _ if let Some(form) = forms(target).and_then(|forms| forms.iter().find(|form| self.matches_schema(form, value))) => self.render_value(form, value, place, name),
+            _ if role(target, "builder").is_some() => self.render_call(target, value, place, name),
             Value::Object(fields) => {
                 let row = target.get("patternProperties").and_then(|patterns| patterns.as_object()?.values().next()).or_else(|| target.get("additionalProperties"));
-                let rows = fields.iter().map(|(key, field)| {
+                let mut rows = fields.iter().map(|(key, field)| {
                     let held = target.get("properties").and_then(|known| known.get(key)).or(row).unwrap_or(target);
                     let place = format!("{place}/{key}");
-                    self.stands(&place);
-                    format!("{}: {}", Value::from(key.as_str()), self.written(held, field, &place, name))
+                    self.record_python_line(&place);
+                    format!("{}: {}", Value::from(key.as_str()), self.render_value(held, field, &place, name))
                 });
-                format!("{{{}}}", rows.collect_vec().join(", "))
+                format!("{{{}}}", rows.join(", "))
             }
             Value::Array(items) => {
                 let item = target.get("items").unwrap_or(target);
-                let rows = items.iter().enumerate().map(|(index, held)| {
+                let mut rows = items.iter().enumerate().map(|(index, held)| {
                     let place = format!("{place}/{index}");
-                    self.stands(&place);
-                    self.written(item, held, &place, name)
+                    self.record_python_line(&place);
+                    self.render_value(item, held, &place, name)
                 });
-                format!("[{}]", rows.collect_vec().join(", "))
+                format!("[{}]", rows.join(", "))
             }
             _ => value.to_string(),
         }
     }
 
-    fn called(&mut self, builder: &'schema Value, value: &Value, place: &str, name: &'schema str) -> String {
+    fn render_call(&mut self, builder: &'schema Value, value: &Value, place: &str, name: &'schema str) -> String {
         self.calls += 1;
         self.lines.insert(place.to_owned(), self.calls + 1);
         let (language, schema) = (self.language, self.schema);
@@ -115,25 +182,28 @@ impl<'schema> Program<'schema> {
         let positional = role(builder, "builder").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect_vec();
         let order = |key: &str, node| match positional.iter().position(|held| *held == key) {
             Some(index) => Order::Argument(index),
-            None if built(node).is_some_and(|function| returned.get(function) == Some(&1)) => Order::Part,
+            None if built(node).is_some_and(|function| returned.get(function) == Some(&1)) => Order::Declaration,
             None => Order::Option,
         };
         let stated = fields.iter().filter(|(_, node)| node.get(EXTENSION).is_none_or(|word| word != "version")).filter_map(|(&key, &node)| Some((order(key, node), key, node, given.get(key)?)));
         let (arguments, options): (Vec<_>, Vec<_>) = stated.sorted_by_key(|(rank, ..)| *rank).partition_map(|(rank, key, node, held)| {
             let place = format!("{place}/{key}");
-            (rank != Order::Part).then(|| self.stands(&place));
-            let text = self.written(node, held, &place, name);
+            match rank {
+                Order::Declaration => (),
+                _ => self.record_python_line(&place),
+            }
+            let text = self.render_value(node, held, &place, name);
             match (rank, language) {
                 (Order::Argument(_), _) if key == "id" => Either::Left(Value::from(held.as_str().and_then(|id| id.split_once(':')).map(|(_, local)| local)).to_string()),
-                (Order::Part, Language::TypeScript) if held.is_array() => Either::Left(format!("...{text}")),
-                (Order::Part, Language::Python) if held.is_array() => Either::Left(format!("*{text}")),
-                (Order::Argument(_) | Order::Part, _) => Either::Left(text),
-                (Order::Option, Language::TypeScript) => Either::Right(format!("{key}: {text}")),
-                (Order::Option, Language::Python) => Either::Right(format!("{}={text}", python_identifier(key))),
+                (Order::Declaration, Runtime::TypeScript) if held.is_array() => Either::Left(format!("...{text}")),
+                (Order::Declaration, Runtime::Python) if held.is_array() => Either::Left(format!("*{text}")),
+                (Order::Argument(_) | Order::Declaration, _) => Either::Left(text),
+                (Order::Option, Runtime::TypeScript) => Either::Right(format!("{key}: {text}")),
+                (Order::Option, Runtime::Python) => Either::Right(format!("{}={text}", python_identifier(key))),
             }
         });
         let options = match language {
-            Language::TypeScript if !options.is_empty() => vec![format!("{{ {} }}", options.join(", "))],
+            Runtime::TypeScript if !options.is_empty() => vec![format!("{{ {} }}", options.join(", "))],
             _ => options,
         };
 
@@ -144,12 +214,12 @@ impl<'schema> Program<'schema> {
         format!("\n{}({})", language.function(name), [arguments, options].concat().join(", "))
     }
 
-    fn tagged(&self, tag: &str) -> Option<&'schema Value> {
+    fn find_tagged_variant(&self, tag: &str) -> Option<&'schema Value> {
         let definitions = self.schema.get("$defs")?.as_object()?.values();
         definitions.filter_map(forms).flatten().find(|form| properties(form).any(|(key, _)| key == tag))
     }
 
-    fn admits(&self, form: &Value, value: &Value) -> bool {
+    fn matches_schema(&self, form: &Value, value: &Value) -> bool {
         let target = definition(self.schema, form).map_or(form, |(_, target)| target);
         let is_whole = || {
             is_record(target) == value.is_object()
@@ -157,11 +227,13 @@ impl<'schema> Program<'schema> {
                 && target.get("enum").and_then(Value::as_array).is_none_or(|words| words.contains(value))
                 && value.as_object().is_none_or(|fields| fields.keys().all(|key| properties(target).any(|(known, _)| known == key)))
         };
-        forms(target).map_or_else(is_whole, |forms| forms.iter().any(|other| self.admits(other, value)))
+        forms(target).map_or_else(is_whole, |forms| forms.iter().any(|other| self.matches_schema(other, value)))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn output_text(output: &Output) -> String { [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes).into_owned()).concat() }
 
 fn role<'schema>(node: &'schema Value, role: &str) -> Option<&'schema Value> { node.get(EXTENSION)?.get(role) }
 

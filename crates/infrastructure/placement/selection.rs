@@ -7,8 +7,8 @@ use serde::Serialize;
 use zirbana::reference::{Address, Kind};
 
 use crate::PlanError;
-use crate::dependencies::{Dependencies, Link, Links, Relation, reach};
-use crate::errors::{PlacementConflict, none};
+use crate::dependencies::{Dependencies, Link, LinkIndex, Relation, reachable};
+use crate::errors::{PlacementConflict, require_empty};
 use crate::scheduling::Evidence;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -75,8 +75,8 @@ enum Extent {
 }
 
 struct Graph<'link> {
-    outgoing: Links<'link>,
-    incoming: Links<'link>,
+    outgoing: LinkIndex<'link>,
+    incoming: LinkIndex<'link>,
     present: BTreeSet<&'link Address>,
     stays: BTreeSet<&'link Address>,
     removed: bool,
@@ -117,14 +117,14 @@ impl<'link> Graph<'link> {
 impl Dependencies {
     pub fn select(&self, change: &Change, evidence: &Evidence) -> Result<Selection, PlanError> {
         let (declared, named) = (self.declared().collect::<BTreeSet<_>>(), self.units(change));
-        none(named.iter().filter(|address| !declared.contains(address)).cloned().map(PlacementConflict::Unknown)).map_err(PlanError::Conflicts)?;
+        require_empty(named.iter().filter(|address| !declared.contains(address)).cloned().map(PlacementConflict::Unknown)).map_err(PlanError::Conflicts)?;
 
         let (outgoing, incoming) = (self.indexed(|link| &link.from), self.indexed(|link| &link.to));
         let is_released = |address: &Address| outgoing.of(address).any(|link| link.relation == Relation::Needs && link.to.kind() != Kind::Instance && named.contains(&link.to));
         let stays = self.roots.iter().chain(self.retained.iter().filter(|address| !is_released(address))).filter(|_| change.removed).collect();
         let graph = Graph { outgoing, incoming, present: self.present(evidence), stays, removed: change.removed };
         let everything = self.roots.iter().filter(|_| change.chosen.is_none()).map(|root| (root, Extent::Owned));
-        let reached = reach(everything.chain(named.iter().map(|address| (address, Extent::Included))), |reached, fact| graph.follow(reached, fact));
+        let reached = reachable(everything.chain(named.iter().map(|address| (address, Extent::Included))), |reached, fact| graph.follow(reached, fact));
 
         let stranded = self.links.iter().filter(|link| {
             let gone = match link.relation {
@@ -133,7 +133,7 @@ impl Dependencies {
             };
             change.removed && link.requires() && reached.contains(&(&link.to, gone)) && !reached.contains(&(&link.from, gone))
         });
-        none(stranded.cloned().map(PlacementConflict::Stranded)).map_err(PlanError::Conflicts)?;
+        require_empty(stranded.cloned().map(PlacementConflict::Stranded)).map_err(PlanError::Conflicts)?;
 
         let furthest = reached.iter().copied().filter(|&(address, extent)| extent != Extent::Needed || address.kind() != Kind::App).collect::<BTreeMap<_, _>>();
         let members = furthest.into_iter().map(|(address, extent)| {

@@ -1,26 +1,23 @@
-pub mod hosts;
-mod transport;
-
-use core::error::Error;
-use core::net::IpAddr;
-use core::time::Duration;
-use std::io;
-use std::sync::Arc;
+use core::{error::Error, net::IpAddr, time::Duration};
+use std::{io, sync::Arc};
 
 use bollard::models::{NetworkInspect, SystemInfo};
-use futures::future;
-use futures::future::BoxFuture;
+use futures::{future, future::BoxFuture};
+use itertools::Itertools;
 use oci_spec::image::Platform;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::runtime::Handle;
-use tokio::time::timeout;
+use tokio::{runtime::Handle, time::timeout};
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 use zirbana_registry::platforms;
 
-pub use self::hosts::Host;
-use self::transport::{Dialer, Terms};
+use self::transport::{Connector, RequestPolicy};
 use crate::errors::DockerError;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub mod hosts;
+mod transport;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -40,47 +37,47 @@ pub struct Daemon {
 #[derive(Debug, Clone)]
 pub struct Docker {
     api: bollard::Docker,
-    dialer: Dialer,
-    terms: Arc<Terms>,
+    connector: Connector,
+    requests: Arc<RequestPolicy>,
     effects: TaskTracker,
     releases: TaskTracker,
 }
 
 impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
-        let (dialer, effects, releases) = (Dialer::new(host), TaskTracker::new(), TaskTracker::new());
+        let (connector, effects, releases) = (Connector::new(host), TaskTracker::new(), TaskTracker::new());
         [&effects, &releases].into_iter().for_each(|tracker| _ = tracker.close());
-        Ok(Self { api: transport::connect(dialer.clone())?, dialer, terms: Arc::default(), effects, releases })
+        Ok(Self { api: transport::connect(connector.clone())?, connector, requests: Arc::default(), effects, releases })
     }
 
     #[must_use]
     pub const fn api(&self) -> &bollard::Docker { &self.api }
 
     #[must_use]
-    pub const fn host(&self) -> &Host { &self.dialer.host }
+    pub const fn host(&self) -> &Host { &self.connector.host }
 
     #[must_use]
     pub fn fenced(self, fence: impl Fn() -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>> + Send + Sync + 'static) -> Self {
-        let terms = Terms { limit: self.terms.limit, fence: Some(Arc::new(fence)) };
-        self.on(terms)
+        let requests = RequestPolicy { timeout: self.requests.timeout, fence: Some(Arc::new(fence)) };
+        self.with_request_policy(requests)
     }
 
-    pub(crate) fn unfenced(&self) -> Self { self.clone().on(Terms { limit: self.terms.limit, fence: None }) }
+    pub(crate) fn unfenced(&self) -> Self { self.clone().with_request_policy(RequestPolicy { timeout: self.requests.timeout, fence: None }) }
 
     #[must_use]
     pub fn with_request_timeout(self, limit: Duration) -> Self {
-        let terms = Terms { limit: Some(limit), fence: self.terms.fence.clone() };
-        self.on(terms)
+        let requests = RequestPolicy { timeout: Some(limit), fence: self.requests.fence.clone() };
+        self.with_request_policy(requests)
     }
 
-    fn on(self, terms: Terms) -> Self {
-        let terms = Arc::new(terms);
-        let sent = Arc::clone(&terms);
+    fn with_request_policy(self, requests: RequestPolicy) -> Self {
+        let requests = Arc::new(requests);
+        let sent = Arc::clone(&requests);
         let api = self.api.with_request_modifier(move |mut request| {
             request.extensions_mut().insert(Arc::clone(&sent));
             request
         });
-        Self { api, terms, ..self }
+        Self { api, requests, ..self }
     }
 
     pub(crate) async fn finishing<T, E>(&self, effect: BoxFuture<'static, Result<T, E>>) -> Result<T, E>
@@ -105,7 +102,7 @@ impl Docker {
         self.releases.wait().await;
     }
 
-    pub async fn open_stream(&self) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> { Ok(self.dialer.dial().await?) }
+    pub async fn open_stream(&self) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> { self.connector.open().await.map_err(DockerError::from) }
 
     pub async fn daemon(&self) -> Result<Daemon, DockerError> {
         let (platform, info, bridge) = future::join3(self.platform(), self.api.info(), self.network("bridge")).await;
@@ -129,10 +126,9 @@ impl Docker {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn gateway(bridge: Option<NetworkInspect>) -> Result<Gateway, DockerError> {
-    let stated = bridge.and_then(|network| network.ipam?.config).into_iter().flatten().filter_map(|config| config.gateway);
+    let addresses = bridge.and_then(|network| network.ipam?.config).into_iter().flatten().filter_map(|config| config.gateway);
     let read = |address: String| address.parse::<IpAddr>().map_err(|source| DockerError::malformed(format!("address `{address}` of the bridge network"), source));
-    let addresses = stated.map(read).collect::<Result<Vec<_>, _>>()?;
-    Ok(addresses.into_iter().min_by_key(IpAddr::is_ipv6).map_or(Gateway::Native, Gateway::Bridge))
+    addresses.map(read).process_results(|parsed| parsed.min_by_key(IpAddr::is_ipv6).map_or(Gateway::Native, Gateway::Bridge))
 }
 
 pub(crate) fn joined<T>(task: Result<T, tokio::task::JoinError>) -> Result<T, DockerError> { task.map_err(|source| io::Error::from(source).into()) }
@@ -140,3 +136,7 @@ pub(crate) fn joined<T>(task: Result<T, tokio::task::JoinError>) -> Result<T, Do
 pub(crate) async fn within<T, E: Into<DockerError>>(limit: Duration, subject: &str, work: impl Future<Output = Result<T, E>>) -> Result<T, DockerError> {
     timeout(limit, work).await.map_err(|source| DockerError::TimedOut { subject: subject.to_owned(), source })?.map_err(E::into)
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use self::hosts::Host;

@@ -5,16 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::pin::pin;
 
 use futures::{StreamExt, stream};
-use hickory_resolver::TokioResolver;
-use hickory_resolver::config::ResolveHosts;
-use hickory_resolver::net::NetError;
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
-use hickory_resolver::net::tcp::TcpClientStream;
-use hickory_resolver::net::udp::UdpClientStream;
 use hickory_resolver::net::xfer::{DnsHandle, DnsRequestSender, FirstAnswer};
 use hickory_resolver::proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Query, ResponseCode};
 use hickory_resolver::proto::rr::rdata::NS;
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+use hickory_resolver::{TokioResolver, config::ResolveHosts, net::NetError, net::runtime::TokioRuntimeProvider, net::tcp::TcpClientStream, net::udp::UdpClientStream};
 use itertools::Itertools;
 
 use crate::errors::DnsError;
@@ -70,7 +65,7 @@ pub(crate) async fn delegation(resolver: &TokioResolver, apex: &Name) -> Result<
     let is_partial = !delegated.is_empty() && referrals.iter().any(|(stated, _)| stated.is_empty());
     (!is_partial).ok_or_else(|| format!("some name servers of {parent} delegate {apex} to {} and others do not delegate it", delegated.iter().format(", ")))?;
     let additionals = referrals.into_iter().flat_map(|(_, additionals)| additionals).filter(|record| apex.zone_of(&record.name));
-    let glue = additionals.filter_map(|record| Some((record.data.ip_addr()?, record.name))).map(|(ip, name)| (name, ip)).into_grouping_map().collect::<BTreeSet<_>>();
+    let glue = additionals.filter_map(|record| Some((record.name, record.data.ip_addr()?))).into_grouping_map().collect::<BTreeSet<_>>();
     let addressed = stream::iter(delegated).map(async |server| {
         let known = match glue.get(&server) {
             Some(known) => Ok(known.clone()),
@@ -85,7 +80,7 @@ async fn referral(resolver: &TokioResolver, parent: &Name, apex: &Name, server: 
     let mut last = Err("it has no address".to_owned());
     for ip in addresses(resolver, server).await? {
         let reply = exchange(resolver.options().timeout, SocketAddr::new(ip, 53), Query::query(apex.clone(), RecordType::NS), false).await;
-        last = reply.map_err(|error| error.to_string()).and_then(|reply| stated(parent, apex, reply));
+        last = reply.map_err(|error| error.to_string()).and_then(|reply| parse_referral(parent, apex, reply));
         if last.is_ok() {
             break;
         }
@@ -93,7 +88,7 @@ async fn referral(resolver: &TokioResolver, parent: &Name, apex: &Name, server: 
     last
 }
 
-fn stated(parent: &Name, apex: &Name, reply: DnsResponse) -> Result<(BTreeSet<Name>, Vec<Record>), String> {
+fn parse_referral(parent: &Name, apex: &Name, reply: DnsResponse) -> Result<(BTreeSet<Name>, Vec<Record>), String> {
     let message = reply.into_message();
     let is_authoritative = message.metadata.authoritative;
     let servers = servers(message.authorities.iter().chain(message.answers.iter().filter(|_| is_authoritative)), apex);

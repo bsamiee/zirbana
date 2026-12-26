@@ -1,16 +1,12 @@
 #[cfg(feature = "storage")]
 use core::iter;
-use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
-use opentelemetry_proto::tonic::common;
-use opentelemetry_proto::tonic::metrics::v1::metric::Data;
-use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
-use opentelemetry_proto::tonic::metrics::v1::summary_data_point::ValueAtQuantile;
 use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, DataPointFlags, Exemplar, Gauge, Metric, NumberDataPoint, Sum};
 use opentelemetry_proto::transform::common::tonic::Attributes;
+use opentelemetry_proto::{tonic::common, tonic::metrics::v1::metric::Data, tonic::metrics::v1::number_data_point::Value, tonic::metrics::v1::summary_data_point::ValueAtQuantile};
 use serde::Serialize;
 
 use crate::signals::unix_nanos;
@@ -150,6 +146,23 @@ impl<'metric> Point<'metric> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[cfg(any(feature = "prometheus", feature = "storage"))]
+macro_rules! metric_data_points {
+    ($($metric:ident = $data:expr),+ => $points:expr $(, _ => $apart:expr)?) => {
+        match ($($data,)+) {
+            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::Gauge($metric),)+) => $points,
+            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum($metric),)+) => $points,
+            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram($metric),)+) => $points,
+            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::ExponentialHistogram($metric),)+) => $points,
+            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::Summary($metric),)+) => $points,
+            $(_ => $apart,)?
+        }
+    };
+}
+
+#[cfg(any(feature = "prometheus", feature = "storage"))]
+pub(crate) use metric_data_points;
 
 #[expect(clippy::cast_precision_loss, reason = "OTLP numeric points hold a signed integer or a double")]
 #[must_use]

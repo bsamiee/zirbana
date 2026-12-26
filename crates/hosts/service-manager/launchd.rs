@@ -1,7 +1,4 @@
-use core::iter;
-use core::num::NonZero;
-use core::ops::RangeInclusive;
-use core::time::Duration;
+use core::{iter, num::NonZero, ops::RangeInclusive, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
@@ -13,8 +10,7 @@ use futures::future::OptionFuture;
 use itertools::{Itertools, iproduct};
 use plist::{Dictionary, Value};
 use zirbana_machine::commands::{Privilege, shell};
-use zirbana_machine::files::Entry;
-use zirbana_machine::{Machine, MachineError};
+use zirbana_machine::{Machine, MachineError, files::Entry};
 use zirbana_terminal::process::ExitStatus;
 
 use crate::errors::ServiceError;
@@ -47,10 +43,10 @@ impl<'manager> Domain<'manager> {
         Ok(Self { manager, scope, name, background })
     }
 
-    async fn launchctl(&self, command: &[&str], place: &str, list: Option<&Path>) -> Result<Vec<u8>, MachineError> {
+    async fn launchctl(&self, command: &[&str], target_suffix: &str, plist: Option<&Path>) -> Result<Vec<u8>, MachineError> {
         let ask = async |domain: &str| {
-            let target = format!("{domain}{place}");
-            let words = iter::once("launchctl").chain(command.iter().copied()).chain([target.as_str()]).map(OsStr::new).chain(list.map(Path::as_os_str)).collect::<Vec<_>>();
+            let target = format!("{domain}{target_suffix}");
+            let words = iter::once("launchctl").chain(command.iter().copied()).chain([target.as_str()]).map(OsStr::new).chain(plist.map(Path::as_os_str));
             self.manager.machine.exec(words, &[], self.scope.into()).await
         };
         match (ask(&self.name).await, &self.background) {
@@ -84,7 +80,7 @@ impl<'manager> Domain<'manager> {
         Ok((jobs?, disabled?))
     }
 
-    async fn list(&self, id: &ServiceId) -> Result<(PathBuf, Dictionary), ServiceError> {
+    async fn property_list(&self, id: &ServiceId) -> Result<(PathBuf, Dictionary), ServiceError> {
         let paths = [Start::Login, Start::Manual].map(|start| self.manager.unit_path(id, start));
         let held = self.manager.machine.read_all(paths.iter().map(PathBuf::as_path), self.scope.into()).await?;
         let (path, bytes) = held.into_iter().next().ok_or_else(|| io::Error::new(ErrorKind::NotFound, format!("{id} has no property list")))?;
@@ -125,7 +121,7 @@ impl Supervisor for Domain<'_> {
         let is_loaded = process != ProcessState::NotLoaded;
         let loading = (restart || !is_loaded).then(async || {
             let id = ServiceId::new(name.to_owned(), self.scope);
-            let (path, list) = self.list(&id).await?;
+            let (path, list) = self.property_list(&id).await?;
             let user = list.get("UserName").and_then(Value::as_string).unwrap_or_default();
             let words = [self.manager.folders(self.scope).logs.as_os_str(), self.manager.log_path(&id).as_os_str(), OsStr::new(user)].map(OsStr::to_owned);
             self.manager.machine.exec(shell(LOG, words), &[], self.scope.into()).await?;
@@ -150,7 +146,7 @@ impl Supervisor for Domain<'_> {
         match self.launchctl(command, &place, None).await {
             Err(error) if is_absent(&error) && matches!(action, Control::Start | Control::Restart) => {
                 self.start(name, false).await?;
-                let (_, list) = self.list(&ServiceId::new(name.to_owned(), self.scope)).await?;
+                let (_, list) = self.property_list(&ServiceId::new(name.to_owned(), self.scope)).await?;
                 let is_waiting = list.get("RunAtLoad").and_then(Value::as_boolean) != Some(true);
                 Ok(OptionFuture::from(is_waiting.then(|| self.launchctl(command, &place, None))).await.transpose().map(drop)?)
             }
@@ -159,16 +155,16 @@ impl Supervisor for Domain<'_> {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 fn is_absent(error: &MachineError) -> bool {
     const NO_PROCESS_DOMAIN_OR_SERVICE: [ExitStatus; 3] = [ExitStatus::Exited(3), ExitStatus::Exited(112), ExitStatus::Exited(113)];
     matches!(error, MachineError::Command { source, .. } if NO_PROCESS_DOMAIN_OR_SERVICE.contains(&source.status))
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [PROPERTY_LISTS]
 
-// --- [WRITING]
-
-pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
+pub(crate) fn render_job(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
     const ENTRIES: usize = 1_000;
     const LIMITED: &str = "alarm shift; exec { $ARGV[0] } @ARGV or die $!";
     const DATED: &str = r"
@@ -189,7 +185,7 @@ unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job 
     let (timing, dates) = match schedule {
         None => (None, None),
         Some(Schedule { timing: Timing::Calendar { zone: Some(zone), .. }, .. }) => return refused(Field::TimeZone, format!("{zone:?}")),
-        Some(Schedule { timing, .. }) => match timing.rows(manager, &id.name, rows)? {
+        Some(Schedule { timing, .. }) => match timing.calendar_entries(manager, &id.name, calendar_intervals)? {
             stated if stated.len() > ENTRIES => return refused(Field::Schedule, format!("{} calendar entries, more than {ENTRIES}", stated.len())),
             stated => {
                 let leap = stated.iter().filter(|row| (row.get("Month"), row.get("Day")) == (Some(&2), Some(&29)));
@@ -249,7 +245,7 @@ unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job 
     Ok(iter::once((manager.unit_path(id, *start), Entry::File(written))).chain(bounded.map(|bytes| (manager.state_path(id, "logs"), Entry::File(bytes)))).collect())
 }
 
-fn rows(Recurrence { years, months, days, from_end, weekdays, hours, minutes, seconds }: Recurrence) -> Option<Vec<BTreeMap<&'static str, u16>>> {
+fn calendar_intervals(Recurrence { years, months, days, from_end, weekdays, hours, minutes, seconds }: Recurrence) -> Option<Vec<BTreeMap<&'static str, u16>>> {
     let each = |stated: Vec<u16>, every: RangeInclusive<u16>| if stated.is_empty() { every.collect() } else { stated };
     let dates = match (weekdays.as_slice(), months.as_slice(), days.as_slice()) {
         ([], [], []) => vec![vec![]],
@@ -269,9 +265,9 @@ fn rows(Recurrence { years, months, days, from_end, weekdays, hours, minutes, se
     (years.is_empty() && !from_end && seconds == [0]).then(|| rows.collect())
 }
 
-// --- [READING]
+// --- [DECODING]
 
-pub(crate) fn settings(bytes: &[u8]) -> Vec<(Difference, [String; 1])> {
+pub(crate) fn decode_settings(bytes: &[u8]) -> Vec<(Difference, [String; 1])> {
     const VARIABLES: &str = "EnvironmentVariables";
     let list = plist::from_bytes::<Dictionary>(bytes).unwrap_or_default();
     let variables = list.get(VARIABLES).and_then(Value::as_dictionary).into_iter().flatten().map(|(name, value)| (Difference::Variable(name.clone()), [format!("{value:?}")]));
@@ -279,7 +275,7 @@ pub(crate) fn settings(bytes: &[u8]) -> Vec<(Difference, [String; 1])> {
     variables.chain(settings).collect()
 }
 
-pub(crate) fn command(bytes: &[u8]) -> Option<BTreeSet<String>> {
+pub(crate) fn command_words(bytes: &[u8]) -> Option<BTreeSet<String>> {
     let list = plist::from_bytes::<Dictionary>(bytes).ok()?;
     let arguments = list.get("ProgramArguments").and_then(Value::as_array).into_iter().flatten();
     list.get("Program").into_iter().chain(arguments).map(|word| word.as_string().map(str::to_owned)).collect()

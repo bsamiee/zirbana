@@ -1,6 +1,5 @@
 use core::net::{Ipv4Addr, SocketAddr};
-use core::num::NonZero;
-use core::time::Duration;
+use core::{num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::models::{ContainerSummary, DeviceRequest};
@@ -10,28 +9,21 @@ use tokio::sync::{Mutex, OnceCell, Semaphore};
 use zirbana::container::Container;
 use zirbana::daemon::{BACKUP, Daemon, OUTBOX_RELAY};
 use zirbana::machine::{Capacity, Machine};
-use zirbana::names::Name;
-use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana_docker::containers::name_of;
-use zirbana_docker::containers::ports::published;
-use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::replacement::Handover;
-use zirbana_docker::{Docker, DockerError};
-use zirbana_placement::PlanError;
-use zirbana_placement::errors::PlacementConflict;
+use zirbana::{names::Name, quantities::Size};
+use zirbana_docker::{Docker, DockerError, containers::name_of, containers::ports::published, projects::Observation, projects::replacement::Handover};
 use zirbana_placement::services::{Hosting, Instance};
+use zirbana_placement::{PlanError, errors::PlacementConflict};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_service_manager::Manager;
-use zirbana_ssh::SshError;
-use zirbana_ssh::forwarding::Forward;
+use zirbana_ssh::{SshError, forwarding::Forward};
 
 use super::Deploying;
 use super::graph::{Assignment, Planning};
 use super::releases::outlast;
 use crate::application::image::discard_unneeded;
 use crate::application::{application, launching};
-use crate::changes::{self, within};
+use crate::changes::{self, operation_timeout};
 use crate::containers::{self, ContainerHost, Routed};
 use crate::errors::both;
 use crate::hosted::{Shared, share, unclaimed};
@@ -42,17 +34,14 @@ use crate::machines::bootstrap::{Destination, destination, install_remote};
 use crate::machines::daemons::{located, manager, service, service_prefix, supervise};
 use crate::machines::{Target, allow_registries, registries, servers};
 use crate::network::connectivity::{Connectivity, Paths};
-use crate::ownership::units;
-use crate::plan::works;
 use crate::record::{Replica, assign_ports, stamp};
 use crate::release::{Running, kept};
-use crate::services::Services;
-use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, settle, start};
 use crate::services::postgres::Reconciled;
 use crate::storage::{acquired_ip, refused, reserved};
-use crate::suppliers::Identities;
-use crate::{DeploymentError, continuity, worker};
+use crate::{DeploymentError, continuity, suppliers::Identities, worker};
+use crate::{ownership::units, plan::resources};
+use crate::{services::Services, services::containers::ServiceLifetime};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -155,7 +144,7 @@ impl<'run> Deploying<'run> {
         let id = &host.machine.id;
         let connection = self.login(host, step).await?.clone();
         let trusted = self.connections.enrolled(host.machine, self.state, &connection).await?;
-        let connection = servers::initialized(host.machine, connection, self.state, within(&changes::machine(name, Some(Segment::Runtime)))).await?;
+        let connection = servers::initialized(host.machine, connection, self.state, operation_timeout(&changes::machine_address(name, Some(Segment::Runtime)))).await?;
         if self.state.hosts.get(name) != Some(&trusted) {
             servers::record_host(self.claim, name, trusted).await?;
         }
@@ -165,7 +154,7 @@ impl<'run> Deploying<'run> {
         let (connection, (docker, daemon, observed), facts) = match standing {
             Some(engine) => (connection, engine.clone(), None),
             None => {
-                let (connection, docker, daemon) = crate::machines::engine(connection, within(&changes::machine(name, Some(Segment::Runtime))) / 2).await?;
+                let (connection, docker, daemon) = crate::machines::engine(connection, operation_timeout(&changes::machine_address(name, Some(Segment::Runtime))) / 2).await?;
                 let (facts, engine) = Box::pin(ssh::observe(&connection, project, &workloads, &declared, self.bound)).await?;
                 self.admits(name, &facts)?;
                 let (_, _, observed) = engine.ok_or_else(|| servers::unsupported(host.machine, "Docker stopped answering during preparation"))?;
@@ -183,7 +172,8 @@ impl<'run> Deploying<'run> {
         let accelerators = facts.as_ref().or(host.facts).and_then(|facts| facts.accelerators.as_ref()?.as_ref().ok());
         let devices = accelerators.map(|held| workloads.claim(name, &held.inventory)).transpose()?.unwrap_or_default();
         let state = self.claim.state();
-        let is_supervised = host.target.instances.iter().any(|instance| worker::exchanges(instance, &state.services)) || continuity::schedule::required(self.named, &host.target.instances).is_some();
+        let is_supervised =
+            host.target.instances.iter().any(|instance| worker::uses_messaging(instance, &state.services)) || continuity::schedule::required(self.named, &host.target.instances).is_some();
         let scopes = host.target.engine_scopes(id, &self.placement.resources.daemons, is_supervised);
         let installing = OptionFuture::from((!scopes.is_empty()).then(async || {
             let destination = destination(&connection.clone().into(), name).await?;
@@ -279,7 +269,7 @@ impl<'run> Deploying<'run> {
         let closed = join_all(reserved.into_iter().map(Forward::close)).await;
         DeploymentError::all(closed.into_iter().filter_map(Result::err).map(DeploymentError::from))?;
         let (declared, private) = (host.target.containers.as_slice(), connectivity.publications.get(id));
-        let placed = works::placed(&self.placement);
+        let placed = resources::replicas(&self.placement);
         let is_left = |replica: &Replica| {
             let is_unplaced = self.placement.refused.is_empty() && !placed.contains(replica);
             is_unplaced && replica.machine.as_ref() == Some(id.name()) && self.claim.writes(&replica.owner) && state.services.server(&replica.owner).is_none()

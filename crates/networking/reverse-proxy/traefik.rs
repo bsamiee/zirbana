@@ -1,13 +1,9 @@
 use core::net::{Ipv4Addr, SocketAddr};
-use core::num::NonZero;
-use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use core::{num::NonZero, time::Duration};
+use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
-use sha2::{Digest, Sha256};
-
-use self::configuration::{ForwardingTimeouts, RespondingTimeouts, Router, Server, Service, Tls, Transport, host_name, host_rule, routing_path, segment_rule};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -16,9 +12,6 @@ pub mod configuration;
 pub mod proxy;
 pub mod runtime;
 pub mod startup;
-
-pub use self::configuration::Routes;
-pub use self::proxy::{Host, Proxy};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -63,53 +56,7 @@ pub enum RouteError {
     Unanswered { within: Duration },
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [EXPORTS] -------------------------------------------------------------------------
 
-impl Routes {
-    pub fn new<'routes>(routes: impl IntoIterator<Item = Route<'routes>>) -> Result<Self, RouteError> {
-        routes.into_iter().try_fold(Self::default(), |mut held, Route { host, path, entry_point, terminates_tls, backends, response_timeout }| {
-            let path = path.unwrap_or("/");
-            (path.starts_with('/') && !path.contains(['?', '#'])).ok_or_else(|| RouteError::Path { host: host.to_owned(), path: path.to_owned() })?;
-            let scope = if path == "/" { String::new() } else { format!(" && ({})", segment_rule(path)) };
-            let (name, compared) = (host_name(host), routing_path(path));
-            let identified = |content: &[u8]| format!("{entry_point}_{name}_{}", hex::encode(Sha256::digest(content)));
-            let limit = response_timeout.filter(|limit| !limit.is_zero()).and_then(|limit| i64::try_from(limit.as_nanos()).ok());
-            let limits = ForwardingTimeouts { response_header: limit.map(|nanos| format!("{nanos}ns")), idle_connection: Some("1000000000ns".to_owned()) };
-            let transport = Transport { max_idle_conns_per_host: u16::MAX.into(), forwarding_timeouts: Some(limits) };
-            let (id, transport_id) = (identified(&compared), identified(&serde_json::to_vec(&transport)?));
-            let specificity = 2 * name.trim_start_matches('*').len() + usize::from(name.starts_with("*."));
-            let earlier = held.routers.insert(id.clone(), Router {
-                entry_points: BTreeSet::from([entry_point.to_owned()]),
-                rule: format!("{}{scope}", host_rule(host)),
-                priority: (specificity << 20) + compared.len(),
-                service: id.clone(),
-                middlewares: Vec::new(),
-                tls: terminates_tls.then_some(Tls { cert_resolver: None }),
-                responding_timeouts: Some(RespondingTimeouts { read_timeout: Some("0ns".to_owned()) }),
-            });
-            earlier.is_none().ok_or_else(|| RouteError::Duplicate { host: host.to_owned(), path: path.to_owned(), entry_point: entry_point.to_owned() })?;
-            let servers = backends.iter().map(|endpoint| Server { url: format!("http://{endpoint}") }).collect();
-            held.services.insert(id, Service::LoadBalancer { servers, servers_transport: Some(transport_id.clone()) });
-            held.transports.insert(transport_id, transport);
-            Ok(held)
-        })
-    }
-
-    #[must_use]
-    pub fn entered_as(mut self, next: &Self) -> Self {
-        let entering = next.routers.iter().filter(|(id, _)| !self.routers.contains_key(*id)).filter_map(|(id, router)| {
-            let standing = self.routers.values().find(|standing| standing.rule == router.rule)?;
-            Some((id.clone(), Router { service: standing.service.clone(), ..router.clone() }))
-        });
-        let entering = entering.collect::<Vec<_>>();
-        self.routers.extend(entering);
-        self
-    }
-
-    pub fn with_upstreams(mut self, addresses: &BTreeMap<SocketAddr, SocketAddr>) -> Result<Self, RouteError> {
-        self.services.values_mut().flat_map(|Service::LoadBalancer { servers, .. }| servers).try_for_each(|server| server.replace_address(addresses))?;
-        Ok(self)
-    }
-
-    pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ { self.services.values().flat_map(Service::upstreams) }
-}
+pub use self::configuration::Routes;
+pub use self::proxy::{Host, Proxy};

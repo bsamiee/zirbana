@@ -1,5 +1,4 @@
-use core::cell::RefCell;
-use core::num::NonZero;
+use core::{cell::RefCell, error::Error, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 
@@ -7,32 +6,26 @@ use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerSt
 use nonempty_collections::NEVec;
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Strategy, prop_assert_eq};
-use proptest::sample::select;
-use proptest::{option, property_test};
+use proptest::{option, property_test, sample::select};
 use rstest::rstest;
 use serde_json::json;
-use tokio::runtime::Builder;
-use tokio::task::yield_now;
-use zirbana_docker::containers::comparison::Difference;
-use zirbana_docker::containers::health::Probe;
-use zirbana_docker::projects::Observation;
+use tokio::{runtime::Builder, task::yield_now};
 use zirbana_docker::projects::plan::{Change, Plan, Resource, Run};
 use zirbana_docker::{ContainerSpec, Label, Namespace, Project};
+use zirbana_docker::{containers::comparison::Difference, containers::health::Probe, projects::Observation};
 use zirbana_registry::PinnedImage;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const IMAGE: &str = "docker.io/library/busybox@sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Service {
     port: Option<u16>,
     revision: u8,
 }
 
-type Services = BTreeMap<&'static str, Service>;
-
-fn services() -> impl Strategy<Value = Services> {
+fn services() -> impl Strategy<Value = BTreeMap<&'static str, Service>> {
     btree_map(select(&["api", "cache", "web"]), (option::weighted(0.8, 8001_u16..8003), 0_u8..2), 0..4).prop_map(|drawn| {
         let mut taken = BTreeSet::new();
         drawn.into_iter().map(|(name, (port, revision))| (name, Service { port: port.filter(|fixed| taken.insert(*fixed)), revision })).collect()
@@ -50,43 +43,45 @@ fn spec(name: &str, Service { port, revision }: Service) -> io::Result<Container
     Ok(ContainerSpec { identity: name.to_owned(), name: project.container_name(name), project, image: PinnedImage::parse(IMAGE).map_err(io::Error::other)?, body, .. })
 }
 
-fn running(name: &str, service: Service) -> io::Result<ContainerInspectResponse> {
-    let spec = spec(name, service)?;
+fn running(spec: &ContainerSpec) -> io::Result<ContainerInspectResponse> {
     let ports = spec.body.host_config.as_ref().and_then(|host| host.port_bindings.as_ref());
     let health = json!({ "StartPeriod": 60_000_000_000_u64, "StartInterval": 250_000_000 });
     let report = json!({
-        "Id": name, "Name": spec.name, "Image": spec.image.digest, "State": { "Running": true, "Status": "running" }, "Mounts": [],
+        "Id": spec.identity, "Name": spec.name, "Image": spec.image.digest, "State": { "Running": true, "Status": "running" }, "Mounts": [],
         "Config": { "Labels": spec.labels().map_err(io::Error::other)?, "Env": spec.body.env, "Healthcheck": health },
         "HostConfig": spec.body.host_config, "NetworkSettings": { "Ports": ports, "Networks": { (spec.project.network().name): { "NetworkID": "network" } } },
     });
     serde_path_to_error::deserialize(report).map_err(io::Error::other)
 }
 
-fn observed(services: &Services) -> io::Result<Observation> {
-    let namespace = project().namespace;
+fn observed(specs: &[ContainerSpec]) -> io::Result<Observation> {
+    let project = project();
+    let namespace = &project.namespace;
     let separate = [Label::Manager, Label::Session].map(|label| {
-        let labels = HashMap::from([(namespace.key(Label::Project), "shop"), (namespace.key(label), "other")]);
+        let labels = HashMap::from([(namespace.key(Label::Project), project.name.as_str()), (namespace.key(label), "other")]);
         serde_path_to_error::deserialize(json!({ "Id": namespace.key(label), "Name": namespace.key(label), "Config": { "Labels": labels } })).map_err(io::Error::other)
     });
-    let containers = services.iter().map(|(name, &service)| running(name, service)).chain(separate).collect::<io::Result<_>>()?;
-    let network = project().network();
+    let containers = specs.iter().map(running).chain(separate).collect::<io::Result<_>>()?;
+    let network = project.network();
     let network = json!({ "Id": "network", "Name": network.name, "Labels": network.labels, "Driver": network.driver, "Options": network.options });
-    let networks = (!services.is_empty()).then(|| serde_path_to_error::deserialize(network).map_err(io::Error::other)).into_iter().collect::<io::Result<_>>()?;
+    let networks = (!specs.is_empty()).then(|| serde_path_to_error::deserialize(network).map_err(io::Error::other)).transpose()?.into_iter().collect();
     Ok(Observation { containers, networks, ..Observation::default() })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test]
-fn a_plan_reaches_the_declared_services_and_starts_none_beside_one_that_holds_its_port(
-    #[strategy = services()] before: Services,
-    #[strategy = services()] after: Services,
+fn a_plan_converges_without_sharing_fixed_host_ports(
+    #[strategy = services()] before: BTreeMap<&'static str, Service>,
+    #[strategy = services()] after: BTreeMap<&'static str, Service>,
     #[strategy = vec(0_u8..4, 16)] pauses: Vec<u8>,
 ) {
-    let wanted = after.iter().map(|(name, &service)| spec(name, service)).collect::<io::Result<Vec<_>>>()?;
-    let (held, broken, turn) = (RefCell::new(before.clone()), RefCell::new(Vec::new()), RefCell::new(pauses.iter()));
+    let specs = |services: &BTreeMap<&str, Service>| services.iter().map(|(name, &service)| spec(name, service)).collect::<io::Result<Vec<_>>>();
+    let wanted = specs(&after)?;
+    let plan = Plan::new(&project(), &wanted, &[], &observed(&specs(&before)?)?)?;
+    let (held, broken, turn) = (RefCell::new(before), RefCell::new(Vec::new()), RefCell::new(pauses.into_iter()));
     let apply = async |change: Change| {
-        let pause = turn.borrow_mut().next().copied().unwrap_or_default();
+        let pause = turn.borrow_mut().next().unwrap_or_default();
         for _ in 0..pause {
             yield_now().await;
         }
@@ -107,31 +102,29 @@ fn a_plan_reaches_the_declared_services_and_starts_none_beside_one_that_holds_it
             }
             _ => (),
         }
-        Ok::<_, NEVec<io::Error>>(resources.into_iter().map(|_| String::new()).collect())
+        Ok::<_, NEVec<io::Error>>(vec![String::new(); resources.len().get()])
     };
-    let plan = Plan::new(&project(), &wanted, &[], &observed(&before)?)?;
     let progress = Builder::new_current_thread().build()?.block_on(plan.execute(const { NonZero::new(4).unwrap() }, apply));
-    prop_assert_eq!((held.into_inner(), broken.into_inner(), progress.withheld), (after.clone(), Vec::new(), BTreeMap::new()));
-    let again = Plan::new(&project(), &wanted, &[], &observed(&after)?)?;
+    prop_assert_eq!((held.into_inner(), broken.into_inner(), progress.withheld), (after, Vec::new(), BTreeMap::new()));
+    let again = Plan::new(&project(), &wanted, &[], &observed(&wanted)?)?;
     let changed = again.steps.iter().filter(|step| !matches!(step.change, Change::Keep { update: None, run: None, .. })).collect::<Vec<_>>();
     prop_assert_eq!(changed, Vec::<&_>::new(), "a second plan");
 }
 
 #[rstest]
-#[case::docker_could_not_remove_it(|held: &mut ContainerInspectResponse| held.state.get_or_insert_default().status = Some(ContainerStateStatusEnum::DEAD), Difference::Dead)]
-#[case::its_network_was_made_again(
+#[case::dead(|held: &mut ContainerInspectResponse| held.state.get_or_insert_default().status = Some(ContainerStateStatusEnum::DEAD), Difference::Dead)]
+#[case::recreated_network(
     |held: &mut ContainerInspectResponse| {
         let networks = held.network_settings.iter_mut().flat_map(|settings| settings.networks.iter_mut().flat_map(HashMap::values_mut));
         networks.for_each(|endpoint| endpoint.network_id = Some("previous".to_owned()));
     },
     Difference::NETWORKS
 )]
-#[case::it_has_a_limit_nobody_states(|held: &mut ContainerInspectResponse| held.host_config.get_or_insert_default().memory = Some(67_108_864), Difference::Field("HostConfig.Memory".into()))]
-fn a_container_that_no_update_can_repair_is_replaced(#[case] edit: fn(&mut ContainerInspectResponse), #[case] reason: Difference) -> Result<(), Box<dyn core::error::Error>> {
-    let services = Services::from([("web", Service { port: None, revision: 0 })]);
-    let mut held = observed(&services)?;
-    held.containers.iter_mut().filter(|held| held.id.as_deref() == Some("web")).for_each(edit);
-    let wanted = services.iter().map(|(name, &service)| spec(name, service)).collect::<io::Result<Vec<_>>>()?;
+#[case::removed_memory_limit(|held: &mut ContainerInspectResponse| held.host_config.get_or_insert_default().memory = Some(67_108_864), Difference::Field("HostConfig.Memory".into()))]
+fn a_change_that_requires_replacement_names_the_reason(#[case] edit: fn(&mut ContainerInspectResponse), #[case] reason: Difference) -> Result<(), Box<dyn Error>> {
+    let wanted = [spec("web", Service::default())?];
+    let mut held = observed(&wanted)?;
+    edit(held.containers.first_mut().ok_or("missing web container")?);
     let changes = Plan::new(&project(), &wanted, &[], &held)?.steps.into_iter().map(|step| step.change);
     let reasons = changes.filter_map(|change| if let Change::Install(members) = change { Some(members.first().reasons.clone()) } else { None }).collect::<Vec<_>>();
     assert_eq!(reasons, [[reason]]);
@@ -139,24 +132,17 @@ fn a_container_that_no_update_can_repair_is_replaced(#[case] edit: fn(&mut Conta
 }
 
 #[rstest]
-#[case::nobody_saw_it_ready(None, false, Some(Run::Probe))]
-#[case::its_caller_saw_it_ready(None, true, None)]
-#[case::its_own_check_passes(Some(HealthStatusEnum::HEALTHY), false, None)]
-#[case::its_own_check_fails(Some(HealthStatusEnum::UNHEALTHY), true, Some(Run::Probe))]
-fn a_running_container_that_states_a_port_is_asked_unless_it_is_known_to_be_ready(
-    #[case] status: Option<HealthStatusEnum>,
-    #[case] is_recorded: bool,
-    #[case] want: Option<Run>,
-) -> Result<(), Box<dyn core::error::Error>> {
-    let service = Service { port: None, revision: 0 };
-    let wanted = ContainerSpec { probe: Probe { port: NonZero::new(80), .. }, ..spec("web", service)? };
-    let mut held = observed(&Services::from([("web", service)]))?;
-    for container in held.containers.iter_mut().filter(|held| held.id.as_deref() == Some("web")) {
-        container.config.get_or_insert_default().labels = Some(wanted.labels()?);
-        container.state.get_or_insert_default().health = Some(Health { status, ..Health::default() });
-    }
+#[case::unknown(None, false, Some(Run::Probe))]
+#[case::recorded(None, true, None)]
+#[case::healthy(Some(HealthStatusEnum::HEALTHY), false, None)]
+#[case::unhealthy(Some(HealthStatusEnum::UNHEALTHY), true, Some(Run::Probe))]
+fn health_and_recorded_readiness_decide_the_port_probe(#[case] status: Option<HealthStatusEnum>, #[case] is_recorded: bool, #[case] want: Option<Run>) -> Result<(), Box<dyn Error>> {
+    let wanted = [ContainerSpec { probe: Probe { port: NonZero::new(80), .. }, ..spec("web", Service::default())? }];
+    let mut held = observed(&wanted)?;
+    let container = held.containers.first_mut().ok_or("missing web container")?;
+    container.state.get_or_insert_default().health = Some(Health { status, ..Health::default() });
     held.ready.extend(is_recorded.then(|| "web".to_owned()));
-    let changes = Plan::new(&project(), &[wanted], &[], &held)?.steps.into_iter().map(|step| step.change);
+    let changes = Plan::new(&project(), &wanted, &[], &held)?.steps.into_iter().map(|step| step.change);
     let runs = changes.filter_map(|change| if let Change::Keep { run, .. } = change { Some(run) } else { None }).collect::<Vec<_>>();
     assert_eq!(runs, [want]);
     Ok(())

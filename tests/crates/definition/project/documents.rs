@@ -1,51 +1,49 @@
-use core::iter;
+use core::{error::Error, iter};
 use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use rstest::rstest;
 use serde_json::{Value, json};
+use zirbana::diagnostics::SourceMap;
 use zirbana::errors::{Pointer, Segment};
 use zirbana::project::{Document, Version};
-use zirbana_project_tests::places::Places;
-use zirbana_project_tests::project;
 use zirbana_project_tests::samples::{documents, is_entry};
+use zirbana_project_tests::{places::Places, project};
 
-type Failure = Box<dyn core::error::Error>;
+// --- [FIXTURES] ------------------------------------------------------------------------
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn path(steps: &[Segment]) -> String {
-    let written = steps.iter().format_with("", |step, write| match step {
-        Segment::Index(index) => write(&format_args!("/{index}")),
-        Segment::Key(key) => write(&format_args!("/{key}")),
-    });
-    written.to_string()
-}
-
-fn option(place: &Pointer) -> Vec<Segment> {
-    let named = |step: &Segment| matches!(step, Segment::Key(key) if !is_entry(key));
-    place.0.iter().map(|step| if named(step) { step.clone() } else { Segment::Index(0) }).collect()
+fn field<'document>(document: &'document Value, path: &[Segment]) -> Option<&'document Value> {
+    path.iter().try_fold(document, |value, segment| match segment {
+        Segment::Index(index) => value.get(*index),
+        Segment::Key(key) => value.get(key),
+    })
 }
 
 fn is_record(value: &Value) -> bool { value.as_object().is_some_and(|fields| !fields.keys().any(|key| is_entry(key))) }
 
-fn assert_refused_at(place: &Pointer, wrong: &Value, stated: &Value, places: &Places) -> Result<(), Failure> {
-    let mut changed = stated.clone();
-    *changed.pointer_mut(&path(&place.0)).ok_or("a place holds a value")? = wrong.clone();
-    let refusal = Document::decode(changed.to_string().as_bytes()).err().ok_or_else(|| format!("{place} took {wrong}"))?;
-    let found = places.found(places.map()?.shape(&refusal)).ok_or("a refusal has a position")?;
-    let holds_record = |steps: &&[Segment]| stated.pointer(&path(steps)).is_some_and(is_record);
-    let record = iter::successors(Some(place.0.as_slice()), |steps| steps.split_last().map(|(_, above)| above)).find(holds_record).unwrap_or_default();
-    let is_there = place.0.starts_with(&found.0) || found.0.starts_with(&place.0);
-    assert!(is_there && found.0.starts_with(record), "{wrong} at {place} was refused at {found}: {refusal}");
+fn assert_refused_at(document: &Value, places: &Places, sources: &SourceMap, path: &Pointer, invalid: &Value) -> Result<(), Box<dyn Error>> {
+    let mut changed = document.clone();
+    let field_mut = path.0.iter().try_fold(&mut changed, |value, segment| match segment {
+        Segment::Index(index) => value.get_mut(*index),
+        Segment::Key(key) => value.get_mut(key),
+    });
+    field_mut.ok_or("missing document field")?.clone_from(invalid);
+    let refusal = Document::decode(changed.to_string().as_bytes()).err().ok_or_else(|| format!("{path} accepted {invalid}"))?;
+    let found = places.found(sources.shape(&refusal)).ok_or("missing source position")?;
+    let mut ancestors = iter::successors(Some(path.0.as_slice()), |steps| steps.split_last().map(|(_, parent)| parent));
+    let record = ancestors.find(|steps| field(document, steps).is_some_and(is_record)).unwrap_or_default();
+    let overlaps = path.0.starts_with(&found.0) || found.0.starts_with(&path.0);
+    assert!(overlaps && found.0.starts_with(record), "{invalid} at {path} was refused at {found}: {refusal}");
     Ok(())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [SCHEMA]
+
 #[test]
-fn a_document_of_every_option_reads_back_as_it_was_written() -> Result<(), Failure> {
-    for stated in documents(true).into_iter().chain(documents(false)) {
+fn schema_examples_round_trip_through_json() -> Result<(), Box<dyn Error>> {
+    for stated in [true, false].into_iter().flat_map(documents) {
         let document = Document::decode(stated.to_string().as_bytes()).map_err(|error| format!("{error}: {stated}"))?;
         let mut written = Vec::new();
         document.write_json(&mut written)?;
@@ -55,17 +53,22 @@ fn a_document_of_every_option_reads_back_as_it_was_written() -> Result<(), Failu
 }
 
 #[test]
-fn an_unknown_option_and_a_value_of_no_form_are_refused_where_they_stand() -> Result<(), Failure> {
+fn invalid_types_and_unknown_fields_point_to_their_record() -> Result<(), Box<dyn Error>> {
     let mut seen = BTreeSet::new();
     for document in documents(false) {
         let (stated, places) = Places::of(&document);
-        for place in places.iter() {
-            let value = stated.pointer(&path(&place.0)).ok_or("a place holds a value")?;
-            if seen.insert((option(place), value.is_string())) {
-                let unspoken = value.as_str().map(|text| json!(format!("{text}\0")));
-                let extended = value.as_object().filter(|_| is_record(value)).map(|fields| Value::from_iter(fields.clone().into_iter().chain([("undeclared".to_owned(), json!(1))])));
-                let listed = value.is_object().then(|| json!([]));
-                iter::once(json!(-0.5)).chain(listed).chain(unspoken).chain(extended).try_for_each(|wrong| assert_refused_at(place, &wrong, &stated, &places))?;
+        let sources = places.map()?;
+        for path in places.iter() {
+            let value = field(&stated, &path.0).ok_or("missing document field")?;
+            let option = path.0.iter().map(|part| match part {
+                Segment::Key(key) if !is_entry(key) => Some(key.clone()),
+                _ => None,
+            });
+            if seen.insert((option.collect_vec(), value.is_string())) {
+                let nul = value.as_str().map(|text| Value::String(format!("{text}\0")));
+                let extra = value.as_object().filter(|_| is_record(value)).map(|fields| Value::from_iter(fields.clone().into_iter().chain([("undeclared".to_owned(), json!(1))])));
+                let invalid = [Some(json!(-0.5)), value.is_object().then(|| json!([])), nul, extra];
+                invalid.iter().flatten().try_for_each(|wrong| assert_refused_at(&stated, &places, &sources, path, wrong))?;
             }
         }
     }
@@ -73,18 +76,21 @@ fn an_unknown_option_and_a_value_of_no_form_are_refused_where_they_stand() -> Re
 }
 
 #[test]
-fn a_value_its_rule_excludes_is_refused_beside_one_it_admits() -> Result<(), Failure> {
-    let (admitted, places) = Places::read(include_str!("rules/values.json"))?;
-    project(&admitted.to_string())?;
-    places.excluded.iter().try_for_each(|(place, wrong)| assert_refused_at(place, wrong, &admitted, &places))
+fn excluded_values_fail_at_the_field_that_accepts_the_example() -> Result<(), Box<dyn Error>> {
+    let (document, places) = Places::read(include_str!("rules/values.json"))?;
+    project(&document.to_string())?;
+    let sources = places.map()?;
+    places.excluded.iter().try_for_each(|(path, invalid)| assert_refused_at(&document, &places, &sources, path, invalid))
 }
+
+// --- [DECODING]
 
 #[rstest]
 #[case::second_document(r#"{"schema":"<version>","backend":"tools"} 1"#, ".")]
 #[case::name_twice(r#"{"schema":"<version>","backend":"tools","local":{"postgres":{"jit":true,"jit":false}}}"#, "local.postgres")]
-fn a_text_with_two_answers_is_no_document(#[case] text: &str, #[case] place: &str) {
-    let refusal = Document::decode(text.replace("<version>", Version::VERSION).as_bytes()).map_err(|error| error.path().to_string());
-    assert_eq!(refusal.err().as_deref(), Some(place), "{text}");
+fn decoding_rejects_trailing_values_and_duplicate_keys(#[case] text: &str, #[case] place: &str) {
+    let path = Document::decode(text.replace("<version>", Version::VERSION).as_bytes()).err().map(|error| error.path().to_string());
+    assert_eq!(path.as_deref(), Some(place), "{text}");
 }
 
 #[rstest]
@@ -162,7 +168,7 @@ fn a_text_with_two_answers_is_no_document(#[case] text: &str, #[case] place: &st
     r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"web"}},"connection":{"host":{"hostKey":"-----BEGIN OPENSSH PRIVATE KEY-----\nhush\n"}}}]}]"#,
     "environments[0].machines[0].connection.host.hostKey: the value is not the content of an OpenSSH public key"
 )]
-fn a_malformed_value_is_refused_by_its_place_and_what_to_write(#[case] stated: &str, #[case] want: &str) {
+fn decode_errors_name_the_field_and_expected_value_without_disclosing_credentials(#[case] stated: &str, #[case] want: &str) {
     let text = format!(r#"{{"schema":"{}","backend":"tools",{stated}}}"#, Version::VERSION);
     let refusal = Document::decode(text.as_bytes()).map_or_else(|error| error.to_string(), |_| String::new());
     assert!(refusal.starts_with(want) && !refusal.contains("hush"), "{refusal}");

@@ -3,7 +3,7 @@ use core::num::NonZero;
 use serde::Serialize;
 
 use crate::environment::Scope;
-use crate::errors::{Refusal, Site, led};
+use crate::errors::{Refusal, Site, prefixed};
 use crate::names::{Host, UserName, VariableName, text};
 use crate::project::cycles;
 use crate::provider::{ProviderName, aws, azure, digitalocean, google, hostinger, incus};
@@ -215,11 +215,11 @@ text! {
 #[schemars(description = "Server at a provider, or an existing machine reached over SSH.")]
 pub enum Capacity {
     #[schemars(description = "Existing machine reached over SSH.", transform = builder(&[]))]
-    #[display("SSH {}{}", _0.host, led(" as ", _0.user.as_ref()))]
+    #[display("SSH {}{}", _0.host, prefixed(" as ", _0.user.as_ref()))]
     Ssh(Ssh),
     #[serde(rename = "digitalocean.droplet")]
     #[schemars(transform = builder(&[]))]
-    #[display("DigitalOcean {}{}", _0.size, led(" in ", _0.region.as_ref()))]
+    #[display("DigitalOcean {}{}", _0.size, prefixed(" in ", _0.region.as_ref()))]
     Digitalocean(digitalocean::Droplet),
     #[serde(rename = "aws.ec2")]
     #[schemars(transform = builder(&[]))]
@@ -227,7 +227,7 @@ pub enum Capacity {
     Aws(aws::Ec2),
     #[serde(rename = "azure.virtualMachine")]
     #[schemars(transform = builder(&[]))]
-    #[display("Azure VM {} in {}{}", _0.size, _0.region, led(" zone ", _0.zone.as_ref()))]
+    #[display("Azure VM {} in {}{}", _0.size, _0.region, prefixed(" zone ", _0.zone.as_ref()))]
     Azure(azure::VirtualMachine),
     #[serde(rename = "google.compute")]
     #[schemars(transform = builder(&[]))]
@@ -235,7 +235,7 @@ pub enum Capacity {
     Google(google::Compute),
     #[serde(rename = "hostinger.vps")]
     #[schemars(transform = builder(&[]))]
-    #[display("Hostinger VPS {}{}", _0.plan, led(" in data center ", _0.data_center))]
+    #[display("Hostinger VPS {}{}", _0.plan, prefixed(" in data center ", _0.data_center))]
     Hostinger(hostinger::Vps),
     #[serde(rename = "incus.machine")]
     #[schemars(transform = builder(&[]))]

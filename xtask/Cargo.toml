@@ -16,12 +16,10 @@ cargo_metadata.workspace        = true
 clap                            = { workspace = true, features = ["derive", "error-context", "help", "usage"] }
 fs-err.workspace                = true
 itertools                       = { workspace = true, features = ["use_std"] }
-serde_json.workspace            = true
-serde_path_to_error.workspace   = true
 zirbana.workspace               = true
 zirbana-bindings.workspace      = true
-zirbana-filesystem.workspace    = true
 zirbana-configuration.workspace = true
+zirbana-filesystem.workspace    = true
 zirbana-jobs                    = { workspace = true, features = ["bindings"] }
 
 [lints]

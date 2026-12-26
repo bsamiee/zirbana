@@ -25,7 +25,7 @@ from zirbana.engine import Engine
 
 # --- [VALUES] ---------------------------------------------------------------------------
 
-_performing: Final[ContextVar[tuple[_Attempt, int | None] | None]] = ContextVar("performing", default=None)
+_CURRENT_STEP: Final[ContextVar[tuple[_Attempt, int | None] | None]] = ContextVar("performing", default=None)
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
@@ -187,13 +187,13 @@ class _Attempt:
         self.answers: dict[int, asyncio.Future[Mapping[str, Any]]] = {}
         self.calls: set[asyncio.Future[None]] = set()
         self.tasks: WeakSet[asyncio.Task[Any]] = WeakSet()
-        self.cut: asyncio.CancelledError | None = None
+        self.cancellation: str | None = None
 
     async def run(self, handler: Handler[Any]) -> None:
         """Send the outcome of the delivery once its last call has ended."""
         task = cast("asyncio.Task[None]", asyncio.current_task())
         self.tasks.add(task)
-        _performing.set((self, None))
+        _CURRENT_STEP.set((self, None))
         try:
             if "opentelemetry.trace" in sys.modules:
                 context = import_module("opentelemetry.context")
@@ -203,57 +203,62 @@ class _Attempt:
             finally:
                 while self.calls:
                     await asyncio.wait(self.calls)
-            if not isinstance(outcome, Retry | Failed) and (self.cut or task.cancelling()):
-                raise self.cut or asyncio.CancelledError
-            settled = _settled(outcome)
+            if not isinstance(outcome, Retry | Failed) and (self.cancellation is not None or task.cancelling()):
+                raise asyncio.CancelledError(self.cancellation)
+            result = _outcome(outcome)
         except KeyboardInterrupt, SystemExit:
             raise
         except BaseException as failure:
-            is_cut = isinstance(failure, asyncio.CancelledError) and task.cancelling()
-            settled = _settled(Retry(reason=None if is_cut else _explained(failure)))
-            if not is_cut:
+            cancelled = isinstance(failure, asyncio.CancelledError) and task.cancelling()
+            result = _outcome(Retry(reason=None if cancelled else _explained(failure)))
+            if not cancelled:
                 logging.getLogger(__name__).exception("Job %s attempt %s failed", self.job.id, self.job.attempt)
-        if str(self.cut) != "suspended":
-            self.write({"complete": {"id": self.job.id, "delivery": self.job.delivery, "outcome": settled}})
+        if self.cancellation != "suspended":
+            self.write({"complete": {"id": self.job.id, "delivery": self.job.delivery, "outcome": result}})
 
-    async def ask(self, request: int, call: object) -> Mapping[str, Any]:
+    async def ask(self, request: int, terms: Mapping[str, object], /, **result: object) -> Mapping[str, Any]:
         """Return the engine's answer to a call, or raise its refusal."""
-        if self.cut is not None:
-            raise self.cut
-        self.write({"ask": call})
-        asked = self.answers[request] = asyncio.get_running_loop().create_future()
-        answer = await asked
+        if self.cancellation is not None:
+            raise asyncio.CancelledError(self.cancellation)
+        self.write({"ask": {"delivery": self.job.delivery, "request": request, **terms, **result}})
+        pending = self.answers[request] = asyncio.get_running_loop().create_future()
+        answer = await pending
         if "reason" in answer:
             raise RuntimeError(answer["reason"])
         return answer
 
     def end(self, reason: str) -> None:
         """Cancel the handler and its calls once, so that a second reason leaves their cleanup alone."""
-        if self.cut is None:
-            self.cut = asyncio.CancelledError(reason)
+        if self.cancellation is None:
+            self.cancellation = reason
             for task in self.tasks:
                 task.cancel(reason)
 
 
+# --- [OPERATIONS] -----------------------------------------------------------------------
+
+# --- [WORKFLOWS]
+
+
 async def _perform(job: Job[Any], kind: str, name: str = "sleep", effect: Callable[[], Awaitable[object]] | None = None, /, *, delay: timedelta | None = None) -> Any:
     """Ask for a recorded result, or run the effect and record its own. The engine hears of a call that raises."""
-    attempt, within = _performing.get() or (None, None)
+    attempt, within = _CURRENT_STEP.get() or (None, None)
     if attempt is None or attempt.job.delivery != job.delivery:
         raise RuntimeError(f"Job {job.id} can only be suspended or take a step in its own handler")
     request, ended = next(attempt.requests), asyncio.get_running_loop().create_future()
-    terms = {"within": within, "operation": {"kind": kind, "name": name}, "delay": None if delay is None else _duration(delay)}
-    call = {"delivery": job.delivery, "request": request, **{term: value for term, value in terms.items() if value is not None}}
+    terms = {"within": within, "operation": {"kind": kind, "name": name}, "delay": _duration(delay)}
+    call = {key: value for key, value in terms.items() if value is not None}
     attempt.calls.add(ended)
     attempt.tasks.add(cast("asyncio.Task[Any]", asyncio.current_task()))
     try:
         answer = await attempt.ask(request, call)
         if effect is not None and "result" not in answer:
-            with _performing.set((attempt, request)):
+            with _CURRENT_STEP.set((attempt, request)):
                 result = await effect()
-            answer = await attempt.ask(request, {**call, "result": result})
+            answer = await attempt.ask(request, call, result=result)
         return answer["result"]
     except BaseException as failure:
-        if attempt.cut is None:
+        if attempt.cancellation is None:
             reason = None if isinstance(failure, asyncio.CancelledError) else _explained(failure)
             attempt.write({"failed": {"delivery": job.delivery, "request": request, **_reason(reason)}})
         raise
@@ -261,8 +266,6 @@ async def _perform(job: Job[Any], kind: str, name: str = "sleep", effect: Callab
         attempt.calls.discard(ended)
         ended.set_result(None)
 
-
-# --- [OPERATIONS] -----------------------------------------------------------------------
 
 # --- [SENDS]
 
@@ -304,21 +307,21 @@ def signal(connection: Connection[Any] | AsyncConnection[Any], queue: QueueProdu
     return _select(connection, scalar_row, "SELECT jobs.signal(%s::text, %s::text, %s::json)", queue.name, name, Json(payload))
 
 
-# --- [LINES]
+# --- [WORKER_PROTOCOL]
 
 
-def _duration(value: timedelta, /) -> str:
-    return f"{value // timedelta.resolution}us"
+def _duration(value: timedelta | None, /) -> str | None:
+    return None if value is None else f"{value // timedelta.resolution}us"
 
 
 def _explained(failure: BaseException, /) -> str:
     return "".join(format_exception_only(failure, show_group=True)).strip()
 
 
-def _settled(outcome: object, /) -> object:
+def _outcome(outcome: Retry | Failed | None, /) -> object:
     match outcome:
         case Retry(delay, reason):
-            return {"retry": {"delay": None if delay is None else _duration(delay), **_reason(reason)}}
+            return {"retry": {"delay": _duration(delay), **_reason(reason)}}
         case Failed(reason):
             return {"failed": _reason(reason)}
         case _:
@@ -339,7 +342,7 @@ async def _serve(engine: Engine, opening: Mapping[str, Any], handler: Handler[An
     attempts: dict[str, _Attempt] = {}
     line, ended, fault = b"", "lost", None
 
-    def write(message: object, default: Callable[[Any], str] | None = None) -> None:
+    def write(message: object, default: Callable[[Any], object] | None = None) -> None:
         line = json.dumps(message, allow_nan=False, ensure_ascii=False, default=default).encode() + b"\n"
         if not writer.is_closing():
             writer.write(line)

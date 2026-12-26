@@ -1,5 +1,4 @@
-use core::fmt;
-use core::str::FromStr;
+use core::{fmt, str::FromStr};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
@@ -10,8 +9,7 @@ use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
 use object_store::path::Path;
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use serde::{Deserialize, Serialize};
-use serde_with::base64::Base64;
-use serde_with::{DeserializeFromStr, SerializeDisplay, serde_as};
+use serde_with::{DeserializeFromStr, SerializeDisplay, base64::Base64, serde_as};
 use sha2::{Digest, Sha256};
 
 use crate::errors::{KeyFault, StateFailure};
@@ -51,7 +49,7 @@ impl FromStr for StateKey {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let parse = |(line, identity): (usize, &str)| identity.parse::<pq::Identity>().map_err(|_| StateFailure::Key(KeyFault::Unusable { line }));
-        let identities = stated(text).map(parse).collect::<Result<Vec<_>, _>>()?;
+        let identities = key_lines(text).map(parse).collect::<Result<Vec<_>, _>>()?;
         (!identities.is_empty()).ok_or(StateFailure::Key(KeyFault::Unusable { line: 1 }))?;
         let readers = Readers(identities.iter().map(pq::Identity::to_public).map(|reader| (reader.to_string(), reader)).collect());
         Ok(Self { identities, readers })
@@ -70,7 +68,7 @@ impl FromStr for Readers {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let parse = |(line, reader): (usize, &str)| reader.parse::<pq::Recipient>().map(|reader| (reader.to_string(), reader)).map_err(|_| StateFailure::Reader { line });
-        let readers = stated(text).map(parse).collect::<Result<BTreeMap<_, _>, _>>()?;
+        let readers = key_lines(text).map(parse).collect::<Result<BTreeMap<_, _>, _>>()?;
         (!readers.is_empty()).ok_or(StateFailure::Reader { line: 1 })?;
         Ok(Self(readers))
     }
@@ -114,7 +112,7 @@ impl Vault {
         Ok((Some(Self { readers, sealed }), Seal(Some(XChaCha20Poly1305::new(&key)))))
     }
 
-    pub(crate) fn proven(self, key: Option<&StateKey>) -> Result<Readers, StateFailure> {
+    pub(crate) fn verify_reader(self, key: Option<&StateKey>) -> Result<Readers, StateFailure> {
         key.filter(|key| self.readers.shares(key)).map(|key| self.open(Some(key))).transpose()?;
         Ok(self.readers)
     }
@@ -145,4 +143,4 @@ impl Seal {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn stated(text: &str) -> impl Iterator<Item = (usize, &str)> { (1..).zip(text.lines().map(str::trim)).filter(|(_, line)| !line.is_empty() && !line.starts_with('#')) }
+fn key_lines(text: &str) -> impl Iterator<Item = (usize, &str)> { (1..).zip(text.lines().map(str::trim)).filter(|(_, line)| !line.is_empty() && !line.starts_with('#')) }

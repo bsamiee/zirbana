@@ -1,28 +1,21 @@
-use core::fmt;
-use core::num::NonZero;
+use core::{fmt, num::NonZero};
 use std::collections::BTreeMap;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use serde::Serialize;
 use serde_with::skip_serializing_none;
-use zirbana::names::Name;
-use zirbana::quantities::Size;
-use zirbana::reference::Address;
-use zirbana::resource::postgres::Setting;
+use zirbana::{names::Name, quantities::Size, reference::Address, resource::postgres::Setting};
 use zirbana_docker::containers::{is_running, name_of};
-use zirbana_docker::projects::Observation;
-use zirbana_docker::{Docker, Project};
+use zirbana_docker::{Docker, Project, projects::Observation};
 use zirbana_placement::catalog::{ServiceEngine, requirements};
-use zirbana_placement::placement::Placement;
-use zirbana_placement::selection::Role;
 use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement};
-use zirbana_postgres::configuration::SettingChanges;
-use zirbana_postgres::extensions::ExtensionChange;
+use zirbana_placement::{placement::Placement, selection::Role};
+use zirbana_postgres::{configuration::SettingChanges, extensions::ExtensionChange};
 
 use super::{Inventory, Reached, each};
 use crate::DeploymentError;
-use crate::changes::Live;
+use crate::changes::ResourceObservation;
 use crate::containers::pinned;
 use crate::plan::Planner;
 use crate::services::ServiceTarget;
@@ -80,8 +73,6 @@ impl fmt::Display for Service {
     }
 }
 
-// --- [SERVICES]
-
 struct Machine<'host> {
     project: &'host Project,
     state: &'host Snapshot,
@@ -97,7 +88,7 @@ struct Machine<'host> {
 impl Machine<'_> {
     fn running(&self, unit: &str) -> Option<&bollard::models::ContainerInspectResponse> { self.observed.containers.iter().find(|held| name_of(held) == Some(unit) && is_running(held)) }
 
-    async fn service(&self, instance: &Instance<InstancePlacement>, engine: ServiceEngine) -> Result<(Service, BTreeMap<Address, Live>, Vec<DeploymentError>), DeploymentError> {
+    async fn service(&self, instance: &Instance<InstancePlacement>, engine: ServiceEngine) -> Result<(Service, BTreeMap<Address, ResourceObservation>, Vec<DeploymentError>), DeploymentError> {
         let target = instance.name();
         let unit = self.project.container_name(target);
         let stored = self.state.services.stored(target).ok();

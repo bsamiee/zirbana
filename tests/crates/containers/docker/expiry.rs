@@ -12,7 +12,7 @@ fn moments() -> impl Strategy<Value = Timestamp> { prop_oneof![Just(0), Just(-1)
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test]
-fn a_deadline_moves_only_for_new_connections_and_never_to_an_earlier_time(
+fn new_connections_can_extend_a_deadline_but_never_shorten_it(
     #[strategy = option::of((moments(), 0_u64..4).prop_map(|(at, accepted)| Deadline { at, accepted }))] held: Option<Deadline>,
     #[strategy = moments()] labelled: Timestamp,
     #[strategy = 1_i64..100_000] seconds: i64,
@@ -22,7 +22,7 @@ fn a_deadline_moves_only_for_new_connections_and_never_to_an_earlier_time(
     let lifetime = Lifetime::new(time, true)?;
     let renewed = |record: Option<&Deadline>, sampled| lifetime.renewed(record, Some(labelled), sampled, NOW);
     let at = match &held {
-        Some(held) if accepted > held.accepted || (1..held.accepted).contains(&accepted) => held.at.max(NOW + time),
+        Some(held) if accepted != 0 && accepted != held.accepted => held.at.max(NOW + time),
         Some(held) => held.at,
         None if labelled < NOW => NOW + time,
         None => labelled,

@@ -8,10 +8,9 @@ use rustix::io::{Errno, retry_on_intr};
 use rustix::param::page_size;
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{OptionalActions, Winsize, tcgetattr, tcsetattr, tcsetwinsize};
-use tokio::io::AsyncWrite;
-use tokio::net::unix::pipe::Receiver;
+use tokio::{io::AsyncWrite, net::unix::pipe::Receiver};
 
-use crate::console::deliver;
+use crate::console::write_output;
 use crate::raw_mode::{TerminalError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -55,7 +54,7 @@ impl Pty {
                 Err(ended) if ended.kind() == ErrorKind::WouldBlock || Errno::from_io_error(&ended) == Some(Errno::IO) => false,
                 received => received.map_err(during(draining))?,
             };
-            deliver(&mut destination, draining, &bytes).await?;
+            write_output(&mut destination, draining, &bytes).await?;
             if !is_open {
                 return Ok(());
             }

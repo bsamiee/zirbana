@@ -1,9 +1,8 @@
 use std::io;
 
-use bollard::body_try_stream;
-use bollard::container::PathStatResponse;
 use bollard::models::{ExecConfig, HostConfig};
 use bollard::query_parameters::{ContainerArchiveInfoOptions, DownloadFromContainerOptions, UploadToContainerOptions};
+use bollard::{body_try_stream, container::PathStatResponse};
 use futures::{TryStreamExt, future};
 use secrecy::{ExposeSecret, SecretSlice};
 use tar::{Archive, Builder, Header};
@@ -14,11 +13,10 @@ use uuid::Uuid;
 use zirbana_terminal::process::{CommandError, ExitStatus, line};
 
 use crate::client::{Docker, within};
-use crate::containers::exec::Limits;
-use crate::containers::helpers::HelperContainer;
 use crate::containers::{id_of, is_active};
-use crate::errors::{DockerError, found};
+use crate::errors::{DockerError, allow_missing};
 use crate::projects::Namespace;
+use crate::{containers::exec::Limits, containers::helpers::HelperContainer};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -52,7 +50,7 @@ impl PartialEq for Upload {
 
 impl Docker {
     pub async fn file_status(&self, container: &str, path: &str) -> Result<Option<PathStatResponse>, DockerError> {
-        found(self.api().get_container_archive_info(container, Some(ContainerArchiveInfoOptions { path: path.to_owned() })).await)
+        allow_missing(self.api().get_container_archive_info(container, Some(ContainerArchiveInfoOptions { path: path.to_owned() })).await)
     }
 
     pub async fn upload(&self, container: &str, uploads: &[Upload]) -> Result<(), DockerError> {

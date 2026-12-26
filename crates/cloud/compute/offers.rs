@@ -1,5 +1,4 @@
-use core::fmt;
-use core::num::NonZero;
+use core::{fmt, num::NonZero};
 use std::collections::BTreeSet;
 #[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "hostinger", feature = "incus"))]
 use std::error::Report;
@@ -12,10 +11,7 @@ use serde::Serialize;
 use zirbana_accounts::{Provider, ProviderError, Refusal};
 use zirbana_costs::prices::{Charge, Price};
 
-use crate::disks::DiskKind;
-use crate::hardware::Hardware;
-use crate::machines::Size;
-use crate::quotas::Allowance;
+use crate::{disks::DiskKind, hardware::Hardware, machines::Size, quotas::Allowance};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -46,11 +42,13 @@ pub trait Catalog: Allowance {
     async fn storage_prices(&self, _: Option<&str>, _: NonZero<u64>, _: Timestamp) -> Result<Vec<Price>, ProviderError> { Ok(Vec::new()) }
 
     async fn disk_price(&self, kind: Option<&DiskKind>, bytes: NonZero<u64>, at: Timestamp) -> Result<Option<Price>, ProviderError> {
-        let prices = match kind {
-            Some(kind) if kind.has_rates() => Vec::new(),
-            _ => self.storage_prices(kind.map(|kind| kind.name.as_str()), bytes, at).await?,
-        };
-        Ok(prices.into_iter().filter(|price| price.charge == Charge::Usage).exactly_one().ok().and_then(|price| price.of_bytes(bytes)))
+        match kind {
+            Some(kind) if kind.has_rates() => Ok(None),
+            _ => {
+                let prices = self.storage_prices(kind.map(|kind| kind.name.as_str()), bytes, at).await?;
+                Ok(prices.into_iter().filter(|price| price.charge == Charge::Usage).exactly_one().ok().and_then(|price| price.of_bytes(bytes)))
+            }
+        }
     }
 }
 

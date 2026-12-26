@@ -1,6 +1,4 @@
-use core::fmt;
-use core::net::IpAddr;
-use core::num::NonZero;
+use core::{fmt, net::IpAddr, num::NonZero};
 use std::error::Report;
 
 use itertools::Itertools;
@@ -18,8 +16,7 @@ use zirbana_compute::offers::Offer;
 use zirbana_compute::quotas::{Order, Quota, Reservation};
 use zirbana_costs::prices::Price;
 
-use super::providers::Place;
-use super::{AccountError, Accounts};
+use super::{AccountError, Accounts, providers::Place};
 use crate::inventory::each;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -75,7 +72,7 @@ impl Accounts {
     pub(crate) async fn offering(&self, capacity: &Capacity, at: Timestamp) -> Result<Option<Offering>, AccountError> {
         let Some(size) = size(capacity) else { return Ok(None) };
         let account = self.compute(capacity, None).await?;
-        let catalog = account.stock();
+        let catalog = account.compute();
         let (offer, quotas, reservations) = tokio::join!(catalog.offer(&size, at), catalog.quotas(Order::Machine(&size), at), catalog.reservations(&size, at));
         let unread = |subject: &str, error: &ProviderError| format!("{subject} could not be read: {}", Report::new(error));
         let (quotas, uncounted): (Vec<_>, Vec<_>) = quotas.unwrap_or_else(|error| vec![Err(error)]).into_iter().partition_result();
@@ -90,7 +87,7 @@ impl Accounts {
         each(sized, bound, async |(disk, bytes, capacity)| {
             let price = async {
                 let account = self.scope(disk.credential.as_ref().or_else(|| capacity.credential_scope())).placed(capacity, None, None).await?;
-                Ok(account.stock().disk_price(kind(disk).as_ref(), bytes, at).await?)
+                Ok(account.compute().disk_price(kind(disk).as_ref(), bytes, at).await?)
             };
             (disk, price.await)
         })

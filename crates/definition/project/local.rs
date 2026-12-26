@@ -1,18 +1,15 @@
-use core::iter;
-use core::num::NonZero;
+use core::{iter, num::NonZero};
 use std::collections::BTreeMap;
 
-use crate::app::App;
-use crate::container::Container;
-use crate::daemon::Daemon;
 use crate::environment::{check_workloads, declared};
 use crate::errors::{Refusal, Site, Subject, listed};
 use crate::hosting::{Instance, SelfHostedService, check_instances};
-use crate::project::{Declaration, Document, Index};
+use crate::project::{Declaration, DeclarationIndex, Document};
 use crate::quantities::Size;
 use crate::reference::{Address, Id, Kind};
 use crate::resource::postgres::{self, check_settings};
 use crate::schema::{builder, record, words};
+use crate::{app::App, container::Container, daemon::Daemon};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -60,7 +57,7 @@ pub enum DockerStart {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check(Document { local, apps, .. }: &Document, declared: &Index<'_, Id<{ Kind::App }>, App>) -> Vec<Refusal> {
+pub(crate) fn check(Document { local, apps, .. }: &Document, declared: &DeclarationIndex<'_, Id<{ Kind::App }>, App>) -> Vec<Refusal> {
     let root = Site::from(Subject::Local);
     let instances = check_instances(&root, &local.instances, apps, |app| declared.find(app).err());
     let hosted = root.rows("instances", &local.instances).filter(|(_, instance)| instance.hosted.is_some());

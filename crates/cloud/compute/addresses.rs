@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::{Company, Observation, Provider, Refusal, Resource, Standing, is_same};
 
-use crate::disks::{Attachment, Placement, settling};
+use crate::disks::{Attachment, Placement, defer_while_pending};
 use crate::machines::Machine;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -69,7 +69,7 @@ impl Address {
 
     #[must_use]
     pub fn is_at(&self, provider: Provider, machine: &str, interface: Option<&str>) -> bool {
-        let is_within = |held: &Attachment| interface.is_none_or(|wanted| held.interface.as_deref().is_some_and(|held| within(provider, wanted, held)));
+        let is_within = |held: &Attachment| interface.is_none_or(|wanted| held.interface.as_deref().is_some_and(|held| is_interface_prefix(provider, wanted, held)));
         self.assigned.iter().any(|held| held.is_at(provider, machine, None) && is_within(held))
     }
 }
@@ -83,7 +83,7 @@ impl Resource for Address {
     fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider) -> Standing {
         let (Change::Assign(place) | Change::Move { to: place, .. } | Change::Unassign(place)) = change;
         let is_at = |interface| found.observed.is_at(provider, &place.machine.identity.id, interface);
-        let standing = match (change, found.observed.assigned.as_slice(), interface(place, provider)) {
+        let standing = match (change, found.observed.assigned.as_slice(), resolve_interface(place, provider)) {
             (Change::Unassign(_), ..) if !is_at(None) => Standing::Settled,
             (_, _, Err(refusal)) => Standing::Refused(refusal),
             (Change::Unassign(_), _, Ok(interface)) if is_at(interface) => Standing::Differs,
@@ -94,32 +94,32 @@ impl Resource for Address {
             (Change::Move { from, .. }, [held], _) if held.is_at(provider, from, None) => Standing::Refused(Refusal::Unsupported("the provider moves an address only after it is unassigned")),
             _ => Standing::Refused(Refusal::State("it is assigned elsewhere")),
         };
-        settling(found, standing)
+        defer_while_pending(found, standing)
     }
 
     fn removal(found: &Observation<Self>) -> Standing {
-        settling(found, if found.observed.assigned.is_empty() { Standing::Differs } else { Standing::Refused(Refusal::State("it is still assigned")) })
+        defer_while_pending(found, if found.observed.assigned.is_empty() { Standing::Differs } else { Standing::Refused(Refusal::State("it is still assigned")) })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn within(provider: Provider, interface: &str, held: &str) -> bool {
+fn is_interface_prefix(provider: Provider, interface: &str, held: &str) -> bool {
     let mut parts = held.split('/');
     interface.split('/').all(|wanted| parts.next().is_some_and(|part| is_same(provider, wanted, part)))
 }
 
-fn interface<'input>(place: &Placement<'input>, provider: Provider) -> Result<Option<&'input str>, Refusal> {
+fn resolve_interface<'input>(place: &Placement<'input>, provider: Provider) -> Result<Option<&'input str>, Refusal> {
     match (place.interface, place.machine.observed.interfaces.as_slice()) {
         (None, []) => Ok(None),
         (None, [only]) => Ok(Some(&only.id)),
         (None, several) if let Ok(primary) = several.iter().filter(|held| held.primary).exactly_one() => Ok(Some(&primary.id)),
-        (Some(requested), held) if held.iter().any(|held| within(provider, &held.id, requested)) => Ok(Some(requested)),
+        (Some(requested), held) if held.iter().any(|held| is_interface_prefix(provider, &held.id, requested)) => Ok(Some(requested)),
         _ => Err(Refusal::Invalid("select one of the machine's network interfaces")),
     }
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-fn selected<'input>(place: &Placement<'input>, provider: Provider) -> Result<&'input str, ProviderError> {
-    interface(place, provider).and_then(|held| held.ok_or(Refusal::Unsupported("it has no network interface"))).map_err(|refusal| provider.refuse(&place.machine.identity.id, refusal))
+fn require_interface<'input>(place: &Placement<'input>, provider: Provider) -> Result<&'input str, ProviderError> {
+    resolve_interface(place, provider).and_then(|held| held.ok_or(Refusal::Unsupported("it has no network interface"))).map_err(|refusal| provider.refuse(&place.machine.identity.id, refusal))
 }

@@ -3,13 +3,11 @@ use std::sync::Arc;
 use itertools::Itertools;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::Location;
 use zirbana_accounts::aws::{Account, Credential, connect};
-use zirbana_accounts::aws_sdk::AccessKey;
+use zirbana_accounts::{Location, Operation, Provider, aws_sdk::AccessKey};
 use zirbana_accounts_tests::{Answers, Bytes, Internet, Outcome, Request, census, online};
 use zirbana_dns::records::{RecordSet, Ttl};
-use zirbana_dns::zones::Zone;
-use zirbana_dns::{Publication, ZoneClient};
+use zirbana_dns::{Publication, ZoneClient, zones::Zone};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -39,7 +37,7 @@ async fn account(internet: &Internet) -> Account {
     Account::new(&config.into_builder().endpoint_url(&internet.address).build(), Location::default())
 }
 
-fn stated(zone: &ZoneClient, held: &RecordSet, desired: RecordSet) -> Publication {
+fn publication(zone: &ZoneClient, held: &RecordSet, desired: RecordSet) -> Publication {
     Publication { previous: vec![held.clone()], ..Publication::new(zone.zone().clone(), Uuid::from_u128(4), vec![desired]) }
 }
 
@@ -59,8 +57,10 @@ fn an_octal_escape_is_read_and_written_as_its_octet() -> Outcome {
     online(Answers(answer), async |internet| {
         let zone = ZoneClient::open(Arc::new(account(internet).await), "example.com", Some("HELD")).await?;
         let held = RecordSet::parse(r"my\032printer._ipp._tcp.example.com", "TXT", Ttl::Seconds(300), ["\"grün\""])?;
-        assert_eq!(zone.plan(&stated(&zone, &held, held.clone()), false).await?.changes(), [], "what the zone holds is the set we published");
+        assert_eq!(zone.plan(&publication(&zone, &held, held.clone()), false).await?.changes(), [], "what the zone holds is the set we published");
         let later = held.clone().with_ttl(Ttl::Seconds(600))?;
-        Ok(zone.publish(&stated(&zone, &held, later), false).await.map(drop)?)
+        let operations = zone.publish(&publication(&zone, &held, later), false).await?;
+        assert_eq!(operations, [Operation::new(Provider::Aws, json!("/change/C1"))], "Route 53 accepted the rewritten record set");
+        Ok(())
     })
 }

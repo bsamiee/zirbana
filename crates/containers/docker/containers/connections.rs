@@ -1,15 +1,11 @@
-use core::future::ready;
 #[cfg(feature = "ssh")]
 use core::net::Ipv4Addr;
 use core::net::{IpAddr, SocketAddr};
-use core::num::NonZero;
-use core::time::Duration;
+use core::{num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, ExecConfig, HostConfig};
-use futures::FutureExt;
-use futures::future::BoxFuture;
 use ipnet::IpNet;
 use itertools::Itertools;
 use procfs_core::net::{TcpNetEntries, TcpState};
@@ -18,7 +14,9 @@ use serde_json::Value;
 use tokio::time::timeout;
 use zirbana_terminal::process::{CommandError, ExitStatus};
 
-use crate::client::{Docker, Host};
+use crate::client::Docker;
+#[cfg(feature = "ssh")]
+use crate::client::Host;
 use crate::containers::exec::Limits;
 use crate::containers::helpers::{HelperContainer, IMAGES};
 use crate::containers::ports::served;
@@ -74,29 +72,18 @@ pub(super) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Durat
 
 impl Docker {
     pub async fn with_loopback<T, E: From<DockerError>>(&self, port: NonZero<u16>, run: impl AsyncFnOnce(NonZero<u16>) -> Result<T, E>) -> Result<T, E> {
-        let (port, closing) = self.open_tunnel(port).await?;
-        let result = run(port).await;
-        closing.await;
-        result
-    }
-
-    #[cfg_attr(not(feature = "ssh"), expect(clippy::unused_async, reason = "The `ssh` feature opens a forwarded port here"))]
-    async fn open_tunnel(&self, port: NonZero<u16>) -> Result<(NonZero<u16>, BoxFuture<'static, ()>), DockerError> {
-        Ok(match self.host() {
-            #[cfg(feature = "ssh")]
-            Host::Ssh(connection) => {
-                let loopback = |number| SocketAddr::from((Ipv4Addr::LOCALHOST, number));
-                let forward = connection.forward_local(loopback(0), loopback(port.get()).into()).await.map_err(ConnectionError::from)?;
-                let local = NonZero::new(forward.address().port()).ok_or_else(|| DockerError::missing(format!("local port of the tunnel to port {port}")))?;
-                let closing = async move {
-                    if let Err(error) = forward.close().await {
-                        tracing::warn!(port = %local, error = %Report::new(&error), "a forwarded port ended in failure");
-                    }
-                };
-                (local, closing.boxed())
+        #[cfg(feature = "ssh")]
+        if let Host::Ssh(connection) = self.host() {
+            let loopback = |number| SocketAddr::from((Ipv4Addr::LOCALHOST, number));
+            let forward = connection.forward_local(loopback(0), loopback(port.get()).into()).await.map_err(|source| DockerError::from(ConnectionError::from(source)))?;
+            let local = NonZero::new(forward.address().port()).ok_or_else(|| DockerError::missing(format!("local port of the tunnel to port {port}")))?;
+            let result = run(local).await;
+            if let Err(error) = forward.close().await {
+                tracing::warn!(port = %local, error = %Report::new(&error), "a forwarded port ended in failure");
             }
-            Host::Socket(_) | Host::VirtualMachine(_) => (port, ready(()).boxed()),
-        })
+            return result;
+        }
+        run(port).await
     }
 }
 

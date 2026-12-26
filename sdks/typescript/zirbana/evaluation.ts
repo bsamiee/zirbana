@@ -10,18 +10,17 @@ import { type Declaration, declared, isRecord, mapped, shown } from '#values';
 
 type Site = readonly [file: string, line: number];
 
-type Written = { readonly value?: unknown; readonly refused?: string | undefined };
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [AUTHORSHIP]
+// --- [SOURCE_LOCATIONS]
 
 const isScript = (file: string): boolean => file.startsWith('file:') || isAbsolute(file);
 
-const called = (declaration: Declaration | undefined): Site | undefined => {
+const callSite = (declaration: Declaration | undefined): Site | undefined => {
+    if (declaration?.call === undefined) return undefined;
     const { prepareStackTrace } = Error;
     Error.prepareStackTrace = (_call, [_build, _builder, ...callers]) => callers.find((caller) => isScript(`${caller.getFileName()}`));
-    const caller = declaration?.call?.stack as NodeJS.CallSite | undefined;
+    const caller = declaration.call.stack as NodeJS.CallSite | undefined;
     Error.prepareStackTrace = prepareStackTrace;
     if (caller === undefined) return undefined;
     const [script, line, column] = [`${caller.getFileName()}`, Number(caller.getLineNumber()), Number(caller.getColumnNumber())];
@@ -33,33 +32,34 @@ const located = (site: Site | undefined): string => (site ? `${site.join(':')}: 
 
 // --- [DOCUMENT]
 
-const referred = (given: unknown, above: ReadonlyArray<unknown>): Written | undefined => {
+const resolveReference = (given: unknown, ancestors: readonly unknown[]): { readonly value?: string; readonly refused?: string } | undefined => {
     const { kind, reference } = declared(given) ?? {};
     const rows = (holder: unknown): unknown => declared(holder)?.rows?.get(kind);
-    if (kind === undefined || rows(above.at(-2)) === above.at(-1)) return undefined;
+    if (kind === undefined || rows(ancestors.at(-2)) === ancestors.at(-1)) return undefined;
     if (reference !== undefined) return { value: reference };
-    const holder = above.findLast((each) => isRecord(rows(each)));
-    const keys = Object.entries(rows(holder) ?? {}).filter(([, row]) => row === given).map(([key]) => key);
-    const refused = `${shown(given)}, which ${shown(holder)} declares ${keys.length === 0 ? 'under no key' : `as ${keys.join(' and ')}. State one of these keys`}`;
-    return holder === undefined ? undefined : keys.length === 1 ? { value: keys[0] } : { refused };
+    const holder = ancestors.findLast((each) => isRecord(rows(each)));
+    if (holder === undefined) return undefined;
+    const keys = Object.entries(rows(holder) ?? {}).flatMap(([key, row]) => row === given ? [key] : []);
+    return keys.length === 1 && keys[0] !== undefined ? { value: keys[0] }
+        : { refused: `${shown(given)}, which ${shown(holder)} declares ${keys.length === 0 ? 'under no key' : `as ${keys.join(' and ')}. State one of these keys`}` };
 };
 
-const unheld = (value: unknown, above: ReadonlyArray<unknown>): string | undefined => {
-    const isHeld =
+const jsonError = (value: unknown, ancestors: readonly unknown[]): string | undefined => {
+    const isValid =
         typeof value === 'number' ? Math.abs(value) <= Number.MAX_SAFE_INTEGER
         : typeof value === 'string' ? value.isWellFormed()
         : value === null || typeof value === 'boolean' || Array.isArray(value) || isRecord(value);
-    return above.includes(value) ? 'itself' : isHeld ? undefined : `${shown(value)}${typeof value === 'string' ? ', which is no Unicode text' : ''}`;
+    return ancestors.includes(value) ? 'itself' : isValid ? undefined : `${shown(value)}${typeof value === 'string' ? ', which is no Unicode text' : ''}`;
 };
 
-const serialized = (backend: unknown) => {
+const serialize = (backend: unknown) => {
     const positions: [path: ReadonlyArray<string | number>, ...Site][] = [];
     const refusals: string[] = [];
-    const walk = (given: unknown, path: ReadonlyArray<string | number>, above: ReadonlyArray<unknown>, site?: Site): unknown => {
-        const { value, refused } = referred(given, above) ?? { value: given, refused: unheld(given, above) };
-        const own = called(declared(value));
+    const walk = (given: unknown, path: readonly (string | number)[], ancestors: readonly unknown[], site?: Site): unknown => {
+        const { value, refused } = resolveReference(given, ancestors) ?? { value: given, refused: jsonError(given, ancestors) };
+        const own = callSite(declared(value));
         if (own !== undefined) positions.push([path, ...own]);
-        if (refused === undefined) return mapped(value, (row, key) => walk(row, [...path, key], [...above, value], own ?? site));
+        if (refused === undefined) return mapped(value, (row, key) => walk(row, [...path, key], [...ancestors, value], own ?? site));
         const place = path.map((step) => (typeof step === 'number' ? `[${step}]` : `.${step}`)).join('').slice(1);
         return refusals.push(`a backend JSON cannot hold: ${located(site)}the value at \`${place}\` holds ${refused}`);
     };
@@ -72,10 +72,10 @@ const evaluate = async (folder: string, definition: string): Promise<ReadonlyArr
     const exported = await import(pathToFileURL(resolve(definition)).href) as { readonly [name: string]: unknown };
     const { default: backend } = exported;
     const declaration = declared(backend);
-    const { refusals, ...written } = serialized(backend);
+    const { refusals, ...written } = serialize(backend);
     const refused =
         !('default' in exported) || 'module.exports' in exported ? ['no backend: it has no default export']
-        : !isRecord(backend) || (declaration?.kind ?? 'backend') !== 'backend' ? [`no backend: ${located(called(declaration))}its default export is ${shown(backend)}`]
+        : !isRecord(backend) || (declaration?.kind ?? 'backend') !== 'backend' ? [`no backend: ${located(callSite(declaration))}its default export is ${shown(backend)}`]
         : refusals;
     if (refused.length === 0) for (const [name, content] of Object.entries(written)) writeFileSync(join(folder, `${name}.json`), JSON.stringify(content));
     return refused.map((refusal) => `\`${definition}\` declares ${refusal}`);

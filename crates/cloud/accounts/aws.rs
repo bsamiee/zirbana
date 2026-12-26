@@ -2,17 +2,14 @@ use core::error;
 use std::path::Path;
 
 use async_trait::async_trait;
-use aws_config::BehaviorVersion;
-use aws_config::meta::region::RegionProviderChain;
-use aws_config::provider_config::ProviderConfig;
 use aws_config::sts::{AssumeRoleProvider, AssumeRoleProviderBuilder};
 use aws_config::web_identity_token::{self, StaticConfiguration};
+use aws_config::{BehaviorVersion, meta::region::RegionProviderChain, provider_config::ProviderConfig};
 use aws_sdk_sts::config::{Region, SharedCredentialsProvider};
 use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_async::future::pagination_stream::PaginationStream;
 use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpClient, SharedHttpConnector, http_client_fn};
-use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
-use aws_smithy_runtime_api::client::result::ConnectorError;
+use aws_smithy_runtime_api::{client::orchestrator::HttpRequest, client::result::ConnectorError};
 use aws_smithy_types_convert::stream::PaginationStreamExt;
 use aws_types::SdkConfig;
 use futures::{Stream, TryStreamExt};
@@ -20,23 +17,19 @@ use reqwest::Url;
 
 use crate::aws_sdk::{self, AccessKey};
 use crate::errors::{ProviderError, causes, is_unconnected};
-use crate::http::{look, reached, unreached};
-use crate::provider::Provider;
-use crate::resource::Location;
+use crate::http::{reachability, record_reachable, record_unreachable};
 use crate::supplier::{Cache, Scope};
 #[cfg(feature = "aws-dns")]
 use crate::{
     errors::present,
     provider::{Operation, Progress},
 };
+use crate::{provider::Provider, resource::Location};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "aws-pricing")]
 mod pricing;
-
-#[cfg(feature = "aws-pricing")]
-pub use pricing::products;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -78,8 +71,8 @@ impl Account {
 
     #[must_use]
     pub fn zone(&self, names: [Option<&str>; 2]) -> Option<String> {
-        let selected = |name: &&str| self.location.zone.as_deref() == Some(*name);
-        names.into_iter().flatten().find(selected).or(names[0]).or(names[1]).map(str::to_owned)
+        let [primary, alternate] = names;
+        alternate.filter(|name| self.location.zone.as_deref() == Some(*name)).or(primary).or(alternate).map(str::to_owned)
     }
 }
 
@@ -108,22 +101,22 @@ impl Scope for Account {
 }
 
 #[derive(Debug, Clone)]
-struct Looking(SharedHttpConnector);
+struct ReachabilityConnector(SharedHttpConnector);
 
-impl HttpConnector for Looking {
+impl HttpConnector for ReachabilityConnector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let host = Url::parse(request.uri()).map_or_default(|url| url.authority().to_owned());
         let given = |failure: ProviderError| ConnectorError::other(failure.into(), None);
-        if let Some(Err(earlier)) = look(&host) {
+        if let Some(Err(earlier)) = reachability(&host) {
             return HttpConnectorFuture::ready(Err(given(earlier)));
         }
         let is_last = request.headers().get("amz-sdk-request").is_some_and(is_last_attempt);
         let answering = self.0.call(request);
         HttpConnectorFuture::new(async move {
             match answering.await {
-                Err(failure) if is_last && !matches!(look(&host), Some(Ok(()))) && causes(&failure).any(is_unconnected) =>
-                    Err(given(unreached(Provider::Aws, &host, ProviderError::sdk(Provider::Aws, "connect")(failure)))),
-                answer => answer.inspect(|_| reached(&host)),
+                Err(failure) if is_last && !matches!(reachability(&host), Some(Ok(()))) && causes(&failure).any(is_unconnected) =>
+                    Err(given(record_unreachable(Provider::Aws, &host, ProviderError::sdk(Provider::Aws, "connect")(failure)))),
+                answer => answer.inspect(|_| record_reachable(&host)),
             }
         })
     }
@@ -155,7 +148,7 @@ pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkCon
 
 fn transport() -> SharedHttpClient {
     let shared = aws_sdk::http_client();
-    http_client_fn(move |settings, components| SharedHttpConnector::new(Looking(shared.http_connector(settings, components))))
+    http_client_fn(move |settings, components| SharedHttpConnector::new(ReachabilityConnector(shared.http_connector(settings, components))))
 }
 
 fn is_last_attempt(request: &str) -> bool {
@@ -193,3 +186,8 @@ pub fn write_error<E>(operation: &'static str) -> impl Fn(SdkError<E>) -> Provid
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
     aws_sdk::write_error(Provider::Aws, operation)
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+#[cfg(feature = "aws-pricing")]
+pub use pricing::products;

@@ -9,33 +9,28 @@ use futures::future::OptionFuture;
 use itertools::Itertools;
 use serde::Serialize;
 use serde_json::Value;
-use zirbana::environment::Environment;
-use zirbana::errors::Subject;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Addressed, Ingress, Visibility};
+use zirbana::{environment::Environment, errors::Subject};
 use zirbana_accounts::Observation;
 use zirbana_compute::machines::Machine;
-use zirbana_docker::containers::exec::Limits;
-use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::containers::ports::{PublishedPort, publish};
 use zirbana_docker::containers::{is_running, labels, name_of, ports};
 use zirbana_docker::projects::plan::{Change, Plan};
 use zirbana_docker::projects::replacement::{Handover, Retention};
 use zirbana_docker::{ContainerSpec, Docker, Label, Project, projects};
+use zirbana_docker::{containers::exec::Limits, containers::files::Upload};
 use zirbana_mesh_networks::peers::Peer;
-use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::network::private_address;
-use zirbana_placement::placement::Placement;
+use zirbana_placement::{catalog::ServiceEngine, network::private_address, placement::Placement};
 use zirbana_provisioning::graph::{DataEffect, Interruption};
-use zirbana_reverse_proxy::traefik::proxy::Switch;
-use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
 use zirbana_reverse_proxy::traefik::{Host, Proxy, Routes};
+use zirbana_reverse_proxy::{traefik::proxy::Switch, traefik::runtime::LoadedConfiguration};
 
 use super::{LOADS_WITHIN, refused};
 use crate::DeploymentError;
-use crate::changes::{Live, Standing};
+use crate::changes::{ObservedState, ResourceObservation};
 use crate::containers::{pinned, write_file};
 use crate::host::paths::RESOURCE_PREFIX;
 use crate::inventory::{demand, ssh};
@@ -233,16 +228,16 @@ impl<'deployment> Gateway<'deployment> {
         Ok(self.docker.converge_from(&self.spec(exposure, public), observed).await?)
     }
 
-    pub(crate) fn planned(&self, observed: &projects::Observation, exposure: &Exposure, public: Option<&Ingress>) -> Result<Live, DeploymentError> {
+    pub(crate) fn planned(&self, observed: &projects::Observation, exposure: &Exposure, public: Option<&Ingress>) -> Result<ResourceObservation, DeploymentError> {
         let plan = Plan::new(self.project, &[self.spec(exposure, public)], &[], observed)?;
         let replacing = plan.steps.into_iter().find_map(|step| if let Change::Install(members) = step.change { Some(members) } else { None });
-        let (standing, interruption) = match (self.held(observed), replacing) {
-            (None, _) => (Standing::Absent, Interruption::None),
-            (Some(held), _) if !is_running(held) => (Standing::Differs(BTreeSet::from(["State.Status".to_owned()])), Interruption::None),
-            (Some(_), Some(members)) => (Standing::Differs(members.iter().flat_map(|member| &member.reasons).map(ToString::to_string).collect()), Interruption::Service),
-            (Some(_), None) => (Standing::Same, Interruption::None),
+        let (status, interruption) = match (self.held(observed), replacing) {
+            (None, _) => (ObservedState::Absent, Interruption::None),
+            (Some(held), _) if !is_running(held) => (ObservedState::Differs(BTreeSet::from(["State.Status".to_owned()])), Interruption::None),
+            (Some(_), Some(members)) => (ObservedState::Differs(members.iter().flat_map(|member| &member.reasons).map(ToString::to_string).collect()), Interruption::Service),
+            (Some(_), None) => (ObservedState::Same, Interruption::None),
         };
-        Ok(Live { standing, effects: (interruption, DataEffect::Retained), shown: Value::Null })
+        Ok(ResourceObservation { status, effects: (interruption, DataEffect::Retained), shown: Value::Null })
     }
 
     fn spec(&self, Exposure { public: addresses, private, .. }: &Exposure, public: Option<&Ingress>) -> ContainerSpec {

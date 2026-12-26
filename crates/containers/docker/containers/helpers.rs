@@ -1,11 +1,9 @@
-use core::pin::Pin;
-use core::sync::SyncView;
+use core::{pin::Pin, sync::SyncView};
 use std::sync::LazyLock;
 
-use bollard::container::AttachContainerResults;
-use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ExecConfig, HostConfig};
 use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions};
+use bollard::{container::AttachContainerResults, errors::Error};
 use oci_spec::image::Platform;
 use serde::Deserialize;
 use tokio::io::AsyncWrite;
@@ -14,14 +12,13 @@ use zirbana_terminal::process::CommandOutput;
 
 use crate::client::Docker;
 use crate::containers::exec::{Attached, Limits};
-use crate::containers::health::unchecked;
-use crate::errors::DockerError;
 use crate::projects::{Namespace, Project, warn};
+use crate::{containers::health::unchecked, errors::DockerError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 #[expect(clippy::expect_used, reason = "The bundled TOML names each image by digest")]
-pub static IMAGES: LazyLock<Images> = LazyLock::new(|| toml::from_str(include_str!("../images.toml")).expect("pinned helper images"));
+pub static IMAGES: LazyLock<Images> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("pinned helper images"));
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,7 +40,7 @@ impl HelperContainer {
     pub async fn start(docker: &Docker, namespace: &Namespace, body: ContainerCreateBody, platform: Option<&Platform>) -> Result<Self, DockerError> {
         let body = ContainerCreateBody { entrypoint: Some(vec!["cat".to_owned()]), labels: Some(Project::helper(namespace.clone()).labels()), ..body };
         let options = CreateContainerOptions { platform: platform.map_or_default(|platform| platforms::display(platform).to_string()), ..CreateContainerOptions::default() };
-        let Attached { id, input, output: _ } = docker.start_held(options, body).await?;
+        let Attached { id, input, .. } = docker.start_attached(options, body).await?;
         Ok(Self { docker: docker.clone(), id, _input: SyncView::new(input) })
     }
 
@@ -75,11 +72,11 @@ impl HelperContainer {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
-    pub(crate) async fn start_held(&self, options: CreateContainerOptions, body: ContainerCreateBody) -> Result<Attached, DockerError> {
+    pub(crate) async fn start_attached(&self, options: CreateContainerOptions, body: ContainerCreateBody) -> Result<Attached, DockerError> {
         let host = HostConfig { auto_remove: Some(true), ..body.host_config.unwrap_or_default() };
         let body =
             ContainerCreateBody { attach_stdin: Some(true), open_stdin: Some(true), stdin_once: Some(true), stop_timeout: Some(0), healthcheck: Some(unchecked()), host_config: Some(host), ..body };
-        let (docker, own) = (self.clone(), self.unfenced());
+        let (docker, cleanup) = (self.clone(), self.unfenced());
         let starting = async move {
             let image = body.image.clone().unwrap_or_default();
             loop {
@@ -93,8 +90,8 @@ impl Docker {
                 };
                 match started.await {
                     Ok(AttachContainerResults { input, output }) => break Ok(Attached { id, input, output }),
-                    Err(failure) if was_removed(&id, &failure) => own.remove(&id).await?,
-                    Err(failure) => break DockerError::cleaned(Err(failure), own.remove(&id).await),
+                    Err(failure) if was_removed(&id, &failure) => cleanup.remove(&id).await?,
+                    Err(failure) => break DockerError::cleaned(Err(failure), cleanup.remove(&id).await),
                 }
             }
         };

@@ -4,14 +4,13 @@ use itertools::Itertools;
 use reqwest::Method;
 use serde::Deserialize;
 use url::Host;
-use zirbana_accounts::cloudflare::Client;
-use zirbana_accounts::{Provider, ProviderError, Refusal};
+use zirbana_accounts::{Provider, ProviderError, Refusal, cloudflare::Client};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct Pack {
-    hosts: BTreeSet<String>,
+struct CertificatePack {
+    hosts: Vec<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -26,14 +25,17 @@ pub(crate) fn hostname(name: &str) -> Result<String, ProviderError> {
 
 pub async fn check_certificate(client: &Client, (zone, domain): (&str, &str), host: &str) -> Result<(), ProviderError> {
     let (apex, name) = (hostname(domain)?, hostname(host)?);
-    let parent = name.split_once('.').map(|(_, parent)| parent);
-    if name == apex || parent == Some(apex.as_str()) {
-        return Ok(());
+    match name.split_once('.').map(|(_, parent)| parent) {
+        parent if name == apex || parent == Some(apex.as_str()) => Ok(()),
+        parent => {
+            let packs = client.list::<CertificatePack>(|| client.request(Method::GET, ["zones", zone, "ssl", "certificate_packs"])).await;
+            let packs = packs.map_err(ProviderError::unread(format_args!("the certificate of {host}, for which its token needs `SSL and Certificates Read`,")))?;
+            let hosts = packs.into_iter().flat_map(|pack| pack.hosts).collect::<BTreeSet<_>>();
+            let is_covered = hosts.contains(&name) || parent.is_some_and(|suffix| hosts.contains(&format!("*.{suffix}")));
+            is_covered.ok_or_else(|| {
+                let names = if hosts.is_empty() { "nothing".to_owned() } else { hosts.iter().join(", ") };
+                Provider::Cloudflare.refuse(format_args!("{host} beside certificates for {names}"), Refusal::Unsupported("none of them covers it, and visitors get a TLS error"))
+            })
+        }
     }
-    let packs = client.list::<Pack>(|| client.request(Method::GET, ["zones", zone, "ssl", "certificate_packs"])).await;
-    let packs = packs.map_err(ProviderError::unread(format_args!("the certificate of {host}, for which its token needs `SSL and Certificates Read`,")))?;
-    let held = packs.into_iter().flat_map(|pack| pack.hosts).collect::<BTreeSet<_>>();
-    let is_covered = held.contains(&name) || held.iter().any(|held| held.strip_prefix("*.").is_some_and(|below| parent == Some(below)));
-    let covered = || if held.is_empty() { "nothing".to_owned() } else { held.iter().join(", ") };
-    is_covered.ok_or_else(|| Provider::Cloudflare.refuse(format_args!("{host} beside certificates for {}", covered()), Refusal::Unsupported("none of them covers it, and visitors get a TLS error")))
 }

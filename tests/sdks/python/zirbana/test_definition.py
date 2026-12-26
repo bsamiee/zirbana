@@ -7,12 +7,13 @@ import sys
 from textwrap import dedent
 import pytest
 
-# --- [OPERATIONS] -----------------------------------------------------------------------
+# --- [FIXTURES] -------------------------------------------------------------------------
 
 
-def run(project: Path, *command: str) -> tuple[int, str, str]:
-    """Run Python in a project and return its status and both output streams."""
-    result = subprocess.run((sys.executable, *command), cwd=project, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=60, check=False)
+def run(project: Path, output: Path | None = None) -> tuple[int, str, str]:
+    """Run a definition directly or write its document with the evaluator."""
+    arguments = () if output is None else ("-m", "zirbana.evaluation", str(output))
+    result = subprocess.run((sys.executable, *arguments, "backend.py"), cwd=project, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=60, check=False)
     return result.returncode, result.stdout, result.stderr
 
 
@@ -55,7 +56,7 @@ def test_a_definition_is_an_ordinary_module_of_its_project(tmp_path: Path, monke
     )
     before = set(tmp_path.rglob("*"))
 
-    assert run(tmp_path, "-m", "zirbana.evaluation", str(written), "backend.py") == (0, "draft\n", "")
+    assert run(tmp_path, written) == (0, "draft\n", "")
     assert set(tmp_path.rglob("*")) == before | {written / "document.json", written / "positions.json"}
     document = json.loads((written / "document.json").read_bytes())
     assert document["local"] == {"daemons": [{"id": "daemon:net", "command": ["net"], "env": {"MODE": ""}}, {"id": "daemon:sync", "command": ["sync"], "after": ["daemon:net"]}]}
@@ -66,7 +67,7 @@ def test_a_definition_is_an_ordinary_module_of_its_project(tmp_path: Path, monke
 def test_a_module_that_exports_no_backend_is_told_what_to_export(tmp_path: Path, source: str) -> None:
     """Refuse every value but the one `backend(...)` returns."""
     (tmp_path / "backend.py").write_text(source, encoding="utf-8")
-    status, printed, refusal = run(tmp_path, "-m", "zirbana.evaluation", str(tmp_path), "backend.py")
+    status, printed, refusal = run(tmp_path, tmp_path)
 
     assert (status, printed) == (1, "")
     assert "`backend.py` must export `project`" in refusal
@@ -85,7 +86,7 @@ def test_a_failing_definition_ends_as_python_ends_it(tmp_path: Path, source: str
     """Keep the status, the output and the traceback of the team's own code."""
     (tmp_path / "parts.py").write_text("def publish():\n    raise RuntimeError('export failed')\n", encoding="utf-8")
     (tmp_path / "backend.py").write_text(source, encoding="utf-8")
-    evaluated = run(tmp_path, "-m", "zirbana.evaluation", str(tmp_path), "backend.py")
+    evaluated = run(tmp_path, tmp_path)
 
-    assert evaluated == run(tmp_path, "backend.py")
+    assert evaluated == run(tmp_path)
     assert evaluated[0] == status

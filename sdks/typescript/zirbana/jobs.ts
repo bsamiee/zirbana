@@ -153,9 +153,9 @@ export interface SubscribeOptions extends WorkerOptions {
     readonly from?: 'start' | 'end' | number | undefined;
 }
 
-// --- [LINES]
+// --- [PROTOCOL]
 
-interface Delivered extends Pick<Job<never>, 'id' | 'delivery' | 'attempt' | 'position' | 'headers' | 'payload'> {
+interface Delivery<Message> extends Pick<Job<Message>, 'id' | 'delivery' | 'attempt' | 'position' | 'headers' | 'payload'> {
     readonly enqueued: string;
 }
 
@@ -166,8 +166,8 @@ interface Answer {
     readonly reason?: string;
 }
 
-interface Line {
-    readonly work?: Delivered;
+interface WorkerMessage<Message> {
+    readonly work?: Delivery<Message>;
     readonly recorded?: Answer;
     readonly cancel?: { readonly delivery: string; readonly reason: string };
     readonly refused?: Answer;
@@ -177,15 +177,15 @@ interface Line {
 
 // --- [ENCODING]
 
-const exact = (_key: string, value: unknown): unknown => {
-    if (typeof value === 'number' && !(Number.isInteger(value) ? Number.isSafeInteger(value) : Number.isFinite(value))) {
+const encodeNumber = (_key: string, value: unknown): unknown => {
+    if (typeof value === 'number' && (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER)) {
         throw new RangeError(`JSON cannot hold ${value} exactly. State a finite number, and a bigint outside the safe integers`);
     }
     return typeof value === 'bigint' ? JSON.rawJSON(String(value)) : value;
 };
 
-const recordable = (value: unknown): unknown =>
-    (JSON.parse(JSON.stringify([value], exact), (_key, held: unknown, { source = '' }) => (typeof held === 'number' ? JSON.rawJSON(source) : held)) as [unknown])[0];
+const encodeResult = (value: unknown): unknown =>
+    (JSON.parse(JSON.stringify([value], encodeNumber), (_key, held: unknown, { source = '' }) => (typeof held === 'number' ? JSON.rawJSON(source) : held)) as [unknown])[0];
 
 const explained = (error: unknown): string => {
     const causes = new Set([error]);
@@ -209,7 +209,7 @@ let loaded: ReturnType<typeof load> | undefined;
 
 const telemetry = () => (loaded ??= load());
 
-const traced = async (handler: Handler<never>): Promise<Handler<never>> => {
+const traced = async <Message>(handler: Handler<Message>): Promise<Handler<Message>> => {
     const found = await telemetry();
     if (found === null) return handler;
     const { context, propagation, ROOT_CONTEXT } = found;
@@ -233,7 +233,7 @@ export const send = async <Message extends Payload = Payload>(
     payload: NoInfer<Message>,
     { key, delay, headers }: SendOptions = {},
 ): Promise<SendReceipt> => {
-    const message = JSON.stringify(payload, exact);
+    const message = JSON.stringify(payload, encodeNumber);
     const trace = {};
     const found = await telemetry();
     found?.propagation.inject(found.context.active(), trace);
@@ -245,7 +245,7 @@ export const send = async <Message extends Payload = Payload>(
 
 /** Resume the jobs of a queue that wait for this name, now or later, and return how many woke. The first signal of a name stands, and a queue in another database counts none. */
 export const signal = async (transaction: Transaction, queue: QueueProducer<never> | QueueReceiver<unknown>, name: string, payload: Payload = null): Promise<number> =>
-    Number(await selected(transaction, 'SELECT jobs.signal($1, $2, $3::text::json)', [queue.name, name, JSON.stringify(payload, exact)]));
+    Number(await selected(transaction, 'SELECT jobs.signal($1, $2, $3::text::json)', [queue.name, name, JSON.stringify(payload, encodeNumber)]));
 
 // --- [ATTEMPTS]
 
@@ -256,64 +256,60 @@ const settlement = (answer: unknown) => {
         : undefined;
 };
 
-const attempted = (queue: string, delivered: Delivered, handler: Handler<never>, write: (message: unknown) => void) => {
+const startAttempt = <Message>(queue: string, delivered: Delivery<Message>, handler: Handler<Message>, write: (message: unknown) => void) => {
     const { headers, payload, ...entry } = { ...delivered, enqueued: new Date(delivered.enqueued) };
     const { id, delivery, attempt } = entry;
     const controller = new AbortController();
-    const { signal: over } = controller;
-    const performing = new AsyncLocalStorage<number>();
-    const answers = new Map<number, PromiseWithResolvers<Answer>>();
+    const parentStep = new AsyncLocalStorage<number>();
+    const pending = new Map<number, PromiseWithResolvers<Answer>>();
     const calls: Promise<unknown>[] = [];
 
-    const ask = async (call: { readonly request: number; readonly result?: unknown }): Promise<Answer> => {
-        over.throwIfAborted();
-        const asked = Promise.withResolvers<Answer>();
-        answers.set(call.request, asked);
-        write({ ask: call });
-        const answer = await asked.promise;
-        if (answer.reason !== undefined) throw new Error(answer.reason);
-        return answer;
-    };
-    const perform = async (request: number, operation: object, { delay, effect }: { delay?: Duration; effect?: () => unknown }): Promise<unknown> => {
-        const call = { delivery, request, within: performing.getStore(), operation, delay };
-        try {
-            const recorded = await ask(call);
-            if ('result' in recorded || effect === undefined) return recorded.result;
-            return (await ask({ ...call, result: recordable(await performing.run(request, effect)) })).result;
-        } catch (error) {
-            if (!over.aborted) write({ failed: { delivery, request, reason: explained(error).toWellFormed() } });
+    const call = (kind: 'step' | 'sleep' | 'wait', name: string, { delay, effect }: { delay?: Duration; effect?: () => unknown }): Promise<unknown> => {
+        const request = calls.length + 1;
+        const within = parentStep.getStore();
+        const ask = async (result?: unknown): Promise<Answer> => {
+            controller.signal.throwIfAborted();
+            const reply = Promise.withResolvers<Answer>();
+            pending.set(request, reply);
+            write({ ask: { delivery, request, within, operation: { kind, name }, delay, result } });
+            const answer = await reply.promise;
+            pending.delete(request);
+            if (answer.reason !== undefined) throw new Error(answer.reason);
+            return answer;
+        };
+        const result = ask().then(async (recorded) =>
+            'result' in recorded || effect === undefined ? recorded.result : (await ask(encodeResult(await parentStep.run(request, effect)))).result,
+        ).catch((error: unknown) => {
+            if (!controller.signal.aborted) write({ failed: { delivery, request, reason: explained(error).toWellFormed() } });
             throw error;
-        }
-    };
-    const called = (kind: 'step' | 'sleep' | 'wait', name: string, terms: Parameters<typeof perform>[2]): Promise<unknown> => {
-        const performed = perform(calls.length + 1, { kind, name }, terms);
-        calls.push(performed.then(() => null, () => null));
-        return performed;
+        });
+        calls.push(result.then(() => null, () => null));
+        return result;
     };
     const methods = {
-        step: <Result>(name: string, effect: () => Result | PromiseLike<Result>) => called('step', name, { effect }) as Promise<Recorded<Result>>,
-        sleep: async (duration: Duration) => { await called('sleep', 'sleep', { delay: duration }); },
-        wait: (name: string, { timeout }: { readonly timeout: Duration }) => called('wait', name, { delay: timeout }) as ReturnType<Job['wait']>,
+        step: <Result>(name: string, effect: () => Result | PromiseLike<Result>) => call('step', name, { effect }) as Promise<Recorded<Result>>,
+        sleep: async (duration: Duration) => { await call('sleep', 'sleep', { delay: duration }); },
+        wait: (name: string, { timeout }: { readonly timeout: Duration }) => call('wait', name, { delay: timeout }) as ReturnType<Job['wait']>,
         toJSON: () => entry,
         [inspect.custom]: () => entry,
     };
-    const job: Job<never> = Object.assign(Object.create(methods) as typeof methods, entry, { headers, payload });
+    const job: Job<Message> = Object.assign(Object.create(methods) as typeof methods, entry, { headers, payload });
 
     const settle = async (): Promise<void> => {
-        const stated = await Promise.try(handler, job, over).then(settlement, (error: unknown) => {
-            if (over.aborted && (error === over.reason || (Error.isError(error) && error.name === 'AbortError'))) return settlement({ retry: {} });
+        const stated = await Promise.try(handler, job, controller.signal).then(settlement, (error: unknown) => {
+            if (controller.signal.aborted && (error === controller.signal.reason || (Error.isError(error) && error.name === 'AbortError'))) return settlement({ retry: {} });
             console.error(`Job ${id} attempt ${attempt} of ${queue} failed:`, error);
             return settlement({ retry: { reason: explained(error) } });
         });
         await Promise.all(calls);
-        write({ complete: { id, delivery, outcome: stated ?? (over.aborted ? settlement({ retry: {} }) : 'completed') } });
+        write({ complete: { id, delivery, outcome: stated ?? (controller.signal.aborted ? settlement({ retry: {} }) : 'completed') } });
     };
     return {
         settled: settle(),
-        answer: (answer: Answer): void => { answers.get(answer.request)?.resolve(answer); },
+        answer: (answer: Answer): void => { pending.get(answer.request)?.resolve(answer); },
         cancel: (reason: string): void => {
             controller.abort(reason);
-            if (reason !== 'suspended') answers.forEach(({ reject }) => { reject(over.reason); });
+            if (reason !== 'suspended') pending.forEach(({ reject }) => { reject(controller.signal.reason); });
         },
     };
 };
@@ -322,54 +318,48 @@ const attempted = (queue: string, delivered: Delivered, handler: Handler<never>,
 
 const drains = new Set<() => void>();
 
-const listen = (): void => {
-    for (const event of ['SIGTERM', 'SIGINT']) {
-        process.off(event, drainAll);
-        if (drains.size > 0) process.on(event, drainAll);
-    }
-};
+const removeListeners = (): void => { process.off('SIGTERM', drainAll).off('SIGINT', drainAll); };
 
 const drainAll = (): void => {
-    const asked = [...drains];
+    const workers = [...drains];
     drains.clear();
-    listen();
-    for (const drain of asked) drain();
+    removeListeners();
+    for (const drain of workers) drain();
 };
 
-const signalled = (drain: () => void): Disposable => {
+const onShutdown = (drain: () => void): Disposable => {
+    if (drains.size === 0) process.on('SIGTERM', drainAll).on('SIGINT', drainAll);
     drains.add(drain);
-    listen();
     return {
-        [Symbol.dispose]: () => {
-            drains.delete(drain);
-            listen();
+        [Symbol.dispose]() {
+            if (drains.delete(drain) && drains.size === 0) removeListeners();
         },
     };
 };
 
-const run = async (
+const run = async <Message>(
     { url, poolUrl, name }: Pick<QueueReceiver, 'url' | 'poolUrl' | 'name'>,
-    handler: Handler<never>,
+    handler: Handler<Message>,
     { engine = new Engine(), signal: stop, slots, grace, ...worker }: WorkOptions,
     group?: object,
 ): Promise<void> => {
     if (stop?.aborted === true) return;
-    const { child, closed, messages, send: write } = await exchange(engine, 'work')
+    const { child, closed, messages, write } = await exchange(engine, 'work')
         .catch((cause: unknown) => { throw new Error(`The worker of ${name} could not start: ${explained(cause)}`, { cause }); });
     write({ protocol, source: { url, pool_url: poolUrl, name, group }, slots, worker: { ...worker, grace_period: grace } });
 
     const drain = (): void => { write('shutdown'); };
-    using _stopping = stop === undefined ? signalled(drain) : addAbortListener(stop, drain);
+    using _stopping = stop === undefined ? onShutdown(drain) : addAbortListener(stop, drain);
 
-    const running = new Map<string, ReturnType<typeof attempted>>();
+    const running = new Map<string, ReturnType<typeof startAttempt>>();
     const receive = async (): Promise<'shutdown' | 'lost'> => {
         const handle = await traced(handler);
         for await (const message of messages) {
             if (message === 'shutdown') return message;
-            const { work: delivered, recorded, refused, cancel } = { ...message as Line };
+            const { work: delivered, recorded, refused, cancel } = { ...message as WorkerMessage<Message> };
             const answer = recorded ?? refused;
             if (delivered) {
-                const attempt = attempted(name, delivered, handle, write);
+                const attempt = startAttempt(name, delivered, handle, write);
                 running.set(delivered.delivery, attempt);
                 void attempt.settled.then(() => running.delete(delivered.delivery));
             } else if (answer) running.get(answer.delivery)?.answer(answer);

@@ -1,7 +1,4 @@
-use core::fmt;
-use core::marker::ConstParamTy;
-use core::num::NonZero;
-use core::str::FromStr;
+use core::{fmt, marker::ConstParamTy, num::NonZero, str::FromStr};
 
 use ipnet::IpNet;
 use itertools::Itertools;
@@ -10,7 +7,7 @@ use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use uuid::Uuid;
 
-use crate::errors::{InvalidValue, led};
+use crate::errors::{InvalidValue, prefixed};
 use crate::names::{Domain, Key, Label, NAME, Name, domain};
 use crate::schema::{Annotation, record};
 
@@ -68,7 +65,7 @@ segments! {
 }
 
 impl fmt::Display for Segment {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}{}", Kind::from(self), led(":", self.name())) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}{}", Kind::from(self), prefixed(":", self.name())) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
@@ -139,7 +136,7 @@ impl Kind {
 
     const fn extent(self) -> &'static str { if self.spans_environments() { "the backend" } else { "its environment" } }
 
-    fn exception(self) -> impl fmt::Display { led(" other than ", self.reserved().map(|word| format!("`{word}`"))) }
+    fn exception(self) -> impl fmt::Display { prefixed(" other than ", self.reserved().map(|word| format!("`{word}`"))) }
 }
 
 macro_rules! field {
@@ -152,7 +149,7 @@ macro_rules! field {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = format!("Unique {KIND} name within {}{}. The document writes it as `{KIND}:<name>`.", KIND.extent(), KIND.exception()))]
 #[schemars(with = "String", rename = "Id_{KIND}", transform = Annotation::Kind { word: &KIND.to_string(), part: field!(Self, name) })]
-#[schemars(extend("pattern" = format!("^{KIND}:{}{NAME}$", led("", KIND.reserved().map(|word| format!("(?!{word}$)")))), "maxLength" = KIND.to_string().len() + 64))]
+#[schemars(extend("pattern" = format!("^{KIND}:{}{NAME}$", prefixed("", KIND.reserved().map(|word| format!("(?!{word}$)")))), "maxLength" = KIND.to_string().len() + 64))]
 #[display("{KIND}:{name}")]
 pub struct Id<const KIND: Kind> {
     name: Name,

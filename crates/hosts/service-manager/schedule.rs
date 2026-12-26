@@ -11,9 +11,8 @@ use nonempty_collections::NEVec;
 use sha2::{Digest, Sha256};
 
 use crate::errors::{ServiceError, duration};
-use crate::manager::ServiceManager;
-use crate::service::grouped;
 use crate::supervision::{Field, Period};
+use crate::{manager::ServiceManager, service::grouped};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -34,16 +33,15 @@ pub enum Timing {
 }
 
 impl Timing {
-    pub(crate) fn rows<Rows>(&self, manager: &ServiceManager, name: &str, stated: impl Fn(Recurrence) -> Option<Rows>) -> Result<BTreeSet<Rows::Item>, ServiceError>
-    where Rows: IntoIterator<Item: Ord> {
-        let events = match self {
-            Self::Calendar { patterns, .. } => patterns.iter().map(|cron| (cron.to_string(), Recurrence::of(cron))).collect(),
-            Self::Interval(period) => vec![(duration((*period).into()), Some(Recurrence::every(name, *period)))],
+    pub(crate) fn calendar_entries<Entries>(&self, manager: &ServiceManager, name: &str, entry: impl Fn(Recurrence) -> Option<Entries>) -> Result<BTreeSet<Entries::Item>, ServiceError>
+    where Entries: IntoIterator<Item: Ord> {
+        let render = |recurrences: Vec<Recurrence>| recurrences.into_iter().map(&entry).collect::<Option<Vec<_>>>();
+        let (entries, unsupported): (Vec<_>, Vec<_>) = match self {
+            Self::Calendar { patterns, .. } => patterns.iter().map(|cron| Recurrence::from_cron(cron).and_then(render).ok_or_else(|| cron.to_string())).partition_result(),
+            Self::Interval(period) => iter::once(render(Recurrence::fixed_interval(name, *period)).ok_or_else(|| duration((*period).into()))).partition_result(),
         };
-        let lowered = |recurrences: Vec<Recurrence>| recurrences.into_iter().map(&stated).collect::<Option<Vec<_>>>();
-        let (rows, unsupported): (Vec<_>, Vec<_>) = events.into_iter().map(|(text, held)| held.and_then(lowered).ok_or(text)).partition_result();
         unsupported.is_empty().ok_or_else(|| manager.unsupported(name, Field::Schedule, unsupported.join(", ")))?;
-        Ok(rows.into_iter().flatten().flatten().collect())
+        Ok(entries.into_iter().flatten().flatten().collect())
     }
 }
 
@@ -60,7 +58,7 @@ pub(crate) struct Recurrence {
 }
 
 impl Recurrence {
-    fn of(Cron { pattern }: &Cron) -> Option<Vec<Self>> {
+    fn from_cron(Cron { pattern }: &Cron) -> Option<Vec<Self>> {
         const YEARS: RangeInclusive<u16> = 1_970..=2_199;
         let CronPattern { seconds, minutes, hours, months, years, .. } = pattern;
         let is_leap = |year: u16| is_leap_year(year.into());
@@ -70,23 +68,23 @@ impl Recurrence {
             let matched = pattern.day_match(year.into(), month.into(), day.into(), Weekday::from_days_from_sunday(weekday.into())).ok()?;
             let length = u16::try_from(days_in_month(year.into(), month.into())).ok()?;
             let places = [
-                (Anchor { .. }, day),
-                (Anchor { month: Some(month), .. }, day),
-                (Anchor { from_end: true, .. }, length + 1 - day),
-                (Anchor { month: Some(month), leap: Some(is_leap(year)), .. }, day),
+                (DayOfMonthRule { .. }, day),
+                (DayOfMonthRule { month: Some(month), .. }, day),
+                (DayOfMonthRule { from_end: true, .. }, length + 1 - day),
+                (DayOfMonthRule { month: Some(month), leap: Some(is_leap(year)), .. }, day),
             ];
             Some((matched, places.map(|(anchor, place)| (anchor, place, weekday))))
         });
-        let (held, missed): (Vec<_>, Vec<_>) = dates.partition_map(|(matched, places)| if matched { Either::Left(places) } else { Either::Right(places) });
-        let missed = missed.into_iter().flatten().collect::<BTreeSet<_>>();
+        let (matching, excluded): (Vec<_>, Vec<_>) = dates.partition_map(|(matched, places)| if matched { Either::Left(places) } else { Either::Right(places) });
+        let excluded = excluded.into_iter().flatten().collect::<BTreeSet<_>>();
         let places = iter::chain((0..3).map(|anchor| anchor..=anchor), iter::once(0..=3))
-            .find_map(|anchors| held.iter().map(|date| date.get(anchors.clone())?.iter().find(|&place| !missed.contains(place))).collect::<Option<BTreeSet<_>>>())?;
-        let longest = iter::chain(held.iter().flatten(), &missed).map(|&(_, day, _)| day).max()?;
+            .find_map(|candidates| matching.iter().map(|date| date.get(candidates.clone())?.iter().find(|&place| !excluded.contains(place))).collect::<Option<BTreeSet<_>>>())?;
+        let longest = iter::chain(matching.iter().flatten(), &excluded).map(|&(_, day, _)| day).max()?;
         let days = grouped::<_, _, BTreeSet<_>>(places.into_iter().map(|&(anchor, day, weekday)| ((anchor, day), [weekday])));
         let rows = grouped::<_, _, BTreeSet<_>>(days.iter().map(|(&(anchor, _), weekdays)| {
             let shared = days.iter().filter(|((other, _), on)| *other == anchor && on.is_superset(weekdays)).map(|(&(_, day), _)| day);
             let span = restricted(shared.collect(), 1..=longest);
-            let Anchor { month, leap, from_end } = anchor;
+            let DayOfMonthRule { month, leap, from_end } = anchor;
             ((leap, from_end && !span.is_empty(), span, weekdays), month.map_or_else(|| months.clone(), |month| vec![month]))
         }));
         let [hours, minutes, seconds] = [hours, minutes, seconds].map(|unit| restricted(unit.values(), unit.min..=unit.max));
@@ -102,7 +100,7 @@ impl Recurrence {
         Some(recurrences.collect::<Vec<_>>()).filter(|recurrences| !recurrences.is_empty())
     }
 
-    fn every(name: &str, period: Period) -> Vec<Self> {
+    fn fixed_interval(name: &str, period: Period) -> Vec<Self> {
         let step = period.minutes();
         let [first, second, ..] = Sha256::digest(name.as_bytes()).0;
         let slots = (u16::from_be_bytes([first, second]) % step..Period::WEEK).step_by(step.into());
@@ -121,7 +119,7 @@ impl Recurrence {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Anchor {
+struct DayOfMonthRule {
     month: Option<u16> = None,
     leap: Option<bool> = None,
     from_end: bool = false,

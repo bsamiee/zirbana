@@ -163,12 +163,12 @@ impl Object {
         kept.map_or(Some(Fate::Replaced), |_| desired.alter.as_ref().map(|_| Fate::Altered))
     }
 
-    fn extended_by(&self, desired: &Self) -> Option<Vec<String>> {
+    fn extended_by(&self, desired: &Self) -> Option<impl Iterator<Item = String>> {
         let kept = desired.labels.iter().filter(|label| self.labels.contains(label)).eq(&self.labels);
         let first = self.labels.first().map(|label| format!("BEFORE {label}"));
         let places = first.into_iter().chain(desired.labels.iter().map(|label| format!("AFTER {label}")));
-        let added = desired.labels.iter().zip(places).filter(|(label, _)| !self.labels.contains(label)).map(|(label, place)| format!("{}{label} {place}", desired.extend));
-        (kept && !self.labels.is_empty() && self.labels.len() < desired.labels.len()).then(|| added.collect())
+        let added = desired.labels.iter().zip(places).filter(move |(label, _)| !self.labels.contains(label)).map(move |(label, place)| format!("{}{label} {place}", desired.extend));
+        (kept && !self.labels.is_empty() && self.labels.len() < desired.labels.len()).then_some(added)
     }
 
     fn passes(&self, desired: &Self) -> bool { self.position.zip(desired.bounds).is_some_and(|(position, [least, most])| !(least..=most).contains(&position)) }
@@ -186,8 +186,13 @@ impl Catalog {
     pub(crate) fn compared(&self) -> impl Iterator<Item = String> { self.objects.iter().map(|(id, object)| format!("{id}\0{:?}\0{}", object.origin, object.stated())) }
 
     pub(crate) fn columns(&self, table: &str) -> impl Iterator<Item = (&str, &str)> {
-        let columns = self.objects.iter().filter(|(id, _)| id.starts_with("column ")).filter_map(|(_, held)| Some((held.path.rsplitn(3, '.').collect::<Vec<_>>(), held.definition.as_deref()?)));
-        columns.filter_map(move |(path, definition)| matches!(path[..], [_, held, _] if held == table).then_some((path.first().copied()?, definition)))
+        self.objects.iter().filter(|(id, _)| id.starts_with("column ")).filter_map(move |(_, object)| {
+            let mut parts = object.path.rsplitn(3, '.');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(column), Some(relation), Some(_)) if relation == table => Some((column, object.definition.as_deref()?)),
+                _ => None,
+            }
+        })
     }
 
     pub(crate) fn offline(self) -> Self {
@@ -237,7 +242,7 @@ impl<'schema> Comparison<'schema> {
         let mut compared = Self { live, desired, dependents, fates: fates.collect() };
         let mut disturbed = compared.fates.keys().copied().filter(|id| compared.leaves(id) || compared.converts(id)).collect::<Vec<_>>();
         while let Some(id) = disturbed.pop() {
-            for dependent in compared.dependents.get(id).cloned().into_iter().flatten() {
+            for dependent in compared.dependents.get(id).into_iter().flatten().copied() {
                 let held = &live[dependent];
                 let is_within = held.parent.as_deref() == Some(id);
                 let is_released = compared.converts(dependent) && !desired[dependent].needs.contains(id);

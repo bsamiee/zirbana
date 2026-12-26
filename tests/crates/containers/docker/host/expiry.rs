@@ -1,5 +1,4 @@
-use core::assert_matches;
-use core::net::Ipv4Addr;
+use core::{assert_matches, net::Ipv4Addr};
 use std::collections::BTreeSet;
 
 use jiff::{SignedDuration, Timestamp};
@@ -10,7 +9,7 @@ use zirbana_docker::containers::name_of;
 use zirbana_docker::expiry::{Deadline, Lifetime, ended_lifetime};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Owner, Project};
 
-use crate::{BOUND, Outcome, PORT, echoed, echoing, engine, port, project, refusal, remove_expired, shell, shown, stated};
+use crate::{BOUND, Outcome, PORT, echoed, echoing, engine, port, project, refusal, remove_expired, shell, shown, with_settings};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -30,7 +29,7 @@ async fn names(engine: &Docker, project: &Project) -> Outcome<BTreeSet<String>> 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_sweep_removes_what_is_past_its_deadline_and_reports_the_record_it_cannot_read() -> Outcome<()> {
+async fn a_sweep_removes_expired_containers_and_reports_malformed_deadlines() -> Outcome<()> {
     let (engine, project, home) = (engine()?, project("expiry")?, TempDir::new()?);
     let now = Timestamp::now();
     let [before, after] = [now - HOUR, now + HOUR];
@@ -60,11 +59,11 @@ async fn a_sweep_removes_what_is_past_its_deadline_and_reports_the_record_it_can
 }
 
 #[tokio::test]
-async fn a_container_is_kept_while_clients_connect_whichever_home_sweeps_and_goes_once_none_did() -> Outcome<()> {
+async fn only_new_external_clients_renew_the_deadline_across_homes() -> Outcome<()> {
     let (engine, project, [ours, theirs]) = (engine()?, project("expiry")?, [TempDir::new()?, TempDir::new()?]);
     let start = Timestamp::now();
     let at = |minutes: i64| start + SignedDuration::from_mins(minutes);
-    let spec = stated(expiring(&project, "web", true, at(60))?, &json!({ "HostConfig": { "PortBindings": { "80/tcp": [{ "HostIp": "127.0.0.1" }] } } }))?;
+    let spec = with_settings(expiring(&project, "web", true, at(60))?, json!({ "HostConfig": { "PortBindings": { "80/tcp": [{ "HostIp": "127.0.0.1" }] } } }))?;
     let id = engine.converge(&spec).await.map_err(shown)?;
     let deadline = async || Outcome::Ok(Deadline::read(&ours.path().join(&id)).await?.map(|held| held.at));
     remove_expired(&engine, &project, ours.path(), at(10)).await.map_err(shown)?;

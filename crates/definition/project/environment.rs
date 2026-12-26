@@ -1,12 +1,8 @@
-use core::iter;
-use core::mem::discriminant;
-use core::num::NonZero;
+use core::{iter, mem::discriminant, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 
-use crate::app::process::Process;
-use crate::app::source::ImageRepository;
 use crate::app::{App, Setting};
 use crate::container::Container;
 use crate::daemon::{BACKUP, Daemon, OUTBOX_RELAY};
@@ -16,7 +12,7 @@ use crate::machine::assets::{self, Asset, Disk, DiskSnapshot, Image, ReservedAdd
 use crate::machine::{Machine, Retirement, check_jumps};
 use crate::names::{Key, Name};
 use crate::network::{Subnet, Vpc};
-use crate::project::{Declaration, Document, Index, cycles};
+use crate::project::{Declaration, DeclarationIndex, Document, cycles};
 use crate::provider::{DnsZone, ProviderName, Store, google};
 use crate::quantities::{Duration, Interval};
 use crate::reference::{Address, Adoption, Id, Kind, Origin, ProcessReference, Segment};
@@ -26,6 +22,7 @@ use crate::resource::queue::Role;
 use crate::route::{Addressed, Edge, Ingress, Route};
 use crate::schema::{builder, record};
 use crate::telemetry::{Alert, Scrape, Telemetry};
+use crate::{app::process::Process, app::source::ImageRepository};
 use crate::{hosting, network, route};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -191,8 +188,8 @@ pub(crate) struct Scope<'document> {
     pub(crate) running: Vec<&'document App>,
     pub(crate) routes: Vec<(Site, Addressed)>,
     pub(crate) unaddressed: Vec<Refusal>,
-    apps: &'document Index<'document, Id<{ Kind::App }>, App>,
-    machines: Index<'document, Id<{ Kind::Machine }>, Machine>,
+    apps: &'document DeclarationIndex<'document, Id<{ Kind::App }>, App>,
+    machines: DeclarationIndex<'document, Id<{ Kind::Machine }>, Machine>,
     declared: BTreeSet<&'document Address>,
 }
 
@@ -200,7 +197,7 @@ impl<'document> Scope<'document> {
     pub(crate) fn new(
         document: &'document Document,
         environment: &'document Environment,
-        apps: &'document Index<'document, Id<{ Kind::App }>, App>,
+        apps: &'document DeclarationIndex<'document, Id<{ Kind::App }>, App>,
         declarations: &'document [Declaration<'document>],
     ) -> Self {
         let (routes, unaddressed) = environment.addressed_routes(&document.apps);
@@ -212,7 +209,7 @@ impl<'document> Scope<'document> {
             routes,
             unaddressed,
             apps,
-            machines: Index::new(&environment.machines, |machine| &machine.id),
+            machines: DeclarationIndex::new(&environment.machines, |machine| &machine.id),
             declared: declarations.iter().map(|declaration| &declaration.address).collect(),
         }
     }

@@ -1,14 +1,11 @@
 use core::iter;
-use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::path::Path;
+use std::{collections::BTreeMap, ffi::OsStr, path::Path};
 
 use itertools::Itertools;
-use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde::{Deserialize, de::IgnoredAny};
 
-use crate::definition::{Steps, copy, packaged};
 use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Workspace, in_repository, join, join_within, reachable_from};
+use crate::image::dockerfile::{Steps, copy, packaged};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

@@ -1,54 +1,17 @@
-use core::future::ready;
 use core::num::NonZero;
-use std::collections::HashMap;
-use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::StreamExt;
-use futures::future::join_all;
-use futures::stream::BoxStream;
 use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, RegionDisksResizeRequest, disk, disks, image, instances, region_disks, snapshot};
-use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{self, Native, Path, last, marks, resource_path, zone_of};
 use zirbana_accounts::google::{Mutation, Project};
 use zirbana_accounts::{Discovery, Kind, Location, Lookup, Observation, Operation, ProviderError, Refusal, Submission};
 
-use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes, check_source, check_stopped};
-use crate::hardware::architecture;
-use crate::machines::Machine;
-use crate::machines::google::PROVIDER;
+use super::{Change, Disk, DiskKind, Image, Request, Snapshot, bytes, require_ready_snapshot, require_stopped_machine};
+use crate::machines::google::{InstanceLookup, PROVIDER};
+use crate::{hardware::architecture, machines::Machine};
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Instances(Arc<OnceCell<HashMap<String, model::Instance>>>);
-
-impl Instances {
-    pub(crate) fn unlisted() -> Self { Self(Arc::new(OnceCell::from(HashMap::new()))) }
-
-    pub(crate) fn joined<'scope, N: Native, T: Send + 'scope, Read>(rows: BoxStream<'scope, Result<N, ProviderError>>, observe: impl Fn(N, Self) -> Read + Send + 'scope) -> Discovery<'scope, T>
-    where Read: Future<Output = Result<Observation<T>, ProviderError>> + Send + 'scope {
-        let instances = Self::default();
-        zirbana_accounts::observed(rows, move |native| observe(native, instances.clone()))
-    }
-
-    pub(crate) async fn attached(&self, project: &Project, users: &[String], holds: impl Fn(&model::Instance) -> Option<String>) -> Result<Vec<Attachment>, ProviderError> {
-        let keyed = |instance: model::Instance| Some((resource_path(instance.self_link.as_deref()?).to_owned(), instance));
-        let listed = || model::Instance::list(project, None).filter_map(move |found| ready(found.ok().and_then(keyed))).collect();
-        let held = users.iter().map(async |user| match model::Instance::path(project, &project.location, user) {
-            Ok(path) => {
-                let interface = match self.0.get_or_init(listed).await.get(resource_path(user)) {
-                    Some(instance) => holds(instance),
-                    None => model::Instance::read(project, path).await?.as_ref().and_then(&holds),
-                };
-                Ok(Attachment { machine: path.name.to_owned(), interface })
-            }
-            Err(_) => Ok(Attachment { machine: resource_path(user).to_owned(), .. }),
-        });
-        join_all(held).await.into_iter().collect()
-    }
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [DISKS]
 
@@ -59,13 +22,13 @@ impl Kind<Project> for Disk {
     const ENDPOINT: &'static str = "resource";
 
     fn discover<'scope>(project: &'scope Project, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
-        Instances::joined(<Self as Kind<Project>>::rows(project, lookup), move |native, instances| observed(project, native, instances))
+        InstanceLookup::discover(<Self as Kind<Project>>::rows(project, lookup), move |native, instances| observed(project, native, instances))
     }
 
-    async fn observe(project: &Project, native: model::Disk) -> Result<Observation<Self>, ProviderError> { observed(project, native, Instances::unlisted()).await }
+    async fn observe(project: &Project, native: model::Disk) -> Result<Observation<Self>, ProviderError> { observed(project, native, InstanceLookup::direct()).await }
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        check_source(project, request.snapshot).await?;
+        require_ready_snapshot(project, request.snapshot).await?;
         let (kind, iops, throughput) = performance(zone_of(project, &project.location)?, request.kind);
         let disk = model::Disk::new()
             .set_size_gb(PROVIDER.gibibytes::<i64>(request.bytes)?)
@@ -106,10 +69,10 @@ impl Kind<Project> for Disk {
     }
 }
 
-async fn observed(project: &Project, native: model::Disk, instances: Instances) -> Result<Observation<Disk>, ProviderError> {
+async fn observed(project: &Project, native: model::Disk, instances: InstanceLookup) -> Result<Observation<Disk>, ProviderError> {
     let link = native.self_link.as_deref().map(resource_path);
     let device = |instance: &model::Instance| instance.disks.iter().find(|held| held.source.as_deref().map(resource_path) == link)?.device_name.clone();
-    let attached = instances.attached(project, &native.users, device).await?;
+    let attached = instances.attachments(project, &native.users, device).await?;
     let count = |value: Option<i64>| value?.try_into().ok().and_then(NonZero::new);
     let kind = last(native.r#type.as_deref()).map(|kind| DiskKind { name: kind, iops: count(native.provisioned_iops), throughput: count(native.provisioned_throughput) });
     let found = native.observation(native.status == Some(disk::Status::Ready), Disk { bytes: bytes(native.size_gb), kind, attached })?;
@@ -120,7 +83,7 @@ async fn observed(project: &Project, native: model::Disk, instances: Instances) 
     })
 }
 
-pub(crate) fn placed_id(link: Option<&str>) -> Option<String> {
+pub(crate) fn id_from_link(link: Option<&str>) -> Option<String> {
     let path = resource_path(link?);
     if path.split('/').any(|part| part == "zones") { last(Some(path)) } else { Some(path.to_owned()) }
 }
@@ -144,7 +107,7 @@ impl Kind<Project> for Snapshot {
     }
 
     async fn observe(_: &Project, native: model::Snapshot) -> Result<Observation<Self>, ProviderError> {
-        let observed = Self { bytes: bytes(native.disk_size_gb), source: placed_id(native.source_disk.as_deref()), created_at: native.creation_timestamp.as_deref().and_then(|at| at.parse().ok()) };
+        let observed = Self { bytes: bytes(native.disk_size_gb), source: id_from_link(native.source_disk.as_deref()), created_at: native.creation_timestamp.as_deref().and_then(|at| at.parse().ok()) };
         Ok(Observation {
             failure: (native.status == Some(snapshot::Status::Failed)).then(|| "taking the Compute Engine snapshot failed".to_owned()),
             ..native.observation(native.status == Some(snapshot::Status::Ready), observed)?
@@ -161,7 +124,7 @@ impl Kind<Project> for Image {
     const ENDPOINT: &'static str = "resource";
 
     async fn create(project: &Project, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
-        check_stopped(machine, PROVIDER)?;
+        require_stopped_machine(machine, PROVIDER)?;
         let boot = machine.observed.disks.iter().find(|disk| disk.boot).and_then(|disk| disk.id.as_deref());
         let boot = boot.ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported("an image needs a persistent boot disk")))?;
         let image = model::Image::new().set_source_disk(source(project, &machine.location, boot)?).set_labels(marks(owner));

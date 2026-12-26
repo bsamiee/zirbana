@@ -1,11 +1,7 @@
-mod programs;
-
 use core::iter;
-use std::collections::BTreeMap;
-use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::{io, thread};
+use std::{collections::BTreeMap, panic::resume_unwind};
+use std::{io, process::Command, thread};
 
 use itertools::Itertools;
 use rstest::rstest;
@@ -15,75 +11,13 @@ use zirbana::project::{Document, Version};
 use zirbana_bindings::Bindings;
 use zirbana_project_tests::samples::documents;
 
-use crate::programs::{Language, Program};
+use crate::programs::{Failure, Program, ROOT, Runtime, output_text};
 
-type Failure = Box<dyn core::error::Error>;
+// --- [MODULES] -------------------------------------------------------------------------
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
-const PYTHON_PACKAGES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks/python/zirbana/python");
+mod programs;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Language {
-    fn file(self, stem: &str) -> String {
-        match self {
-            Self::TypeScript => format!("{stem}.ts"),
-            Self::Python => format!("{stem}.py"),
-        }
-    }
-
-    fn assert_typed(self, project: &Path, stems: &[impl AsRef<str>]) -> io::Result<()> {
-        let (checker, options): (_, &[&str]) = match self {
-            Self::TypeScript => (concat!(env!("CARGO_MANIFEST_DIR"), "/../../../node_modules/.bin/tsc"), &[
-                "--noEmit",
-                "--strict",
-                "--exactOptionalPropertyTypes",
-                "--module",
-                "nodenext",
-                "--allowImportingTsExtensions",
-                "--types",
-                "node",
-                "--pretty",
-                "false",
-            ]),
-            Self::Python => ("ty", &["check", "--project", ROOT, "--extra-search-path", PYTHON_PACKAGES]),
-        };
-        let output = Command::new(checker).args(options).args(stems.iter().map(|stem| project.join(self.file(stem.as_ref())))).output()?;
-        assert!(output.status.success(), "{}", printed(&output));
-        Ok(())
-    }
-
-    fn evaluated(self, project: &Path, stem: &str) -> Result<(Value, BTreeMap<String, (String, usize)>), Failure> {
-        let (runtime, evaluator): (_, &[&str]) = match self {
-            Self::TypeScript => ("node", &[concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks/typescript/zirbana/evaluation.ts")]),
-            Self::Python => ("python3", &["-B", "-m", "zirbana.evaluation"]),
-        };
-        let written = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-        let output = Command::new(runtime).args(evaluator).arg(written.path()).arg(self.file(stem)).env("PYTHONPATH", PYTHON_PACKAGES).current_dir(project).output()?;
-        if !output.status.success() {
-            return Err(printed(&output).into());
-        }
-        let document = zirbana::decoding::read(&fs_err::read(written.path().join("document.json"))?)?;
-        let sites = zirbana::decoding::read::<Vec<(Vec<Value>, String, usize)>>(&fs_err::read(written.path().join("positions.json"))?)?;
-        let place = |steps: Vec<Value>| steps.iter().fold(String::new(), |above, step| format!("{above}/{}", step.as_str().map_or_else(|| step.to_string(), str::to_owned)));
-        Ok((document, sites.into_iter().map(|(steps, file, line)| (place(steps), (file, line))).collect()))
-    }
-
-    fn stated(self, statements: &str) -> Result<Value, Failure> {
-        let names = "app, backend, environment, local, node, postgres, queue, route";
-        let import = match self {
-            Self::TypeScript => format!("import {{ {names} }} from 'zirbana';"),
-            Self::Python => format!("from zirbana import {names}"),
-        };
-        let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-        fs_err::write(project.path().join(self.file("backend")), format!("{import}\n{statements}\n"))?;
-        self.evaluated(project.path(), "backend").map(|(document, _)| document)
-    }
-}
-
-fn printed(output: &Output) -> String { [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes).into_owned()).concat() }
 
 fn ordered(value: Value) -> Value {
     match value {
@@ -96,18 +30,18 @@ fn ordered(value: Value) -> Value {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-fn each_builder_writes_its_record_and_its_line_in_each_language(#[values(Language::TypeScript, Language::Python)] language: Language) -> Result<(), Failure> {
+fn each_builder_writes_its_record_and_its_line_in_each_language(#[values(Runtime::TypeScript, Runtime::Python)] language: Runtime) -> Result<(), Failure> {
     let schema = Document::schema();
     let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     let checked = |(index, document): (usize, Value)| {
         let (stem, program) = (format!("document{index}"), Program::new(language, schema.as_value(), &document));
-        fs_err::write(project.path().join(language.file(&stem)), &program.text)?;
-        let (found, sites) = language.evaluated(project.path(), &stem).map_err(|error| io::Error::other(error.to_string()))?;
+        fs_err::write(project.path().join(language.filename(&stem)), &program.text)?;
+        let (found, sites) = language.evaluate(project.path(), &stem).map_err(|error| io::Error::other(error.to_string()))?;
         assert_eq!(found, program.document, "{}", program.text);
 
         let line = |place: &str| iter::successors(Some(place), |held| Some(held.rsplit_once('/')?.0)).find_map(|held| program.lines.get(held)).copied();
         let places = iter::chain(program.lines.keys(), sites.keys());
-        let wanted = places.filter_map(|place| Some((place.clone(), (language.file(&stem), line(place)?)))).collect::<BTreeMap<_, _>>();
+        let wanted = places.filter_map(|place| Some((place.clone(), (language.filename(&stem), line(place)?)))).collect::<BTreeMap<_, _>>();
         assert_eq!(sites, wanted, "each value stands at the line that writes it, in TypeScript at the line of its call: {}", program.text);
         Ok(stem)
     };
@@ -126,56 +60,56 @@ writeFile('report', Buffer.alloc(2 ** 24), () => {});
 process.stderr.write('x'.repeat(2 ** 20));
 throw new Error('the last line');";
     fs_err::write(project.path().join("backend.ts"), program)?;
-    let printed = Language::TypeScript.evaluated(project.path(), "backend").map_err(|error| error.to_string());
+    let printed = Runtime::TypeScript.evaluate(project.path(), "backend").map_err(|error| error.to_string());
     let is_whole = printed.is_err_and(|text| text.contains(&"x".repeat(1 << 20)) && text.contains("the last line"));
     assert_eq!((is_whole, fs_err::metadata(project.path().join("report"))?.len()), (true, 1 << 24));
     Ok(())
 }
 
 #[test]
-fn the_packages_ship_what_the_schema_renders() -> Result<(), Failure> {
+fn the_packages_include_what_the_schema_renders() -> Result<(), Failure> {
     let schema = Document::schema();
     let bindings = Bindings::compile(&schema).map_err(|errors| errors.first().to_string())?;
     for (language, package) in [(zirbana_bindings::Language::TYPESCRIPT, "sdks/typescript/zirbana"), (zirbana_bindings::Language::PYTHON, "sdks/python/zirbana")] {
         for (path, source) in bindings.render(language, "zirbana", Version::VERSION) {
-            let shipped = Path::new(ROOT).join(package).join(path);
-            assert!(fs_err::read_to_string(&shipped)? == source, "`cargo xtask generate` writes another {}", shipped.display());
+            let packaged = Path::new(ROOT).join(package).join(path);
+            assert!(fs_err::read_to_string(&packaged)? == source, "`cargo xtask generate` writes another {}", packaged.display());
         }
     }
     Ok(())
 }
 
 #[rstest]
-fn a_definition_keeps_its_names_in_another_file_order_and_spelling(#[values(Language::TypeScript, Language::Python)] language: Language) -> Result<(), Failure> {
+fn a_definition_keeps_its_names_in_another_file_order_and_spelling(#[values(Runtime::TypeScript, Runtime::Python)] language: Runtime) -> Result<(), Failure> {
     let definitions = Path::new(ROOT).join("tests/fixtures/definitions/queue-homes");
     let wanted = zirbana::decoding::read::<Value>(fs_err::read_to_string(definitions.join("document.json"))?.replace("<version>", Version::VERSION).as_bytes())?;
-    let (moved, sites) = language.evaluated(&definitions.join("moved"), "backend")?;
+    let (moved, sites) = language.evaluate(&definitions.join("moved"), "backend")?;
     assert_eq!(ordered(moved), ordered(wanted));
     let written = sites.get("/local/instances/0").map(|(file, _)| file.as_str());
-    assert_eq!(written, Some(language.file("parts").as_str()), "a record stands where its builder was called, inside a function as well");
+    assert_eq!(written, Some(language.filename("parts").as_str()), "a record stands where its builder was called, inside a function as well");
     Ok(())
 }
 
 #[rstest]
-fn a_type_checker_refuses_each_misuse_and_nothing_else(#[values(Language::TypeScript, Language::Python)] language: Language) -> io::Result<()> {
+fn a_type_checker_refuses_each_misuse_and_nothing_else(#[values(Runtime::TypeScript, Runtime::Python)] language: Runtime) -> io::Result<()> {
     language.assert_typed(&Path::new(ROOT).join("tests/fixtures/definitions/queue-homes/moved"), &["backend", "misuse"])
 }
 
 #[rstest]
 #[case::typescript(
-    Language::TypeScript,
+    Runtime::TypeScript,
     "const api = app('api', node('api'));
 const home = route(api);
 export default backend('studio', api, app('web', node('web'), { resources: { api } }), environment('live', home), environment('preview', home));"
 )]
 #[case::python(
-    Language::Python,
+    Runtime::Python,
     "api = app('api', node('api'))
 home = route(api)
 project = backend('studio', api, app('web', node('web'), resources={'api': api}), environment('live', home), environment('preview', home))"
 )]
-fn an_app_without_processes_stands_for_the_one_it_implies_wherever_it_is_passed(#[case] language: Language, #[case] statements: &str) -> Result<(), Failure> {
-    let document = language.stated(statements)?;
+fn an_app_without_processes_stands_for_the_one_it_implies_wherever_it_is_passed(#[case] language: Runtime, #[case] statements: &str) -> Result<(), Failure> {
+    let document = language.evaluate_statements(statements)?;
     let found = ["/apps/1/resources/api/process", "/environments/0/routes/0/target", "/environments/1/routes/0/target"].map(|place| document.pointer(place).and_then(Value::as_str));
     assert_eq!(found, [Some("app:api/process:web"); 3], "one route stated in two environments stands in both");
     Ok(())
@@ -226,27 +160,27 @@ project = backend('studio', app('api', node('api'), settings=settings))"
     "export default backend('studio', app('api', node('api'), { seed: postgres() }));"
 )]
 fn what_no_document_can_say_is_refused_in_each_language_that_states_it(#[case] refusal: &str, #[case] typescript: &str, #[case(opt)] python: Option<&str>) {
-    for (language, statements) in iter::chain([(Language::TypeScript, typescript)], python.map(|statements| (Language::Python, statements))) {
-        let refusal = refusal.replace("<file>", &language.file("backend"));
-        let printed = language.stated(statements).map_err(|error| error.to_string().replace('"', "'"));
+    for (language, statements) in iter::chain([(Runtime::TypeScript, typescript)], python.map(|statements| (Runtime::Python, statements))) {
+        let refusal = refusal.replace("<file>", &language.filename("backend"));
+        let printed = language.evaluate_statements(statements).map_err(|error| error.to_string().replace('"', "'"));
         assert!(printed.as_ref().is_err_and(|found| found.contains(&refusal) && !found.contains("/sdks/")), "{language:?} printed {printed:?}, and a trace ends at the line of the author");
     }
 }
 
 #[rstest]
 #[case::typescript(
-    Language::TypeScript,
+    Runtime::TypeScript,
     &["undefined", "new Map([['eu', 1]])", "Promise.resolve('eu')", "9007199254740993", "NaN", "Symbol('eu')", "10n", "'\\ud800'", "node", "[new Set()]"]
 )]
-#[case::python(Language::Python, &["timedelta(1)", "{'eu'}", "b'eu'", "float('nan')", "'\\ud800'", "node", "[{1}]", "{1: 'eu'}"])]
-fn every_value_no_document_holds_is_reported_in_one_run_at_its_line(#[case] language: Language, #[case] values: &[&str]) {
+#[case::python(Runtime::Python, &["timedelta(1)", "{'eu'}", "b'eu'", "float('nan')", "'\\ud800'", "node", "[{1}]", "{1: 'eu'}"])]
+fn every_value_no_document_holds_is_reported_in_one_run_at_its_line(#[case] language: Runtime, #[case] values: &[&str]) {
     let settings = values.iter().enumerate().map(|(index, value)| format!("'s{index}': {value},")).join("\n");
     let (statements, first, rows) = match language {
-        Language::TypeScript => (format!("export default backend('studio', app('api', node('api'), {{ settings: {{\n{settings}\n}} }}));"), 2, 0),
-        Language::Python => (format!("from datetime import timedelta; project = backend('studio', app('api', node('api'), settings={{\n{settings}\n}}))"), 3, 1),
+        Runtime::TypeScript => (format!("export default backend('studio', app('api', node('api'), {{ settings: {{\n{settings}\n}} }}));"), 2, 0),
+        Runtime::Python => (format!("from datetime import timedelta; project = backend('studio', app('api', node('api'), settings={{\n{settings}\n}}))"), 3, 1),
     };
-    let printed = language.stated(&statements).map_err(|error| error.to_string());
-    let wanted = (0..values.len()).map(|index| format!("{}:{}: the value at `apps[0].settings.s{index}", language.file("backend"), first + rows * index));
+    let printed = language.evaluate_statements(&statements).map_err(|error| error.to_string());
+    let wanted = (0..values.len()).map(|index| format!("{}:{}: the value at `apps[0].settings.s{index}", language.filename("backend"), first + rows * index));
     let reported = printed.as_ref().map_err(|text| text.lines().map(ToOwned::to_owned).collect_vec());
     assert!(reported.as_ref().is_err_and(|lines| lines.len() == values.len() && iter::zip(lines, wanted).all(|(found, wanted)| found.contains(&wanted))), "{reported:?}");
 }
@@ -326,17 +260,18 @@ fn a_field_reaches_the_record_under_any_name(#[case] language: zirbana_bindings:
     }))?;
     let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     let rendered = Bindings::compile(&schema).map_err(|errors| errors.first().to_string())?.render(language, "zirbana", "1.0.0");
-    let shipped = runtime.iter().map(|file| Ok((file.into(), fs_err::read_to_string(Path::new(ROOT).join(sdk).join(file))?)));
-    rendered.into_iter().map(Ok).chain(shipped).try_for_each(|file: io::Result<(PathBuf, String)>| {
+    let packaged = runtime.iter().map(|file| Ok((file.into(), fs_err::read_to_string(Path::new(ROOT).join(sdk).join(file))?)));
+    rendered.into_iter().map(Ok).chain(packaged).try_for_each(|file: io::Result<(PathBuf, String)>| {
         let (path, text) = file?;
         let path = project.path().join(path);
         fs_err::create_dir_all(path.with_file_name(""))?;
         fs_err::write(path, text)
     })?;
-    let output = Command::new(program.first().ok_or("a program has a runtime")?).args(program.iter().skip(1)).env("PYTHONPATH", "python").current_dir(project.path()).output()?;
+    let (executable, arguments) = program.split_first().ok_or("a program has a runtime")?;
+    let output = Command::new(executable).args(arguments).env("PYTHONPATH", "python").current_dir(project.path()).output()?;
     let record = zirbana::decoding::read::<Value>(&output.stdout).ok();
     let rules = json!([{ "delete": { "in": "a" } }, { "none": { "in": "b" } }]);
     let wanted = json!({ "2fa": true, "max-size": 5, "read-only": true, "window": { "from": "a", "max-age": 1 }, "rest": {}, "rules": rules });
-    assert_eq!(record, Some(wanted), "{}", printed(&output));
+    assert_eq!(record, Some(wanted), "{}", output_text(&output));
     Ok(())
 }

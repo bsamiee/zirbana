@@ -1,25 +1,18 @@
-use core::iter;
-use core::net::IpAddr;
-use core::time::Duration;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use core::{iter, net::IpAddr, time::Duration};
+use std::{collections::BTreeSet, sync::Arc};
 
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use zirbana::environment::Environment;
-use zirbana::names::Domain;
-use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::{Addressed, Visibility};
+use zirbana::{environment::Environment, names::Domain, provider::DnsZone};
 use zirbana_accounts::{Identity, Recorded, Refusal};
-use zirbana_dns::DnsError;
-use zirbana_dns::changes::RecordPlan;
-use zirbana_dns::publications::Publication;
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::{Zone, ZoneClient};
+use zirbana_dns::{DnsError, changes::RecordPlan, publications::Publication};
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::placement::Placement;
 use zirbana_provisioning::execution::{Outputs, Step};
@@ -30,11 +23,9 @@ use zirbana_reverse_proxy::traefik::Proxy;
 use super::gateway::{Entry, running_proxy};
 use super::{Ingress, edge};
 use crate::accounts::Accounts;
-use crate::changes::{Live, Standing, within};
+use crate::changes::{ObservedState, ResourceObservation, operation_timeout};
 use crate::state::{Claim, Snapshot, object};
-use crate::storage::refused;
-use crate::suppliers::obtain;
-use crate::{DeploymentError, ownership};
+use crate::{DeploymentError, ownership, storage::refused, suppliers::obtain};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -120,7 +111,7 @@ pub(crate) async fn confirm(accounts: &Accounts, step: &Step<'_, Address, Deploy
     let publication = &sent.publication;
     let is_written = zone.plan(publication, true).await?.changes().is_empty();
     is_written.ok_or_else(|| refused(address, "is between two publications. Run `apply` to continue it"))?;
-    let confirmed = zone.confirm(publication, &[], within(address)).await?;
+    let confirmed = zone.confirm(publication, &[], operation_timeout(address)).await?;
     Ok(Published { publication: confirmed, ..sent }.outputs()?)
 }
 
@@ -142,14 +133,18 @@ pub(super) fn addresses(environment: &Environment, host: &Domain, origins: &BTre
     RecordSet::addresses(host.as_ref(), ttl, origins.iter().copied())
 }
 
-pub(crate) fn drifted(environment: &Environment, state: &Snapshot, host: &Domain, origins: Option<&BTreeSet<IpAddr>>) -> Result<Option<Live>, DeploymentError> {
+pub(crate) fn drifted(environment: &Environment, state: &Snapshot, host: &Domain, origins: Option<&BTreeSet<IpAddr>>) -> Result<Option<ResourceObservation>, DeploymentError> {
     let held = standing(state, &Segment::Route(host.clone()).into())?;
     if held.is_empty() {
         return Ok(None);
     }
     let wanted = origins.filter(|origins| !origins.is_empty()).map(|origins| addresses(environment, host, origins)).transpose()?;
     let differs = held.iter().any(RecordSet::is_proxied) == origins.is_some() || wanted.is_some_and(|wanted| wanted != held);
-    Ok(differs.then(|| Live { standing: Standing::Differs(BTreeSet::from(["addresses".to_owned()])), effects: (Interruption::None, DataEffect::None), shown: json!({ "addresses": origins }) }))
+    Ok(differs.then(|| ResourceObservation {
+        status: ObservedState::Differs(BTreeSet::from(["addresses".to_owned()])),
+        effects: (Interruption::None, DataEffect::None),
+        shown: json!({ "addresses": origins }),
+    }))
 }
 
 // --- [ENTRANCES]
@@ -246,7 +241,7 @@ pub(crate) async fn withdraw<'docker>(
     }
     let publication = match (is_delegated, step.remaining()) {
         (true, Ok(left)) => zone.settle(&plan, left).await?,
-        (true, Err(_)) => zone.confirm(&leaving.publication, &[], within(address)).await?,
+        (true, Err(_)) => zone.confirm(&leaving.publication, &[], operation_timeout(address)).await?,
         (false, _) => {
             zone.apply(&plan).await?;
             leaving.publication.clone().settled(Timestamp::now())

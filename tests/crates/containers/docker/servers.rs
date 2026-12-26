@@ -30,30 +30,19 @@ pub fn registry(users: Option<&str>) -> io::Result<String> {
 }
 
 pub fn store(kind: Store, id: &str, secret: &str) -> io::Result<String> {
-    let mut images: BTreeMap<String, String> = toml::from_str(include_str!("../../../../crates/infrastructure/placement/images.toml")).map_err(io::Error::other)?;
-    let mut image = |name| images.remove(name).ok_or_else(|| io::Error::other(format!("the catalog names no {name}")));
-    let stated = |[key, value]: [&str; 2]| [format!("--env={key}={id}"), format!("--env={value}={secret}")];
+    let images: BTreeMap<String, String> = toml::from_str(include_str!("../../../../crates/infrastructure/placement/images.toml")).map_err(io::Error::other)?;
+    let image = |name: &str| images.get(name).ok_or_else(|| io::Error::other(format!("missing {name} image in placement catalog")));
+    let credentials = |access_key: &str, secret_key: &str| [format!("--env={access_key}={id}"), format!("--env={secret_key}={secret}")];
     let address = match kind {
         Store::Seaweedfs => {
-            let [key, value] = stated(["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]);
-            let options = [
-                &key,
-                &value,
-                &image("seaweedfs")?,
-                "mini",
-                "-s3",
-                "-ip.bind=0.0.0.0",
-                "-s3.port=8333",
-                "-master.volumeSizeLimitMB=64",
-                "-s3.autoCreateBucket=false",
-                "-s3.allowedOrigins=",
-                "-s3.iam.readOnly=false",
-            ];
-            serving("zirbana-seaweedfs", 8333, &options, "components are running and ready")
+            let [access_key, secret_key] = credentials("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY");
+            let options = [access_key.as_str(), &secret_key, image("seaweedfs")?];
+            let command = ["mini", "-s3", "-ip.bind=0.0.0.0", "-s3.port=8333", "-master.volumeSizeLimitMB=64", "-s3.autoCreateBucket=false", "-s3.allowedOrigins=", "-s3.iam.readOnly=false"];
+            serving("zirbana-seaweedfs", 8333, &[options.as_slice(), &command].concat(), "components are running and ready")
         }
         Store::Rustfs => {
-            let [key, value] = stated(["RUSTFS_ACCESS_KEY", "RUSTFS_SECRET_KEY"]);
-            let name = started("zirbana-rustfs", 9000, &[&key, &value, &image("rustfs")?])?;
+            let [access_key, secret_key] = credentials("RUSTFS_ACCESS_KEY", "RUSTFS_SECRET_KEY");
+            let name = started("zirbana-rustfs", 9000, &[&access_key, &secret_key, image("rustfs")?])?;
             docker(&["exec", &name, "curl", "-sf", "--retry", "60", "--retry-all-errors", "--retry-delay", "1", "http://127.0.0.1:9000/health/ready"], "")?;
             docker(&["port", &name, "9000/tcp"], "")
         }

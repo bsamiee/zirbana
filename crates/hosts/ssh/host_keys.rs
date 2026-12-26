@@ -1,5 +1,4 @@
-use core::iter;
-use core::num::NonZero;
+use core::{iter, num::NonZero};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,23 +24,27 @@ pub struct HostKeyPolicy {
 }
 
 impl HostKeyPolicy {
-    pub async fn with_known_hosts(self, files: impl IntoIterator<Item = PathBuf>, host: Arc<str>, port: NonZero<u16>) -> Result<Self, SshError> {
+    pub async fn with_known_hosts(mut self, files: impl IntoIterator<Item = PathBuf>, host: Arc<str>, port: NonZero<u16>) -> Result<Self, SshError> {
         let files = files.into_iter().collect::<Vec<_>>();
         let reading = spawn_blocking(move || {
-            let mut lines = files.iter().map(|path| recorded(path)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<Vec<_>>();
+            let mut lines = files.iter().map(|path| read_known_hosts(path)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<Vec<_>>();
             let exact = match port.get() {
                 22 => host.to_string(),
                 port => format!("[{host}]:{port}"),
             };
-            let mut named = |marker: Option<Marker>, names: &[&str]| {
-                let about = lines.extract_if(.., |(marked, hosts, _)| *marked == marker && hosts.as_ref().is_none_or(|hosts| names.iter().any(|name| is_named(hosts, name))));
-                about.map(|(.., key)| key).collect::<Vec<_>>()
+            let mut matching_keys = |marker: Option<Marker>, names: &[&str]| {
+                lines
+                    .extract_if(.., |(marked, hosts, _)| *marked == marker && hosts.as_ref().is_none_or(|hosts| names.iter().any(|name| matches_host_patterns(hosts, name))))
+                    .map(|(.., key)| key)
+                    .collect::<Vec<_>>()
             };
-            let revoked = named(Some(Marker::Revoked), &[&exact, &host]).into_iter().collect::<Result<Vec<_>, _>>()?;
-            let stated = [named(None, &[&exact]), named(Some(Marker::CertAuthority), &[&exact, &host])];
+            self.revoked.extend(matching_keys(Some(Marker::Revoked), &[&exact, &host]).into_iter().collect::<Result<Vec<_>, _>>()?);
+            let stated = [matching_keys(None, &[&exact]), matching_keys(Some(Marker::CertAuthority), &[&exact, &host])];
             let is_unknown = self.keys.is_empty() && self.authorities.is_empty() && stated.iter().flatten().all(Result::is_err);
             let [keys, authorities] = stated.map(|keys| keys.into_iter().filter(|key| is_unknown || key.is_ok()).collect::<Result<Vec<_>, _>>());
-            Ok(Self { keys: [self.keys, keys?].concat(), authorities: [self.authorities, authorities?].concat(), revoked: [self.revoked, revoked].concat(), ..self })
+            self.keys.extend(keys?);
+            self.authorities.extend(authorities?);
+            Ok(self)
         });
         reading.await.map_err(io::Error::from)?
     }
@@ -62,7 +65,7 @@ impl HostKeyPolicy {
     pub(crate) fn verify(&self, host: &str, presented: &PublicKeyOrCertificate) -> Result<(), SshError> {
         let (key, certificate) = (presented.public_key(), presented.certificate());
         let is_revoked = iter::chain([key.key_data()], certificate.map(Certificate::signature_key)).any(|stated| self.revokes(stated));
-        let certified = certificate.map(|certificate| self.certified(host, certificate));
+        let certified = certificate.map(|certificate| self.validate_certificate(host, certificate));
         let is_trusted = matches!(certified, Some(Ok(()))) || self.keys.iter().any(|held| held.key_data() == key.key_data()) || self.accepts_any();
         (is_trusted && !is_revoked).ok_or_else(|| SshError::HostKey {
             host: host.to_owned(),
@@ -71,16 +74,16 @@ impl HostKeyPolicy {
         })
     }
 
-    fn certified(&self, host: &str, certificate: &Certificate) -> Result<(), ssh_key::Error> {
+    fn validate_certificate(&self, host: &str, certificate: &Certificate) -> Result<(), ssh_key::Error> {
         certificate.validate(&self.authorities.iter().map(|authority| authority.fingerprint(HashAlg::Sha256)).collect::<Vec<_>>())?;
-        let names_host = certificate.valid_principals().iter().any(|principal| is_match(principal.as_bytes(), host.as_bytes()));
+        let names_host = certificate.valid_principals().iter().any(|principal| matches_host_pattern(principal.as_bytes(), host.as_bytes()));
         (names_host && certificate.critical_options().is_empty()).ok_or(ssh_key::Error::CertificateValidation)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn recorded(path: &Path) -> Result<Vec<(Option<Marker>, Option<HostPatterns>, Result<PublicKey, SshError>)>, SshError> {
+fn read_known_hosts(path: &Path) -> Result<Vec<(Option<Marker>, Option<HostPatterns>, Result<PublicKey, SshError>)>, SshError> {
     let read = fs_err::read(path).or_else(|absent| (absent.kind() == ErrorKind::NotFound).then(Vec::new).ok_or(absent));
     let written = read.map(String::from_utf8_lossy_owned).map_err(|source| SshError::KnownHosts { path: path.to_owned(), source })?;
     let lines = written.lines().zip(1_usize..).filter_map(|(text, line)| {
@@ -95,21 +98,21 @@ fn recorded(path: &Path) -> Result<Vec<(Option<Marker>, Option<HostPatterns>, Re
     Ok(lines.collect())
 }
 
-fn is_named(patterns: &HostPatterns, name: &str) -> bool {
+fn matches_host_patterns(patterns: &HostPatterns, name: &str) -> bool {
     match patterns {
         HostPatterns::HashedName { salt, hash } => Hmac::<Sha1>::new_from_slice(salt).is_ok_and(|keyed| keyed.chain_update(name.to_ascii_lowercase()).verify_slice(hash).is_ok()),
         HostPatterns::Patterns(patterns) => {
-            let is_met = |pattern: &str| is_match(pattern.as_bytes(), name.as_bytes());
+            let is_met = |pattern: &str| matches_host_pattern(pattern.as_bytes(), name.as_bytes());
             patterns.iter().any(|pattern| is_met(pattern)) && !patterns.iter().filter_map(|pattern| pattern.strip_prefix('!')).any(is_met)
         }
     }
 }
 
-fn is_match(pattern: &[u8], name: &[u8]) -> bool {
+fn matches_host_pattern(pattern: &[u8], name: &[u8]) -> bool {
     match (pattern, name) {
         ([], []) => true,
-        ([b'*', rest @ ..], _) => is_match(rest, name) || name.split_first().is_some_and(|(_, left)| is_match(pattern, left)),
-        ([wanted, rest @ ..], [found, left @ ..]) => (*wanted == b'?' || wanted.eq_ignore_ascii_case(found)) && is_match(rest, left),
+        ([b'*', rest @ ..], _) => matches_host_pattern(rest, name) || name.split_first().is_some_and(|(_, left)| matches_host_pattern(pattern, left)),
+        ([wanted, rest @ ..], [found, left @ ..]) => (*wanted == b'?' || wanted.eq_ignore_ascii_case(found)) && matches_host_pattern(rest, left),
         _ => false,
     }
 }

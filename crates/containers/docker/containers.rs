@@ -1,3 +1,31 @@
+use core::{fmt, iter, net::Ipv4Addr, num::NonZero, time::Duration};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+use bollard::models::{
+    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType,
+    MountVolumeOptions, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
+};
+use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
+use bollard::{container::StartContainerResult, errors::Error};
+use futures::future;
+use itertools::Itertools;
+use jiff::Timestamp;
+use secrecy::ExposeSecret;
+use uuid::Uuid;
+use zirbana_registry::{PinnedImage, sha256};
+
+use self::comparison::{fields, fingerprint, inherited, variable};
+use self::files::{Upload, UploadChange};
+use self::health::Probe;
+use self::ports::{PublishedPort, publish};
+use crate::client::Docker;
+use crate::errors::{Conflict, ConflictOwner, DockerError, allow_missing};
+use crate::projects::{Label, Project, warn};
+use crate::{projects::plan::Resource, projects::replacement::Retention};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
 pub mod comparison;
 pub mod connections;
 pub mod exec;
@@ -6,41 +34,9 @@ pub mod health;
 pub mod helpers;
 pub mod ports;
 
-use core::net::Ipv4Addr;
-use core::num::NonZero;
-use core::time::Duration;
-use core::{fmt, iter};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
-
-use bollard::container::StartContainerResult;
-use bollard::errors::Error;
-use bollard::models::{
-    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType,
-    MountVolumeOptions, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
-};
-use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
-use futures::future;
-use itertools::Itertools;
-use jiff::Timestamp;
-use secrecy::ExposeSecret;
-use serde::Serialize;
-use uuid::Uuid;
-use zirbana_registry::{PinnedImage, canonical_digest, sha256};
-
-use self::comparison::{fields, inherited, variable};
-use self::files::{Upload, UploadChange};
-use self::health::Probe;
-use self::ports::{PublishedPort, publish};
-use crate::client::Docker;
-use crate::errors::{Conflict, ConflictOwner, DockerError, found};
-use crate::projects::plan::Resource;
-use crate::projects::replacement::Retention;
-use crate::projects::{Label, Project, warn};
-
 // --- [VALUES] --------------------------------------------------------------------------
 
-const ANONYMOUS: &str = "com.docker.volume.anonymous";
+const ANONYMOUS_VOLUME_LABEL: &str = "com.docker.volume.anonymous";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -159,7 +155,7 @@ impl Docker {
         Ok(self.api().list_containers(Some(ListContainersOptions { all: true, filters: Some(filters), ..ListContainersOptions::default() })).await?)
     }
 
-    pub async fn container(&self, name: &str) -> Result<Option<ContainerInspectResponse>, DockerError> { found(self.api().inspect_container(name, None).await) }
+    pub async fn container(&self, name: &str) -> Result<Option<ContainerInspectResponse>, DockerError> { allow_missing(self.api().inspect_container(name, None).await) }
 
     pub async fn create(&self, spec: &ContainerSpec) -> Result<String, DockerError> {
         let (body, _) = self.container_body(spec).await?;
@@ -169,7 +165,7 @@ impl Docker {
     pub(crate) async fn container_body(&self, spec: &ContainerSpec) -> Result<(ContainerCreateBody, Vec<Mount>), DockerError> {
         let image = self.acquire(&spec.image, None).await?;
         let (id, config, request) = (image.id.to_string(), image.config.unwrap_or_default(), spec.request());
-        let check = spec.probe.asked([&request.healthcheck, &config.healthcheck].into_iter().flatten(), config.shell.as_deref());
+        let check = spec.probe.selected_check([&request.healthcheck, &config.healthcheck].into_iter().flatten(), config.shell.as_deref());
         self.acquire_probe(check.as_ref()).await?;
         let inherited = (spec.project.namespace.key(Label::Inherited), fingerprint(&inherited(config.env.as_deref(), request.env.as_deref()))?);
         let labels = spec.labels()?.into_iter().chain([inherited]).collect();
@@ -199,22 +195,22 @@ impl Docker {
             let is_requested = is_unstarted && labels(held).is_some_and(|held| stated.iter().all(|(key, value)| held.get(key) == Some(value)));
             held.id.clone().filter(|_| is_requested).map(|id| ContainerCreateResponse { id, warnings: Vec::new() })
         };
-        let ContainerCreateResponse { id, warnings } = self.recovering("create container", name, created, recovered).await?;
+        let ContainerCreateResponse { id, warnings } = self.recover_request("create container", name, created, recovered).await?;
         warn(name, warnings);
         Ok(id)
     }
 
     pub async fn rename(&self, id: &str, name: &str) -> Result<(), DockerError> {
         let renamed = self.api().rename_container(id, RenameContainerOptions { name: name.to_owned() }).await;
-        self.recovering("rename container", id, renamed, |held| (name_of(held) == Some(name)).then_some(())).await
+        self.recover_request("rename container", id, renamed, |held| (name_of(held) == Some(name)).then_some(())).await
     }
 
     pub async fn launch(&self, container: &str) -> Result<StartContainerResult, DockerError> {
         let started = self.api().start_container(container, None).await;
-        self.recovering("start container", container, started, |held| is_running(held).then_some(StartContainerResult::Started)).await
+        self.recover_request("start container", container, started, |held| is_running(held).then_some(StartContainerResult::Started)).await
     }
 
-    async fn recovering<T>(&self, operation: &'static str, container: &str, answer: Result<T, Error>, recovered: impl FnOnce(&ContainerInspectResponse) -> Option<T>) -> Result<T, DockerError> {
+    async fn recover_request<T>(&self, operation: &'static str, container: &str, answer: Result<T, Error>, recovered: impl FnOnce(&ContainerInspectResponse) -> Option<T>) -> Result<T, DockerError> {
         match answer {
             Ok(done) => Ok(done),
             Err(refused) => {
@@ -225,7 +221,7 @@ impl Docker {
         }
     }
 
-    pub async fn stop(&self, container: &str) -> Result<(), DockerError> { found(self.api().stop_container(container, None).await).map(drop) }
+    pub async fn stop(&self, container: &str) -> Result<(), DockerError> { allow_missing(self.api().stop_container(container, None).await).map(drop) }
 }
 
 // --- [REMOVAL]
@@ -269,21 +265,19 @@ impl Docker {
                     Err(gone) if gone.status() == Some(404) => Ok(()),
                     ended => {
                         ended?;
-                        found(self.api().remove_container(container, Some(options)).await).map(drop)
+                        allow_missing(self.api().remove_container(container, Some(options)).await).map(drop)
                     }
                 }
             }
-            removal => found(removal).map(drop),
+            removal => allow_missing(removal).map(drop),
         }
     }
 
     async fn anonymous_volumes(&self, held: &ContainerInspectResponse) -> Result<Vec<String>, DockerError> {
         let volumes = future::join_all(mounted_volumes(held).map(|name| self.volume(name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(volumes.into_iter().flatten().filter(|volume| volume.labels.contains_key(ANONYMOUS)).map(|volume| volume.name).collect())
+        Ok(volumes.into_iter().flatten().filter(|volume| volume.labels.contains_key(ANONYMOUS_VOLUME_LABEL)).map(|volume| volume.name).collect())
     }
 }
-
-fn fingerprint(value: &impl Serialize) -> Result<String, DockerError> { Ok(canonical_digest(value)?.digest().to_owned()) }
 
 // --- [INSPECTION]
 

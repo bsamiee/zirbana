@@ -1,7 +1,5 @@
-use core::fmt;
-use core::num::NonZero;
-use std::collections::BTreeMap;
-use std::error::Report;
+use core::{fmt, num::NonZero};
+use std::{collections::BTreeMap, error::Report};
 
 use itertools::Itertools;
 use rust_decimal::Decimal;
@@ -57,26 +55,25 @@ impl Price {
     }
 
     #[cfg(any(feature = "aws-prices", feature = "azure", feature = "digitalocean", feature = "google"))]
-    fn read(provider: Provider, product: String, (amount, currency): (Decimal, String), unit: &str, limits: &str) -> Result<Self, ProviderError> {
-        let words = unit.to_ascii_lowercase();
-        let words = words.split(|letter: char| !letter.is_ascii_alphanumeric()).filter(|word| !matches!(*word, "" | "1" | "item" | "per")).collect::<Vec<_>>();
-        let (period, measure) = words.split_last().unwrap_or((&"", &[]));
-        let measure = match (measure, provider) {
-            ([], _) => Some(Measure::Item),
-            (["gib" | "giby"], _) | (["gb"], Provider::Aws) => Some(Measure::Gibibyte),
-            (["gby"], _) | (["gb"], Provider::Digitalocean) => Some(Measure::Gigabyte),
+    fn from_rate(provider: Provider, product: String, (amount, currency): (Decimal, String), unit: &str, limits: &str) -> Result<Self, ProviderError> {
+        let normalized = unit.to_ascii_lowercase();
+        let mut parts = normalized.rsplit(|letter: char| !letter.is_ascii_alphanumeric()).filter(|word| !matches!(*word, "" | "1" | "item" | "per"));
+        let period = match parts.next() {
+            Some("s" | "second" | "seconds") => Some(Period::Second),
+            Some("h" | "hr" | "hrs" | "hour" | "hours") => Some(Period::Hour),
+            Some("d" | "day" | "days") => Some(Period::Day),
+            Some("mo" | "month" | "months") => Some(Period::Month),
             _ => None,
         };
-        let period = match *period {
-            "s" | "second" | "seconds" => Some(Period::Second),
-            "h" | "hr" | "hrs" | "hour" | "hours" => Some(Period::Hour),
-            "d" | "day" | "days" => Some(Period::Day),
-            "mo" | "month" | "months" => Some(Period::Month),
+        let measure = match (parts.next(), parts.next(), provider) {
+            (None, None, _) => Some(Measure::Item),
+            (Some("gib" | "giby"), None, _) | (Some("gb"), None, Provider::Aws) => Some(Measure::Gibibyte),
+            (Some("gby"), None, _) | (Some("gb"), None, Provider::Digitalocean) => Some(Measure::Gigabyte),
             _ => None,
         };
-        let unread =
+        let unsupported =
             || ProviderError::sdk(provider, "read a price")(format!("{product} costs {amount} {currency} per {unit}{limits}. The total depends on how much you use, so add an estimate of your own"));
-        let (measure, period) = measure.zip(period).filter(|_| limits.is_empty()).ok_or_else(unread)?;
+        let (measure, period) = measure.zip(period).filter(|_| limits.is_empty()).ok_or_else(unsupported)?;
         Ok(Self { product, currency, amount, measure, period, .. })
     }
 }
@@ -149,7 +146,7 @@ pub struct Product {
 
 impl Product {
     #[must_use]
-    pub fn has(&self, attribute: &str, value: &str) -> bool { self.attributes.get(attribute).is_some_and(|held| held.eq_ignore_ascii_case(value)) }
+    pub fn has(&self, attribute: &str, value: &str) -> bool { self.attributes.get(attribute).is_some_and(|actual| actual.eq_ignore_ascii_case(value)) }
 }
 
 #[derive(Debug, Default)]
@@ -159,12 +156,11 @@ pub struct Listing {
 }
 
 impl Listing {
-    pub fn quote(&self, subject: &str, sells: impl Fn(&Product) -> bool) -> (Vec<Price>, Vec<String>) {
-        let rates = self.products.iter().filter(|product| sells(product)).flat_map(|product| &product.rates);
-        let (prices, unread): (Vec<_>, Vec<_>) = rates.map(|rate| rate.as_ref().cloned()).partition_result();
-        let warnings = self.failure.iter().chain(unread).map(|failure| Report::new(failure).to_string()).collect::<Vec<_>>();
-        let missing = (prices.is_empty() && warnings.is_empty()).then(|| format!("The catalog names no price for {subject}"));
-        (prices, warnings.into_iter().chain(missing).collect())
+    pub fn quote(&self, subject: &str, matches: impl Fn(&Product) -> bool) -> (Vec<Price>, Vec<String>) {
+        let rates = self.products.iter().filter(|product| matches(product)).flat_map(|product| &product.rates);
+        let (prices, failures): (Vec<_>, Vec<_>) = rates.map(|rate| rate.as_ref().cloned()).partition_result();
+        let missing = (prices.is_empty() && self.failure.is_none() && failures.is_empty()).then(|| format!("The catalog names no price for {subject}"));
+        (prices, self.failure.iter().chain(failures).map(|failure| Report::new(failure).to_string()).chain(missing).collect())
     }
 
     pub fn prices(self) -> Result<Vec<Price>, ProviderError> { self.failure.map(Err).into_iter().chain(self.products.into_iter().flat_map(|product| product.rates)).collect() }

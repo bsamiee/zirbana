@@ -1,13 +1,11 @@
-use core::future::pending;
-use core::pin::pin;
-use std::io;
-use std::os::fd::AsFd;
+use core::{future::pending, pin::pin};
+use std::{io, os::fd::AsFd};
 
 use rustix::termios::Winsize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::process::is_closed;
-use crate::raw_mode::{RawGuard, Terminal, TerminalError, during, unrestored};
+use crate::raw_mode::{RawGuard, Terminal, TerminalError, during, log_restore_failure};
 use crate::standard_streams::{Reader, Writer};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -45,7 +43,7 @@ impl<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> C
         let Self { input, mut output, terminal } = self;
         let mut raw = terminal.as_ref().map(Terminal::raw).transpose().map_err(&failed)?;
         let sending = async {
-            send_input(input, destination).await.map_err(&failed)?;
+            copy_input(input, destination).await.map_err(&failed)?;
             pending().await
         };
         let resizing = async {
@@ -60,7 +58,7 @@ impl<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> C
             result = sending => result,
             result = resizing => result,
         };
-        ended.inspect(|_| raw.map_or(Ok(()), RawGuard::restore).unwrap_or_else(unrestored))
+        ended.inspect(|_| raw.map_or(Ok(()), RawGuard::restore).unwrap_or_else(log_restore_failure))
     }
 }
 
@@ -81,19 +79,19 @@ impl<Stdout, Stderr> OutputStreams<Stdout, Stderr> {
 impl<Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> OutputStreams<Stdout, Stderr> {
     pub fn close_stdout(&mut self) { self.stdout = None; }
 
-    pub async fn stdout(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stdout, "write standard output", bytes).await }
+    pub async fn stdout(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { write_output(&mut self.stdout, "write standard output", bytes).await }
 
-    pub async fn stderr(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stderr, "write standard error", bytes).await }
+    pub async fn stderr(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { write_output(&mut self.stderr, "write standard error", bytes).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn send_input(input: impl AsyncRead, destination: impl AsyncWrite) -> Result<(), TerminalError> {
+pub(crate) async fn copy_input(input: impl AsyncRead, destination: impl AsyncWrite) -> Result<(), TerminalError> {
     let (mut input, mut destination) = (pin!(input), pin!(destination));
     let mut buffer = Vec::with_capacity(1 << 13);
     loop {
         let length = input.read_buf(&mut buffer).await.map_err(during("read standard input"))?;
-        let sent = if length == 0 { destination.shutdown().await } else { write(&mut destination, &buffer).await };
+        let sent = if length == 0 { destination.shutdown().await } else { write_and_flush(&mut destination, &buffer).await };
         if length == 0 || sent.is_err() {
             return sent.or_else(|source| is_closed(&source).ok_or(source)).map_err(during("send input to the attached process"));
         }
@@ -101,13 +99,13 @@ pub(crate) async fn send_input(input: impl AsyncRead, destination: impl AsyncWri
     }
 }
 
-pub(crate) async fn deliver(destination: &mut Option<impl AsyncWrite + Unpin>, writing: &'static str, bytes: &[u8]) -> Result<(), TerminalError> {
+pub(crate) async fn write_output(destination: &mut Option<impl AsyncWrite + Unpin>, writing: &'static str, bytes: &[u8]) -> Result<(), TerminalError> {
     let Some(writer) = destination else { return Ok(()) };
-    let written = write(writer, bytes).await.inspect_err(|_| *destination = None);
+    let written = write_and_flush(writer, bytes).await.inspect_err(|_| *destination = None);
     written.or_else(|source| is_closed(&source).ok_or(source)).map_err(during(writing))
 }
 
-async fn write(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
+async fn write_and_flush(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
     output.write_all(bytes).await?;
     output.flush().await
 }

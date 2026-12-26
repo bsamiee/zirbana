@@ -1,8 +1,7 @@
 use core::time::Duration;
 
 use serde::Serialize;
-use sqlx::postgres::types::Oid;
-use sqlx::{FromRow, PgConnection};
+use sqlx::{FromRow, PgConnection, postgres::types::Oid};
 
 use crate::connection::{Server, execute, execute_formatted, milliseconds};
 use crate::errors::PostgresError;
@@ -29,8 +28,6 @@ pub struct VacuumPriority {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [OBSERVATION]
-
 impl Server<'_> {
     pub async fn extension_indexes(&self, database: &str) -> Result<Vec<ExtensionIndex>, PostgresError> {
         let indexes = sqlx::query_as(include_str!("maintenance/extension_indexes.sql"));
@@ -44,11 +41,6 @@ impl Server<'_> {
         );
         self.endpoints.with_session(database, async |connection| Ok(priorities.fetch_all(connection).await?)).await
     }
-}
-
-// --- [REBUILDS]
-
-impl Server<'_> {
     pub async fn rebuild_indexes(&self, database: &str, indexes: &[String]) -> Result<(), PostgresError> {
         self.endpoints.with_session(database, async |connection| rebuild(connection, database, indexes).await).await
     }

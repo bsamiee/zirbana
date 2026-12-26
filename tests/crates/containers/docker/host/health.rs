@@ -1,5 +1,4 @@
-use core::assert_matches;
-use core::time::Duration;
+use core::{assert_matches, time::Duration};
 use std::sync::Arc;
 
 use nonempty_collections::nev;
@@ -8,13 +7,10 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::timeout;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::containers::is_running;
-use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::Change;
-use zirbana_docker::{ContainerSpec, DockerError, NotReady};
+use zirbana_docker::{ContainerSpec, DockerError, NotReady, containers::is_running, projects::Observation, projects::plan::Change};
 use zirbana_faults::{Fault, Line};
 
-use crate::{BOUND, ENDING, Outcome, PORT, check, cut, echoing, engine, planned, project, refusal, shell, shown, stated};
+use crate::{BOUND, ENDING, Outcome, PORT, check, cut, echoing, engine, planned, project, refusal, shell, shown, with_settings};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -23,20 +19,20 @@ use crate::{BOUND, ENDING, Outcome, PORT, check, cut, echoing, engine, planned, 
 #[case::asked(Probe { check: Some(Check::Command(nev!["true".to_owned()])), .. })]
 #[case::stating_a_port_alone(Probe { port: Some(PORT), .. })]
 #[tokio::test]
-async fn a_container_that_ends_at_each_start_is_reported_with_the_status_it_ended_with(#[case] probe: Probe) -> Outcome<()> {
+async fn readiness_failures_report_the_exit_status_of_a_restarting_container(#[case] probe: Probe) -> Outcome<()> {
     let (engine, project) = (engine()?, project("health")?);
-    let ending = stated(echoing(&project, "web"), &json!({ "Entrypoint": ["sh", "-c", "exit 37"], "HostConfig": { "RestartPolicy": { "Name": "always" } } }))?;
+    let ending = with_settings(echoing(&project, "web"), json!({ "Entrypoint": ["sh", "-c", "exit 37"], "HostConfig": { "RestartPolicy": { "Name": "always" } } }))?;
     let refused = refusal(engine.converge(&ContainerSpec { probe: Probe { within: Duration::from_secs(4), ..probe }, ..ending }).await)?;
     assert_matches!(refused, DockerError::NotReady { reason: NotReady::Failed { status: 37, .. }, .. });
     Ok(())
 }
 
 #[tokio::test]
-async fn a_container_is_ready_by_a_check_that_ran_during_the_wait_and_not_by_an_older_verdict() -> Outcome<()> {
+async fn readiness_requires_a_fresh_health_check() -> Outcome<()> {
     let (engine, project) = (engine()?, project("health")?);
     let checked = |within| Probe { check: Some(check("head -c 1000000 /dev/zero; test ! -e /tmp/broken")), within, .. };
     let hourly = json!({ "Healthcheck": { "Interval": 3_600_000_000_000_i64 } });
-    let spec = stated(ContainerSpec { probe: checked(ENDING), ..echoing(&project, "web") }, &hourly)?;
+    let spec = with_settings(ContainerSpec { probe: checked(ENDING), ..echoing(&project, "web") }, hourly)?;
     let id = engine.converge(&spec).await.map_err(shown)?;
     engine.wait_ready(&spec, &id).await?;
     engine.output(&id, shell("touch /tmp/broken")).await?;
@@ -46,20 +42,20 @@ async fn a_container_is_ready_by_a_check_that_ran_during_the_wait_and_not_by_an_
 }
 
 #[tokio::test]
-async fn a_check_the_engine_repeats_decides_in_place_of_a_port_that_nothing_serves() -> Outcome<()> {
+async fn an_engine_health_check_takes_precedence_over_the_port_probe() -> Outcome<()> {
     let (engine, project) = (engine()?, project("health")?);
     let silent = ContainerSpec { probe: Probe { port: Some(PORT.saturating_add(1)), within: ENDING, .. }, ..echoing(&project, "web") };
-    let spec = stated(silent, &json!({ "Healthcheck": { "Test": ["CMD-SHELL", "true"] } }))?;
+    let spec = with_settings(silent, json!({ "Healthcheck": { "Test": ["CMD-SHELL", "true"] } }))?;
     engine.converge(&spec).await.map_err(shown)?;
     assert_matches!(planned(&engine, &spec).await?, Change::Keep { run: None, .. });
     Ok(())
 }
 
 #[tokio::test]
-async fn a_container_its_caller_saw_ready_is_asked_again_only_after_it_restarted() -> Outcome<()> {
+async fn recorded_readiness_expires_on_restart() -> Outcome<()> {
     let (engine, home, project) = (engine()?, TempDir::new_in("/tmp")?, project("health")?);
     let script = format!("nc -lk -p {PORT} -e cat & until rm /tmp/end 2>/dev/null; do sleep 0.1; done");
-    let restarting = stated(echoing(&project, "web"), &json!({ "Entrypoint": ["sh", "-c", script], "HostConfig": { "RestartPolicy": { "Name": "always" } } }))?;
+    let restarting = with_settings(echoing(&project, "web"), json!({ "Entrypoint": ["sh", "-c", script], "HostConfig": { "RestartPolicy": { "Name": "always" } } }))?;
     let spec = ContainerSpec { probe: Probe { check: Some(Check::Tcp(PORT)), within: ENDING, .. }, ..restarting };
     let id = engine.converge(&spec).await.map_err(shown)?;
     let again = async |ready: &[&String]| {

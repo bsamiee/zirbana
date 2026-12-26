@@ -1,6 +1,6 @@
 # [CODE_HOSTS]
 
-`zirbana-code-hosts` reads branches and pull requests of a GitHub repository and checks out one exact commit. Use it to build what a branch holds at the moment you decide, and to notice when the branch moves on. It needs a nightly Rust toolchain, a Tokio runtime with I/O enabled, and Git 2.32 or later in `PATH`.
+`zirbana-code-hosts` reads GitHub branches and pull requests. Build an exact commit, then compare it with the branch head to detect new pushes. Use nightly Rust, a Tokio runtime with I/O enabled and Git 2.32 or later in `PATH`.
 
 ```rust
 use secrecy::{ExposeSecret, SecretString};
@@ -27,11 +27,11 @@ Tokens need to read contents and, for `pull`, pull requests. Public repositories
 
 ## [01]-[COMMITS]
 
-Each `Commit` holds the ID of its repository and stays valid when the repository is renamed. A new repository under the old name is never read in its place.
+`GitHub::open` resolves a repository name to its ID and clone URL. `head` and `pull` use the ID across renames. `checkout` rejects a `Commit` with a different repository ID and fetches from the saved clone URL. After a rename, reopen the repository under its new name to refresh that URL.
 
-`pull` returns a pull request, and `GitHub::commit` turns its `head.sha` into a `Commit` you can check out, also when it comes from a fork. A fork holds the code of strangers, and building it runs that code with whatever your process can reach. Go on only when `head.repository.map(|held| held.id)` is `Some(github.id())`.
+`GitHub::commit` turns a pull request’s `head.sha` into a `Commit`, even for a fork. Building a fork gives its code access to everything your process can reach. To exclude forks and deleted repositories, build only when `head.repository.map(|repo| repo.id) == Some(github.id())`.
 
-`origin(folder)` reads owner and name of the repository from a clone of `github.com`.
+`origin(folder)` reads the owner and repository name from a local `github.com` clone.
 
 ## [02]-[CHECKOUTS]
 

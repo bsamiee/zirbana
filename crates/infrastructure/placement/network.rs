@@ -1,18 +1,13 @@
-use core::fmt;
-use core::mem::discriminant;
-use core::net::IpAddr;
+use core::{fmt, mem::discriminant, net::IpAddr};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use itertools::Itertools;
 use serde::Serialize;
-use zirbana::environment::Environment;
-use zirbana::errors::grouped;
-use zirbana::machine::Machine;
-use zirbana::names::Name;
 use zirbana::network::{Subnet, Vpc};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
+use zirbana::{environment::Environment, errors::grouped, machine::Machine, names::Name};
 
 use crate::scheduling::Evidence;
 
@@ -51,7 +46,7 @@ impl fmt::Display for PrivatePath {
     }
 }
 
-struct End<'run> {
+struct Interface<'run> {
     machine: &'run Id<{ Kind::Machine }>,
     subnet: Option<(&'run Vpc, &'run Subnet)>,
     range: IpNet,
@@ -60,39 +55,39 @@ struct End<'run> {
 
 struct Attachments<'run> {
     evidence: &'run Evidence,
-    ends: BTreeMap<&'run Id<{ Kind::Machine }>, Vec<End<'run>>>,
+    interfaces: BTreeMap<&'run Id<{ Kind::Machine }>, Vec<Interface<'run>>>,
 }
 
 impl<'run> Attachments<'run> {
     fn new(document: &Document, environment: &'run Environment, evidence: &'run Evidence, provisional: bool) -> Self {
-        let ends = environment.machines.iter().map(|Machine { id: machine, .. }| {
+        let interfaces = environment.machines.iter().map(|Machine { id: machine, .. }| {
             let listed = evidence.addresses.get(machine.name());
             let pending = provisional && listed.is_none() && evidence.allocating.contains(machine.name());
             let subnets = environment.subnets_for(machine).flat_map(|(network, subnet)| {
                 let held = listed.into_iter().flatten().copied().filter(move |&address| accepts(subnet.cidr, address)).map(Some);
-                held.chain(pending.then_some(None)).map(move |address| End { machine, subnet: Some((network, subnet)), range: subnet.cidr, address })
+                held.chain(pending.then_some(None)).map(move |address| Interface { machine, subnet: Some((network, subnet)), range: subnet.cidr, address })
             });
             let overlay = evidence.overlay_addresses.get(machine.name()).filter(|_| document.network.is_some()).into_iter().flatten().copied().filter(|&address| private_address(address));
-            (machine, subnets.chain(overlay.map(|address| End { machine, subnet: None, range: address.into(), address: Some(address) })).collect())
+            (machine, subnets.chain(overlay.map(|address| Interface { machine, subnet: None, range: address.into(), address: Some(address) })).collect())
         });
-        Self { evidence, ends: ends.collect() }
+        Self { evidence, interfaces: interfaces.collect() }
     }
 
-    fn of(&self, machine: &Id<{ Kind::Machine }>) -> &[End<'run>] { self.ends.get(machine).map_or_default(Vec::as_slice) }
+    fn interfaces_on(&self, machine: &Id<{ Kind::Machine }>) -> &[Interface<'run>] { self.interfaces.get(machine).map_or_default(Vec::as_slice) }
 
-    fn forwards(&self, gateway: &Id<{ Kind::Machine }>, network: &Vpc, to: &End<'_>) -> bool {
-        let is_attached = |end: &End<'_>| discriminant(&end.range) == discriminant(&to.range) && end.subnet.is_some_and(|(held, _)| held.id == network.id);
-        self.evidence.machines.get(gateway.name()).is_some_and(|limits| limits.available) && self.of(gateway).iter().any(is_attached)
+    fn forwards(&self, gateway: &Id<{ Kind::Machine }>, network: &Vpc, to: &Interface<'_>) -> bool {
+        let is_attached = |end: &Interface<'_>| discriminant(&end.range) == discriminant(&to.range) && end.subnet.is_some_and(|(held, _)| held.id == network.id);
+        self.evidence.machines.get(gateway.name()).is_some_and(|limits| limits.available) && self.interfaces_on(gateway).iter().any(is_attached)
     }
 
-    fn path(&self, from: &End<'_>, to: &End<'_>) -> Option<PrivatePath> {
+    fn path(&self, from: &Interface<'_>, to: &Interface<'_>) -> Option<PrivatePath> {
         let destination = to.address.map_or(to.range, IpNet::from);
-        let is_connected = |end: &End<'_>| end.range.contains(&destination);
+        let is_connected = |end: &Interface<'_>| end.range.contains(&destination);
         let path = |kind| PrivatePath { kind, network: from.subnet.map(|(network, _)| network.id.name().clone()), destination: to.range, source: from.range, observed: to.address };
         match (from.subnet, to.subnet) {
             _ if discriminant(&from.range) != discriminant(&to.range) => None,
             (None, None) => Some(path(Some(PathKind::Overlay))),
-            (Some((network, _)), Some((remote, _))) if self.of(from.machine).iter().any(is_connected) => (is_connected(from) && network.id == remote.id).then(|| path(None)),
+            (Some((network, _)), Some((remote, _))) if self.interfaces_on(from.machine).iter().any(is_connected) => (is_connected(from) && network.id == remote.id).then(|| path(None)),
             (Some((network, near)), Some((remote, far))) => {
                 let via = remote.gateway(near, far, destination).filter(|via| ![from.machine, to.machine].contains(via));
                 let peering = (network.id != remote.id).then(|| PathKind::Peering { destination_network: remote.id.name().clone() });
@@ -115,7 +110,7 @@ impl Routes {
 
     pub(super) fn new(document: &Document, environment: &Environment, evidence: &Evidence, provisional: bool) -> Self {
         let attachments = Attachments::new(document, environment, evidence, provisional);
-        let pairs = attachments.ends.values().flatten().array_combinations().filter(|[one, other]| one.machine != other.machine);
+        let pairs = attachments.interfaces.values().flatten().array_combinations().filter(|[one, other]| one.machine != other.machine);
         let opened = pairs.filter_map(|[one, other]| Some([(one, other, attachments.path(one, other)?), (other, one, attachments.path(other, one)?)]));
         let paths = grouped::<_, _, BTreeSet<_>>(opened.flatten().map(|(from, to, path)| ((from.machine, to.machine), [path])));
         Self(grouped(paths.into_iter().map(|((source, destination), paths)| (source.clone(), [(destination.clone(), paths.into_iter().collect())]))))

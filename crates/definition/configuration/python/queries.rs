@@ -1,9 +1,7 @@
 use core::iter;
 use std::collections::HashSet;
 
-use genco::lang::python;
-use genco::quote;
-use genco::tokens::quoted;
+use genco::{lang::python, quote, tokens::quoted};
 use heck::AsUpperCamelCase;
 use itertools::Itertools;
 use serde_json::Value;
@@ -11,7 +9,7 @@ use zirbana::names::python_identifier;
 use zirbana_postgres::statements::Description;
 
 use super::{class, docstring};
-use crate::queries::{Query, QueryError, Values};
+use crate::queries::{Query, QueryError, QueryTypes};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -43,15 +41,15 @@ fn operation(query: &Query<'_>, names: &HashSet<String>) -> python::Tokens {
     };
     let Description { name, parameters, columns } = &query.description;
     let numbered = &(1..=parameters.len()).map(|index| format!("p{index}")).collect::<Vec<_>>();
-    let last = columns.iter().enumerate().filter(|(index, column)| columns.iter().skip(index + 1).all(|later| later.name != column.name));
+    let last = columns.iter().rev().unique_by(|column| column.name.as_str()).collect_vec();
     let statement = query.statement.replace('\\', r"\\").replace('\r', r"\r").replace(r#"""""#, r#"""\""#);
     quote! {
         $(if !columns.is_empty() =>
             $(row(query)) = $(python::import("typing", "TypedDict"))(
                 $(quoted(row(query))),
                 {
-                    $(for (_, column) in last =>
-                        $(let Values { python: [_, returned], is_array, .. } = (&column.data_type).into())
+                    $(for column in last.into_iter().rev() =>
+                        $(let QueryTypes { python: [_, returned], is_array, .. } = (&column.data_type).into())
                         $(Value::from(column.name.as_str()).to_string()): $(union(returned, is_array, column.is_nullable)),
                         $['\r']
                     )
@@ -62,7 +60,7 @@ fn operation(query: &Query<'_>, names: &HashSet<String>) -> python::Tokens {
         @$(class("staticmethod", names))
         def $(python_identifier(name))(
             $(for (number, data_type) in iter::zip(numbered, parameters) =>
-                $(let Values { python: [accepted, _], is_array, .. } = data_type.into())
+                $(let QueryTypes { python: [accepted, _], is_array, .. } = data_type.into())
                 $number: $(union(accepted, is_array, true)),
                 $['\r']
             )

@@ -1,8 +1,7 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
-use genco::lang::Lang;
-use genco::{Tokens, quote};
+use genco::{Tokens, lang::Lang, quote};
 use heck::AsUpperCamelCase;
 use itertools::Itertools;
 use zirbana::reference::{Address, Segment};
@@ -39,7 +38,7 @@ pub(crate) struct Field<'app, L: Lang> {
     pub(crate) key: &'app str,
     pub(crate) is_required: bool,
     pub(crate) description: Option<String>,
-    pub(crate) typed: Tokens<L>,
+    pub(crate) annotation: Tokens<L>,
 }
 
 impl<L: Lang> Field<'_, L> {
@@ -57,26 +56,30 @@ impl<L: Lang> Default for Messages<L> {
 }
 
 impl<L: Syntax> Messages<L> {
-    pub(crate) fn annotate(&mut self, (address, message): &(Address, &Message)) -> Tokens<L> {
+    pub(crate) fn reference(&mut self, (address, message): &(Address, &Message)) -> Tokens<L> {
         self.defined.get(address).cloned().unwrap_or_else(|| {
             let queue = address.segments().last().and_then(Segment::name).map_or_default(ToString::to_string);
             let owner = format!("{}Message", AsUpperCamelCase(queue));
-            let typed = if let Form::Object { .. } = message.form {
-                self.typed(&owner, message)
-            } else {
-                let name = distinct(&mut self.names, &owner);
-                let target = self.typed(&name, message);
-                let alias = L::definition(&name, described(message), Body::Alias(target.clone()));
-                let typed = if alias.is_some() { quote!($name) } else { target };
-                self.definitions.extend(alias);
-                typed
+            let annotation = match message.form {
+                Form::Object { .. } => self.render_type(&owner, message),
+                _ => {
+                    let name = unique_name(&mut self.names, &owner);
+                    let target = self.render_type(&name, message);
+                    match L::definition(&name, description(message), Body::Alias(target.clone())) {
+                        Some(definition) => {
+                            self.definitions.push(definition);
+                            quote!($name)
+                        }
+                        None => target,
+                    }
+                }
             };
-            self.defined.insert(address.clone(), typed.clone());
-            typed
+            self.defined.insert(address.clone(), annotation.clone());
+            annotation
         })
     }
 
-    fn typed(&mut self, owner: &str, message: &Message) -> Tokens<L> {
+    fn render_type(&mut self, owner: &str, message: &Message) -> Tokens<L> {
         match &message.form {
             Form::String => quote!($(L::scalar(Encoding::Text))),
             Form::Number => quote!($(L::NUMBER)),
@@ -84,21 +87,22 @@ impl<L: Syntax> Messages<L> {
             Form::Boolean => quote!($(L::scalar(Encoding::Flag))),
             Form::Null => quote!($(L::NULL)),
             Form::Constant { r#enum } => L::constant(r#enum.as_ref()),
-            Form::Array { items } => L::list(self.typed(&format!("{owner}Item"), items)),
+            Form::Array { items } => L::list(self.render_type(&format!("{owner}Item"), items)),
             Form::Union { any_of } => {
-                let (nulls, stated): (Vec<_>, Vec<_>) = any_of.iter().partition(|member| member.form == Form::Null);
-                L::union(stated.into_iter().map(|member| self.typed(owner, member)).collect(), !nulls.is_empty())
+                let nullable = any_of.iter().any(|member| member.form == Form::Null);
+                let members = any_of.iter().filter(|member| member.form != Form::Null).map(|member| self.render_type(owner, member)).collect();
+                L::union(members, nullable)
             }
             Form::Object { properties, required } => {
-                let name = distinct(&mut self.names, owner);
+                let name = unique_name(&mut self.names, owner);
                 let fields = properties.iter().map(|(key, property)| Field {
                     key,
                     is_required: required.contains(key),
-                    description: described(property),
-                    typed: self.typed(&format!("{name}{}", AsUpperCamelCase(key)), property),
+                    description: description(property),
+                    annotation: self.render_type(&format!("{name}{}", AsUpperCamelCase(key)), property),
                 });
                 let body = Body::Record(fields.collect());
-                self.definitions.extend(L::definition(&name, described(message), body));
+                self.definitions.extend(L::definition(&name, description(message), body));
                 quote!($name)
             }
         }
@@ -107,9 +111,9 @@ impl<L: Syntax> Messages<L> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn distinct(taken: &mut BTreeSet<String>, name: &str) -> String {
+pub(crate) fn unique_name(taken: &mut BTreeSet<String>, name: &str) -> String {
     let numbered = (2_usize..).map(|number| format!("{name}{number}"));
     iter::chain([name.to_owned()], numbered).find(|name| taken.insert(name.clone())).unwrap_or_default()
 }
 
-fn described(message: &Message) -> Option<String> { message.description.as_deref().map(|text| text.split_whitespace().join(" ")) }
+fn description(message: &Message) -> Option<String> { message.description.as_deref().map(|text| text.split_whitespace().join(" ")) }

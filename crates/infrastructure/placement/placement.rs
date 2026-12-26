@@ -5,17 +5,11 @@ use itertools::Itertools;
 use microlp::TerminationReason;
 use nonempty_collections::{NEBTreeSet, NEVec};
 use validated::Validated;
-use zirbana::app::App;
-use zirbana::container::Container;
-use zirbana::daemon::Daemon;
-use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject, grouped};
 use zirbana::hosting::{Place, Replicas, Workload};
-use zirbana::names::Name;
-use zirbana::project::Document;
-use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-pub use zirbana::route::Addressed;
+use zirbana::{app::App, container::Container, daemon::Daemon, environment::Environment};
+use zirbana::{names::Name, project::Document, quantities::Size};
 use zirbana_service_manager::supervision::Scope;
 
 use crate::catalog::{ServiceEngine, service_memory};
@@ -27,7 +21,7 @@ use crate::resources::{Os, Resources, Run};
 use crate::scheduling::{Choice, Workloads};
 use crate::selection::Selection;
 use crate::services::{Instance, InstancePlacement, NativeNames, ServicePlacement, collisions, connection_copies, instances};
-use crate::supervision::{container, daemon};
+use crate::supervision::{resolve_container, resolve_daemon};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -117,9 +111,9 @@ impl Candidates {
 pub fn placed(document: &Document, environment: &Environment, native: &NativeNames) -> Result<Intent, NEVec<Refusal>> {
     let here = document.apps.iter().filter(|app| environment.runs(&app.id)).collect_vec();
     let on = |workload: Workload| candidates(environment, &workload, environment.place.iter().find(|row| row.workload == workload));
-    let containers = environment.containers.iter().map(|stated| on((&stated.id).into()).map(|on| Container { on, ..container(stated) }));
+    let containers = environment.containers.iter().map(|stated| on((&stated.id).into()).map(|on| Container { on, ..resolve_container(stated) }));
     let daemons = environment.daemons.iter().map(|stated| {
-        let held = daemon(stated, Os::Linux, Scope::System);
+        let held = resolve_daemon(stated, Os::Linux, Scope::System);
         held.map2(Validated::from(on((&stated.id).into())), |held, on| Daemon { on, ..held })
     });
     let (routes, unaddressed) = environment.addressed_routes(&document.apps);
@@ -158,3 +152,7 @@ pub(crate) fn candidates(environment: &Environment, workload: &impl core::fmt::D
     let machines = NEBTreeSet::try_from_set(machines).ok_or_else(|| Site::from(&environment.id).key("machines").refuse(format!("no machine runs {workload}")))?;
     Ok(Candidates { machines, replicas: row.map_or_default(|row| row.replicas) })
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use zirbana::route::Addressed;

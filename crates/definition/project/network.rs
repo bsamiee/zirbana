@@ -1,7 +1,6 @@
-use core::iter;
-use core::mem::discriminant;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::NonZero;
+use core::{iter, mem::discriminant};
 
 use ipnet::IpNet;
 use itertools::Itertools;
@@ -334,11 +333,11 @@ fn check_subnet(scope: &Scope<'_>, network: &Vpc, subnet: &Subnet, root: &Site) 
             }
         };
         let launched = placed.filter(|(.., is_hosted)| *is_hosted).and_then(|(_, capacity, _)| capacity.launch_subnet());
-        let settled = launched.map(|named| {
+        let duplicate = launched.map(|named| {
             let reason = format!("`{id}` launches in subnet `{named}`, and `{}` lists it in `{cidr}`. State one of the two", network.id);
-            Refusal { related: Box::new([Site::from(id).key("capacity")]), ..at.clone().refuse(reason) }
+            at.clone().refuse(reason).beside(Site::from(id).key("capacity"))
         });
-        apart.map(|reason| at.refuse(reason)).into_iter().chain(settled)
+        apart.map(|reason| at.refuse(reason)).into_iter().chain(duplicate)
     });
     let refused = root.faults([(&["cidr"], host_bits(cidr)), (&["cidr"], outside), (&["cidr"], unfit), (&["location"], misplaced), (&["ipv6"], unnumbered)]);
     let refused = refused.chain(members).chain(listed(&root.key("machines"), machines));
@@ -410,7 +409,7 @@ fn check_peerings(scope: &Scope<'_>) -> Vec<Refusal> {
     let refused = peerings.unique_by(|&(_, network, peer)| (&network.id, peer)).flat_map(|(at, network, peer)| {
         let reasons = match networks.iter().filter(|held| held.id == *peer).exactly_one() {
             _ if network.id == *peer => vec!["a network cannot peer with itself".to_owned()],
-            Ok(remote) => unpeered(network, remote),
+            Ok(remote) => peering_conflicts(network, remote),
             Err(_) => scope.absent(peer).into_iter().collect(),
         };
         reasons.into_iter().map(move |reason| at.clone().refuse(reason))
@@ -418,7 +417,7 @@ fn check_peerings(scope: &Scope<'_>) -> Vec<Refusal> {
     refused.chain(twice).collect()
 }
 
-fn unpeered(network: &Vpc, remote: &Vpc) -> Vec<String> {
+fn peering_conflicts(network: &Vpc, remote: &Vpc) -> Vec<String> {
     let (near, far) = (&network.id, &remote.id);
     let apart = match (&network.provider, &remote.provider) {
         (Some(Provider::Digitalocean(own)), Some(Provider::Digitalocean(other))) =>
@@ -438,7 +437,7 @@ pub fn overlap(left: &IpNet, right: &IpNet) -> bool { left.contains(right) || ri
 fn overlapping<'range>(ranges: impl IntoIterator<Item = (Site, &'range IpNet)>) -> Vec<Refusal> {
     let widest_first = ranges.into_iter().sorted_by_key(|(_, range)| range.trunc());
     let nested = widest_first.scan(None::<(Site, &IpNet)>, |held, (at, inner)| match held {
-        Some((related, outer)) if outer.contains(inner) => Some(Some(Refusal { related: Box::new([related.clone()]), ..at.refuse(format!("`{inner}` overlaps `{outer}`")) })),
+        Some((related, outer)) if outer.contains(inner) => Some(Some(at.refuse(format!("`{inner}` overlaps `{outer}`")).beside(related.clone()))),
         _ => {
             *held = Some((at, inner));
             Some(None)

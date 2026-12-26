@@ -14,6 +14,8 @@
     type_changing_struct_update
 )]
 
+// --- [MODULES] -------------------------------------------------------------------------
+
 mod access;
 pub mod accounts;
 mod application;
@@ -51,6 +53,8 @@ pub mod state;
 mod storage;
 mod suppliers;
 pub mod worker;
+
+// --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use application::configuration::site_configuration;
 pub use application::process::Launch;

@@ -2,28 +2,23 @@ use core::fmt;
 use std::collections::BTreeMap;
 
 use bollard::models::{ContainerSummary, ContainerSummaryStateEnum};
-use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future::OptionFuture, stream};
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use serde::{Serialize, Serializer};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 use zirbana::reference::ProcessReference;
-use zirbana_docker::containers::names;
-use zirbana_docker::statistics::ContainerUsage;
-use zirbana_docker::{Docker, Project};
+use zirbana_docker::{Docker, Project, containers::names, statistics::ContainerUsage};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::installation::{POOLER, POOLER_PORT};
 use zirbana_postgres::pgbouncer::PoolerSample;
-use zirbana_postgres::statistics::{DatabaseSizes, ServerSample as PostgresSample};
-use zirbana_valkey::ServerSample as ValkeySample;
+use zirbana_postgres::statistics::{self, DatabaseSizes};
 use zirbana_valkey::container::Engine;
 
 use super::Sampling;
 use crate::DeploymentError;
 use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::record::{InstanceRecord, Record};
-use crate::report::ErrorReport;
-use crate::services::ServiceTarget;
+use crate::{report::ErrorReport, services::ServiceTarget};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,8 +49,8 @@ pub(super) struct ContainerSample {
 #[derive(Debug, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
 enum ServerSample {
-    Postgres(Box<PostgresSample>),
-    Redis(Box<ValkeySample>),
+    Postgres(Box<statistics::ServerSample>),
+    Redis(Box<zirbana_valkey::ServerSample>),
 }
 
 #[serde_as]

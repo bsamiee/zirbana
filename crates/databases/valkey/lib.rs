@@ -4,20 +4,16 @@ use core::num::NonZero;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
-cfg_select! {
-    feature = "client" => {
-        #[cfg(feature = "docker")]
-        pub mod container;
-        #[cfg(feature = "opentelemetry")]
-        mod metrics;
-        mod server;
-        mod statistics;
+// --- [MODULES] -------------------------------------------------------------------------
 
-        pub use server::{Server, ValkeyError, copy_dataset};
-        pub use statistics::ServerSample;
-    }
-    _ => {}
-}
+#[cfg(feature = "docker")]
+pub mod container;
+#[cfg(feature = "opentelemetry")]
+mod metrics;
+#[cfg(feature = "client")]
+mod server;
+#[cfg(feature = "client")]
+mod statistics;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -30,3 +26,10 @@ pub fn key_prefix(user: &str) -> String {
     const RESERVED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
     format!("{}:", utf8_percent_encode(user, RESERVED))
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+#[cfg(feature = "client")]
+pub use server::{Server, ValkeyError, copy_dataset};
+#[cfg(feature = "client")]
+pub use statistics::ServerSample;

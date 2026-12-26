@@ -17,7 +17,7 @@ impl Machine {
         let work = Box::pin(work);
         async move {
             let locked = async {
-                if self.is_own(privilege) {
+                if self.has_local_privilege(privilege) {
                     let _guard = Lock::acquire_async(path, Access::Exclusive).await?;
                     Ok(work.await)
                 } else {

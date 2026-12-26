@@ -76,7 +76,7 @@ impl Installation {
             case $client in 'Docker version '*) server=$(timeout 10 docker version --format '{{.Server.Version}}');; esac
             printf '%s\0' "$(id -u)" "$(id -nG)" "$(id -nG -- "$1")" "$client" "$server" "${server:-$(dockerd --version)}" "$(service)""#;
         let reply = machine.exec(shell(FACTS, [machine.user().await?]), &[], Privilege::User).await?;
-        let facts = machine.records(SUBJECT, &reply)?.pop().ok_or_else(|| machine.malformed(SUBJECT, None))?;
+        let facts = machine.nul_records(SUBJECT, &reply)?.pop().ok_or_else(|| machine.malformed(SUBJECT, None))?;
         let [uid, held, granted, client, server, release, service] = facts.map(String::from_utf8_lossy);
         let is_in = |names: &str| names.split_ascii_whitespace().any(|name| name == group);
         let cli = client.starts_with("Docker version ");
@@ -122,7 +122,7 @@ impl Registries {
     pub fn hosts(&self) -> impl Iterator<Item = &String> { self.http.iter().chain(self.authorities.keys()) }
 
     pub async fn missing(&self, machine: &Machine) -> Result<Self, MachineError> {
-        const HELD: [&str; 4] = ["docker", "info", "--format", "{{json .RegistryConfig.IndexConfigs}}"];
+        const REGISTRIES: [&str; 4] = ["docker", "info", "--format", "{{json .RegistryConfig.IndexConfigs}}"];
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct Registry {
@@ -132,7 +132,7 @@ impl Registries {
             return Ok(Self::default());
         }
         let paths = self.authorities.keys().map(|host| certificate(host)).collect::<Vec<_>>();
-        let (answer, certificates) = tokio::join!(machine.exec(HELD, &[], Privilege::User), machine.read_all(paths.iter().map(PathBuf::as_path), Privilege::Root));
+        let (answer, certificates) = tokio::join!(machine.exec(REGISTRIES, &[], Privilege::User), machine.read_all(paths.iter().map(PathBuf::as_path), Privilege::Root));
         let (held, certificates) = (machine.decode::<BTreeMap<String, Registry>>("registries of Docker", &answer?)?, certificates?);
         let is_encrypted = |host: &&String| held.get(*host).is_none_or(|registry| registry.secure);
         let is_untrusted = |(host, authority): &(&String, &String)| certificates.get(&certificate(host)).is_none_or(|kept| kept != authority.as_bytes());
@@ -146,7 +146,7 @@ impl Registries {
         const RELOAD: &str = "
             test ! -d /run/systemd/system || exec systemctl reload docker.service
             exec rc-service docker reload";
-        const TAKEN_UP: ConstantBuilder = ConstantBuilder::new().with_delay(Duration::from_millis(500)).with_max_times(20);
+        const RELOAD_RETRY: ConstantBuilder = ConstantBuilder::new().with_delay(Duration::from_millis(500)).with_max_times(20);
         #[derive(Default, Deserialize, Serialize)]
         struct Settings {
             #[serde(rename = "insecure-registries", default)]
@@ -168,16 +168,16 @@ impl Registries {
         let settings = Settings { http: &settings.http | &http, ..settings };
         let settings = serde_json::to_vec_pretty(&settings).map_err(|source| machine.failed("state the registries of Docker", Some(source.into())))?;
         machine.place(vec![file(path.to_owned(), settings, 0o600)], Privilege::Root).await?;
-        let taking_up = async {
+        let reload = async {
             machine.exec(shell(RELOAD, [""; 0]), &[], Privilege::Root).await?;
-            let settled = async || match self.missing(machine).await?.http {
+            let confirm = async || match self.missing(machine).await?.http {
                 left if left.is_empty() => Ok(()),
                 left => Err(machine
                     .failed(format!("reach {} over HTTP, as Docker did not take up its `daemon.json`. Look for `--insecure-registry` among the flags of its service", left.iter().format(", ")), None)),
             };
-            settled.retry(TAKEN_UP).await
+            confirm.retry(RELOAD_RETRY).await
         };
-        let Err(refused) = taking_up.await else { return Ok(()) };
+        let Err(refused) = reload.await else { return Ok(()) };
         let former = former.map_or_else(|| Placement { path: path.to_owned(), content: Content::Absent }, |bytes| file(path.to_owned(), bytes, 0o600));
         Err(match machine.place(vec![former], Privilege::Root).await {
             Ok(()) => refused,

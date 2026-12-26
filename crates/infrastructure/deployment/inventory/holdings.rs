@@ -1,6 +1,4 @@
-use core::future::ready;
-use core::num::NonZero;
-use core::{fmt, iter};
+use core::{fmt, future::ready, iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::FutureExt;
@@ -18,7 +16,7 @@ use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana_accounts::{Declaration, Holder, Location, Observation, Provider, ProviderError, Records, Scope, Standing, Supplier, Survey, Surveyed};
 use zirbana_compute::disks::Attachment;
-use zirbana_compute::inventory::{Declared, Placed};
+use zirbana_compute::inventory::{AttachmentDeclaration, Declared};
 use zirbana_dns::zones::Zone;
 use zirbana_managed_databases::servers::Server;
 use zirbana_provisioning::record::Record;
@@ -26,12 +24,7 @@ use zirbana_virtual_networks::resources::{self, Network};
 use zirbana_virtual_networks::topology::{NetworkSpec, Source};
 
 use super::each;
-use crate::ingress::dns;
-use crate::network::Topology;
-use crate::plan::Planner;
-use crate::state::Snapshot;
-use crate::storage::refused;
-use crate::{DeploymentError, hosted};
+use crate::{DeploymentError, hosted, ingress::dns, network::Topology, plan::Planner, state::Snapshot, storage::refused};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -223,8 +216,6 @@ impl<'plan> Surveying<'plan> {
         reason.map(|reason| refused(address, format!("cannot be adopted, as {reason}")).at(address.clone()))
     }
 
-    // --- [KINDS]
-
     fn station(&self, asset: Asset<'plan>) -> Option<(ProviderScope<'plan>, Station<'plan>)> {
         let named = self.planner.named;
         let on = |id: &Id<{ Kind::Machine }>| named.machines.iter().find(|machine| machine.id == *id);
@@ -244,7 +235,7 @@ impl<'plan> Surveying<'plan> {
         let account = self.planner.operator.accounts.scope(scope.credential).placed(&machine.capacity, machine.origin.id(), None).await?;
         let adopted = |kind: Kind| {
             let claims = claims.iter().filter(move |claim| claim.address.kind() == kind);
-            claims.filter_map(|claim| Some((Placed { id: claim.adopted()?, attachment: claim.declared.attachment.as_ref() }, claim.declared.bytes)))
+            claims.filter_map(|claim| Some((AttachmentDeclaration { id: claim.adopted()?, attachment: claim.declared.attachment.as_ref() }, claim.declared.bytes)))
         };
         let declared = Declared {
             machines: adopted(Kind::Machine).map(|(placed, _)| Declaration { id: placed.id, changes: Vec::new() }).collect(),
@@ -253,7 +244,7 @@ impl<'plan> Surveying<'plan> {
             images: adopted(Kind::Image).map(|(placed, _)| Declaration { id: placed.id, changes: Vec::new() }).collect(),
             addresses: adopted(Kind::Address).map(|(placed, _)| placed).collect(),
         };
-        let stock = account.stock();
+        let stock = account.compute();
         Holdings::of(stock, &claims, async { Held::Compute(Box::new(stock.survey(records, &declared).await)) }).await
     }
 
@@ -269,7 +260,7 @@ impl<'plan> Surveying<'plan> {
         let wholes = specs.iter().map(|(id, spec)| Declaration { id, changes: vec![spec] }).collect::<Vec<_>>();
         let parts = claims.iter().filter_map(|claim| {
             let subnet = claim.declared.subnet?;
-            Some(Declaration { id: claim.adopted()?, changes: vec![resources::Segment { network: "", prefix: subnet.cidr, ipv6: subnet.ipv6, location: subnet.location.as_deref() }] })
+            Some(Declaration { id: claim.adopted()?, changes: vec![resources::SubnetRequest { network: "", prefix: subnet.cidr, ipv6: subnet.ipv6, location: subnet.location.as_deref() }] })
         });
         let parts = parts.collect::<Vec<_>>();
         let survey = join((&*client as &dyn Supplier<Network>).survey(records, &wholes), (&*client as &dyn Supplier<resources::Subnet>).survey(records, &parts));

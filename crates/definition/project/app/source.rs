@@ -1,8 +1,5 @@
-use core::num::NonZero;
-use core::str::FromStr;
-use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::path::{Component, PathBuf};
+use core::{num::NonZero, str::FromStr};
+use std::{collections::BTreeMap, ffi::OsStr};
 
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
@@ -135,12 +132,12 @@ impl Base {
     fn check(&self, root: &Site) -> Vec<Refusal> {
         const ENGINE: [&str; 4] = ["BUILDPLATFORM", "SOURCE_DATE_EPOCH", "TARGETARCH", "TARGETPLATFORM"];
         let Package { path, cache, env, secrets, .. } = self.package();
-        let source = plain(&self.folder());
+        let source = self.folder().normalized_path();
 
         let is_project = path.extension().and_then(OsStr::to_str).is_some_and(|extension| extension.ends_with("proj"));
         let unbuildable = matches!(self, Self::Dotnet(_)) && !is_project;
         let unbuildable = unbuildable.then(|| root.key("path").refuse(format!("`{path}` is not a project file, such as `api/Api.csproj`")));
-        let hiding = root.rows("cache", cache).filter(|(_, kept)| source.starts_with(plain(kept)));
+        let hiding = root.rows("cache", cache).filter(|(_, kept)| source.starts_with(kept.normalized_path()));
         let hiding = hiding.map(|(at, kept)| at.refuse(format!("a cache at `{kept}` hides the source at `{path}`. Name a folder the build writes")));
         let owned = env.keys().map(|name| (root.key("env").key(name), name)).chain(root.rows("secrets", secrets)).filter(|(_, name)| ENGINE.contains(&name.as_ref()));
         let owned = owned.map(|(at, name)| at.refuse(format!("the engine sets `{name}` in every build")));
@@ -230,7 +227,7 @@ impl FromStr for ImageDigest {
     type Err = InvalidValue;
 
     fn from_str(image: &str) -> Result<Self, Self::Err> {
-        let pinned = referenced(image).ok().and_then(|(reference, digest)| Some(Self { reference, digest: digest.filter(|digest| *digest.algorithm() == DigestAlgorithm::Sha256)? }));
+        let pinned = parse_image_reference(image).ok().and_then(|(reference, digest)| Some(Self { reference, digest: digest.filter(|digest| *digest.algorithm() == DigestAlgorithm::Sha256)? }));
         pinned.ok_or_else(|| InvalidValue::withheld("an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits"))
     }
 }
@@ -245,14 +242,14 @@ impl FromStr for ImageRepository {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let is_bare = !text.contains('@') && text.rsplit_once('/').is_some_and(|(_, name)| !name.contains(':'));
-        let named = referenced(text).ok().filter(|_| is_bare).map(|(reference, _)| Self(reference));
+        let named = parse_image_reference(text).ok().filter(|_| is_bare).map(|(reference, _)| Self(reference));
         named.ok_or_else(|| InvalidValue::withheld("an image repository, such as `ghcr.io/acme/shop`: a registry and a lowercase path, with no tag, digest or credential"))
     }
 }
 
 text! {
     RegistryHost(withheld "a registry host as an image names it, such as `registry.internal:5000`: in lowercase, with a dot or a port, and with no scheme, path or credential")
-        where |host: &str| host == host.to_ascii_lowercase() && referenced(&format!("{host}/image")).is_ok_and(|(reference, _)| reference.registry() == host);
+        where |host: &str| host == host.to_ascii_lowercase() && parse_image_reference(&format!("{host}/image")).is_ok_and(|(reference, _)| reference.registry() == host);
     RootCertificate(
         withheld "the content of a PEM file with certificates, which starts with `-----BEGIN CERTIFICATE-----`",
         r"(?:\s*-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----)+\s*"
@@ -270,9 +267,7 @@ pub enum RegistryConnection {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn plain(folder: &Folder) -> PathBuf { folder.components().filter(|&part| part != Component::CurDir).collect() }
-
-pub(crate) fn referenced(text: &str) -> Result<(Reference, Option<Digest>), InvalidValue> {
+pub(crate) fn parse_image_reference(text: &str) -> Result<(Reference, Option<Digest>), InvalidValue> {
     let read = || {
         let reference = text.parse::<Reference>().ok()?;
         let digest = reference.digest().map(str::parse::<Digest>).transpose().ok()?;

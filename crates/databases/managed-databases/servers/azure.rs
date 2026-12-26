@@ -6,15 +6,14 @@ use azure_core::http::Method;
 use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::{IpNet, Ipv4Subnets};
 use secrecy::ExposeSecret;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{Resource, ResourceType, Subscription};
 use zirbana_accounts::{Kind, Observation, Operation, Provider, ProviderError, Refusal, Scope, Submission, present};
 
-use super::{Access, Backup, Capacity, Change, Endpoint, Engine, Origin, Request, Role, Server, Source, State, admitted, check_engine};
-use crate::offers::azure::{SERVERS, compute};
+use super::{Access, Backup, Capacity, Change, Endpoint, Engine, Origin, Request, Role, Server, Source, State, access_rules};
+use crate::offers::azure::{SERVERS, sku_settings};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -40,9 +39,9 @@ impl Kind<Subscription> for Server {
         let (id, properties) = (native.path()?, native.properties.as_ref().ok_or_else(|| native.incomplete())?);
         let text = |path: &str| properties.pointer(path)?.as_str().filter(|stated| !stated.is_empty()).map(str::to_owned);
         let network = text("/network/delegatedSubnetResourceId");
-        let rules = if network.is_none() { present(children::<FirewallRule>(subscription, id, "firewallRules").await)? } else { None };
+        let rules = if network.is_none() { present(list_children::<FirewallRule>(subscription, id, "firewallRules").await)? } else { None };
         let networks = |rule: FirewallRule| Ipv4Subnets::new(rule.start, rule.end, 0).map(|subnet| Source::Network(subnet.into()));
-        let is_replicated = text("/highAvailability/mode").is_some_and(|mode| mode != "Disabled");
+        let has_standby = text("/highAvailability/mode").is_some_and(|mode| mode != "Disabled");
         let private = text("/network/publicNetworkAccess").map(|access| access == "Disabled");
         let role = match text("/replicationRole").as_deref() {
             Some("Primary" | "None") => Role::Primary,
@@ -56,7 +55,7 @@ impl Kind<Subscription> for Server {
         let observed = Self {
             engine: Engine::Postgres.into(),
             version: text("/version"),
-            capacity: native.sku.as_ref().and_then(|sku| sku.name.clone()).map(|size| Capacity::observed(size, is_replicated, storage)),
+            capacity: native.sku.as_ref().and_then(|sku| sku.name.clone()).map(|size| Capacity::from_gibibytes(size, has_standby, storage)),
             state: status.map(|status| if status == "Dropping" { State::Deleting } else { State::Native(status) }),
             role,
             zone: text("/availabilityZone"),
@@ -70,21 +69,21 @@ impl Kind<Subscription> for Server {
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        check_engine(&request, Provider::Azure)?;
+        request.require_postgres(Provider::Azure)?;
         let Request { name, origin, capacity, network, sources, .. } = request;
         let is_closed = sources.is_none_or(|stated| stated.is_empty() && network.is_none());
         is_closed.ok_or_else(|| Provider::Azure.refuse(name, Refusal::Unsupported("a public server admits networks once it exists, and a private one has no firewall")))?;
         let (version, administrator, restored) = match origin {
             Origin::Empty { version, administrator } => Ok((version, administrator, None)),
-            Origin::Restored { .. } if capacity.difference::<u32>(None, Provider::Azure)?.0 == Some(true) || capacity.storage_bytes.is_some() =>
+            Origin::Restored { .. } if capacity.resize_settings::<u32>(None, Provider::Azure)?.0 == Some(true) || capacity.storage_bytes.is_some() =>
                 Err(Provider::Azure.refuse(capacity, Refusal::Unsupported("a restored server starts with the storage of its source and no standby"))),
-            Origin::Restored { server, point } => Ok((None, None, Some((subscription.url(SERVERS, server)?, point.timestamp())))),
+            Origin::Restored { server, point } => Ok((None, None, Some((subscription.url(SERVERS, server)?, point.timestamp_text())))),
         }?;
         let mode = match &restored {
             None => "Create",
             Some((source, _)) => subscription.client.find::<Value>(source).await?.map_or("ReviveDropped", |_| "PointInTimeRestore"),
         };
-        let [sku, availability, storage] = sized(subscription, subscription.region()?, capacity, None).await?;
+        let [sku, availability, storage] = capacity_settings(subscription, subscription.region()?, capacity, None).await?;
         let body = json!({
             "sku": sku,
             "properties": {
@@ -107,10 +106,10 @@ impl Kind<Subscription> for Server {
         match change {
             Change::Resize(capacity) => {
                 let region = found.location.region.as_deref().unwrap_or_default();
-                let [sku, availability, storage] = sized(subscription, region, capacity, found.observed.capacity.as_ref()).await?;
+                let [sku, availability, storage] = capacity_settings(subscription, region, capacity, found.observed.capacity.as_ref()).await?;
                 subscription.patch(found, request, json!({ "sku": sku, "properties": { "highAvailability": availability, "storage": storage } })).await
             }
-            Change::Admit(sources) => admit(subscription, &found.identity.id, sources, request).await,
+            Change::Admit(sources) => replace_firewall_rules(subscription, &found.identity.id, sources, request).await,
         }
     }
 }
@@ -118,27 +117,33 @@ impl Kind<Subscription> for Server {
 #[async_trait]
 impl Access for Subscription {
     async fn backups(&self, server: &str) -> Result<Vec<Backup>, ProviderError> {
-        let held = children::<Value>(self, server, "backups").await?;
-        let completed = held.into_iter().filter_map(|backup| Some(backup.properties?.get("completedTime")?.as_str()?.to_owned()));
-        Ok(completed.map(|at| (at.parse().ok(), at)).map(|(created_at, id)| Backup { id, created_at, bytes: None, ready: true }).collect())
+        Ok(list_children::<Value>(self, server, "backups")
+            .await?
+            .into_iter()
+            .filter_map(|backup| {
+                let id = backup.properties?.get("completedTime")?.as_str()?.to_owned();
+                let created_at = id.parse().ok();
+                Some(Backup { id, created_at, bytes: None, ready: true })
+            })
+            .collect())
     }
 }
 
-async fn sized(subscription: &Subscription, region: &str, capacity: &Capacity, held: Option<&Capacity>) -> Result<[Value; 3], ProviderError> {
-    let (standby, gibibytes) = capacity.difference::<u32>(held, Provider::Azure)?;
-    let (tier, redundancy) = compute(subscription, region, &capacity.size).await?;
+async fn capacity_settings(subscription: &Subscription, region: &str, capacity: &Capacity, held: Option<&Capacity>) -> Result<[Value; 3], ProviderError> {
+    let (standby, gibibytes) = capacity.resize_settings::<u32>(held, Provider::Azure)?;
+    let (tier, redundancy) = sku_settings(subscription, region, &capacity.size).await?;
     let availability = standby.map(|is_kept| json!({ "mode": if is_kept { redundancy } else { "Disabled" } }));
     Ok([json!({ "name": capacity.size, "tier": tier }), json!(availability), json!(gibibytes.map(|gibibytes| json!({ "storageSizeGB": gibibytes })))])
 }
 
-async fn children<P>(subscription: &Subscription, server: &str, kind: &str) -> Result<Vec<Resource<P>>, ProviderError>
+async fn list_children<P>(subscription: &Subscription, server: &str, kind: &str) -> Result<Vec<Resource<P>>, ProviderError>
 where P: DeserializeOwned + Send + 'static {
     let mut url = subscription.url(SERVERS, server)?;
     url.path_segments_mut().map_err(|()| ProviderError::incomplete(Provider::Azure, server))?.push(kind);
     subscription.client.list(url).try_collect().await
 }
 
-async fn admit(subscription: &Subscription, server: &str, sources: &BTreeSet<Source>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+async fn replace_firewall_rules(subscription: &Subscription, server: &str, sources: &BTreeSet<Source>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
     let opening = |source: &Source| match source {
         Source::Network(IpNet::V4(network)) if network.trunc() == *network => {
             let rule = FirewallRule { start: network.network(), end: network.broadcast() };
@@ -146,8 +151,8 @@ async fn admit(subscription: &Subscription, server: &str, sources: &BTreeSet<Sou
         }
         _ => None,
     };
-    let wanted = admitted::<_, BTreeMap<_, _>>(sources, Provider::Azure, "a firewall rule admits an IPv4 network by its first address", opening)?;
-    let held = children::<FirewallRule>(subscription, server, "firewallRules").await?;
+    let wanted = access_rules::<_, BTreeMap<_, _>>(sources, Provider::Azure, "a firewall rule admits an IPv4 network by its first address", opening)?;
+    let held = list_children::<FirewallRule>(subscription, server, "firewallRules").await?;
     let held = held.into_iter().filter_map(|rule| rule.name.zip(rule.properties)).collect::<BTreeMap<_, _>>();
     let opened = wanted.iter().filter(|(name, rule)| held.get(*name) != Some(*rule)).map(|(name, rule)| (name.clone(), Some(*rule)));
     let closed = held.keys().filter(|name| !wanted.contains_key(*name)).map(|name| (name.clone(), None));

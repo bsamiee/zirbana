@@ -1,15 +1,13 @@
 use core::future::pending;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::time::Duration;
-use std::io;
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::header::{CONTENT_TYPE, USER_AGENT};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Redirect;
-use axum::routing::get;
+use axum::{response::Redirect, routing::get};
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use rcgen::{CertificateParams, KeyPair};
@@ -17,18 +15,14 @@ use reqwest::Url;
 use rstest::rstest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::task::JoinSet;
-use tokio::time::timeout;
-use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::ServerConfig;
-use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio::{task::JoinSet, time::timeout};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::{TlsAcceptor, rustls::ServerConfig, rustls::crypto::aws_lc_rs};
 use zirbana_faults::wire::served;
 use zirbana_monitoring::Probe;
 use zirbana_monitoring::probes::{HttpRequest, Target};
 
-use crate::Failure;
-use crate::objectives::PROBE;
+use crate::{Failure, PROBE};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

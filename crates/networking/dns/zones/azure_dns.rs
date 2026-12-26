@@ -1,5 +1,4 @@
-use core::future::ready;
-use core::slice;
+use core::{future::ready, slice};
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
@@ -12,11 +11,12 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{Reference, Resource, ResourceType, Revision, Subscription};
 use zirbana_accounts::{Discovery, Kind, Lookup, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier};
 
-use super::{Visibility, Zone, ZoneProvider, apex, bare_name, create_once, owned, sought_rows, unused};
-use crate::changes::{Capabilities, Record, RecordChange, sequence};
+use super::record_requests::{list_record_sets, submit_changes};
+use super::{Visibility, Zone, ZoneProvider, apex, bare_name, create_once, find_owned_zone, unused};
+use crate::changes::{Capabilities, Record, RecordChange};
 use crate::errors::DnsError;
-use crate::records::presentation::{TextForm, decode, encode};
-use crate::records::{RecordKey, RecordSet, relative};
+use crate::records::presentation::{PresentationFormat, decode, encode};
+use crate::records::{RecordKey, RecordSet, relative_name};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -60,7 +60,7 @@ impl RecordProperties {
         let (property, names) = layout(key)?;
         let held = self.records.get(property).filter(|held| !held.is_null());
         let rows = held.into_iter().flat_map(|held| held.as_array().map_or_else(|| slice::from_ref(held), Vec::as_slice));
-        RecordSet::held(key, self.ttl, rows.map(|row| decode(key, names, row)))
+        RecordSet::from_provider(key, self.ttl, rows.map(|row| decode(key, names, row)))
     }
 }
 
@@ -74,7 +74,7 @@ impl Kind<Subscription> for Zone {
 
     fn id(_: &Subscription, domain: &&str, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(bare_name(&apex(PROVIDER, domain)?))) }
 
-    async fn recover(account: &Subscription, domain: &&str, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { owned(account, domain, owner).await }
+    async fn recover(account: &Subscription, domain: &&str, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { find_owned_zone(account, domain, owner).await }
 
     async fn observe(_: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let (id, properties) = (native.path()?.to_ascii_lowercase(), native.decode::<ZoneProperties>()?);
@@ -115,14 +115,14 @@ impl ZoneProvider for Subscription {
             kind => [kind, RecordType::CNAME].contains(&key.kind),
         };
         let kinds = |key| LAYOUTS.iter().map(|(kind, ..)| *kind).filter(move |kind| answers(*kind, key));
-        let sets = keys.map(|keys| keys.iter().flat_map(|key| kinds(key).map(|kind| url(self, id, &[kind.into(), &relative(&key.name, &apex)]))).collect::<Result<BTreeSet<_>, _>>());
+        let sets = keys.map(|keys| keys.iter().flat_map(|key| kinds(key).map(|kind| url(self, id, &[kind.into(), &relative_name(&key.name, &apex)]))).collect::<Result<BTreeSet<_>, _>>());
         let whole = self.client.list::<Resource<RecordProperties>>(url(self, id, &["all"])?);
         let read = async |set: Url| self.client.resource::<RecordProperties>(&set).await.map(Vec::from_iter);
-        let rows = sought_rows(sets.transpose()?, 100, whole, read).await?;
+        let rows = list_record_sets(sets.transpose()?, 100, whole, read).await?;
         let observe = |row: Resource<RecordProperties>| {
             let kind = row.kind.as_deref().and_then(|kind| kind.rsplit('/').next());
             let (name, kind) = row.name.as_deref().zip(kind).ok_or_else(|| row.incomplete())?;
-            let key = RecordKey::within(&apex, name, kind, TextForm::ZONE)?;
+            let key = RecordKey::from_provider(&apex, name, kind, PresentationFormat::ZONE)?;
             let properties = row.properties.unwrap_or_default();
             let is_alias = [&properties.target_resource, &properties.traffic_management_profile].into_iter().flatten().any(|target| target.id.is_some());
             let owner = Owner::among(properties.metadata.iter().flatten());
@@ -139,13 +139,13 @@ impl ZoneProvider for Subscription {
             let current = held.iter().find(|row| row.observed.key == *key);
             let revision = current.map_or(Ok(Revision::New), |row| row.revision.as_deref().map(Revision::Match).ok_or_else(|| ProviderError::incomplete(PROVIDER, key)))?;
             let body = change.desired.as_ref().map(|set| body(set, current, owner)).transpose()?;
-            Ok((url(self, &zone.identity.id, &[key.kind.into(), &relative(&key.name, &apex)])?, revision, body))
+            Ok((url(self, &zone.identity.id, &[key.kind.into(), &relative_name(&key.name, &apex)])?, revision, body))
         });
         let requests = requests.collect::<Result<Vec<_>, DnsError>>()?.into_iter().map(async |(url, revision, body)| {
             let method = body.as_ref().map_or(Method::Delete, |_| Method::Put);
             self.client.change(method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await
         });
-        sequence([requests]).await
+        submit_changes([requests]).await
     }
 }
 

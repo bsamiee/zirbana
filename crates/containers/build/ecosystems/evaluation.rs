@@ -1,24 +1,16 @@
-use core::pin::pin;
-use core::time::Duration;
-use std::collections::BTreeMap;
-use std::io;
-use std::sync::OnceLock;
+use core::{pin::pin, time::Duration};
+use std::{collections::BTreeMap, io, sync::OnceLock};
 
 use bollard::models::{ContainerCreateBody, HostConfig};
 use futures::{StreamExt, stream};
 use oci_spec::image::{Arch, Digest, Os, Platform};
 use tokio::time::timeout;
-use zirbana_docker::containers::exec::Limits;
-use zirbana_docker::containers::files::Upload;
-use zirbana_docker::containers::helpers::HelperContainer;
-use zirbana_docker::{Docker, DockerError, Namespace};
+use zirbana_docker::{Docker, DockerError, Namespace, containers::exec::Limits, containers::files::Upload, containers::helpers::HelperContainer};
 use zirbana_filesystem::Cache;
 use zirbana_registry::{PinnedImage, platforms, sha256};
 
-use crate::definition::identity;
 use crate::ecosystems::{Application, EcosystemError, in_repository};
-use crate::errors::BuildError;
-use crate::source::WorkingTree;
+use crate::{errors::BuildError, image::identity, source::WorkingTree};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,7 +30,7 @@ impl Evaluation<'_> {
         identity(&(&image.reference, files.iter().map(|(path, bytes)| (path, sha256(bytes))).collect::<BTreeMap<_, _>>(), folder, command, network, platform))
     }
 
-    fn purpose(&self, platform: &Platform) -> Digest { identity(&(&self.folder, &self.command, platform)) }
+    fn cache_scope(&self, platform: &Platform) -> Digest { identity(&(&self.folder, &self.command, platform)) }
 }
 
 #[derive(Debug)]
@@ -50,21 +42,21 @@ pub struct Evaluator {
 
 impl Evaluator {
     pub async fn run(&self, docker: &Docker, platform: &Platform, evaluation: Evaluation<'_>) -> Result<Vec<u8>, BuildError> {
-        self.cache.get_or_insert(evaluation.key(platform).digest(), evaluation.purpose(platform).digest(), async || self.evaluate(docker, platform, evaluation).await).await
+        self.cache.get_or_insert(evaluation.key(platform).digest(), evaluation.cache_scope(platform).digest(), async || self.evaluate(docker, platform, evaluation).await).await
     }
 
     pub async fn retain(&self, working: &WorkingTree, applications: impl IntoIterator<Item = Application>) -> io::Result<()> {
         let targets = [Arch::Amd64, Arch::ARM64].map(|architecture| platforms::new(Os::Linux, architecture, None));
-        let purposes = stream::iter(applications).filter_map(async |application| {
-            let asked = OnceLock::new();
-            let ask = async |evaluation: Evaluation<'_>| {
-                asked.get_or_init(|| targets.each_ref().map(|platform| evaluation.purpose(platform).digest().to_owned()));
+        let scopes = stream::iter(applications).filter_map(async |application| {
+            let scope = OnceLock::new();
+            let record_scope = async |evaluation: Evaluation<'_>| {
+                scope.get_or_init(|| targets.each_ref().map(|platform| evaluation.cache_scope(platform).digest().to_owned()));
                 Ok::<_, EcosystemError>(Vec::new())
             };
-            drop(application.inputs(working.manifests().await.ok()?, ask).await);
-            asked.into_inner()
+            drop(application.inputs(working.manifests().await.ok()?, record_scope).await);
+            scope.into_inner()
         });
-        self.cache.retain(purposes.collect::<Vec<_>>().await.into_iter().flatten()).await
+        self.cache.retain(scopes.collect::<Vec<_>>().await.into_iter().flatten()).await
     }
 
     async fn evaluate(&self, docker: &Docker, platform: &Platform, Evaluation { image, files, folder, command, network }: Evaluation<'_>) -> Result<Vec<u8>, BuildError> {

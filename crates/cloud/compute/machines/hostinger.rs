@@ -1,10 +1,8 @@
-use core::net::IpAddr;
-use core::num::NonZero;
+use core::{net::IpAddr, num::NonZero};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::future::OptionFuture;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use reqwest::Method;
@@ -29,14 +27,7 @@ const SERVERS: [&str; 3] = ["vps", "v1", "virtual-machines"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ACCOUNTS]
-
-#[derive(Debug, Clone)]
-pub struct Account {
-    pub client: Client,
-    location: Location,
-    plans: Arc<OnceCell<Vec<Plan>>>,
-}
+// --- [ORDERING]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -68,8 +59,6 @@ struct Setup {
 impl From<Receipt> for Operation {
     fn from(receipt: Receipt) -> Self { Self::new(PROVIDER, json!(receipt)) }
 }
-
-// --- [ANSWERS]
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Order {
@@ -120,6 +109,8 @@ struct Started {
     id: NonZero<u64>,
     state: Option<String>,
 }
+
+// --- [RESOURCES]
 
 #[derive(Deserialize)]
 struct VirtualMachine {
@@ -199,15 +190,18 @@ pub struct UpgradeEstimate {
     pub amount_due: Option<Decimal>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [ACCOUNT]
 
-fn path<'path>(machine: &'path str, rest: &'path str) -> impl Iterator<Item = &'path str> { SERVERS.into_iter().chain([machine]).chain(rest.split('/')) }
+#[derive(Debug, Clone)]
+pub struct Account {
+    pub client: Client,
+    location: Location,
+    plans: Arc<OnceCell<Vec<Plan>>>,
+}
 
 impl Account {
     #[must_use]
     pub fn new(client: Client, data_center: Option<NonZero<u64>>) -> Self { Self { client, location: Location { region: data_center.map(|id| id.to_string()), zone: None }, plans: Arc::default() } }
-
-    // --- [CONTENT]
 
     pub async fn rebuild(&self, machine: &Observation<Machine>, template: NonZero<u64>, post_install_script: Option<NonZero<u64>>, public_key: &str) -> Result<Operation, ProviderError> {
         let body = stated(json!({ "template_id": template, "post_install_script_id": post_install_script, "ssh_keys": [public_key] }));
@@ -247,34 +241,32 @@ impl Account {
 
     pub async fn restore_backup(&self, machine: &Observation<Machine>, backup: NonZero<u64>) -> Result<Operation, ProviderError> { self.submit(machine, &format!("backups/{backup}/restore")).await }
 
-    // --- [SUBSCRIPTIONS]
-
     pub async fn estimate_upgrade(&self, machine: &Observation<Machine>, price: &str) -> Result<UpgradeEstimate, ProviderError> {
-        let server = self.held(machine).await?;
+        let server = self.require_machine(machine).await?;
         self.client.ask(["billing", "v1", "subscriptions", server.subscription()?, "upgrade", "estimate"], &json!({ "item_price_id": price })).await
     }
 
     pub async fn upgrade(&self, machine: &Observation<Machine>, price: &str, payment_method: Option<NonZero<u64>>) -> Result<Operation, ProviderError> {
-        let server = self.held(machine).await?;
+        let server = self.require_machine(machine).await?;
         let body = stated(json!({ "item_price_id": price, "payment_method_id": payment_method }));
         let order: Order = self.client.write(Method::POST, ["billing", "v1", "subscriptions", server.subscription()?, "upgrade"], &body).await?;
         Ok(Receipt::Upgrade { order: order.accepted()?, machine: machine.identity.id.clone(), from: server.plan }.into())
     }
 
-    pub async fn set_renewal(&self, machine: &Observation<Machine>, renews: bool) -> Result<Subscription, ProviderError> { self.renew(self.held(machine).await?.subscription()?, renews).await }
+    pub async fn set_renewal(&self, machine: &Observation<Machine>, renews: bool) -> Result<Subscription, ProviderError> {
+        self.renew(self.require_machine(machine).await?.subscription()?, renews).await
+    }
 
     async fn renew(&self, subscription: &str, renews: bool) -> Result<Subscription, ProviderError> {
         let (method, state) = if renews { (Method::PATCH, "enable") } else { (Method::DELETE, "disable") };
         let request = self.client.request(method, ["billing", "v1", "subscriptions", subscription, "auto-renewal", state])?;
         match self.client.send(request).await.and_then(Response::decode).map_err(ProviderError::mutation) {
-            Err(error) => self.subscribed(subscription).await.ok().flatten().filter(|held| held.is_auto_renewed == Some(renews)).ok_or(error),
+            Err(error) => self.find_subscription(subscription).await.ok().flatten().filter(|held| held.is_auto_renewed == Some(renews)).ok_or(error),
             renewed => renewed,
         }
     }
 
-    async fn subscribed(&self, id: &str) -> Result<Option<Subscription>, ProviderError> { Ok(self.client.subscriptions().await?.into_iter().find(|held| held.id == id)) }
-
-    // --- [PURCHASES]
+    async fn find_subscription(&self, id: &str) -> Result<Option<Subscription>, ProviderError> { Ok(self.client.subscriptions().await?.into_iter().find(|held| held.id == id)) }
 
     pub async fn awaiting_setup(&self, since: Timestamp) -> Result<Vec<Observation<Machine>>, ProviderError> {
         let bought = self.servers().await?.into_iter().filter(|server| server.state == "initial" && server.created_at.is_none_or(|at| at >= since));
@@ -310,7 +302,7 @@ impl Account {
         }
     }
 
-    async fn name(&self, server: &VirtualMachine, hostname: &str) -> Result<Progress, ProviderError> {
+    async fn ensure_hostname(&self, server: &VirtualMachine, hostname: &str) -> Result<Progress, ProviderError> {
         match (server.is_ready(), server.is_named(hostname)) {
             (true, true) => Ok(Progress::Finished),
             (true, false) => self.client.submit(Method::PUT, path(&server.id.to_string(), "hostname"), Some(&json!({ "hostname": hostname }))).await.map(|()| Progress::Pending { after: None }),
@@ -318,13 +310,11 @@ impl Account {
         }
     }
 
-    // --- [MACHINES]
-
     async fn servers(&self) -> Result<Vec<VirtualMachine>, ProviderError> { self.client.get(SERVERS, &[]).await }
 
     async fn server(&self, id: &str) -> Result<Option<VirtualMachine>, ProviderError> { self.client.find(SERVERS.into_iter().chain([id])).await }
 
-    async fn held(&self, machine: &Observation<Machine>) -> Result<VirtualMachine, ProviderError> {
+    async fn require_machine(&self, machine: &Observation<Machine>) -> Result<VirtualMachine, ProviderError> {
         self.server(&machine.identity.id).await?.ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Absent))
     }
 
@@ -375,7 +365,7 @@ impl Scope for Account {
                     (Some("success"), None) => Ok(Progress::Finished),
                     (Some("success"), Some(hostname)) => match self.server(&machine).await? {
                         None => Ok(gone(&machine)),
-                        Some(server) => self.name(&server, &hostname).await,
+                        Some(server) => self.ensure_hostname(&server, &hostname).await,
                     },
                     (Some(state @ ("error" | "cancelled")), _) => Ok(Progress::Failed { reason: format!("action {action} on VPS {machine} is {state}") }),
                     (Some(_), _) => Ok(Progress::Pending { after: None }),
@@ -387,7 +377,7 @@ impl Scope for Account {
                 let bought = PROVIDER.unique(format_args!("order {number}"), servers.into_iter().filter(is_bought))?;
                 match bought.as_ref().map(|server| (server, server.state.as_str(), server.power())) {
                     None => {
-                        let paid = OptionFuture::from(order.subscription_id.as_deref().map(|id| self.subscribed(id))).await.transpose()?.flatten();
+                        let paid = OptionFuture::from(order.subscription_id.as_deref().map(|id| self.find_subscription(id))).await.transpose()?.flatten();
                         Ok(match paid.and_then(|paid| paid.status).as_deref() {
                             Some(state @ ("cancelled" | "transferred")) => Progress::Failed { reason: format!("the subscription of order {number} is {state}") },
                             _ => order.payment(&format!("If its VPS already waits for setup in hPanel, set it up there with the hostname {hostname}")),
@@ -397,7 +387,7 @@ impl Scope for Account {
                     Some((server, state @ "error", _) | (server, state, PowerState::Suspended)) =>
                         Ok(Progress::Awaiting(format!("VPS {} of order {number} is in state {state}. Finish its setup or restore it in hPanel", server.id))),
                     Some((server, "initial", _)) if !server.is_locked() && !server.is_named(hostname) => self.install(&server.id.to_string(), &setup).await.map(|()| Progress::Pending { after: None }),
-                    Some((server, ..)) => self.name(server, hostname).await,
+                    Some((server, ..)) => self.ensure_hostname(server, hostname).await,
                 }
             }
             Receipt::Upgrade { order, machine, from } => Ok(match self.server(&machine).await? {
@@ -408,7 +398,7 @@ impl Scope for Account {
             }),
             Receipt::Ending { machine, subscription } => Ok(match self.server(&machine).await?.map(|server| server.power()) {
                 None | Some(PowerState::Deleted) => Progress::Finished,
-                Some(_) => match self.subscribed(&subscription).await? {
+                Some(_) => match self.find_subscription(&subscription).await? {
                     Some(Subscription { is_auto_renewed: Some(true), .. }) => Progress::Failed { reason: format!("VPS {machine} stays, as subscription {subscription} still renews") },
                     ending => Progress::Ending { at: ending.and_then(|held| held.expires_at) },
                 },
@@ -460,3 +450,7 @@ impl Supplier<Machine> for Account {
         Ok(Some(Receipt::Ending { machine: found.identity.id.clone(), subscription }.into()))
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn path<'path>(machine: &'path str, rest: &'path str) -> impl Iterator<Item = &'path str> { SERVERS.into_iter().chain([machine]).chain(rest.split('/')) }

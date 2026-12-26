@@ -1,25 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
-use zirbana::app::App;
-use zirbana::app::process::Trigger;
-use zirbana::app::source::Source;
-use zirbana::environment::Override;
-use zirbana::errors::grouped;
-use zirbana::hosting::ServiceKind;
 use zirbana::names::{Key, Label};
 use zirbana::reference::{Address, Adoption, Kind, Origin, Segment};
-use zirbana::resource::Request;
-use zirbana::resource::bucket::Bucket;
-use zirbana::resource::postgres::Postgres;
 use zirbana::resource::queue::{Queue, Receive, Received, Role};
 use zirbana::resource::stream::Stream;
+use zirbana::{app::App, app::process::Trigger, app::source::Source, environment::Override, errors::grouped, hosting::ServiceKind};
+use zirbana::{resource::Request, resource::bucket::Bucket, resource::postgres::Postgres};
 
 use super::{BucketPolicy, DeliveryMode, MessageBinding, NativeNames, Share, ShareKind};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Need<'app> {
+struct ResourceRequest<'app> {
     app: &'app App,
     request: &'app Request,
     address: Address,
@@ -29,7 +22,7 @@ struct Need<'app> {
     replicas: usize,
 }
 
-impl Need<'_> {
+impl ResourceRequest<'_> {
     fn deliveries<'needs>(&'needs self, publishing: &BTreeMap<&Address, Vec<&'needs Self>>) -> Option<BTreeMap<&'needs Address, DeliveryMode>> {
         let (home, retention, partition, size) = match self.request {
             Request::Stream(Stream { retention, entries_per_partition, size, .. }) => Some((&self.owner, *retention, *entries_per_partition, *size)),
@@ -44,7 +37,7 @@ impl Need<'_> {
         Some(outboxes.into_iter().chain([(home, DeliveryMode::Stored { retention, partition, size, senders })]).collect())
     }
 
-    fn holding(&self, messages: Option<BTreeSet<MessageBinding>>) -> Option<ShareKind> {
+    fn share_kind(&self, messages: Option<BTreeSet<MessageBinding>>) -> Option<ShareKind> {
         let database = |postgres: &Postgres, held: BTreeSet<MessageBinding>| {
             let (streams, queues) = held.into_iter().partition(|message| message.name.kind() == Kind::Stream);
             let (extensions, settings) = (postgres.extensions.clone(), postgres.settings.clone());
@@ -71,8 +64,11 @@ pub(super) struct RequestedShare {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn connection_copies<'run>(runs: impl IntoIterator<Item = (&'run Trigger, usize)>) -> usize {
-    let (tasks, continuous) = runs.into_iter().partition::<Vec<_>, _>(|(trigger, _)| trigger.is_task());
-    continuous.into_iter().map(|(_, copies)| copies).sum::<usize>() + usize::from(!tasks.is_empty())
+    let (continuous, has_task) = runs.into_iter().fold((0, false), |(continuous, has_task), (trigger, copies)| match trigger {
+        Trigger::Continuous => (continuous + copies, has_task),
+        Trigger::Release | Trigger::Seed(_) => (continuous, true),
+    });
+    continuous + usize::from(has_task)
 }
 
 pub(crate) fn owned(app: &App, key: &Key, request: &Request) -> Address {
@@ -86,7 +82,7 @@ pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, native:
         app.resources.iter().map(move |(key, request)| {
             let database = app.publishing_database(key).and_then(|database| app.address(database));
             let origin = stated.and_then(|row| row.resources.get(key));
-            Need { app, request, address: request.address(&app.id, key), owner: owned(app, key, request), database, origin, replicas }
+            ResourceRequest { app, request, address: request.address(&app.id, key), owner: owned(app, key, request), database, origin, replicas }
         })
     });
     let needs = needs.collect_vec();
@@ -103,7 +99,7 @@ pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, native:
     let held = grouped::<_, _, Vec<_>>(needs.iter().map(|need| ((ServiceKind::from(need.request), &need.owner), [need])));
     let shares = held.into_iter().filter_map(|((category, owner), requests)| {
         let first = requests.first()?;
-        let kind = first.holding(messages.remove(owner))?;
+        let kind = first.share_kind(messages.remove(owner))?;
         let origin = requests.iter().find_map(|need| need.origin).cloned().unwrap_or_default();
         let native_name = match &origin {
             Origin::Adopt(Adoption { id, .. }) => id.clone(),

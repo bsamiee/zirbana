@@ -1,17 +1,19 @@
 #![feature(default_field_values, error_reporter, nonpoison_mutex, normalize_lexically, sync_nonpoison)]
 
+// --- [MODULES] -------------------------------------------------------------------------
+
 pub mod client;
 pub mod containers;
 pub mod devices;
 mod errors;
 pub mod expiry;
 pub mod images;
-#[cfg(feature = "opentelemetry")]
-mod metrics;
 pub mod networks;
 pub mod projects;
 pub mod statistics;
 mod volumes;
+
+// --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use client::{Daemon, Docker, Gateway, Host};
 pub use containers::ContainerSpec;

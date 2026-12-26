@@ -4,16 +4,13 @@ use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use petgraph::algo::tarjan_scc;
-use petgraph::graphmap::DiGraphMap;
+use petgraph::{algo::tarjan_scc, graphmap::DiGraphMap};
 use zirbana_machine::files::Entry;
 
-use crate::errors::ServiceError;
-use crate::launchd;
-use crate::manager::{ServiceManager, is_mask};
 use crate::service::{FileKind, Readiness, Service, ServiceId, grouped};
 use crate::status::{ActiveState, Observation, ProcessState, ServiceStatus};
 use crate::supervision::{Attempts, Field, Limits, Manager, Restart, Scope, Signal, Start, Stop};
+use crate::{errors::ServiceError, launchd, manager::ServiceManager};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -122,12 +119,12 @@ impl ServiceManager {
         let stated = services.iter().map(|Service { id, .. }| (id.name.as_str(), id)).collect::<BTreeMap<_, _>>();
         let (written, failed): (Vec<_>, Vec<_>) = services.iter().map(|service| self.files(service).map(|files| (service, files))).partition_result();
         let unowned = stated.keys().filter(|name| !is_owned(prefix, name)).map(|&name| ServiceError::Unowned { service: name.to_owned(), prefix: prefix.to_owned() });
-        let refused = services.iter().flat_map(|service| self.refused(prefix, service, &stated, observation));
+        let refused = services.iter().flat_map(|service| self.unsupported_settings(prefix, service, &stated, observation));
         let duplicates = services.iter().map(|service| &service.id.name).duplicates().map(|name| ServiceError::Duplicate { service: name.clone() });
-        let (ranks, cycle) = ranks(services);
+        let (ranks, cycle) = dependency_ranks(services);
         NEVec::try_from_vec(unowned.chain(refused).chain(failed).chain(duplicates).chain(cycle).collect()).map_or(Ok(()), Err)?;
 
-        let owned = observation.files.iter().filter_map(|(path, entry)| Some((self.owner(prefix, path).filter(|(_, kind)| *kind != FileKind::Journal)?.0, Some((path, entry)))));
+        let owned = observation.files.iter().filter_map(|(path, entry)| Some((self.owned_file(prefix, path).filter(|(_, kind)| *kind != FileKind::Journal)?.0, Some((path, entry)))));
         let listed = observation.services.keys().filter(|id| is_owned(prefix, &id.name)).map(|id| (id.clone(), None));
         let held = grouped::<_, _, BTreeMap<&PathBuf, &Entry>>(owned.chain(listed));
         let overrides = |id: &ServiceId| self.overrides(id, observation.services.get(id), &observation.files);
@@ -145,7 +142,7 @@ impl ServiceManager {
             owner: prefix.to_owned(),
             after: services.iter().map(|service| (service.id.name.clone(), service.after.clone())).collect(),
             stages: stages.into_values().map(|stage| stage.into_iter().sorted_by(|left, right| left.service.name.cmp(&right.service.name)).collect()).collect(),
-            interrupted: observation.files.keys().filter_map(|path| self.owner(prefix, path)).filter(|(_, kind)| *kind == FileKind::Journal).map(|(id, _)| id).collect(),
+            interrupted: observation.files.keys().filter_map(|path| self.owned_file(prefix, path)).filter(|(_, kind)| *kind == FileKind::Journal).map(|(id, _)| id).collect(),
         })
     }
 
@@ -157,14 +154,16 @@ impl ServiceManager {
         let is_newly_scheduled = files.contains_key(&timer) && !held.contains_key(&timer);
         let stray = held.keys().copied().filter(|path| is_setting(path) && (is_newly_scheduled || !files.contains_key(*path))).cloned().collect::<BTreeSet<_>>();
         let is_superseded = !self.uploaded(id, held.values().copied()).is_subset(&self.uploaded(id, files.values()));
-        let upload = self.upload(service).filter(|(copy, source)| is_superseded || digests.get(source).is_none_or(|stated| digests.get(copy) != Some(stated)));
+        let upload = self
+            .upload_paths(service)
+            .filter(|(copy, source)| is_superseded || digests.get(*source).is_none_or(|stated| digests.get(copy) != Some(stated)))
+            .map(|(copy, source)| (copy, source.clone()));
 
         let status = services.get(id).filter(|_| stray.is_empty());
         let running = (!offline.contains(&id.scope)).then(|| status.is_some_and(|status| is_loaded(service, status)));
-        let differing = iter::chain(held.keys().copied(), files.keys()).filter(|path| held.get(*path).copied() != files.get(*path));
-        let (settings, others) = differing.partition::<Vec<_>, _>(|path| is_setting(path));
-        let modified = upload.is_some() || !settings.is_empty() || status.is_some_and(|status| status.needs_reload);
-        let adjusted = !others.is_empty() || status.and_then(|status| status.enabled).is_some_and(|enabled| enabled == (*start == Start::Manual));
+        let differs = |settings| iter::chain(held.keys().copied(), files.keys()).any(|path| is_setting(path) == settings && held.get(path).copied() != files.get(path));
+        let modified = upload.is_some() || status.is_some_and(|status| status.needs_reload) || differs(true);
+        let adjusted = status.and_then(|status| status.enabled).is_some_and(|enabled| enabled == (*start == Start::Manual)) || differs(false);
         let action = match (running, start) {
             (Some(true), _) if modified => Action::Restart(files),
             (Some(loaded), Start::Boot | Start::Login) if !loaded || adjusted => Action::Start(files),
@@ -174,10 +173,10 @@ impl ServiceManager {
         let awaited = readiness
             .as_ref()
             .filter(|readiness| matches!((&action, readiness), (Action::Start(_) | Action::Restart(_), Readiness::Check { runner, .. }) if self.manager == Manager::Launchd || runner.is_empty()));
-        Change { service: id.clone(), action, removed: stray.into_iter().chain(is_superseded.then(|| self.uploads(id))).collect(), upload, readiness: awaited.cloned().map(Box::new) }
+        Change { service: id.clone(), action, removed: stray.into_iter().chain(is_superseded.then(|| self.program_directory(id))).collect(), upload, readiness: awaited.cloned().map(Box::new) }
     }
 
-    fn refused(&self, prefix: &str, service: &Service, named: &BTreeMap<&str, &ServiceId>, observation: &Observation) -> Vec<ServiceError> {
+    fn unsupported_settings(&self, prefix: &str, service: &Service, named: &BTreeMap<&str, &ServiceId>, observation: &Observation) -> Vec<ServiceError> {
         let Service { id, environment, working_directory, user, limits: Limits { memory, cpus, files }, logs, after, schedule, restart, attempts, readiness, stop: Stop { signal, .. }, .. } = service;
         let counted = if let Attempts::Count(count) = attempts { Some(count.to_string()) } else { None };
         let stated = [
@@ -213,13 +212,13 @@ impl ServiceManager {
         found.map(|(field, found)| self.unsupported(&id.name, field, found)).collect()
     }
 
-    pub(crate) fn owner(&self, prefix: &str, path: &Path) -> Option<(ServiceId, FileKind)> {
+    pub(crate) fn owned_file(&self, prefix: &str, path: &Path) -> Option<(ServiceId, FileKind)> {
         Scope::ALL.into_iter().find_map(|scope| self.identify(scope, path)).filter(|(id, _)| is_owned(prefix, &id.name))
     }
 
     fn uploaded<'entry>(&self, id: &ServiceId, entries: impl Iterator<Item = &'entry Entry>) -> BTreeSet<String> {
-        let folder = self.uploads(id);
-        entries.filter_map(|entry| self.command(entry)).flatten().filter(|word| Path::new(word).starts_with(&folder)).collect()
+        let folder = self.program_directory(id);
+        entries.filter_map(|entry| self.command_words(entry)).flatten().filter(|word| Path::new(word).starts_with(&folder)).collect()
     }
 
     pub(crate) fn overrides(&self, id: &ServiceId, status: Option<&ServiceStatus>, files: &BTreeMap<PathBuf, Entry>) -> Option<NEVec<PathBuf>> {
@@ -229,7 +228,7 @@ impl ServiceManager {
         let is_drop_in = |path: &Path| folders.iter().any(|folder| folder.file_name() == path.parent().and_then(Path::file_name));
         let drop_ins = status.into_iter().flat_map(|status| &status.drop_ins).filter(|path| is_drop_in(path));
         let foreign = status.and_then(|status| status.fragment.as_ref()).filter(|path| !owned.contains_key(*path));
-        let masks = units.iter().copied().filter(|path| matches!(files.get(*path), Some(Entry::Link(target)) if is_mask(target))).collect_vec();
+        let masks = units.iter().copied().filter(|path| matches!(files.get(*path), Some(Entry::Link(target)) if target == Path::new("/dev/null"))).collect_vec();
         let masked = units.first().copied().filter(|_| masks.is_empty() && status.is_some_and(|status| status.masked));
         NEVec::try_from_vec(drop_ins.chain(foreign).chain(masks).chain(masked).unique().cloned().collect())
     }
@@ -244,12 +243,12 @@ fn settings(path: &Path, entry: &Entry) -> Vec<(Difference, [String; 1])> {
         (_, Entry::Link(target)) => vec![(Difference::Enablement, [target.display().to_string()])],
         (Some(FileKind::Env), Entry::File(bytes)) => lines(bytes, Difference::Variable),
         (Some(FileKind::Logs), Entry::File(bytes)) => vec![(Difference::Setting("logs".to_owned()), [String::from_utf8_lossy(bytes).into_owned()])],
-        (Some(FileKind::Plist), Entry::File(bytes)) => launchd::settings(bytes),
+        (Some(FileKind::Plist), Entry::File(bytes)) => launchd::decode_settings(bytes),
         (_, Entry::File(bytes)) => lines(bytes, Difference::Setting),
     }
 }
 
-fn ranks(services: &[Service]) -> (BTreeMap<&str, usize>, Option<ServiceError>) {
+fn dependency_ranks(services: &[Service]) -> (BTreeMap<&str, usize>, Option<ServiceError>) {
     let names = services.iter().map(|service| service.id.name.as_str()).collect::<BTreeSet<_>>();
     let edges = services.iter().flat_map(|service| service.after.iter().map(|before| (service.id.name.as_str(), before.as_str(), ())));
     let graph = edges.filter(|(_, before, ())| names.contains(before)).collect::<DiGraphMap<_, _>>();

@@ -1,15 +1,11 @@
-use core::fmt;
-use core::mem::DropGuard;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use core::pin::{Pin, pin};
 use core::time::Duration;
-use std::io;
-use std::path::PathBuf;
-use std::sync::Arc;
+use core::{fmt, mem::DropGuard};
+use std::{io, path::PathBuf, sync::Arc};
 
-use futures::StreamExt;
-use futures::stream::FuturesUnordered;
+use futures::{StreamExt, stream::FuturesUnordered};
 use russh::client::{ChannelOpenHandle, Config, Msg};
 use russh::{Channel, ChannelMsg, ChannelOpenFailure};
 use rustix::net::sockopt;
@@ -17,10 +13,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, copy_buf, duple
 use tokio::net::{TcpListener, TcpStream, UnixStream, lookup_host};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
-use tokio_util::either::Either;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{either::Either, sync::CancellationToken};
 
-use crate::client::{CancellableStream, Client, SessionState};
+use crate::client::{CancellableStream, Client, ConnectionState};
 use crate::errors::SshError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -56,7 +51,7 @@ impl Target {
 
     pub(crate) async fn connect(&self) -> io::Result<Either<TcpStream, UnixStream>> {
         match self {
-            Self::Tcp { host, port } => first_to_connect(lookup_host((host.as_ref(), *port)).await?).await.map(tuned).map(Either::Left),
+            Self::Tcp { host, port } => connect_tcp(lookup_host((host.as_ref(), *port)).await?).await.map(configure_tcp).map(Either::Left),
             Self::Unix(path) => UnixStream::connect(path).await.map(Either::Right),
         }
     }
@@ -83,8 +78,7 @@ impl<Address> Forward<Address> {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct Route {
+pub(crate) struct RemoteForward {
     address: Target,
     target: Option<Target>,
     ended: CancellationToken,
@@ -92,16 +86,18 @@ pub(crate) struct Route {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [DIRECT_CHANNELS]
+
 impl Client {
     pub async fn direct(&self, target: Target) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + use<>, SshError> {
-        let channel = self.dial(target, (Ipv4Addr::LOCALHOST, 0).into()).await?;
-        let (near, far) = duplex(Config::default().maximum_packet_size as usize);
-        let (state, answered) = (self.0.state.clone(), CancellationToken::new());
-        tokio::spawn(state.ended.clone().run_until_cancelled_owned(relay(channel, far, answered.clone())));
-        Ok(CancellableStream::new(Pin::new(DropGuard::new(near, move |_| answered.cancel())), state))
+        let channel = self.open_direct_channel(target, (Ipv4Addr::LOCALHOST, 0).into()).await?;
+        let (stream, socket) = duplex(Config::default().maximum_packet_size as usize);
+        let (state, read_closed) = (self.0.state.clone(), CancellationToken::new());
+        tokio::spawn(state.ended.clone().run_until_cancelled_owned(relay(channel, socket, read_closed.clone())));
+        Ok(CancellableStream::new(Pin::new(DropGuard::new(stream, move |_| read_closed.cancel())), state))
     }
 
-    async fn dial(&self, target: Target, peer: SocketAddr) -> Result<DropGuard<Channel<Msg>, fn(Channel<Msg>)>, SshError> {
+    async fn open_direct_channel(&self, target: Target, peer: SocketAddr) -> Result<DropGuard<Channel<Msg>, fn(Channel<Msg>)>, SshError> {
         let (connection, address) = (self.clone(), target.clone());
         let opening = tokio::spawn(async move {
             let handle = &connection.0.handle;
@@ -109,14 +105,18 @@ impl Client {
                 Target::Tcp { host, port } => handle.channel_open_direct_tcpip(host.as_ref(), u32::from(port), tcp_host(peer), u32::from(peer.port())).await,
                 Target::Unix(path) => handle.channel_open_direct_streamlocal(path.display().to_string()).await,
             };
-            opened.map(closing)
+            opened.map(close_on_drop)
         });
         opening.await.unwrap_or(Err(russh::Error::Disconnect)).map_err(|source| match source {
             russh::Error::ChannelOpenFailure(reason) => SshError::ChannelOpen { host: self.host().to_owned(), address: target, reason },
             source => self.failure("open a direct forwarding channel", source),
         })
     }
+}
 
+// --- [LOCAL_FORWARDING]
+
+impl Client {
     pub async fn forward_local(&self, bind: SocketAddr, target: Target) -> Result<Forward<SocketAddr>, SshError> {
         (!self.is_closed()).ok_or_else(|| self.failure("open a local forward", russh::Error::Disconnect))?;
         let listening = |source| SshError::Listen { host: self.host().to_owned(), address: bind, source };
@@ -137,8 +137,8 @@ impl Client {
                 Ok((socket, peer)) => {
                     let (connection, target) = (self.clone(), target.clone());
                     tokio::spawn(ended.clone().run_until_cancelled_owned(async move {
-                        match connection.dial(target, peer).await {
-                            Ok(channel) => relay(channel, tuned(socket), CancellationToken::new()).await,
+                        match connection.open_direct_channel(target, peer).await {
+                            Ok(channel) => relay(channel, configure_tcp(socket), CancellationToken::new()).await,
                             Err(error) => tracing::warn!(%error, "could not carry a connection of a local SSH forward"),
                         }
                     }));
@@ -152,16 +152,19 @@ impl Client {
             }
         }
     }
+}
 
+// --- [REMOTE_FORWARDING]
+
+impl Client {
     pub async fn forward_remote(&self, address: Target, target: Option<Target>) -> Result<Forward<Target>, SshError> {
         let serving = self.0.state.ended.child_token().drop_guard();
-        let binding = tokio::spawn(bind(self.clone(), address, target, serving.token().clone()));
-        let (bound, released) = binding.await.map_err(io::Error::from)??;
+        let (bound, released) = tokio::spawn(bind_remote(self.clone(), address, target, serving.token().clone())).await.map_err(io::Error::from)??;
         Ok(Forward { address: bound, serving, released })
     }
 
-    async fn release(&self, routes: &mut Vec<Route>) -> Result<(), SshError> {
-        for Route { address, .. } in routes.extract_if(.., |route| route.ended.is_cancelled()) {
+    async fn cancel_closed_forwards(&self, forwards: &mut Vec<RemoteForward>) -> Result<(), SshError> {
+        for RemoteForward { address, .. } in forwards.extract_if(.., |forward| forward.ended.is_cancelled()) {
             let cancelled = match address {
                 Target::Tcp { host, port } => self.0.handle.cancel_tcpip_forward(host.as_ref(), u32::from(port)).await,
                 Target::Unix(path) => self.0.handle.cancel_streamlocal_forward(path.display().to_string()).await,
@@ -174,11 +177,11 @@ impl Client {
     }
 }
 
-async fn bind(connection: Client, address: Target, target: Option<Target>, ended: CancellationToken) -> Result<(Target, JoinHandle<Result<(), SshError>>), SshError> {
-    let mut routes = connection.0.state.routes.lock().await;
-    drop(connection.release(&mut routes).await);
+async fn bind_remote(connection: Client, address: Target, target: Option<Target>, ended: CancellationToken) -> Result<(Target, JoinHandle<Result<(), SshError>>), SshError> {
+    let mut forwards = connection.0.state.remote_forwards.lock().await;
+    drop(connection.cancel_closed_forwards(&mut forwards).await);
     let refused = || SshError::Forward { host: connection.host().to_owned(), address: address.clone() };
-    routes.iter().all(|route| route.address != address).ok_or_else(refused)?;
+    forwards.iter().all(|forward| forward.address != address).ok_or_else(refused)?;
     let handle = &connection.0.handle;
     let answered = match &address {
         Target::Tcp { host, port } =>
@@ -190,31 +193,34 @@ async fn bind(connection: Client, address: Target, target: Option<Target>, ended
         Ok(bound) => Ok(bound),
         Err(source) => Err(connection.failure("bind the remote forward", source)),
     }?;
-    routes.push(Route { address: bound.clone(), target, ended: ended.clone() });
-    drop(routes);
+    forwards.push(RemoteForward { address: bound.clone(), target, ended: ended.clone() });
+    drop(forwards);
     let released = tokio::spawn(async move {
         ended.cancelled().await;
-        connection.release(&mut *connection.0.state.routes.lock().await).await
+        connection.cancel_closed_forwards(&mut *connection.0.state.remote_forwards.lock().await).await
     });
     Ok((bound, released))
 }
 
-pub(crate) async fn incoming(state: Arc<SessionState>, connected: Target, channel: Channel<Msg>, reply: ChannelOpenHandle) {
-    let route = {
-        let routes = state.routes.lock().await;
-        let bound = routes.iter().filter(|route| match (&route.address, &connected) {
-            (Target::Tcp { port: bound, .. }, Target::Tcp { port, .. }) => bound == port,
-            (address, connected) => address == connected,
-        });
-        let bound = bound.collect::<Vec<_>>();
-        bound.iter().find(|route| bound.len() == 1 || route.address == connected).copied().cloned()
+pub(crate) async fn forward_incoming(state: Arc<ConnectionState>, connected: Target, channel: Channel<Msg>, reply: ChannelOpenHandle) {
+    let forwarding = {
+        let forwards = state.remote_forwards.lock().await;
+        let mut matching = forwards
+            .iter()
+            .filter(|forward| match (&forward.address, &connected) {
+                (Target::Tcp { port: bound, .. }, Target::Tcp { port, .. }) => bound == port,
+                (address, connected) => address == connected,
+            })
+            .peekable();
+        let matched = matching.next().and_then(|first| (first.address == connected || matching.peek().is_none()).then_some(first).or_else(|| matching.find(|forward| forward.address == connected)));
+        matched.and_then(|forward| forward.target.clone().map(|target| (target, forward.ended.clone())))
     };
-    let Some(Route { target: Some(target), ended, .. }) = route else { return };
+    let Some((target, ended)) = forwarding else { return };
     let relaying = async {
         match target.connect().await {
             Ok(socket) => {
                 reply.accept().await;
-                relay(closing(channel), socket, CancellationToken::new()).await;
+                relay(close_on_drop(channel), socket, CancellationToken::new()).await;
             }
             Err(error) => {
                 tracing::warn!(%target, %error, "could not reach the target of a remote SSH forward");
@@ -225,7 +231,9 @@ pub(crate) async fn incoming(state: Arc<SessionState>, connected: Target, channe
     ended.run_until_cancelled(relaying).await;
 }
 
-async fn first_to_connect(addresses: impl IntoIterator<Item = SocketAddr>) -> io::Result<TcpStream> {
+// --- [TCP_SOCKETS]
+
+async fn connect_tcp(addresses: impl IntoIterator<Item = SocketAddr>) -> io::Result<TcpStream> {
     const STAGGER: Duration = Duration::from_millis(250);
     let (mut addresses, mut attempts) = (addresses.into_iter(), FuturesUnordered::new());
     let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
@@ -247,21 +255,23 @@ fn tcp_host(address: SocketAddr) -> String {
     }
 }
 
-fn tuned(socket: TcpStream) -> TcpStream {
+fn configure_tcp(socket: TcpStream) -> TcpStream {
     let options = socket.set_nodelay(true).and_then(|()| Ok(sockopt::set_socket_keepalive(&socket, true)?));
     options.unwrap_or_else(|error| tracing::debug!(%error, "could not tune a socket of an SSH connection"));
     socket
 }
 
-fn closing(channel: Channel<Msg>) -> DropGuard<Channel<Msg>, fn(Channel<Msg>)> { DropGuard::new(channel, |channel| drop(tokio::spawn(async move { channel.close().await }))) }
+// --- [STREAMS]
 
-async fn relay(mut channel: DropGuard<Channel<Msg>, fn(Channel<Msg>)>, socket: impl AsyncRead + AsyncWrite, answered: CancellationToken) {
+fn close_on_drop(channel: Channel<Msg>) -> DropGuard<Channel<Msg>, fn(Channel<Msg>)> { DropGuard::new(channel, |channel| drop(tokio::spawn(async move { channel.close().await }))) }
+
+async fn relay(mut channel: DropGuard<Channel<Msg>, fn(Channel<Msg>)>, socket: impl AsyncRead + AsyncWrite, read_closed: CancellationToken) {
     let (from, mut to) = split(socket);
     let mut writer = pin!(channel.make_writer());
     let sending = async {
         copy_buf(&mut BufReader::with_capacity(Config::default().maximum_packet_size as usize, from), &mut writer).await?;
         writer.shutdown().await?;
-        answered.cancelled().await;
+        read_closed.cancelled().await;
         Ok::<_, io::Error>(())
     };
     let receiving = async {
@@ -270,7 +280,7 @@ async fn relay(mut channel: DropGuard<Channel<Msg>, fn(Channel<Msg>)>, socket: i
                 Some(ChannelMsg::Data { data }) => to.write_all(&data).await?,
                 Some(ChannelMsg::Eof) => {
                     to.shutdown().await?;
-                    answered.cancel();
+                    read_closed.cancel();
                 }
                 Some(ChannelMsg::Close) | None => break Ok(()),
                 Some(_) => (),

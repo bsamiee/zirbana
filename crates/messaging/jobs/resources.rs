@@ -4,9 +4,8 @@ use zirbana_resources::{Queue, QueueReceiver, QueueSender, Secret, Stream};
 
 use crate::errors::JobsError;
 use crate::job::{InitialPosition, NewJob};
-use crate::postgres::Postgres;
-use crate::postgres::schema::Schema;
 use crate::worker::{Worker, WorkerConfig};
+use crate::{postgres::Postgres, postgres::schema::Schema};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,6 +21,8 @@ pub trait Subscriber {
     fn subscribe(&self, worker: &str, from: InitialPosition, config: WorkerConfig) -> impl Future<Output = Result<Worker, JobsError>> + Send;
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 macro_rules! senders {
     ($($connection:ty),+) => {$(
         impl Sender for $connection {
@@ -29,6 +30,8 @@ macro_rules! senders {
         }
     )+};
 }
+
+senders!(Queue, QueueSender, Stream);
 
 macro_rules! receivers {
     ($($connection:ty),+) => {$(
@@ -38,7 +41,6 @@ macro_rules! receivers {
     )+};
 }
 
-senders!(Queue, QueueSender, Stream);
 receivers!(Queue, QueueReceiver);
 
 impl Subscriber for Stream {
@@ -46,8 +48,6 @@ impl Subscriber for Stream {
         Ok(connect(&self.url, &self.pool_url).await?.stream(self.name.clone(), format!("{}/{worker}", self.app), from, config))
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn connect(direct: &Secret, pooled: &Secret) -> Result<Postgres, JobsError> {
     let direct = direct.parse()?;

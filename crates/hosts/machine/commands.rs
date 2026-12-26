@@ -2,20 +2,16 @@ use core::iter;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, IsTerminal};
-use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::{os::unix::ffi::OsStrExt, path::PathBuf};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use futures::stream::BoxStream;
-use futures::{StreamExt, stream};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::{StreamExt, stream, stream::BoxStream};
 use itertools::Itertools;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use zirbana_terminal::process::{CommandError, CommandOutput, ExitStatus, Process, line};
 
-use crate::errors::MachineError;
-use crate::machine::Machine;
+use crate::{errors::MachineError, machine::Machine};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,26 +32,26 @@ pub fn shell(script: &str, arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> 
 // --- [EXECUTION]
 
 impl Machine {
-    pub async fn open(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<Process<MachineError>, MachineError> {
-        let words = command.into_iter().map(|word| word.as_ref().to_owned()).collect::<Vec<_>>();
-        let invocation = self.elevation(privilege).iter().map(OsStr::new).chain(words.iter().map(AsRef::as_ref)).collect::<Vec<_>>();
-        let named = line(&words);
+    pub async fn open(&self, arguments: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<Process<MachineError>, MachineError> {
+        let words = arguments.into_iter().map(|word| word.as_ref().to_owned()).collect::<Vec<_>>();
+        let mut invocation = self.elevation(privilege).iter().map(OsStr::new).chain(words.iter().map(OsString::as_os_str));
+        let command = line(&words);
         match self {
             Self::Local => {
-                let (machine, operation) = (self.clone(), format!("run `{named}`"));
+                let (machine, operation) = (self.clone(), format!("run `{command}`"));
                 let failed = move |source: std::io::Error| match source.downcast::<CommandError>() {
                     Ok(source) => MachineError::Command { host: machine.host().into_owned(), source },
-                    Err(source) => machine.failed(&*operation, Some(source.into())),
+                    Err(source) => machine.failed(operation.as_str(), Some(source.into())),
                 };
-                if !self.is_own(privilege) && std::io::stdin().is_terminal() {
+                if !self.has_local_privilege(privilege) && std::io::stdin().is_terminal() {
                     let _authenticated = Command::new("sudo").arg("-v").status().await.map_err(&failed)?;
                 }
-                let (program, arguments) = invocation.split_first().ok_or_else(|| failed(ErrorKind::InvalidInput.into()))?;
-                Ok(Process::spawn(Command::new(program).args(arguments)).map_err(&failed)?.map_err(failed))
+                let program = invocation.next().ok_or_else(|| failed(ErrorKind::InvalidInput.into()))?;
+                Ok(Process::spawn(Command::new(program).args(invocation)).map_err(&failed)?.map_err(failed))
             }
             #[cfg(feature = "ssh")]
             Self::Ssh(client) => Ok(client.process(invocation).await?.map_err(move |failure| match failure.into() {
-                MachineError::Command { host, source } => MachineError::Command { host, source: CommandError { command: named.clone(), ..source } },
+                MachineError::Command { host, source } => MachineError::Command { host, source: CommandError { command: command.clone(), ..source } },
                 failure => failure,
             })),
         }
@@ -90,7 +86,7 @@ impl Machine {
         output.success(command).map_err(|source| MachineError::Command { host: self.host().into_owned(), source })
     }
 
-    pub(crate) fn is_own(&self, privilege: Privilege) -> bool { matches!(self, Self::Local) && (privilege == Privilege::User || rustix::process::geteuid().is_root()) }
+    pub(crate) fn has_local_privilege(&self, privilege: Privilege) -> bool { matches!(self, Self::Local) && (privilege == Privilege::User || rustix::process::geteuid().is_root()) }
 
     fn elevation(&self, privilege: Privilege) -> &'static [&'static str] {
         #[cfg(feature = "ssh")]
@@ -102,7 +98,7 @@ impl Machine {
             exec 3<&-
             wait "$!""#;
         match self {
-            _ if privilege == Privilege::User || self.is_own(privilege) => &[],
+            _ if privilege == Privilege::User || self.has_local_privilege(privilege) => &[],
             Self::Local => &["sudo", "-n"],
             #[cfg(feature = "ssh")]
             Self::Ssh(client) if client.user() == "root" => &[],
@@ -138,7 +134,7 @@ impl Machine {
         };
         let words = iter::chain([OsStr::new(by), folders], names.iter().map(OsStr::new));
         let answer = self.exec(shell(SEARCH, words), &[], privilege).await?;
-        let found = iter::zip(names, self.records::<1>("program search", &answer)?).filter(|(_, [path])| !path.is_empty());
+        let found = iter::zip(names, self.nul_records::<1>("program search", &answer)?).filter(|(_, [path])| !path.is_empty());
         Ok(found.map(|(name, [path])| (name, PathBuf::from(OsStr::from_bytes(path)))).collect())
     }
 }
@@ -147,7 +143,7 @@ impl Machine {
 
 impl Machine {
     pub async fn batch<const N: usize>(&self, commands: [&str; N], arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<[CommandOutput; N], MachineError> {
-        const SIDE_BY_SIDE: &str = r#"
+        const BATCH: &str = r#"
             run() {
                 command=$2
                 shift "$(($1 + 1))"
@@ -164,15 +160,15 @@ impl Machine {
             }
             each "$@""#;
         let malformed = |source| self.malformed("command batch", source);
-        let words = iter::chain(iter::once(N.to_string()).chain(commands.map(str::to_owned)).map(OsString::from), arguments.into_iter().map(|argument| argument.as_ref().to_owned()));
-        let reply = self.exec(shell(SIDE_BY_SIDE, words), &[], Privilege::User).await?;
-        let outputs = self.records::<1>("command batch", &reply)?.into_iter().map(|[encoded]| {
-            let output = decoded(encoded).map_err(|source| malformed(Some(source.into())))?;
+        let words = iter::once(OsString::from(N.to_string())).chain(commands.map(OsString::from)).chain(arguments.into_iter().map(|argument| argument.as_ref().to_owned()));
+        let reply = self.exec(shell(BATCH, words), &[], Privilege::User).await?;
+        let records: [[&[u8]; 1]; N] = self.nul_records("command batch", &reply)?.try_into().map_err(|_| malformed(None))?;
+        records.try_map(|[encoded]| {
+            let output = decode_base64(encoded).map_err(|source| malformed(Some(source.into())))?;
             let [status, stderr, stdout] = output.rsplitn(3, |&byte| byte == 0).collect_array().ok_or_else(|| malformed(None))?;
             let status = str::from_utf8(status).ok().and_then(|status| status.parse().ok()).ok_or_else(|| malformed(None))?;
             Ok(CommandOutput { status: ExitStatus::Exited(status), stdout: stdout.to_vec(), stderr: stderr.to_vec() })
-        });
-        outputs.collect::<Result<Vec<_>, MachineError>>()?.try_into().map_err(|_| malformed(None))
+        })
     }
 
     pub fn decode<T: serde::de::DeserializeOwned>(&self, subject: &str, bytes: &[u8]) -> Result<T, MachineError> {
@@ -182,7 +178,7 @@ impl Machine {
         Ok(decoded)
     }
 
-    pub(crate) fn records<'reply, const N: usize>(&self, subject: &str, reply: &'reply [u8]) -> Result<Vec<[&'reply [u8]; N]>, MachineError> {
+    pub(crate) fn nul_records<'reply, const N: usize>(&self, subject: &str, reply: &'reply [u8]) -> Result<Vec<[&'reply [u8]; N]>, MachineError> {
         let fields = match reply {
             [] => Vec::new(),
             [held @ .., 0] => held.split(|&byte| byte == 0).collect(),
@@ -195,4 +191,4 @@ impl Machine {
     }
 }
 
-pub(crate) fn decoded(encoded: &[u8]) -> Result<Vec<u8>, base64::DecodeError> { STANDARD.decode(encoded.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect::<Vec<_>>()) }
+pub(crate) fn decode_base64(encoded: &[u8]) -> Result<Vec<u8>, base64::DecodeError> { STANDARD.decode(encoded.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect::<Vec<_>>()) }

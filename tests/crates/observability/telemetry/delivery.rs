@@ -1,12 +1,7 @@
-use core::error::Error;
-use core::iter;
-use core::net::SocketAddr;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{error::Error, iter, net::SocketAddr, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
-use std::sync::Arc;
-use std::sync::nonpoison::Mutex;
+use std::{sync::Arc, sync::nonpoison::Mutex};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -16,11 +11,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::serve::Listener;
-use flate2::Compression;
-use flate2::read::ZlibEncoder;
+use flate2::{Compression, read::ZlibEncoder};
 use futures::{StreamExt, stream};
-use jiff::Timestamp;
-use jiff::fmt::rfc2822::DateTimePrinter;
+use jiff::{Timestamp, fmt::rfc2822::DateTimePrinter};
 use opentelemetry_proto::tonic::collector::logs::v1::{ExportLogsPartialSuccess, ExportLogsServiceResponse};
 use prost::Message;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
@@ -28,26 +21,45 @@ use rstest::rstest;
 use sqlx::Connection;
 use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Barrier;
-use tokio::task::JoinSet;
-use tokio::time::sleep;
-use tokio_rustls::rustls::ServerConfig;
-use tokio_rustls::rustls::crypto::aws_lc_rs;
-use tokio_rustls::rustls::pki_types::PrivateKeyDer;
-use tokio_rustls::server::TlsStream;
-use tokio_rustls::{TlsAcceptor, rustls};
+use tokio::{sync::Barrier, task::JoinSet, time::sleep};
+use tokio_rustls::{TlsAcceptor, rustls, rustls::ServerConfig, rustls::crypto::aws_lc_rs, rustls::pki_types::PrivateKeyDer, server::TlsStream};
 use tonic::codec::{CompressionEncoding, EncodeBody, SingleMessageCompressionOverride};
 use tonic::{Code, Status};
 use tonic_prost::ProstEncoder;
 use tonic_types::{ErrorDetails, StatusExt};
-use zirbana_faults::wire::served;
-use zirbana_faults::{Fault, sweep};
+use zirbana_faults::{Fault, sweep, wire::served};
 use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations};
-use zirbana_telemetry::receive::Limits;
-use zirbana_telemetry::storage::Query;
-use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, Signal};
+use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, Signal, receive::Limits, storage::Query};
 
-use crate::fixtures::{Failure, PROTOBUF, at, exporter, gauge, history, line, logs, over};
+use crate::fixtures::{Failure, PROTOBUF, at, destinations, exporter, gauge, line, logs, temporary_store};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+struct TlsListener(TcpListener, TlsAcceptor);
+
+impl Listener for TlsListener {
+    type Addr = SocketAddr;
+    type Io = TlsStream<TcpStream>;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            if let Ok((stream, address)) = self.0.accept().await
+                && let Ok(secured) = self.1.accept(stream).await
+            {
+                break (secured, address);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> { self.0.local_addr() }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Outcome {
+    Accepted { warnings: usize },
+    Refused { records: u64 },
+    Waiting,
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -91,33 +103,7 @@ async fn answering(first: Response) -> io::Result<(String, JoinSet<io::Result<()
     served(Router::new().fallback(answer).with_state(Arc::new((Mutex::new(vec![first]), Barrier::new(2))))).await
 }
 
-struct Secured(TcpListener, TlsAcceptor);
-
-impl Listener for Secured {
-    type Addr = SocketAddr;
-    type Io = TlsStream<TcpStream>;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            if let Ok((stream, address)) = self.0.accept().await
-                && let Ok(secured) = self.1.accept(stream).await
-            {
-                break (secured, address);
-            }
-        }
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> { self.0.local_addr() }
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-enum Outcome {
-    Accepted { warnings: usize },
-    Refused { records: u64 },
-    Waiting,
-}
 
 #[rstest]
 #[case::accepted(Protocol::HttpProtobuf, http(StatusCode::OK), Outcome::Accepted { warnings: 0 })]
@@ -145,7 +131,7 @@ enum Outcome {
 #[case::grpc_credentials(Protocol::Grpc, Status::unauthenticated("answered").into_http(), Outcome::Waiting)]
 #[tokio::test]
 async fn an_answer_settles_a_batch_or_holds_back_its_signal_alone(#[case] protocol: Protocol, #[case] answer: Response, #[case] expected: Outcome) -> Result<(), Failure> {
-    let (_folder, store) = history()?;
+    let (_folder, store) = temporary_store()?;
     for batch in [note("first"), note("second"), gauge(&[])] {
         store.record(&batch, at(9), None, &["collector"]).await?;
     }
@@ -164,7 +150,7 @@ async fn an_answer_settles_a_batch_or_holds_back_its_signal_alone(#[case] protoc
 
 #[tokio::test]
 async fn a_batch_is_passed_on_as_it_is_stored() -> Result<(), Failure> {
-    let (folder, store) = history()?;
+    let (folder, store) = temporary_store()?;
     store.record(&note("first"), at(9), None, &["collector"]).await?;
     let field_of_a_later_release = [15 << 3, 1];
     let stored = [note("first").encode(Protocol::HttpProtobuf)?.as_slice(), &field_of_a_later_release].concat();
@@ -182,7 +168,7 @@ async fn a_batch_is_passed_on_as_it_is_stored() -> Result<(), Failure> {
 
 #[tokio::test]
 async fn a_refused_batch_is_named_with_its_reason_though_the_store_fails_after_it() -> Result<(), Failure> {
-    let (folder, store) = history()?;
+    let (folder, store) = temporary_store()?;
     for batch in [note("first"), gauge(&[])] {
         store.record(&batch, at(9), None, &["collector"]).await?;
     }
@@ -199,7 +185,7 @@ async fn a_refused_batch_is_named_with_its_reason_though_the_store_fails_after_i
 #[case::of_the_client(&["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", "OTEL_EXPORTER_OTLP_CLIENT_KEY"])]
 #[case::of_an_authority(&["OTEL_EXPORTER_OTLP_CERTIFICATE"])]
 fn a_file_that_is_no_certificate_is_named_by_its_variable(#[case] variables: &[&str]) -> Result<(), Failure> {
-    let (folder, _store) = history()?;
+    let (folder, _store) = temporary_store()?;
     let file = folder.path().join("client.pem");
     fs_err::write(&file, "no certificate")?;
     let refused = OtlpExporter::new(&Destinations::default(), variables.iter().map(|name| (name.into(), file.clone().into()))).err();
@@ -211,7 +197,7 @@ fn a_file_that_is_no_certificate_is_named_by_its_variable(#[case] variables: &[&
 #[tokio::test]
 async fn a_delivery_cut_at_any_request_loses_no_batch(#[values(Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault) -> Result<(), Failure> {
     let cut = sweep(fault, 4, async |line| -> Result<(), Failure> {
-        let ((_near, store), (_far, collected)) = (history()?, history()?);
+        let ((_near, store), (_far, collected)) = (temporary_store()?, temporary_store()?);
         let sent = ["first", "second", "third"].map(note);
         for batch in &sent {
             store.record(batch, at(9), None, &["collector"]).await?;
@@ -257,7 +243,7 @@ async fn a_stated_destination_wins_over_the_collector_of_the_environment() -> Re
     let variables = variables.map(|(name, value)| (name.into(), value.into()));
     let own = Destination { endpoint: format!("{stated}/logs/").parse()?, protocol: None };
     let of_logs = Destinations { signals: BTreeMap::from([(Signal::Logs, own)]), ..Destinations::default() };
-    for destinations in [over(&format!("{stated}/base"), Protocol::HttpProtobuf)?, of_logs, Destinations::default()] {
+    for destinations in [destinations(&format!("{stated}/base"), Protocol::HttpProtobuf)?, of_logs, Destinations::default()] {
         let exporter = OtlpExporter::new(&destinations, variables.clone())?;
         for batch in [note("first"), gauge(&[])] {
             assert_eq!(exporter.send(&batch).await?, Delivery::Accepted { warning: None });
@@ -279,7 +265,7 @@ async fn a_declared_header_reaches_an_app_through_its_variables_and_stays_out_of
     let (endpoint, _serving) = served(Router::new().fallback(recording).with_state(Arc::clone(&seen))).await?;
     let mut secret = HeaderValue::from_bytes(token.as_bytes())?;
     secret.set_sensitive(true);
-    let declared = Destinations { headers: HeaderMap::from_iter([(AUTHORIZATION, secret.clone())]), ..over(&endpoint, Protocol::HttpProtobuf)? };
+    let declared = Destinations { headers: HeaderMap::from_iter([(AUTHORIZATION, secret.clone())]), ..destinations(&endpoint, Protocol::HttpProtobuf)? };
     let variables = declared.variables().map(|(name, value)| (name.into(), value.into()));
     assert_eq!(OtlpExporter::new(&Destinations::default(), variables)?.send(&note("first")).await?, Delivery::Accepted { warning: None });
     assert_eq!(*seen.lock(), [secret]);
@@ -294,7 +280,7 @@ async fn a_limit_holds_to_the_byte_and_is_named() -> Result<(), Failure> {
     let (endpoint, _serving) = served(Router::new().fallback(async move || partial(0, warning))).await?;
     let sent = async |request, response| {
         let (request_bytes, response_bytes) = NonZero::new(request).zip(NonZero::new(response)).ok_or("a limit")?;
-        Ok::<_, Failure>(OtlpExporter::new(&Destinations { request_bytes, response_bytes, ..over(&endpoint, Protocol::HttpProtobuf)? }, [])?.send(&batch).await)
+        Ok::<_, Failure>(OtlpExporter::new(&Destinations { request_bytes, response_bytes, ..destinations(&endpoint, Protocol::HttpProtobuf)? }, [])?.send(&batch).await)
     };
     core::assert_matches!(sent(whole - 1, reply).await?, Err(DeliveryError::RequestSize { limit }) if limit == whole - 1);
     core::assert_matches!(sent(whole, reply - 1).await?, Err(DeliveryError::ResponseSize { limit }) if limit == reply - 1);
@@ -304,7 +290,7 @@ async fn a_limit_holds_to_the_byte_and_is_named() -> Result<(), Failure> {
 
 #[tokio::test]
 async fn an_export_trusts_the_stated_authority_alone() -> Result<(), Failure> {
-    let (folder, store) = history()?;
+    let (folder, store) = temporary_store()?;
     let CertifiedKey { cert, signing_key } = generate_simple_self_signed(["localhost".to_owned()])?;
     let authority = folder.path().join("authority.pem");
     fs_err::write(&authority, cert.pem())?;
@@ -312,9 +298,9 @@ async fn an_export_trusts_the_stated_authority_alone() -> Result<(), Failure> {
     let mut config = config.with_single_cert(vec![cert.der().clone()], PrivateKeyDer::try_from(signing_key.serialize_der())?)?;
     config.alpn_protocols = vec![b"h2".to_vec()];
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let destinations = over(&format!("https://localhost:{}", listener.local_addr()?.port()), Protocol::Grpc)?;
+    let destinations = destinations(&format!("https://localhost:{}", listener.local_addr()?.port()), Protocol::Grpc)?;
     let router = OtlpReceiver::new(store, Limits::default(), []).router();
-    let _serving = JoinSet::from_iter([axum::serve(Secured(listener, TlsAcceptor::from(Arc::new(config))), router).into_future()]);
+    let _serving = JoinSet::from_iter([axum::serve(TlsListener(listener, TlsAcceptor::from(Arc::new(config))), router).into_future()]);
     let short = ("OTEL_EXPORTER_OTLP_TIMEOUT".into(), "900".into());
     let refused = OtlpExporter::new(&destinations, [short])?.send(&note("first")).await.err().ok_or("an unknown authority is trusted")?;
     let causes = iter::successors(Some(&refused as &(dyn Error + 'static)), |&cause| cause.source()).map(ToString::to_string).collect::<Vec<_>>();

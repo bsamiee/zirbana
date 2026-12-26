@@ -1,10 +1,9 @@
-use core::net::IpAddr;
-use core::num::NonZero;
+use core::{net::IpAddr, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::future::join;
-use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
+use futures::{StreamExt, TryFutureExt, TryStreamExt, future::join, stream};
 use ipnet::IpNet;
 use jiff::Timestamp;
 use reqwest::{Method, StatusCode, Url};
@@ -19,7 +18,7 @@ use crate::peers::{EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers, Rou
 
 // --- [ROUTES]
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Router {
     id: String,
     peer: Option<String>,
@@ -28,78 +27,100 @@ struct Router {
 }
 
 impl Router {
-    fn is_of(&self, peer: &str) -> bool { self.peer.as_deref() == Some(peer) }
+    fn is_peer(&self, peer: &str) -> bool { self.peer.as_deref() == Some(peer) }
 }
 
-#[derive(Debug)]
-struct Network {
+#[derive(Deserialize)]
+struct Network<Routers = Arc<[Router]>> {
     id: String,
     name: String,
-    routers: Vec<Router>,
+    routers: Routers,
 }
 
-#[derive(Debug)]
-struct RoutedRange {
+struct Route {
     path: Vec<String>,
     range: IpNet,
     enabled: bool,
-    routers: Vec<Router>,
+    routers: Arc<[Router]>,
 }
 
-impl RoutedRange {
-    fn enabled_on(&self, peer: &str, groups: &BTreeSet<String>) -> Option<bool> {
-        let leading = self.routers.iter().filter(|router| router.is_of(peer) || router.peer_groups.as_ref().is_some_and(|routing| !routing.is_disjoint(groups)));
-        leading.map(|router| self.enabled && router.enabled).max()
+impl Route {
+    fn is_enabled_for(&self, peer: &str, groups: &BTreeSet<String>) -> Option<bool> {
+        let matching = self.routers.iter().filter(|router| router.is_peer(peer) || router.peer_groups.as_ref().is_some_and(|assigned| !assigned.is_disjoint(groups)));
+        matching.map(|router| self.enabled && router.enabled).max()
     }
 
-    fn is_only_of(&self, peer: &str) -> bool { self.routers.iter().all(|router| router.is_of(peer)) }
+    fn is_exclusive_to(&self, peer: &str) -> bool { self.routers.iter().all(|router| router.is_peer(peer)) }
 
-    fn led_by(ranges: &[Self], peer: &str, groups: &BTreeSet<String>) -> Routes {
-        let led = ranges.iter().filter_map(|entry| Some((entry.range, entry.enabled_on(peer, groups)?)));
-        Routes { advertised: led.clone().map(|(range, _)| range).collect(), enabled: led.filter_map(|(range, enabled)| enabled.then_some(range)).collect() }
+    fn for_peer(routes: &[Self], peer: &str, groups: &BTreeSet<String>) -> Routes {
+        let assigned = routes.iter().filter_map(|route| Some((route.range, route.is_enabled_for(peer, groups)?.then_some(route.range))));
+        let (advertised, enabled) = assigned.unzip::<_, _, _, Vec<_>>();
+        Routes { advertised, enabled: enabled.into_iter().flatten().collect() }
     }
 }
 
-// --- [CLIENTS]
+// --- [PEERS]
+
+#[derive(Deserialize)]
+struct Reference {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct PeerDetails {
+    id: String,
+    name: String,
+    ip: IpAddr,
+    ipv6: Option<IpAddr>,
+    connected: bool,
+    approval_required: bool,
+    disapproval_reason: Option<String>,
+    groups: Option<Vec<Reference>>,
+}
+
+impl PeerDetails {
+    fn into_observation(self, routes: Option<&[Route]>) -> Observation<Peer> {
+        let groups = self.groups.into_iter().flatten().map(|group| group.id).collect();
+        let routes = routes.map(|routes| Route::for_peer(routes, &self.id, &groups));
+        let peer = Peer { addresses: self.ipv6.into_iter().chain([self.ip]).collect(), groups, connected: Some(self.connected), approved: !self.approval_required, expires: None, routes };
+        let failure = self.disapproval_reason.filter(|reason| !reason.is_empty());
+        Observation { name: Some(self.name), failure, ..Observation::new(self.id.clone(), self.id, None, self.connected && peer.approved, peer) }
+    }
+}
+
+// --- [MANAGEMENT_API]
 
 #[derive(Debug, Clone)]
 pub struct Client {
     api: http::Client,
-    network: String,
+    account: String,
 }
 
 impl Client {
     pub fn connect(endpoint: Url, token: &str) -> Result<Self, ProviderError> {
-        let network = endpoint.as_str().trim_end_matches('/').to_owned();
-        Ok(Self { api: http::Client::new(Provider::Netbird, http::client()?, endpoint)?.authorized("Token", token)?, network })
+        let account = endpoint.as_str().trim_end_matches('/').to_owned();
+        Ok(Self { api: http::Client::new(Provider::Netbird, http::client()?, endpoint)?.authorized("Token", token)?, account })
     }
 
     async fn networks(&self) -> Result<Vec<Network>, ProviderError> {
-        #[derive(Deserialize)]
-        struct Listed {
-            id: String,
-            name: String,
-            routers: Option<Vec<String>>,
-        }
-        let (networks, routers) = join(self.api.get::<Vec<Listed>>(["networks"], &[]), self.api.get::<Vec<Router>>(["networks", "routers"], &[])).await;
-        let routers = routers?.into_iter().map(|router| (router.id.clone(), router)).collect::<BTreeMap<_, _>>();
-        let joined = networks?.into_iter().map(|Listed { id, name, routers: named }| {
-            let named = named.into_iter().flatten().map(|router| routers.get(&router).cloned()).collect::<Option<_>>();
-            let named = named.ok_or_else(|| ProviderError::incomplete(Provider::Netbird, &id))?;
-            Ok::<_, ProviderError>(Network { id, name, routers: named })
+        let (networks, router_list) = join(self.api.get::<Vec<Network<Option<Vec<String>>>>>(["networks"], &[]), self.api.get::<Vec<Router>>(["networks", "routers"], &[])).await;
+        let by_id = router_list?.into_iter().map(|router| (router.id.clone(), router)).collect::<BTreeMap<_, _>>();
+        let resolved = networks?.into_iter().map(|Network { id, name, routers }| {
+            let routers = routers.into_iter().flatten().map(|router_id| by_id.get(&router_id).cloned()).collect::<Option<_>>().ok_or_else(|| ProviderError::incomplete(self.provider(), &id))?;
+            Ok(Network { id, name, routers })
         });
-        joined.collect()
+        resolved.collect()
     }
 
-    async fn ranges(&self, networks: &[Network]) -> Result<Vec<RoutedRange>, ProviderError> {
+    async fn routes(&self, networks: &[Network]) -> Result<Vec<Route>, ProviderError> {
         let routed = networks.iter().filter(|network| !network.routers.is_empty()).map(Some);
-        let reads = routed.chain([None]).map(|network| self.ranges_in(network)).collect::<Vec<_>>();
+        let reads = routed.chain([None]).map(|network| self.routes_in(network)).collect::<Vec<_>>();
         stream::iter(reads).buffered(CONCURRENT_READS).try_concat().await
     }
 
-    async fn ranges_in(&self, network: Option<&Network>) -> Result<Vec<RoutedRange>, ProviderError> {
+    async fn routes_in(&self, network: Option<&Network>) -> Result<Vec<Route>, ProviderError> {
         #[derive(Deserialize)]
-        struct Listed {
+        struct NetworkResource {
             #[serde(alias = "network")]
             address: Option<String>,
             domains: Option<Vec<String>>,
@@ -107,38 +128,39 @@ impl Client {
             router: Router,
         }
         let path = network.map_or_else(|| vec!["routes"], |network| vec!["networks", &network.id, "resources"]);
-        let listed = self.api.get::<Vec<Listed>>(path.clone(), &[]).await?;
-        let ranges = listed.into_iter().filter_map(|Listed { address, domains, router }| {
-            let address = address.filter(|_| domains.is_none_or(|domains| domains.is_empty()))?;
+        let resources = self.api.get::<Vec<NetworkResource>>(path.iter().copied(), &[]).await?;
+        let routes = resources.into_iter().filter_map(|NetworkResource { address, domains, router }| {
+            let address = address.filter(|_| domains.as_ref().is_none_or(Vec::is_empty))?;
             let range = address.parse::<IpNet>().or_else(|_| address.parse::<IpAddr>().map(IpNet::from)).ok()?.trunc();
             let path = path.iter().copied().chain([router.id.as_str()]).map(str::to_owned).collect();
             let enabled = router.enabled;
-            Some(RoutedRange { path, range, enabled, routers: network.map_or_else(|| vec![Router { enabled: true, ..router }], |network| network.routers.clone()) })
+            let routers = network.map_or_else(|| Arc::from([Router { enabled: true, ..router }]), |network| Arc::clone(&network.routers));
+            Some(Route { path, range, enabled, routers })
         });
-        Ok(ranges.collect())
+        Ok(routes.collect())
     }
 
-    async fn beside_ranges<T>(&self, peers: impl Future<Output = Result<T, ProviderError>>) -> Result<(T, Option<Vec<RoutedRange>>), ProviderError> {
-        let (peers, ranges) = join(peers, async { self.ranges(&self.networks().await?).await }).await;
+    async fn with_routes<T>(&self, peers: impl Future<Output = Result<T, ProviderError>>) -> Result<(T, Option<Vec<Route>>), ProviderError> {
+        let (peers, routes) = join(peers, async { self.routes(&self.networks().await?).await }).await;
         let peers = peers?;
-        match ranges {
+        match routes {
             Err(error) if matches!(error.status(), Some(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)) => Ok((peers, None)),
-            ranges => ranges.map(|ranges| (peers, Some(ranges))),
+            routes => routes.map(|routes| (peers, Some(routes))),
         }
     }
 
-    async fn switch(&self, entry: &RoutedRange) -> Result<(), ProviderError> {
-        let path = entry.path.iter().map(String::as_str).collect::<Vec<_>>();
-        let held = self.api.get::<Map<String, Value>>(path.clone(), &[]).await?;
-        let stated = held.into_iter().filter(|(field, _)| !matches!(field.as_str(), "domains" | "peer_groups")).map(|(field, value)| {
-            let next: Value = match (field.as_str(), value) {
-                ("enabled", _) => (!entry.enabled).into(),
-                ("groups", Value::Array(groups)) => groups.iter().map(|group| group.get("id").unwrap_or(group).clone()).collect(),
+    async fn toggle_route(&self, route: &Route) -> Result<(), ProviderError> {
+        let path = route.path.iter().map(String::as_str);
+        let resource = self.api.get::<Map<String, Value>>(path.clone(), &[]).await?;
+        let update = resource.into_iter().filter(|(field, _)| !matches!(field.as_str(), "domains" | "peer_groups")).map(|(field, value)| {
+            let value = match (field.as_str(), value) {
+                ("enabled", _) => (!route.enabled).into(),
+                ("groups", Value::Array(groups)) => groups.into_iter().map(|group| group.get("id").cloned().unwrap_or(group)).collect(),
                 (_, value) => value,
             };
-            (field, next)
+            (field, value)
         });
-        self.api.submit(Method::PUT, path, Some(&stated.collect::<Map<_, _>>())).await
+        self.api.submit(Method::PUT, path, Some(&update.collect::<Map<_, _>>())).await
     }
 }
 
@@ -146,20 +168,24 @@ impl Client {
 impl Scope for Client {
     fn provider(&self) -> Provider { Provider::Netbird }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.network.clone())) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.account.clone())) }
 }
 
 #[async_trait]
 impl Supplier<Peer> for Client {
     fn list(&self) -> Discovery<'_, Peer> {
-        let listed = self.beside_ranges(self.api.get::<Vec<Native>>(["peers"], &[]));
-        listed.map_ok(|(peers, ranges)| stream::iter(peers.into_iter().map(move |peer| Ok(peer.observed(ranges.as_deref()))))).try_flatten_stream().boxed()
+        let listed = self.with_routes(self.api.get::<Vec<PeerDetails>>(["peers"], &[]));
+        listed.map_ok(|(peers, routes)| stream::iter(peers.into_iter().map(move |peer| Ok(peer.into_observation(routes.as_deref()))))).try_flatten_stream().boxed()
     }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Peer>>, ProviderError> {
-        let Lookup::Id(id) = lookup else { return Ok(None) };
-        let (peer, ranges) = self.beside_ranges(self.api.find::<Native>(["peers", id])).await?;
-        Ok(peer.map(|peer| peer.observed(ranges.as_deref())))
+        match lookup {
+            Lookup::Id(id) => {
+                let (peer, routes) = self.with_routes(self.api.find::<PeerDetails>(["peers", id])).await?;
+                Ok(peer.map(|peer| peer.into_observation(routes.as_deref())))
+            }
+            Lookup::Owner(_) => Ok(None),
+        }
     }
 
     fn marks(&self) -> bool { false }
@@ -167,43 +193,41 @@ impl Supplier<Peer> for Client {
     async fn apply(&self, found: &Observation<Peer>, change: &<Peer as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (peer, groups) = (found.identity.id.as_str(), &found.observed.groups);
         let networks = self.networks().await?;
-        let ranges = self.ranges(&networks).await?;
-        let held = RoutedRange::led_by(&ranges, peer, groups);
-        let wanted = held.after(change);
-        let withdrawn = ranges.iter().filter(|entry| entry.enabled_on(peer, groups) == Some(true) && !wanted.contains(&entry.range)).collect::<Vec<_>>();
-        let shared = withdrawn.iter().find(|entry| !entry.is_only_of(peer));
-        shared.map_or(Ok(()), |entry| Err(Provider::Netbird.refuse(entry.range, "other peers route it too, and would lose it. Change their network or route in NetBird")))?;
-        let missing = &wanted - &held.enabled;
-        let idle = |range: &IpNet| ranges.iter().find(|entry| entry.range == *range && entry.is_only_of(peer) && entry.routers.iter().any(|router| router.enabled));
-        let restored = missing.iter().filter_map(idle).collect::<Vec<_>>();
-        let added = missing.iter().filter(|range| idle(range).is_none()).collect::<Vec<_>>();
+        let routes = self.routes(&networks).await?;
+        let current = Route::for_peer(&routes, peer, groups);
+        let wanted = current.after(change);
+        let withdrawn = routes.iter().filter(|route| !wanted.contains(&route.range) && route.is_enabled_for(peer, groups) == Some(true)).collect::<Vec<_>>();
+        let shared = withdrawn.iter().find(|route| !route.is_exclusive_to(peer));
+        shared.map_or(Ok(()), |route| Err(self.provider().refuse(route.range, "other peers route it too, and would lose it. Change their network or route in NetBird")))?;
+        let missing = &wanted - &current.enabled;
+        let disabled = |range: &IpNet| routes.iter().find(|route| route.range == *range && route.is_exclusive_to(peer) && route.routers.iter().any(|router| router.enabled));
+        let restored = missing.iter().filter_map(disabled).collect::<Vec<_>>();
+        let added = &missing - &restored.iter().map(|route| route.range).collect();
         let own = networks.iter().find(|network| network.name == peer);
-        let is_usable = added.is_empty() || own.is_none_or(|own| own.routers.iter().all(|router| router.is_of(peer) && router.enabled));
-        is_usable.ok_or_else(|| Provider::Netbird.refuse(peer, "the network of its routes has a disabled router or one of other peers"))?;
+        let is_usable = added.is_empty() || own.is_none_or(|network| network.routers.iter().all(|router| router.is_peer(peer) && router.enabled));
+        is_usable.ok_or_else(|| self.provider().refuse(peer, "the network of its routes has a disabled router or one of other peers"))?;
         let sent = async {
-            for entry in withdrawn.iter().chain(&restored) {
-                self.switch(entry).await?;
+            for route in withdrawn.iter().chain(&restored) {
+                self.toggle_route(route).await?;
             }
-            if added.is_empty() {
-                return Ok::<_, ProviderError>(());
+            if !added.is_empty() {
+                let network_id = match own {
+                    Some(network) => network.id.clone(),
+                    None => self.api.write::<Reference>(Method::POST, ["networks"], &json!({ "name": peer, "description": found.name })).await?.id,
+                };
+                if own.is_none_or(|network| network.routers.is_empty()) {
+                    self.api.submit(Method::POST, ["networks", &network_id, "routers"], Some(&json!({ "peer": peer, "metric": 9999, "masquerade": true, "enabled": true }))).await?;
+                }
+                for range in &added {
+                    let resource = json!({ "name": format!("{peer}-{range}"), "address": range, "enabled": true, "groups": [] });
+                    self.api.submit(Method::POST, ["networks", &network_id, "resources"], Some(&resource)).await?;
+                }
             }
-            let network = match own {
-                Some(own) => own.id.clone(),
-                None => self.api.write::<Reference>(Method::POST, ["networks"], &json!({ "name": peer, "description": found.name })).await?.id,
-            };
-            if own.is_none_or(|own| own.routers.is_empty()) {
-                let router = json!({ "peer": peer, "metric": 9999, "masquerade": true, "enabled": true });
-                self.api.submit(Method::POST, ["networks", &network, "routers"], Some(&router)).await?;
-            }
-            for range in &added {
-                let resource = json!({ "name": format!("{peer}-{range}"), "address": range, "enabled": true, "groups": [] });
-                self.api.submit(Method::POST, ["networks", &network, "resources"], Some(&resource)).await?;
-            }
-            Ok(())
+            Ok::<_, ProviderError>(None)
         };
         match sent.await {
             Err(error) if withdrawn.len() + restored.len() > 1 || !added.is_empty() => Err(error.unconfirmed()),
-            sent => sent.map(|()| None),
+            result => result,
         }
     }
 
@@ -211,17 +235,18 @@ impl Supplier<Peer> for Client {
         let peer = found.identity.id.as_str();
         match self.api.delete(["peers", peer]).await {
             Err(refused) if refused.status() == Some(StatusCode::PRECONDITION_FAILED) => {
-                let routing = self.networks().await?.into_iter().filter(|network| network.routers.iter().any(|router| router.is_of(peer))).collect::<Vec<_>>();
-                match &*routing {
-                    [own] if own.name == peer && own.routers.iter().all(|router| router.is_of(peer)) => {
-                        self.api.delete(["networks", &own.id]).await?;
-                        self.api.delete(["peers", peer]).await.map_err(ProviderError::unconfirmed).map(|()| None)
+                let mut networks = self.networks().await?.into_iter().filter(|network| network.routers.iter().any(|router| router.is_peer(peer)));
+                match (networks.next(), networks.next()) {
+                    (Some(network), None) if network.name == peer && network.routers.iter().all(|router| router.is_peer(peer)) => {
+                        self.api.delete(["networks", &network.id]).await?;
+                        self.api.delete(["peers", peer]).await.map_err(ProviderError::unconfirmed)
                     }
                     _ => Err(refused),
                 }
             }
-            answer => answer.map(|()| None),
+            result => result,
         }
+        .map(|()| None)
     }
 }
 
@@ -245,31 +270,4 @@ impl Peers for Client {
     }
 
     async fn revoke_key(&self, id: &str) -> Result<(), ProviderError> { self.api.delete(["setup-keys", id]).await }
-}
-
-#[derive(Deserialize)]
-struct Reference {
-    id: String,
-}
-
-#[derive(Deserialize)]
-struct Native {
-    id: String,
-    name: String,
-    ip: IpAddr,
-    ipv6: Option<IpAddr>,
-    connected: bool,
-    approval_required: bool,
-    disapproval_reason: Option<String>,
-    groups: Option<Vec<Reference>>,
-}
-
-impl Native {
-    fn observed(self, ranges: Option<&[RoutedRange]>) -> Observation<Peer> {
-        let groups = self.groups.into_iter().flatten().map(|group| group.id).collect::<BTreeSet<_>>();
-        let routes = ranges.map(|ranges| RoutedRange::led_by(ranges, &self.id, &groups));
-        let peer = Peer { addresses: self.ipv6.into_iter().chain([self.ip]).collect(), groups, connected: Some(self.connected), approved: !self.approval_required, expires: None, routes };
-        let failure = self.disapproval_reason.filter(|reason| !reason.is_empty());
-        Observation { name: Some(self.name), failure, ..Observation::new(&self.id, &self.id, None, self.connected && peer.approved, peer) }
-    }
 }

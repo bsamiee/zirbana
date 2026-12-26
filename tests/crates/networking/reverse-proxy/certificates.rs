@@ -7,7 +7,7 @@ use rstest::rstest;
 use rustls_pki_types::{ServerName, UnixTime};
 use serde_json::{Value, json};
 use webpki::{ALL_VERIFICATION_ALGS, EndEntityCert, KeyUsage, anchor_from_trusted_cert};
-use zirbana_reverse_proxy::traefik::certificates::Certificate;
+use zirbana_reverse_proxy::traefik::certificates::CertificateMetadata;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -43,7 +43,8 @@ fn cover<'text>(leaves: impl IntoIterator<Item = (&'text str, Leaf<'text>)>, hos
         let [from, until] = [leaf.from, leaf.until].map(|year| format!("{year}-01-01T00:00:00Z"));
         json!({ "name": name, "commonName": leaf.common_name, "sans": leaf.sans, "notBefore": from, "notAfter": until })
     });
-    Ok(Certificate::cover(serde_path_to_error::deserialize(rows.collect::<Value>())?, hosts.iter().copied(), now))
+    let certificates: Vec<CertificateMetadata> = serde_path_to_error::deserialize(rows.collect::<Value>())?;
+    Ok(CertificateMetadata::covering(&certificates, hosts.iter().copied(), now))
 }
 
 fn covered<const HOSTS: usize>(hosts: [(&str, &str); HOSTS]) -> BTreeMap<String, String> { hosts.map(|(host, name)| (host.to_owned(), name.to_owned())).into() }

@@ -1,17 +1,11 @@
-use core::cell::RefCell;
-use core::error::Error;
-use core::future::pending;
-use core::num::NonZero;
-use core::time::Duration;
-use core::{assert_matches, iter, mem};
+use core::{assert_matches, cell::RefCell, error::Error, future::pending, iter, mem, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
 use futures::{FutureExt, StreamExt, stream};
-use proptest::collection::vec;
-use proptest::prelude::*;
-use proptest::sample::select;
-use proptest::{option, property_test};
+use proptest::strategy::{Just, Strategy};
+use proptest::{arbitrary::any, collection::vec, sample::select};
+use proptest::{option, prop_oneof, property_test};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
 use tokio::sync::{mpsc, oneshot};
@@ -28,7 +22,7 @@ const GRACE: u64 = 270;
 const PEERS: usize = 3;
 
 #[derive(Debug, Clone, Copy)]
-enum Call {
+enum Operation {
     Hold(Option<u64>),
     Renew(u64),
     Release(ReleaseMode),
@@ -36,157 +30,157 @@ enum Call {
 
 #[derive(Debug, Clone)]
 enum Step {
-    Ask(LeaseKey, Call),
+    Request(LeaseKey, Operation),
     Cancel,
-    Leave,
-    Settle(bool),
-    FailAccept(ErrorKind),
+    Disconnect,
+    FinishCleanup(bool),
+    AcceptError(ErrorKind),
 }
 
 fn steps() -> impl Strategy<Value = Vec<(usize, Step, u64)>> {
-    let lasts = || select(vec![40_u64, 140, 440]);
+    let ttl_ms = || select(vec![40_u64, 140, 440]);
     let call = prop_oneof![
-        6 => option::of(lasts()).prop_map(Call::Hold),
-        1 => lasts().prop_map(Call::Renew),
-        4 => select(vec![ReleaseMode::Grace, ReleaseMode::Immediate, ReleaseMode::Timed]).prop_map(Call::Release),
+        6 => option::of(ttl_ms()).prop_map(Operation::Hold),
+        1 => ttl_ms().prop_map(Operation::Renew),
+        4 => select(vec![ReleaseMode::Grace, ReleaseMode::Immediate, ReleaseMode::Timed]).prop_map(Operation::Release),
     ];
     let step = prop_oneof![
-        8 => ("[ab]".prop_filter_map("a key", |text| LeaseKey::try_new(text).ok()), call).prop_map(|(key, call)| Step::Ask(key, call)),
+        8 => ("[ab]".prop_filter_map("a key", |text| LeaseKey::try_new(text).ok()), call).prop_map(|(key, call)| Step::Request(key, call)),
         2 => Just(Step::Cancel),
-        2 => Just(Step::Leave),
-        4 => any::<bool>().prop_map(Step::Settle),
-        1 => select(vec![ErrorKind::NetworkUnreachable, ErrorKind::OutOfMemory]).prop_map(Step::FailAccept),
+        2 => Just(Step::Disconnect),
+        4 => any::<bool>().prop_map(Step::FinishCleanup),
+        1 => select(vec![ErrorKind::NetworkUnreachable, ErrorKind::OutOfMemory]).prop_map(Step::AcceptError),
     ];
     vec((0..PEERS, step, 1_u64..4), 1..40)
 }
 
 #[derive(Debug, Default)]
-struct Use {
+struct LeaseModel {
     holders: BTreeSet<usize>,
-    limit: Option<u64>,
-    grace: Option<u64>,
-    owed: bool,
-    cleaning: Option<u64>,
-    waiting: Vec<(u64, usize, Call)>,
+    expires_at: Option<u64>,
+    grace_until: Option<u64>,
+    cleanup_required: bool,
+    cleanup_started_at: Option<u64>,
+    pending: Vec<(u64, usize, Operation)>,
 }
 
-impl Use {
-    fn hold(&mut self, who: usize, lasts: Option<u64>, now: u64) {
-        self.limit = self.limit.max(lasts.map(|lasts| now + lasts));
-        self.holders.extend(lasts.is_none().then_some(who));
+impl LeaseModel {
+    fn hold(&mut self, connection: usize, ttl_ms: Option<u64>, now: u64) {
+        self.expires_at = self.expires_at.max(ttl_ms.map(|ttl_ms| now + ttl_ms));
+        self.holders.extend(ttl_ms.is_none().then_some(connection));
     }
 
-    fn leave(&mut self, who: usize, until: u64) -> bool {
-        let is_left = self.holders.remove(&who);
-        self.grace = if is_left { Some(until) } else { self.grace };
-        is_left
+    fn release(&mut self, connection: usize, until: u64) -> bool {
+        let was_held = self.holders.remove(&connection);
+        self.grace_until = if was_held { Some(until) } else { self.grace_until };
+        was_held
     }
 
-    fn due(&self) -> Option<u64> { self.limit.max(self.grace).filter(|_| self.holders.is_empty()) }
-
-    fn is_due(&self, at: u64) -> bool { self.due().is_some_and(|due| due <= at) }
+    fn due(&self) -> Option<u64> { self.expires_at.max(self.grace_until).filter(|_| self.holders.is_empty()) }
 }
 
 #[derive(Debug, Default)]
-struct Model {
+struct ServerModel {
     now: u64,
-    uses: BTreeMap<LeaseKey, Use>,
+    leases: BTreeMap<LeaseKey, LeaseModel>,
     answers: Vec<(u64, Option<i64>)>,
     cleaned: BTreeSet<(u64, LeaseKey)>,
 }
 
-impl Model {
-    fn ask(&mut self, id: u64, who: usize, key: LeaseKey, call: Call) {
+impl ServerModel {
+    fn request(&mut self, id: u64, connection: usize, key: LeaseKey, call: Operation) {
         let now = self.now;
-        let held = self.uses.entry(key).or_default();
-        let is_limited = held.limit > Some(now);
-        let is_taken = match call {
-            Call::Hold(_) if held.owed => {
-                held.grace = held.grace.or(held.cleaning.is_none().then_some(now));
-                return held.waiting.push((id, who, call));
+        let held = self.leases.entry(key).or_default();
+        let is_timed = held.expires_at > Some(now);
+        let succeeded = match call {
+            Operation::Hold(_) if held.cleanup_required => {
+                held.grace_until = held.grace_until.or(held.cleanup_started_at.is_none().then_some(now));
+                return held.pending.push((id, connection, call));
             }
-            Call::Hold(lasts) => {
-                held.hold(who, lasts, now);
+            Operation::Hold(ttl_ms) => {
+                held.hold(connection, ttl_ms, now);
                 true
             }
-            Call::Renew(lasts) => {
-                held.limit = held.limit.max(is_limited.then_some(now + lasts));
-                is_limited
+            Operation::Renew(ttl_ms) => {
+                held.expires_at = held.expires_at.max(is_timed.then_some(now + ttl_ms));
+                is_timed
             }
-            Call::Release(ReleaseMode::Grace) => held.leave(who, now + GRACE),
-            Call::Release(ReleaseMode::Immediate) => held.leave(who, now),
-            Call::Release(ReleaseMode::Timed) => {
-                (held.limit, held.grace) = if is_limited { (None, Some(now)) } else { (held.limit, held.grace) };
-                is_limited
+            Operation::Release(ReleaseMode::Grace) => held.release(connection, now + GRACE),
+            Operation::Release(ReleaseMode::Immediate) => held.release(connection, now),
+            Operation::Release(ReleaseMode::Timed) => {
+                (held.expires_at, held.grace_until) = if is_timed { (None, Some(now)) } else { (held.expires_at, held.grace_until) };
+                is_timed
             }
         };
-        if is_taken && held.due() == Some(now) {
-            (held.owed, held.limit) = (true, None);
-            held.waiting.push((id, who, call));
+        if succeeded && held.due() == Some(now) {
+            (held.cleanup_required, held.expires_at) = (true, None);
+            held.pending.push((id, connection, call));
         } else {
-            self.answers.push((id, (!is_taken).then_some(-32602)));
+            self.answers.push((id, (!succeeded).then_some(-32602)));
         }
     }
 
-    fn cancel(&mut self, who: usize) -> Option<u64> {
-        let mut queues = self.uses.values_mut().map(|held| &mut held.waiting);
-        let (id, ..) = queues.find_map(|waiting| waiting.extract_if(.., |(_, waiter, _)| *waiter == who).next())?;
+    fn cancel(&mut self, connection: usize) -> Option<u64> {
+        let mut queues = self.leases.values_mut().map(|held| &mut held.pending);
+        let (id, ..) = queues.find_map(|pending| pending.extract_if(.., |(_, waiter, _)| *waiter == connection).next())?;
         self.answers.push((id, Some(-32800)));
         Some(id)
     }
 
-    fn leave(&mut self, who: usize) {
-        self.uses.values_mut().for_each(|held| {
-            held.waiting.retain(|(_, waiter, _)| *waiter != who);
-            held.leave(who, self.now + GRACE);
+    fn disconnect(&mut self, connection: usize) {
+        self.leases.values_mut().for_each(|held| {
+            held.pending.retain(|(_, waiter, _)| *waiter != connection);
+            held.release(connection, self.now + GRACE);
         });
     }
 
-    fn settle(&mut self, passes: bool) -> Option<(u64, LeaseKey)> {
-        let start = self.uses.iter().filter_map(|(key, held)| Some((held.cleaning?, key.clone()))).min()?;
-        let mut next = Use { owed: !passes, ..Use::default() };
-        for (id, who, call) in self.uses.remove(&start.1)?.waiting {
+    fn finish_cleanup(&mut self, passes: bool) -> Option<(u64, LeaseKey)> {
+        let start = self.leases.iter().filter_map(|(key, held)| Some((held.cleanup_started_at?, key.clone()))).min()?;
+        let mut next = LeaseModel { cleanup_required: !passes, ..LeaseModel::default() };
+        for (id, connection, call) in self.leases.remove(&start.1)?.pending {
             self.answers.push((id, (!passes).then_some(-32603)));
-            if let (true, Call::Hold(lasts)) = (passes, call) {
-                next.hold(who, lasts, self.now);
+            if let (true, Operation::Hold(ttl_ms)) = (passes, call) {
+                next.hold(connection, ttl_ms, self.now);
             }
         }
-        self.uses.insert(start.1.clone(), next);
+        self.leases.insert(start.1.clone(), next);
         Some(start)
     }
 
-    fn pass(&mut self, time: u64, concurrency: usize) {
+    fn advance(&mut self, time: u64, concurrency: usize) {
         let later = self.now + time;
-        while self.uses.values().filter(|held| held.cleaning.is_some()).count() < concurrency
-            && let Some((key, held)) = self.uses.iter_mut().filter(|(_, held)| held.is_due(later)).min_by_key(|(_, held)| held.due())
+        while self.leases.values().filter(|held| held.cleanup_started_at.is_some()).count() < concurrency
+            && let Some((deadline, key, held)) = self.leases.iter_mut().filter_map(|(key, held)| Some((held.due().filter(|due| *due <= later)?, key, held))).min_by_key(|(deadline, ..)| *deadline)
         {
-            let start = held.due().max(Some(self.now));
-            (held.owed, held.limit, held.grace, held.cleaning) = (true, None, None, start);
-            self.cleaned.extend(start.map(|at| (at, key.clone())));
+            let start = deadline.max(self.now);
+            (held.cleanup_required, held.expires_at, held.grace_until, held.cleanup_started_at) = (true, None, None, Some(start));
+            self.cleaned.insert((start, key.clone()));
         }
         self.now = later;
     }
 }
 
-fn request(id: u64, key: &LeaseKey, call: Call) -> String {
+fn request(id: u64, key: &LeaseKey, call: Operation) -> String {
     let (method, field, value) = match call {
-        Call::Hold(lasts) => ("hold", "ttl_ms", json!(lasts)),
-        Call::Renew(lasts) => ("renew", "ttl_ms", json!(lasts)),
-        Call::Release(mode) => ("release", "mode", json!(mode)),
+        Operation::Hold(ttl_ms) => ("hold", "ttl_ms", json!(ttl_ms)),
+        Operation::Renew(ttl_ms) => ("renew", "ttl_ms", json!(ttl_ms)),
+        Operation::Release(mode) => ("release", "mode", json!(mode)),
     };
     format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {"key": key, field: value}}))
 }
 
 fn answers(peers: &mut [Lines<BufReader<DuplexStream>>]) -> Result<Vec<(u64, Option<i64>)>, Box<dyn Error + Send + Sync>> {
-    let lines = peers.iter_mut().flat_map(|peer| iter::from_fn(move || peer.next_line().now_or_never()));
-    let answers = lines.map(|line| {
-        let reply = line?.ok_or("the server closed a live connection")?.parse::<Value>()?;
-        Ok((reply.get("id").and_then(Value::as_u64).ok_or("an answer to no request")?, reply.pointer("/error/code").and_then(Value::as_i64)))
-    });
-    answers.collect()
+    peers
+        .iter_mut()
+        .flat_map(|peer| iter::from_fn(move || peer.next_line().now_or_never()))
+        .map(|line| {
+            let reply = line?.ok_or("the server closed a live connection")?.parse::<Value>()?;
+            Ok((reply.get("id").and_then(Value::as_u64).ok_or("an answer to no request")?, reply.pointer("/error/code").and_then(Value::as_i64)))
+        })
+        .collect()
 }
 
-async fn follow(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize>) -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn run_scenario(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize>) -> Result<(), Box<dyn Error + Send + Sync>> {
     pause();
     sleep(Duration::from_millis(1)).await;
     let (started, cleanups) = (Instant::now(), RefCell::new(BTreeMap::<(u64, LeaseKey), Option<oneshot::Sender<bool>>>::new()));
@@ -197,40 +191,40 @@ async fn follow(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize>) -> 
         cleanups.borrow_mut().insert((at, key.clone()), Some(finish));
         finished.await.unwrap_or_default().ok_or_else(|| io::Error::from(ErrorKind::ResourceBusy))
     };
-    let (dial, dialled) = mpsc::unbounded_channel();
+    let (accept, incoming) = mpsc::unbounded_channel();
     let connect = || {
         let (near, far) = duplex(4096);
-        dial.send(Ok(far)).map(|()| BufReader::new(near).lines())
+        accept.send(Ok(far)).map(|()| BufReader::new(near).lines())
     };
-    let serving = serve(UnboundedReceiverStream::new(dialled), policy, clean, || false, pending());
+    let serving = serve(UnboundedReceiverStream::new(incoming), policy, clean, || false, pending());
     let work = async {
-        let mut model = Model::default();
+        let mut model = ServerModel::default();
         let mut peers = iter::repeat_with(connect).take(PEERS).collect::<Result<Vec<_>, _>>()?;
-        for (id, (who, step, ticks)) in (0..).zip(steps) {
-            let peer = peers.get_mut(who).ok_or("a drawn peer")?;
-            let ticks = if matches!(step, Step::FailAccept(_)) { ticks + 10 } else { ticks };
+        for (id, (connection, step, ticks)) in (0..).zip(steps) {
+            let peer = peers.get_mut(connection).ok_or("a drawn peer")?;
+            let ticks = if matches!(step, Step::AcceptError(_)) { ticks + 10 } else { ticks };
             match step {
-                Step::Ask(key, call) => {
+                Step::Request(key, call) => {
                     peer.get_mut().write_all(request(id, &key, call).as_bytes()).await?;
-                    model.ask(id, who, key, call);
+                    model.request(id, connection, key, call);
                 }
                 Step::Cancel => {
-                    let cancellation = json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": model.cancel(who)}});
+                    let cancellation = json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": model.cancel(connection)}});
                     peer.get_mut().write_all(format!("{cancellation}\n").as_bytes()).await?;
                 }
-                Step::Leave => {
+                Step::Disconnect => {
                     *peer = connect()?;
-                    model.leave(who);
+                    model.disconnect(connection);
                 }
-                Step::Settle(passes) =>
-                    if let Some(start) = model.settle(passes) {
+                Step::FinishCleanup(passes) =>
+                    if let Some(start) = model.finish_cleanup(passes) {
                         let finish = cleanups.borrow_mut().get_mut(&start).and_then(Option::take).ok_or("no such cleanup runs")?;
                         finish.send(passes).map_err(|_| "the server gave the cleanup up")?;
                     },
-                Step::FailAccept(kind) => dial.send(Err(kind.into()))?,
+                Step::AcceptError(kind) => accept.send(Err(kind.into()))?,
             }
             sleep(Duration::from_millis(TICK * ticks)).await;
-            model.pass(TICK * ticks, concurrency.get());
+            model.advance(TICK * ticks, concurrency.get());
             let (mut found, mut wanted) = (answers(&mut peers)?, mem::take(&mut model.answers));
             found.sort_unstable();
             wanted.sort_unstable();
@@ -250,12 +244,12 @@ async fn follow(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize>) -> 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test]
-fn a_key_stands_while_held_and_is_cleaned_once_when_nobody_does(#[strategy = steps()] steps: Vec<(usize, Step, u64)>, #[strategy = 1_usize..3] limit: usize) {
-    ran(follow(steps, NonZero::try_from(limit)?))?;
+fn shared_lease_replies_and_cleanups_follow_holders_and_deadlines(#[strategy = steps()] steps: Vec<(usize, Step, u64)>, #[strategy = 1_usize..3] limit: usize) {
+    ran(run_scenario(steps, NonZero::try_from(limit)?))?;
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_silent_client_and_a_stuck_cleanup_hold_others_up_only_to_their_limits() -> Result<(), Box<dyn Error>> {
+async fn connection_and_shutdown_timeouts_bound_stalled_work() -> Result<(), Box<dyn Error>> {
     let (brief, stuck) = (LeaseKey::try_new("brief")?, LeaseKey::try_new("stuck")?);
     let (silence, drain) = (Duration::from_secs(1), Duration::from_secs(5));
     let (max_connections, connection_timeout, shutdown_drain) = (Some(NonZero::<usize>::MIN), Some(silence), Some(drain));

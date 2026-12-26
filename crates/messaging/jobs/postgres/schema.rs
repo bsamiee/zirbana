@@ -1,25 +1,22 @@
-use core::fmt;
-use core::num::NonZero;
+use core::{fmt, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sqlx::types::Json;
-use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
-use zirbana_postgres::PostgresError;
-use zirbana_postgres::installation::MAX_IDENTIFIER_LENGTH;
-use zirbana_postgres::roles::privileges::SchemaGrant;
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, PgPool, SqlSafeStr, SqlStr, types::Json};
+use tokio::time::sleep;
 use zirbana_postgres::schema::installation::{self, IdentityColumn, SchemaChange, SchemaObjects};
+use zirbana_postgres::{PostgresError, installation::MAX_IDENTIFIER_LENGTH, roles::privileges::SchemaGrant};
 
-use crate::errors::JobsError;
-use crate::schedule::PositiveDuration;
+use super::{REQUEST_LIMIT, with_connection};
+use crate::{errors::JobsError, schedule::PositiveDuration};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DEFAULT_NAME: &str = "jobs";
 const DECLARATION: &str = concat!(
     include_str!("schema/objects.sql"),
-    include_str!("schema/lookup.sql"),
+    include_str!("schema/queues.sql"),
     include_str!("schema/streams.sql"),
     include_str!("schema/jobs.sql"),
     include_str!("schema/workflows.sql"),
@@ -112,8 +109,6 @@ pub enum Installed {
     Current(BTreeMap<String, StoredQueue>),
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl Default for Schema {
     fn default() -> Self { Self(DEFAULT_NAME.into()) }
 }
@@ -183,6 +178,18 @@ impl Schema {
         match &*self.0 {
             DEFAULT_NAME => text.to_owned(),
             name => text.replace("jobs.", &format!("\"{name}\".")),
+        }
+    }
+
+    pub async fn maintain(&self, executor: impl PgExecutor<'_>) -> Result<Duration, JobsError> {
+        let wait = sqlx::query_scalar::<_, jiff_sqlx::Span>(self.sql("SELECT jobs.maintain()")).fetch_one(executor).await?;
+        Ok(Duration::try_from(wait.to_jiff()).unwrap_or(REQUEST_LIMIT))
+    }
+
+    pub(super) async fn keep_maintained(&self, pool: &PgPool) -> ! {
+        loop {
+            let next = with_connection(pool, REQUEST_LIMIT, async |connection| self.maintain(connection).await).await;
+            sleep(next.unwrap_or(REQUEST_LIMIT)).await;
         }
     }
 }

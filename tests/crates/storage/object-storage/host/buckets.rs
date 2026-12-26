@@ -3,8 +3,7 @@ use std::sync::Arc;
 
 use aws_sdk_s3::primitives::SdkBody;
 use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn};
-use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
-use aws_smithy_runtime_api::client::result::ConnectorError;
+use aws_smithy_runtime_api::{client::orchestrator::HttpRequest, client::result::ConnectorError};
 use uuid::Uuid;
 use zirbana_accounts::{Location, Lookup, Recorded, Supplier};
 use zirbana_docker_tests::cloud;
@@ -20,9 +19,9 @@ const ARCHIVE: &str =
     "<LifecycleConfiguration><Rule><ID>archive</ID><Filter><Prefix>archive/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>90</Days></Expiration></Rule></LifecycleConfiguration>";
 
 #[derive(Debug)]
-struct SharedAccount(SharedHttpConnector);
+struct ConcurrentBucketWriter(SharedHttpConnector);
 
-impl HttpConnector for SharedAccount {
+impl HttpConnector for ConcurrentBucketWriter {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let (held, uri) = (self.0.clone(), request.uri().to_owned());
         let body = request.body().bytes().and_then(|bytes| str::from_utf8(bytes).ok()).unwrap_or_default();
@@ -45,12 +44,12 @@ impl HttpConnector for SharedAccount {
 
 fn account(endpoint: &str, line: &Arc<Line>) -> ObjectStorage {
     let client = aws_smithy_http_client::Builder::new().build_http();
-    let shared = http_client_fn(move |settings, components| SharedHttpConnector::new(SharedAccount(client.http_connector(settings, components))));
+    let shared = http_client_fn(move |settings, components| SharedHttpConnector::new(ConcurrentBucketWriter(client.http_connector(settings, components))));
     let config = config(endpoint, "testing", "testing", line).http_client(wire::sdk(shared, line)).build();
     ObjectStorage::aws(&config, Location { region: Some(REGION.to_owned()), zone: None })
 }
 
-async fn kept(buckets: &dyn Supplier<Bucket>, name: &str, spec: &BucketSpec, owner: Uuid) -> Result<Recorded, Failure> {
+async fn reconcile_bucket(buckets: &dyn Supplier<Bucket>, name: &str, spec: &BucketSpec, owner: Uuid) -> Result<Recorded, Failure> {
     buckets.create((name, spec), owner).await?;
     let found = buckets.made(&(name, spec), owner).await?.ok_or("the bucket was not made")?;
     let held = Recorded { identity: found.identity, owner: Some(owner), account: None };
@@ -67,10 +66,10 @@ async fn a_bucket_cut_at_any_request_is_made_changed_and_removed_once_beside_ano
     let spec = BucketSpec { public: true, append_only: true, expiration_days: NonZero::new(30), ..BucketSpec::default() };
     let making = every_fault(4, async |line| {
         let (name, owner, other) = (Uuid::new_v4().to_string(), Uuid::new_v4(), Uuid::new_v4());
-        let ended = line.until_killed(kept(&account(&endpoint, line), &name, &spec, owner)).await;
+        let ended = line.until_killed(reconcile_bucket(&account(&endpoint, line), &name, &spec, owner)).await;
         let [finishing, further] = [intact(), intact()];
-        let held = kept(&account(&endpoint, &finishing), &name, &spec, owner).await.map_err(|failure| format!("{failure:?} after {ended:?}"))?;
-        kept(&account(&endpoint, &further), &name, &spec, owner).await?;
+        let held = reconcile_bucket(&account(&endpoint, &finishing), &name, &spec, owner).await.map_err(|failure| format!("{failure:?} after {ended:?}"))?;
+        reconcile_bucket(&account(&endpoint, &further), &name, &spec, owner).await?;
         assert!((finishing.met() == 0 || !matches!(ended, Some(Ok(_)))) && further.met() == 0, "{ended:?} left {} writes, and the next run {}", finishing.met(), further.met());
         let rules = whole.s3().get_bucket_lifecycle_configuration().bucket(&name).send().await?;
         assert!(rules.rules().iter().any(|rule| rule.id() == Some("archive")), "the rule another writer put over ours is gone after {ended:?}");

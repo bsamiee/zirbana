@@ -9,10 +9,9 @@ use tokio::time::Instant;
 use zirbana::errors::grouped;
 use zirbana::reference::{Address, Id, Kind};
 
-use super::choice::Goal;
-use super::evidence::incomparable;
 use super::model::{Eligible, Model};
 use super::workloads::{Demand, Workloads};
+use super::{alternatives::Goal, inventory::incomparable};
 use crate::PlanError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -102,9 +101,9 @@ impl Program {
     }
 
     fn place<'model>(&mut self, choice: &Eligible<'model>) -> Vec<Slot<'model>> {
-        let slots = choice.active.iter().map(|(&machine, copies)| {
+        let slots = choice.bounds().map(|(machine, copies)| {
             let most = bounded(*copies.end());
-            let count = self.whole(bounded(choice.least(machine, copies)), most);
+            let count = self.whole(bounded(*copies.start()), most);
             let present = match most {
                 1 => count,
                 _ => {
@@ -151,9 +150,13 @@ impl Program {
         });
         let used = used.collect::<BTreeMap<_, _>>();
         for quota in &model.evidence.quotas {
-            let charged = |machine: Option<&'model Id<{ Kind::Machine }>>| i128::try_from(quota.required(model.evidence, machine.map(Id::name))).unwrap_or(i128::MAX);
-            let terms = used.iter().map(|(&machine, &used)| (used, charged(Some(machine)) - charged(None)));
-            self.limit(&terms.collect_vec(), i128::from(quota.remaining) - charged(None));
+            let baseline = quota.required(model.evidence, []);
+            let charged = |units| i128::try_from(units).unwrap_or(i128::MAX);
+            let terms = used.iter().map(|(&machine, &used)| {
+                let order = quota.orders.get(&Address::from(machine)).filter(|_| !model.evidence.allocating.contains(machine.name())).copied().unwrap_or_default();
+                (used, charged(baseline + u128::from(order)) - charged(baseline))
+            });
+            self.limit(&terms.collect_vec(), i128::from(quota.remaining) - charged(baseline));
         }
         used
     }

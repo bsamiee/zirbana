@@ -1,89 +1,84 @@
-use core::error::Error;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{assert_matches, error::Error, num::NonZero, time::Duration};
 use std::sync::Arc;
 
-use aws_sdk_s3::Client;
-use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{BehaviorVersion, Builder, Credentials, Region};
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
 use aws_sdk_s3::types::{MultipartUpload, Part};
+use aws_sdk_s3::{Client, config::retry::RetryConfig};
 use jiff::Timestamp;
 use uuid::Uuid;
 use zirbana_accounts::Refusal;
-use zirbana_backup::{Capture, Hold, Repository, RepositoryError, S3};
+use zirbana_backup::{Archive, Capture, Hold, Repository, RepositoryError, S3};
 use zirbana_backup_tests::{FORMAT, a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, contents, file, opened, subject};
 use zirbana_docker_tests::{Store, store};
 use zirbana_faults::{Fault, Line, sweep, wire};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const BUCKET: &str = "archives";
-
-fn over(endpoint: &str, line: &Arc<Line>) -> S3 {
-    let config = Builder::new()
-        .behavior_version(BehaviorVersion::latest())
-        .http_client(wire::sdk(aws_smithy_http_client::Builder::new().build_http(), line))
-        .region(Region::from_static("us-east-1"))
-        .endpoint_url(endpoint)
-        .credentials_provider(Credentials::new("administrator", "administrator-secret", None, None, "case"))
-        .retry_config(RetryConfig::disabled())
-        .force_path_style(true);
-    S3 { storage: Client::from_conf(config.build()).into(), bucket: BUCKET.to_owned() }
-}
-
-async fn started() -> Result<(String, S3), Box<dyn Error>> {
-    let endpoint = store(Store::Seaweedfs, "administrator", "administrator-secret")?;
-    let whole = over(&endpoint, &Arc::new(Line::intact()));
-    whole.storage.s3().create_bucket().bucket(BUCKET).object_lock_enabled_for_bucket(true).send().await?;
-    Ok((endpoint, whole))
+async fn create_lockable_bucket() -> Result<(Arc<S3>, impl Fn(&Arc<Line>) -> Arc<S3>), Box<dyn Error>> {
+    let (login, secret) = ("administrator", "administrator-secret");
+    let endpoint = store(Store::Seaweedfs, login, secret)?;
+    let connect = move |line: &Arc<Line>| {
+        let config = Builder::new()
+            .behavior_version(BehaviorVersion::latest())
+            .http_client(wire::sdk(aws_smithy_http_client::Builder::new().build_http(), line))
+            .region(Region::from_static("us-east-1"))
+            .endpoint_url(endpoint.as_str())
+            .credentials_provider(Credentials::new(login, secret, None, None, "case"))
+            .retry_config(RetryConfig::disabled())
+            .force_path_style(true);
+        Arc::new(S3 { storage: Client::from_conf(config.build()).into(), bucket: "archives".to_owned() })
+    };
+    let archives = connect(&Arc::new(Line::intact()));
+    archives.storage.s3().create_bucket().bucket(&archives.bucket).object_lock_enabled_for_bucket(true).send().await?;
+    Ok((archives, connect))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_backup_cut_at_any_request_keeps_what_it_reports_and_no_upload_but_a_live_one() -> Result<(), Box<dyn Error>> {
-    let (endpoint, whole) = started().await?;
+async fn interrupted_backups_preserve_archives_and_active_uploads() -> Result<(), Box<dyn Error>> {
+    let (archives, connect) = create_lockable_bucket().await?;
     for fault in [Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter] {
-        sweep(fault, 4, async |line| a_cut_backup_keeps_what_it_reports(line, &format!("{}/", Uuid::new_v4()), Arc::new(whole.clone()), Arc::new(over(&endpoint, line))).await).await?;
+        sweep(fault, 4, async |line| a_cut_backup_keeps_what_it_reports(line, &format!("{}/", Uuid::new_v4()), archives.clone(), connect(line)).await).await?;
     }
 
-    let (s3, orders) = (whole.storage.s3(), subject("orders"));
-    let repository = Repository::new(Arc::new(whole.clone()), "open/".to_owned(), FORMAT);
+    let (s3, bucket, orders) = (archives.storage.s3(), &archives.bucket, subject("orders"));
+    let repository = Repository::new(archives.clone(), "open/".to_owned(), FORMAT);
     let [idle, live] = [1, 2].map(|id| repository.key(&orders, Uuid::from_u128(id)));
-    s3.create_multipart_upload().bucket(BUCKET).key(idle).send().await?;
-    let upload = s3.create_multipart_upload().bucket(BUCKET).key(&live).send().await?.upload_id;
-    let listed = async || s3.list_multipart_uploads().bucket(BUCKET).send().await;
-    let begun = listed().await?.uploads().iter().filter_map(MultipartUpload::initiated).map(DateTime::secs).max();
-    let mut received = begun;
-    while received <= begun {
-        s3.upload_part().bucket(BUCKET).key(&live).set_upload_id(upload.clone()).part_number(1).body(ByteStream::from_static(b"part")).send().await?;
-        let parts = s3.list_parts().bucket(BUCKET).key(&live).set_upload_id(upload.clone()).send().await?;
-        received = parts.parts().iter().filter_map(Part::last_modified).map(DateTime::secs).max();
+    s3.create_multipart_upload().bucket(bucket).key(idle).send().await?;
+    let upload = s3.create_multipart_upload().bucket(bucket).key(&live).send().await?.upload_id;
+    let uploads = async || s3.list_multipart_uploads().bucket(bucket).send().await;
+    let cutoff = uploads().await?.uploads().iter().filter_map(MultipartUpload::initiated).map(DateTime::secs).max();
+    let mut last_part = cutoff;
+    while last_part <= cutoff {
+        s3.upload_part().bucket(bucket).key(&live).set_upload_id(upload.clone()).part_number(1).body(ByteStream::from_static(b"part")).send().await?;
+        let parts = s3.list_parts().bucket(bucket).key(&live).set_upload_id(upload.clone()).send().await?;
+        last_part = parts.parts().iter().filter_map(Part::last_modified).map(DateTime::secs).max();
     }
-    repository.discard_unfinished(&orders, |_, last| Some(last.as_second()) <= begun, NonZero::<usize>::MIN).await?;
-    let left = listed().await?;
-    assert_eq!(left.uploads().iter().filter_map(MultipartUpload::key).collect::<Vec<_>>(), [live.as_str()], "interrupted uploads go, and one that still receives parts stays");
+    repository.discard_unfinished(&orders, |_, last| Some(last.as_second()) <= cutoff, NonZero::<usize>::MIN).await?;
+    let left = uploads().await?;
+    assert_eq!(left.uploads().iter().filter_map(MultipartUpload::key).collect::<Vec<_>>(), [live.as_str()], "only the active upload survives cleanup");
     Ok(())
 }
 
 #[tokio::test]
-async fn an_id_stands_for_its_first_contents_and_takes_a_later_lock() -> Result<(), Box<dyn Error>> {
-    let (_, whole) = started().await?;
-    an_archive_keeps_its_first_contents("sequence/", Arc::new(whole.clone())).await?;
+async fn concurrent_saves_preserve_the_first_capture_and_retries_only_extend_locks() -> Result<(), Box<dyn Error>> {
+    let (archives, _) = create_lockable_bucket().await?;
+    an_archive_keeps_its_first_contents("sequence/", archives.clone()).await?;
 
-    let repository = Repository::new(Arc::new(whole.clone()), "race/".to_owned(), FORMAT);
+    let repository = Repository::new(archives, "race/".to_owned(), FORMAT);
     let orders = subject("orders");
     for length in [9, 17 * 1024 * 1024] {
-        let (id, pair) = (Uuid::new_v4(), [contents(length), contents(length + 1)]);
-        let [left, right] = [file(&pair[0])?, file(&pair[1])?];
-        let saves = tokio::join!(repository.save(capture(&orders, id, left.path())), repository.save(capture(&orders, id, right.path())));
-        let (reported, sent) = match &saves {
-            (Ok(reported), Err(RepositoryError::Conflict { .. })) => (reported, &pair[0]),
-            (Err(RepositoryError::Conflict { .. }), Ok(reported)) => (reported, &pair[1]),
-            _ => return Err(format!("two saves of {length} bytes at once gave {saves:?}").into()),
-        };
-        assert!(opened(&repository, reported).await? == *sent, "the archive is not the one that was reported");
+        let (id, short, long) = (Uuid::new_v4(), contents(length), contents(length + 1));
+        let [left, right] = [file(&short)?, file(&long)?];
+        let outcomes = tokio::join!(repository.save(capture(&orders, id, left.path())), repository.save(capture(&orders, id, right.path())));
+        let (reported, sent) = match outcomes {
+            (Ok(saved), Err(RepositoryError::Conflict { .. })) => Ok((saved, short)),
+            (Err(RepositoryError::Conflict { .. }), Ok(saved)) => Ok((saved, long)),
+            outcome => Err(format!("concurrent saves for {id} returned {outcome:?}")),
+        }?;
+        assert!(opened(&repository, &reported).await? == sent, "stored bytes differ from the successful save for {id}");
     }
 
     let instant = |seconds: i64| Timestamp::from_second(Timestamp::now().as_second() + seconds);
@@ -97,19 +92,17 @@ async fn an_id_stands_for_its_first_contents_and_takes_a_later_lock() -> Result<
     let newest = repository.save(Capture { captured: instant(0)?, ..capture(&orders, Uuid::new_v4(), source.path()) }).await?;
     let soon = instant(3)?;
     repository.save(Capture { retain_until: Some(soon), ..capture(&orders, Uuid::new_v4(), source.path()) }).await?;
-    let mut removed = Vec::new();
+    let retain = async || repository.retain(&newest, Duration::ZERO, one).await.map(|(removed, _)| removed.len());
+    let mut removed = 0;
     while Timestamp::now() <= soon {
-        removed.extend(repository.retain(&newest, Duration::ZERO, one).await?.0);
+        removed += retain().await?;
     }
-    removed.extend(repository.retain(&newest, Duration::ZERO, one).await?.0);
-    assert_eq!(removed.len(), 3, "both archives without a lock go, and the third once its lock has ended");
+    assert_eq!(removed + retain().await?, 3, "two unlocked archives and one expired lock");
     let (kept, _) = repository.list(Some(&orders), one).await?;
-    assert_eq!(kept.iter().map(|archive| archive.id).collect::<Vec<_>>(), [newest.id, id], "the locked archive outlives its turn");
-    let mut left = Vec::new();
-    for archive in &kept {
-        let refused = repository.remove(&orders, archive.id, archive.version.as_deref()).await.err();
-        left.push(refused.map(|refused| matches!(refused.refusal(), Some(Refusal::State(_)))));
-    }
-    assert_eq!(left, [None, Some(true)], "a lock is named as what keeps an archive");
+    let [latest, locked]: [_; 2] = kept.try_into().map_err(|unexpected| format!("unexpected retained archives {unexpected:?}"))?;
+    assert_eq!([latest.id, locked.id], [newest.id, id], "retention preserves the newest and locked archives");
+    let remove = async |archive: &Archive| repository.remove(&orders, archive.id, archive.version.as_deref()).await;
+    remove(&latest).await?;
+    assert_matches!(remove(&locked).await, Err(error) if matches!(error.refusal(), Some(Refusal::State(_))), "active lock on {id}");
     Ok(())
 }

@@ -1,18 +1,13 @@
-use core::iter;
-use core::ops::Range;
+use core::{iter, ops::Range};
 
 use async_trait::async_trait;
 use aws_sdk_costexplorer::Client;
 use aws_sdk_costexplorer::types::{DateInterval, Dimension, DimensionValues, Expression, Granularity, Group, GroupDefinition, GroupDefinitionType, ResultByTime};
-use futures::future::join3;
-use futures::{StreamExt, stream};
-use jiff::civil::Date;
-use jiff::tz::TimeZone;
-use jiff::{Timestamp, ToSpan};
+use futures::{StreamExt, future::join3, stream};
+use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use rust_decimal::Decimal;
 use zirbana_accounts::aws::{Account, account_id, read_error};
-use zirbana_accounts::http::pages;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Provider, ProviderError, http::pages};
 
 use super::{Billing, Charge, ChargeCategory, Statement};
 
@@ -21,7 +16,7 @@ use super::{Billing, Charge, ChargeCategory, Statement};
 const COST: &str = "UnblendedCost";
 const QUANTITY: &str = "UsageQuantity";
 
-const BESIDES_USAGE: [(ChargeCategory, &[&str]); 4] = [
+const NON_USAGE_RECORD_TYPES: [(ChargeCategory, &[&str]); 4] = [
     (ChargeCategory::Adjustment, &["Refund"]),
     (ChargeCategory::Credit, &["Credit"]),
     (ChargeCategory::Purchase, &["Fee", "RIFee", "SavingsPlanRecurringFee", "SavingsPlanUpfrontFee"]),
@@ -35,17 +30,18 @@ impl Billing for Account {
     async fn statement(&self, period: Range<Date>, at: Timestamp) -> Result<Statement, ProviderError> {
         let account = account_id(self.config()).await?;
         let client = Client::new(self.config());
-        let recent = TimeZone::UTC.to_datetime(at).date().saturating_sub(13.days()).clamp(period.start, period.end);
-        let (by_resource, earlier, besides_usage) = Box::pin(join3(
-            charges(&client, &account, &Dimension::ResourceId, recent..period.end),
-            charges(&client, &account, &Dimension::Region, period.start..recent),
+        let resource_window_start = TimeZone::UTC.to_datetime(at).date().saturating_sub(13.days()).clamp(period.start, period.end);
+        let (by_resource, older_by_region, non_usage) = Box::pin(join3(
+            charges(&client, &account, &Dimension::ResourceId, resource_window_start..period.end),
+            charges(&client, &account, &Dimension::Region, period.start..resource_window_start),
             charges(&client, &account, &Dimension::RecordType, period.clone()),
         ))
         .await;
-        let is_whole = by_resource.iter().all(Result::is_ok);
-        let latest = charges(&client, &account, &Dimension::Region, if is_whole { period.end } else { recent }..period.end).await;
-        let by_resource = by_resource.into_iter().filter(|row| is_whole || row.is_err());
-        Ok(Statement::new(Provider::Aws, Some(account), period, by_resource.chain(latest).chain(earlier).chain(besides_usage)))
+        let complete_by_resource = by_resource.iter().all(Result::is_ok);
+        let recent_start = if complete_by_resource { period.end } else { resource_window_start };
+        let recent_by_region = charges(&client, &account, &Dimension::Region, recent_start..period.end).await;
+        let by_resource = by_resource.into_iter().filter(|row| complete_by_resource || row.is_err());
+        Ok(Statement::new(Provider::Aws, Some(account), period, by_resource.chain(recent_by_region).chain(older_by_region).chain(non_usage)))
     }
 }
 
@@ -53,9 +49,9 @@ async fn charges(client: &Client, account: &str, detail: &Dimension, Range { sta
     let listed = pages(Provider::Aws, None, async |token: Option<String>| {
         let interval = DateInterval::builder().start(start.to_string()).end(end.to_string()).build().map_err(ProviderError::sdk(Provider::Aws, "form the Cost Explorer date range"))?;
         let among = |key: Dimension, values: Vec<String>| Expression::builder().dimensions(DimensionValues::builder().key(key).set_values(Some(values)).build()).build();
-        let besides_usage = among(Dimension::RecordType, BESIDES_USAGE.iter().flat_map(|(_, kinds)| *kinds).map(|kind| (*kind).to_owned()).collect());
-        let kinds = if *detail == Dimension::RecordType { besides_usage } else { Expression::builder().not(besides_usage).build() };
-        let filter = Expression::builder().and(among(Dimension::LinkedAccount, vec![account.to_owned()])).and(kinds).build();
+        let non_usage = among(Dimension::RecordType, NON_USAGE_RECORD_TYPES.iter().flat_map(|(_, record_types)| *record_types).map(|kind| (*kind).to_owned()).collect());
+        let record_types = if *detail == Dimension::RecordType { non_usage } else { Expression::builder().not(non_usage).build() };
+        let filter = Expression::builder().and(among(Dimension::LinkedAccount, vec![account.to_owned()])).and(record_types).build();
         let groups = [&Dimension::Service, detail].map(|dimension| GroupDefinition::builder().r#type(GroupDefinitionType::Dimension).key(dimension.as_str()).build()).to_vec();
         let metrics = [COST, QUANTITY].map(str::to_owned).to_vec();
         macro_rules! read {
@@ -81,14 +77,15 @@ fn charge(detail: &Dimension, day: &ResultByTime, group: &Group) -> Result<Charg
         let value = group.metrics()?.get(name)?;
         Some((value.amount()?.parse::<Decimal>().ok()?, value.unit().filter(|unit| !matches!(*unit, "" | "N/A"))?.to_owned()))
     };
-    let named = |wanted: Dimension| {
+    let group_key = |wanted: Dimension| {
         let (_, key) = iter::zip([&Dimension::Service, detail], group.keys()).find(|(dimension, _)| **dimension == wanted)?;
         (!matches!(key.as_str(), "" | "NoRegion" | "NoResourceId")).then(|| key.clone())
     };
     let (billed_cost, billing_currency) = metric(COST).ok_or_else(unreadable)?;
     let (quantity, unit) = metric(QUANTITY).unzip();
-    let description = named(Dimension::RecordType);
-    let category = BESIDES_USAGE.iter().find(|(_, kinds)| description.as_deref().is_some_and(|kind| kinds.contains(&kind))).map_or(ChargeCategory::Usage, |(category, _)| *category);
+    let description = group_key(Dimension::RecordType);
+    let category =
+        NON_USAGE_RECORD_TYPES.iter().find(|(_, record_types)| description.as_deref().is_some_and(|kind| record_types.contains(&kind))).map_or(ChargeCategory::Usage, |(category, _)| *category);
     Ok(Charge {
         period_start: day.time_period().and_then(|period| period.start().parse().ok()).ok_or_else(unreadable)?,
         category,
@@ -96,9 +93,9 @@ fn charge(detail: &Dimension, day: &ResultByTime, group: &Group) -> Result<Charg
         billing_currency,
         quantity,
         unit,
-        service_name: named(Dimension::Service),
-        region_id: named(Dimension::Region),
-        resource_id: named(Dimension::ResourceId),
+        service_name: group_key(Dimension::Service),
+        region_id: group_key(Dimension::Region),
+        resource_id: group_key(Dimension::ResourceId),
         description,
         estimated: day.estimated(),
         ..

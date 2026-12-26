@@ -1,19 +1,14 @@
-use core::error::Error;
-use core::time::Duration;
+use core::{error::Error, time::Duration};
 use std::io;
 use std::sync::mpsc::{Receiver, channel};
 
-use axum::Router;
-use axum::body::Bytes;
-use axum::http::StatusCode;
-use tokio::process::Command;
-use tokio::task::JoinSet;
-use tokio::time::sleep;
+use axum::{Router, body::Bytes, http::StatusCode};
+use tokio::{process::Command, task::JoinSet, time::sleep};
 use zirbana::decoding::read;
 use zirbana_faults::wire::served;
 use zirbana_monitoring::storage::Notification;
 
-use super::{Answer, Project};
+use super::{CommandOutput, Project};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -35,7 +30,7 @@ async fn objectives_of_one_probe_keep_their_alerts_and_receivers_apart() -> Resu
     let asked = async |arguments: &[&str]| {
         let mut command = project.engine(arguments);
         command.args(PROBED);
-        Command::from(command).output().await.map(Answer::from)
+        Command::from(command).output().await.map(CommandOutput::from)
     };
     let probed = asked(&["telemetry", "probe", "tcp://127.0.0.1:1"]).await?;
     assert_eq!(probed.status, Some(69), "{}", probed.stderr);

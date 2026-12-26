@@ -1,9 +1,7 @@
-use core::fmt;
-use core::num::NonZero;
+use core::{fmt, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use bollard::models::{Mount, MountType, Volume};
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
@@ -14,20 +12,16 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, TryFromInto, serde_as, skip_serializing_none};
 use uuid::Uuid;
-use zirbana::hosting::ServiceKind;
-use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana_docker::projects::Observation;
-use zirbana_docker::{Docker, DockerError, Project};
+use zirbana::{hosting::ServiceKind, names::Name};
+use zirbana_docker::{Docker, DockerError, Project, projects::Observation};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface};
 use zirbana_placement::services::NativeNames;
 use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::execution::Exposed;
 
-use crate::services::postgres::role_names;
-use crate::state::Claim;
-use crate::{DeploymentError, RecordError};
+use crate::{DeploymentError, RecordError, services::postgres::role_names, state::Claim};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -164,8 +158,6 @@ impl Instance {
         }
     }
 }
-
-// --- [VOLUMES]
 
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

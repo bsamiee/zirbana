@@ -5,7 +5,7 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 use url::Url;
 
 use crate::errors::InvalidValue;
-use crate::names::{Endpoint, VariableName, public, text};
+use crate::names::{Endpoint, VariableName, redacted_url, text};
 use crate::reference::{Origin, ResourceOptions, ZoneId};
 use crate::schema::{builder, record};
 
@@ -69,7 +69,7 @@ pub enum Store {
     Compatible(CompatibleBucket),
     #[serde(rename = "postgresStore")]
     #[schemars(description = "Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`.", transform = builder(&["url"]))]
-    #[display("PostgreSQL database `{}`", public(_0.url.as_ref()))]
+    #[display("PostgreSQL database `{}`", redacted_url(_0.url.as_ref()))]
     #[from]
     Postgres(PostgresStore),
 }

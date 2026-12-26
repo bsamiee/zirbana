@@ -1,19 +1,16 @@
-use core::num::NonZero;
-use core::time::Duration;
-use std::collections::BTreeMap;
-use std::{io, thread};
+use core::{num::NonZero, time::Duration};
+use std::{collections::BTreeMap, io, thread};
 
 use sysctl::{Ctl, Sysctl};
 use sysinfo::{Disks, LoadAvg, MemoryRefreshKind, Networks, RefreshKind, System};
 use uuid::Uuid;
 
-use super::storage::Filesystem;
-use super::{Activity, DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Swap, platform};
+use super::{Activity, DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Swap, platform, storage::Filesystem};
 use crate::machine::Machine;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[expect(clippy::cast_possible_truncation, reason = "Linux states a load average with two decimals, which `f32` holds")]
+#[expect(clippy::cast_possible_truncation, reason = "Host reports load averages as single-precision numbers across platforms")]
 pub(super) fn observe(machine: &Machine) -> Host {
     fn read<T, E: Into<Box<dyn core::error::Error + Send + Sync>>>(machine: &Machine, subject: &str, reading: Result<T, E>) -> Fact<T> {
         reading.map_err(|source| machine.malformed(subject, Some(source.into()))).into()

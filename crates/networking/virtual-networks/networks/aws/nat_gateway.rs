@@ -1,21 +1,18 @@
-use core::future::ready;
-use core::net::Ipv4Addr;
+use core::{future::ready, net::Ipv4Addr};
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use aws_sdk_ec2::Client;
-use aws_sdk_ec2::primitives::DateTime;
 use aws_sdk_ec2::types::{self, Address, DomainType, Filter, NatGatewayState, ResourceType, TagSpecification};
-use futures::future::OptionFuture;
-use futures::{StreamExt, TryStreamExt, stream};
+use aws_sdk_ec2::{Client, primitives::DateTime};
+use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream};
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{self, Native, filter, made, owner_tags, tag};
-use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier, Writes, present};
+use zirbana_accounts::{Discovery, Location, Lookup, MutationBatch, Observation, Operation, Owner, ProviderError, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier, present};
 
 use super::{PROVIDER, missing};
-use crate::resources::{NatGateway, Placement, State, TimeoutSeconds, Translation};
+use crate::resources::{NatGateway, NatGatewayRequest, Placement, State, TimeoutSeconds};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -31,17 +28,17 @@ impl Supplier<NatGateway> for Account {
 
     fn replay(&self) -> Replay { Replay::Mark }
 
-    async fn create(&self, wanted: Translation<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(&self, wanted: NatGatewayRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         if !wanted.addresses.is_empty() {
-            let allocations = allocations(self, wanted.addresses).await?;
-            return translate(self, self.location(), &wanted, allocations, owner).await;
+            let allocations = allocation_ids(self, wanted.addresses).await?;
+            return create_gateway(self, self.location(), &wanted, allocations, owner).await;
         }
         let (key, purpose) = RESERVED;
         let marks = TagSpecification::builder().resource_type(ResourceType::ElasticIp).tags(tag(Owner::KEY, owner)).tags(tag(key, purpose)).build();
         let reservation = self.writer(self.location()).allocate_address().domain(DomainType::Vpc).tag_specifications(marks);
         let reserved = reservation.send().await.map_err(write_error("reserve the Elastic IP of the NAT gateway"))?.allocation_id;
         let allocation = reserved.ok_or_else(|| missing(format_args!("the Elastic IP reserved for {owner}")).unconfirmed())?;
-        translate(self, self.location(), &wanted, vec![allocation], owner).await.map_err(ProviderError::unconfirmed)
+        create_gateway(self, self.location(), &wanted, vec![allocation], owner).await.map_err(ProviderError::unconfirmed)
     }
 
     async fn mark(&self, found: &Observation<NatGateway>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -50,9 +47,9 @@ impl Supplier<NatGateway> for Account {
         marking.send().await.map(|_| None).map_err(write_error("tag the NAT gateway and its Elastic IP with their owner"))
     }
 
-    async fn apply(&self, found: &Observation<NatGateway>, wanted: &Translation<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(&self, found: &Observation<NatGateway>, wanted: &NatGatewayRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         match (found.observed.state, &found.revision, found.owning_request()) {
-            (State::Stale, Some(reserved), Some(owner)) if wanted.addresses.is_empty() => translate(self, &found.location, wanted, vec![reserved.clone()], owner).await.map(|_| None),
+            (State::Stale, Some(reserved), Some(owner)) if wanted.addresses.is_empty() => create_gateway(self, &found.location, wanted, vec![reserved.clone()], owner).await.map(|_| None),
             (State::Stale, reserved, _) => release(self, &found.location, reserved.clone()).await,
             _ => Err(PROVIDER.refuse(&found.identity.id, Refusal::Unsupported("the provider has neither sizes nor timeouts for a NAT gateway"))),
         }
@@ -65,7 +62,7 @@ impl Supplier<NatGateway> for Account {
             let left = Supplier::<NatGateway>::find(self, Lookup::Id(id)).await?;
             release(self, &found.location, left.filter(|left| left.observed.state == State::Stale).and_then(|left| left.revision)).await
         };
-        let sent = Writes::default().then((found.observed.state != State::Stale).then_some(deletion)).await?;
+        let sent = MutationBatch::default().then((found.observed.state != State::Stale).then_some(deletion)).await?;
         sent.then([released]).await.map(|sent| sent.operation)
     }
 }
@@ -107,7 +104,7 @@ fn observed(named: &impl Native, native: Option<&types::NatGateway>, reserved: O
     Ok(Observation { failure, revision: reserved.and_then(|address| address.allocation_id.clone()), ..ec2::observation(named, state == State::Active, gateway)? })
 }
 
-async fn translate(account: &Account, location: &Location, wanted: &Translation<'_>, allocations: Vec<String>, owner: Uuid) -> Result<Submission, ProviderError> {
+async fn create_gateway(account: &Account, location: &Location, wanted: &NatGatewayRequest<'_>, allocations: Vec<String>, owner: Uuid) -> Result<Submission, ProviderError> {
     let mut allocations = allocations.into_iter();
     let creation = account.writer(location).create_nat_gateway().subnet_id(wanted.subnet).set_allocation_id(allocations.next());
     let creation = creation.set_secondary_allocation_ids(Some(allocations.collect::<Vec<_>>()).filter(|others| !others.is_empty()));
@@ -115,10 +112,9 @@ async fn translate(account: &Account, location: &Location, wanted: &Translation<
     made(created.nat_gateway.and_then(|native| native.nat_gateway_id), owner)
 }
 
-async fn allocations(account: &Account, addresses: &BTreeSet<Ipv4Addr>) -> Result<Vec<String>, ProviderError> {
+async fn allocation_ids(account: &Account, addresses: &BTreeSet<Ipv4Addr>) -> Result<Vec<String>, ProviderError> {
     let stated = Filter::builder().name("public-ip").set_values(Some(addresses.iter().map(ToString::to_string).collect())).build();
-    let held = Address::list(&Client::new(account.config()), Some(vec![stated])).try_collect::<Vec<_>>().await?;
-    let held = held.into_iter().filter_map(|address| address.allocation_id).collect_vec();
+    let held = Address::list(&Client::new(account.config()), Some(vec![stated])).try_filter_map(|address| ready(Ok(address.allocation_id))).try_collect::<Vec<_>>().await?;
     (held.len() == addresses.len()).ok_or_else(|| PROVIDER.refuse(format_args!("the Elastic IPs {}", addresses.iter().format(", ")), Refusal::Absent))?;
     Ok(held)
 }

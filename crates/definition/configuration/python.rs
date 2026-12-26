@@ -11,7 +11,9 @@ use zirbana::resource::connection::{Encoding, Interface};
 use zirbana::resource::postgres::Setting;
 
 use crate::messages::{Body, Field, Messages, Syntax};
-use crate::variables::{Entry, Record, Typed, Variables, WHOLE, formatted};
+use crate::variables::{Entry, Record, VariableType, Variables, WHOLE, format_source};
+
+// --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "postgres")]
 pub(crate) mod queries;
@@ -52,14 +54,14 @@ impl Syntax for Python {
                 class $name($(python::import("typing", "TypedDict"))):
                     $(if description.is_some() => $(documented(description))$['\n'])
                     $(for field in fields =>
-                        $(field.key): $(stated(field.is_required, field.typed))
+                        $(field.key): $(stated(field.is_required, field.annotation))
                         $(documented(field.description))
                         $['\r']
                     )
             },
             Body::Record(fields) => quote! {
                 $name = $(python::import("typing", "TypedDict"))($(quoted(name)), {
-                    $(for field in fields => $(Value::from(field.key).to_string()): $(stated(field.is_required, field.typed)),$['\r'])
+                    $(for field in fields => $(Value::from(field.key).to_string()): $(stated(field.is_required, field.annotation)),$['\r'])
                 })
                 $(documented(description))
             },
@@ -79,12 +81,12 @@ fn class(path: &str, shadowing: &HashSet<String>) -> python::Tokens {
 fn docstring(text: &str) -> String { format!(r#""""{text}""""#) }
 
 fn carried(entry: &Entry<'_>, messages: &mut Messages<Python>) -> Option<python::Tokens> {
-    let name = match entry.typed {
-        Typed::Record(Record { interface: Interface::QueueSender, .. }) => "QueueProducer".to_owned(),
+    let name = match entry.value_type {
+        VariableType::Record(Record { interface: Interface::QueueSender, .. }) => "QueueProducer".to_owned(),
         typed => typed.name(Python::scalar),
     };
     let import = python::import("zirbana.jobs", name.as_str()).with_alias(format!("Typed{name}"));
-    entry.message.as_ref().map(|message| quote!($import[$(messages.annotate(message))]))
+    entry.message.as_ref().map(|message| quote!($import[$(messages.reference(message))]))
 }
 
 pub(crate) fn render(variables: &Variables<'_>, queries: Option<python::Tokens>) -> String {
@@ -93,7 +95,7 @@ pub(crate) fn render(variables: &Variables<'_>, queries: Option<python::Tokens>)
     let input = &quote!(values: $mapping[str, str] | None = None, /);
     let dataclass = &quote!($("\n\n")@$(python::import("dataclasses", "dataclass"))(frozen=True, slots=True, kw_only=True));
     let mut messages = Messages::default();
-    let entries = variables.entries.iter().map(|entry| (python_identifier(entry.key.as_ref()), entry.typed.name(Python::scalar), carried(entry, &mut messages), entry));
+    let entries = variables.entries.iter().map(|entry| (python_identifier(entry.key.as_ref()), entry.value_type.name(Python::scalar), carried(entry, &mut messages), entry));
     let entries = &entries.collect::<Vec<_>>();
     let keys = &entries.iter().map(|(name, ..)| name.clone()).collect();
     let fixtures = entries.iter().filter_map(|(name, held, _, entry)| Some((name, held, entry.fixture.as_ref()?))).collect::<Vec<_>>();
@@ -111,7 +113,7 @@ pub(crate) fn render(variables: &Variables<'_>, queries: Option<python::Tokens>)
                 $['\n']
                 $(for field in record.fields() =>
                     $(AsSnakeCase(field.property.to_string()).to_string()): $(Python::scalar(field.encoding))
-                    $(field.doc.map(docstring))
+                    $(field.description.map(docstring))
                     $['\r']
                 )
                 $(if let Some(role) = record.interface.role() =>
@@ -157,5 +159,5 @@ pub(crate) fn render(variables: &Variables<'_>, queries: Option<python::Tokens>)
         $(if let Some(queries) = queries => $("\n\n")$queries)
         $(for definition in reading => $("\n\n")$definition$['\r'])
     };
-    [&docstring(&variables.heading()), "\n\n# flake8: noqa\n# fmt: off\n\n", &formatted(&tokens)].concat()
+    [&docstring(&variables.heading()), "\n\n# flake8: noqa\n# fmt: off\n\n", &format_source(&tokens)].concat()
 }

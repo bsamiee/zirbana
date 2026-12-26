@@ -1,10 +1,8 @@
-use core::iter;
-use core::num::NonZero;
+use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
-use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future::OptionFuture, stream};
 use itertools::{Either, Itertools};
 use serde_json::Value;
 use zirbana::environment::Environment;
@@ -16,20 +14,14 @@ use zirbana_compute::disks::check_exclusive;
 use zirbana_compute::machines::{Machine, MachineDisk, PowerState};
 use zirbana_provisioning::record::Record;
 
-use super::data::holds_data;
-use super::discovery::Inputs;
-use super::observation::Runtime;
 use super::report::{Allocation, Effect, Outcome, ProviderImpact, Reason, Settlement, Target};
 use super::{RemovalError, in_use, protected};
-use crate::DeploymentError;
-use crate::accounts::Accounts;
+use super::{data::holds_data, discovery::Inputs, observation::Runtime};
 use crate::accounts::compute::{AssetDetails, provider, retention};
 use crate::ingress::{dns, edge};
 use crate::machines::servers::{SCOPE, provider_scope, standing};
-use crate::network::Topology;
-use crate::release::Running;
-use crate::state::Snapshot;
-use crate::storage::AssetWork;
+use crate::{DeploymentError, accounts::Accounts};
+use crate::{network::Topology, release::Running, state::Snapshot, storage::AssetWork};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -150,7 +142,7 @@ impl Inputs<'_> {
                 Some(server) => match server.unread(machines) {
                     None => Ok(Ok(server.describe(target, data, machines)?)),
                     Some(name) => {
-                        let machine = crate::changes::machine(name, None);
+                        let machine = crate::changes::machine_address(name, None);
                         Ok(Err(Reason::Unnamed(format!("{machine} left the definition and was not read. Run `destroy` once it answers, or forget both with `--delete {target} --delete {machine}`"))))
                     }
                 },
@@ -171,8 +163,6 @@ impl Inputs<'_> {
             }),
         }
     }
-
-    // --- [OBJECTS]
 
     async fn look(&self, state: &Snapshot, target: &Address) -> Result<Result<Option<String>, Reason>, DeploymentError> {
         let held = state.removable(target)?;
@@ -251,7 +241,7 @@ pub(super) async fn retirable(request: &Retirement, accounts: &Accounts, state: 
             StorageDisposition::Delete if !volumes.is_empty() => Err(RemovalError::refused(format!("retirement would erase durable storage for {}", volumes.iter().join(", ")))),
             _ => Ok(()),
         }?;
-        OptionFuture::from(account.stock().stock().disks.map(|disks| check_exclusive(disks, server, Some(disposition)))).await.transpose()?;
+        OptionFuture::from(account.compute().suppliers().disks.map(|disks| check_exclusive(disks, server, Some(disposition)))).await.transpose()?;
     }
     let allocation = found.map(|Observation { observed: Machine { power, removal, disks, .. }, .. }| Allocation {
         power,

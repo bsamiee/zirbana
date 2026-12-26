@@ -5,13 +5,10 @@ use itertools::Itertools;
 use jiff::fmt::friendly::SpanPrinter;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::PgConnection;
-use sqlx::types::Json;
+use sqlx::{PgConnection, types::Json};
 use tokio::time::sleep;
 
-use crate::connection::pauses;
-use crate::errors::PostgresError;
-use crate::installation::REVISION;
+use crate::{connection::pauses, errors::PostgresError, installation::REVISION};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -59,7 +56,7 @@ pub async fn plan(connection: &mut PgConnection, desired: &BTreeMap<String, Stri
     Ok(SettingChanges { loaded: errors.is_empty() && stale.is_none(), ..changes })
 }
 
-pub async fn stated(connection: &mut PgConnection) -> Result<BTreeMap<String, String>, PostgresError> {
+pub async fn configured_settings(connection: &mut PgConnection) -> Result<BTreeMap<String, String>, PostgresError> {
     let settings = sqlx::query_scalar::<_, Json<_>>(
         "WITH files AS MATERIALIZED (
              SELECT lower(name) AS name, setting, applied FROM pg_file_settings WHERE sourcefile = current_setting('config_file')

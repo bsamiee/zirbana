@@ -1,33 +1,25 @@
 use core::num::NonZero;
-use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use url::{Host, Origin, ParseError, Url};
 use validated::Validated;
-use zirbana::app::App;
-use zirbana::errors::Subject;
 use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::names::{Name, VariableName};
-use zirbana::project::Document;
-use zirbana::reference::ProcessReference;
 use zirbana::resource::connection::{Property, properties};
+use zirbana::{app::App, errors::Subject};
+use zirbana::{project::Document, reference::ProcessReference};
 use zirbana_valkey::key_prefix;
 
-use crate::PlanError;
-use crate::catalog::ServiceEngine;
-use crate::errors::service;
 use crate::postgres::{EngineRole, engine_role};
 use crate::services::ServicePlacement;
+use crate::{PlanError, catalog::ServiceEngine, errors::service};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod bindings;
 mod endpoints;
-
-pub use bindings::{Binding, Bindings, ServiceBinding};
-pub use endpoints::{Access, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -118,6 +110,8 @@ impl Account<'_> {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl<P: ServicePlacement> Bindings<'_, P> {
     pub fn connect(
         &self,
@@ -166,7 +160,10 @@ impl<P: ServicePlacement> Bindings<'_, P> {
 
     #[must_use]
     pub fn authorities(&self, app: &App, kept: &BTreeMap<Name, Serving<'_>>) -> BTreeMap<String, String> {
-        let servers = self.resolve(app).filter_map(|(.., binding)| if let Ok(Binding::Service(bound)) = binding { Some(bound.instance.name()) } else { None });
+        let servers = self.resolve(app).filter_map(|(.., binding)| match binding.ok()? {
+            Binding::Service(bound) => Some(bound.instance.name()),
+            Binding::Process(_) => None,
+        });
         let verified = servers.filter_map(|name| match kept.get(name)?.endpoint {
             ServiceEndpoint::Hosted(HostedEndpoint { tls: Tls::Verified { authority: trusted }, .. }) => Some((authority(name), trusted.clone())),
             ServiceEndpoint::Hosted(_) | ServiceEndpoint::Machine(_) => None,
@@ -174,8 +171,6 @@ impl<P: ServicePlacement> Bindings<'_, P> {
         verified.collect()
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn outputs(
     category: ServiceKind,
@@ -195,3 +190,8 @@ fn authority(instance: &Name) -> String { format!("/etc/ssl/{instance}.pem") }
 fn unbracketed(host: &Host<String>) -> String { host.to_string().trim_matches(['[', ']']).to_owned() }
 
 fn origin(scheme: &str, host: &Host<String>, port: NonZero<u16>) -> String { Origin::Tuple(scheme.to_owned(), host.clone(), port.get()).ascii_serialization() }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use bindings::{Binding, Bindings, ServiceBinding};
+pub use endpoints::{Access, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls};

@@ -14,7 +14,7 @@ use tempfile::TempDir;
 use zirbana_build::ecosystems::evaluation::Evaluation;
 use zirbana_build::{Application, Artifact, Build, BuildError, Builder, Capture, Content, Destination, Ecosystem, Image, WorkingTree};
 use zirbana_docker::Docker;
-use zirbana_docker_tests::{Object, docker as command, registry};
+use zirbana_docker_tests::{Object, registry};
 use zirbana_faults::{Fault, Line, sweep, wire};
 use zirbana_registry::{AuthConfig, Client, PinnedImage, platforms};
 
@@ -111,7 +111,7 @@ async fn a_secret_of_a_build_reaches_its_command_and_nothing_that_is_published()
     let refused = capture.build(&build(&unset)).await;
     assert!(matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Secret { name }) if name.to_string() == "TOKEN"), "{refused:?}");
     capture.build(&build(&supplied)).await.map_err(shown)?;
-    let server = command(&["ps", "--quiet", "--filter", &format!("publish={}", host.rsplit(':').next().unwrap_or_default())], "")?;
+    let server = zirbana_docker_tests::docker(&["ps", "--quiet", "--filter", &format!("publish={}", host.rsplit(':').next().unwrap_or_default())], "")?;
     let stored = Command::new("docker").args(["cp", &format!("{server}:/var/lib/registry"), "-"]).output()?.stdout;
     let mut found = BTreeSet::new();
     for entry in tar::Archive::new(stored.as_slice()).entries()? {

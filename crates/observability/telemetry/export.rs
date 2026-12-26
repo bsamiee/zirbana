@@ -1,36 +1,27 @@
-use core::error::Error;
-use core::fmt;
-use core::net::IpAddr;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{error::Error, fmt, net::IpAddr, num::NonZero, time::Duration};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
-use std::io;
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
 use backon::{ExponentialBuilder, Retryable};
 use flate2::bufread::GzEncoder;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::stream;
 use http_body_util::{BodyExt, Full, Limited};
-use jiff::Timestamp;
-use jiff::fmt::rfc2822::DateTimeParser;
+use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
 use percent_encoding::{percent_decode_str, percent_encode};
-use prost::Message;
-use prost::bytes::{Buf, BufMut, Bytes};
+use prost::{Message, bytes::Bytes};
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, TE, USER_AGENT};
-use reqwest::redirect::Policy;
-use reqwest::{Body, Certificate, Client, ClientBuilder, Identity, StatusCode, Url};
-use serde::{Deserialize, Serialize};
-use serde_with::{DisplayFromStr, PickFirst, serde_as};
-use strum::VariantArray;
+use reqwest::{Body, Certificate, Client, ClientBuilder, Identity, StatusCode, Url, redirect::Policy};
+use serde::Serialize;
 use tokio::time::{Instant, timeout};
-use tonic::codec::{CompressionEncoding, DecodeBuf, Decoder, EncodeBody, EncodeBuf, Encoder, Streaming};
+use tonic::codec::{CompressionEncoding, EncodeBody};
 use tonic::{Code, Status};
 use tonic_types::StatusExt;
 
 use crate::Protocol;
-use crate::signals::{Batch, RESERVED, Signal, excerpt, read, read_json};
+use crate::otlp::{ExportResponse, GrpcBytesCodec, PartialSuccess, decode_grpc_message, read_json};
+use crate::signals::{Batch, RESERVED, Signal, excerpt, read};
 #[cfg(feature = "storage")]
 use crate::storage::StoreError;
 
@@ -97,44 +88,6 @@ struct Route {
 struct Settings<'stated> {
     signal: Signal,
     variables: &'stated HashMap<OsString, OsString>,
-}
-
-#[derive(PartialEq, Message, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub(crate) struct Reply {
-    #[prost(message, optional, tag = "1")]
-    pub(crate) partial_success: Option<Receipt>,
-}
-
-#[serde_as]
-#[derive(PartialEq, Message, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub(crate) struct Receipt {
-    #[prost(int64, tag = "1")]
-    #[serde_as(as = "PickFirst<(_, DisplayFromStr)>")]
-    #[serde(rename = "rejectedDataPoints", alias = "rejectedLogRecords", alias = "rejectedSpans")]
-    pub(crate) rejected: i64,
-    #[prost(string, tag = "2")]
-    pub(crate) error_message: String,
-}
-
-pub(crate) struct EncodedMessage;
-
-impl Encoder for EncodedMessage {
-    type Error = Status;
-    type Item = Bytes;
-
-    fn encode(&mut self, message: Bytes, frame: &mut EncodeBuf<'_>) -> Result<(), Status> {
-        frame.put(message);
-        Ok(())
-    }
-}
-
-impl Decoder for EncodedMessage {
-    type Error = Status;
-    type Item = Bytes;
-
-    fn decode(&mut self, message: &mut DecodeBuf<'_>) -> Result<Option<Bytes>, Status> { Ok(Some(message.copy_to_bytes(message.remaining()))) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,15 +224,18 @@ impl OtlpExporter {
         }
     }
 }
-
 // --- [SETTINGS]
-
 impl<'stated> Settings<'stated> {
     fn variable(&self, key: &str) -> (String, Option<&'stated OsString>) {
-        let own = variable(Some(self.signal), key);
-        let name = if self.variables.contains_key(OsStr::new(&own)) { own } else { variable(None, key) };
-        let value = self.variables.get(OsStr::new(&name));
-        (name, value)
+        let scoped = variable(Some(self.signal), key);
+        match self.variables.get(OsStr::new(&scoped)) {
+            Some(value) => (scoped, Some(value)),
+            None => {
+                let shared = variable(None, key);
+                let value = self.variables.get(OsStr::new(&shared));
+                (shared, value)
+            }
+        }
     }
 
     fn read<T>(&self, key: &str, parse: impl FnOnce(Option<&str>) -> Result<T, Box<dyn Error + Send + Sync>>) -> Result<T, DeliveryError> {
@@ -354,16 +310,14 @@ fn header_list(text: &str) -> Result<HeaderMap, Box<dyn Error + Send + Sync>> {
     let pairs = text.split(',').filter(|pair| !pair.trim().is_empty());
     pairs.map(|pair| pair.split_once('=').and_then(header).ok_or_else(|| unsupported(pair.split('=').next().unwrap_or(pair)))).collect()
 }
-
 // --- [REQUESTS]
-
 impl Route {
     async fn export(&self, plain: Bytes) -> Result<Delivery, DeliveryError> {
         (plain.len() <= self.request_bytes).ok_or(DeliveryError::RequestSize { limit: self.request_bytes })?;
         let body = match self.protocol {
             Protocol::Grpc => {
                 let message = stream::iter([Ok::<_, Status>(plain)]);
-                let framed = EncodeBody::new_client(EncodedMessage, message, self.is_compressed.then_some(CompressionEncoding::Gzip), None);
+                let framed = EncodeBody::new_client(GrpcBytesCodec, message, self.is_compressed.then_some(CompressionEncoding::Gzip), None);
                 framed.collect().await.map_err(io::Error::other)?.to_bytes()
             }
             Protocol::HttpProtobuf | Protocol::HttpJson if self.is_compressed => read(GzEncoder::new(&*plain, flate2::Compression::default()))?.into(),
@@ -374,7 +328,7 @@ impl Route {
             Disposition::Retryable { after } => planned.map(|delay| delay.max(after)).filter(|delay| started.elapsed().saturating_add(*delay) < self.timeout),
             Disposition::Refused | Disposition::Waiting => None,
         });
-        let Receipt { rejected, error_message } = timeout(self.timeout, attempts).await??;
+        let PartialSuccess { rejected, error_message } = timeout(self.timeout, attempts).await??;
         let reason = excerpt(&error_message);
         Ok(match u64::try_from(rejected) {
             Ok(records @ 1..) => Delivery::Rejected { records, reason: reason.unwrap_or_default() },
@@ -382,7 +336,7 @@ impl Route {
         })
     }
 
-    async fn attempt(&self, body: Bytes) -> Result<Receipt, DeliveryError> {
+    async fn attempt(&self, body: Bytes) -> Result<PartialSuccess, DeliveryError> {
         let answer = self.client.post(self.endpoint.clone()).headers(self.headers.clone()).body(body).send().await.map_err(reqwest::Error::without_url)?;
         let (status, headers, limit) = (answer.status(), answer.headers().clone(), self.response_bytes);
         let reply = Limited::new(Body::from(answer), limit).collect().await;
@@ -396,9 +350,9 @@ impl Route {
         let decoded = match (self.protocol, ended, Protocol::from_headers(&headers)) {
             (Protocol::Grpc, None, _) => Err(outside("the reply holds no gRPC status")),
             (Protocol::Grpc, Some(refused), _) if refused.code() != Code::Ok => Err(refused.into()),
-            _ if received.is_empty() => Ok(Reply::default()),
+            _ if received.is_empty() => Ok(ExportResponse::default()),
             (Protocol::Grpc, Some(_), _) => {
-                let message = unframed(Full::new(received), Some(CompressionEncoding::Gzip), limit).await.map_err(|refused| refused.map_or(DeliveryError::ResponseSize { limit }, outside));
+                let message = decode_grpc_message(Full::new(received), Some(CompressionEncoding::Gzip), limit).await.map_err(|refused| refused.map_or(DeliveryError::ResponseSize { limit }, outside));
                 message.and_then(|message| Protocol::Grpc.decode(&message).map_err(outside))
             }
             (_, _, Some(stated @ (Protocol::HttpProtobuf | Protocol::HttpJson))) => stated.decode(&received).map_err(outside),
@@ -419,27 +373,4 @@ fn refusal(body: &[u8]) -> Option<String> {
     let json = || excerpt(read_json::<serde_json::Value>(body).ok()?.get("message")?.as_str()?);
     let protobuf = || excerpt(&tonic_types::Status::decode(body).ok()?.message);
     json().or_else(protobuf).or_else(|| excerpt(str::from_utf8(body).ok()?))
-}
-
-// --- [MESSAGES]
-
-impl Protocol {
-    pub(crate) const fn content_type(self) -> &'static str {
-        match self {
-            Self::Grpc => "application/grpc",
-            Self::HttpProtobuf => "application/x-protobuf",
-            Self::HttpJson => "application/json",
-        }
-    }
-
-    pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Self> {
-        let media = headers.get(CONTENT_TYPE)?.to_str().ok()?.split([';', '+']).next()?.trim();
-        Self::VARIANTS.iter().copied().find(|protocol| media.eq_ignore_ascii_case(protocol.content_type()))
-    }
-}
-
-pub(crate) async fn unframed(body: impl BodyExt<Error: Into<Box<dyn Error + Send + Sync>>> + Send + 'static, coding: Option<CompressionEncoding>, limit: usize) -> Result<Bytes, Option<Status>> {
-    let messages = Streaming::new_request(EncodedMessage, body, coding, Some(limit)).take(2).try_collect::<Vec<_>>().await;
-    let messages = messages.map_err(|status| (!matches!(status.code(), Code::OutOfRange | Code::ResourceExhausted)).then_some(status))?;
-    <[Bytes; 1]>::try_from(messages).map(|[message]| message).map_err(|_| Some(Status::invalid_argument("Expected one message")))
 }

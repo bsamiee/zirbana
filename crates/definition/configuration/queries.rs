@@ -1,8 +1,7 @@
 use zirbana::app::App;
 use zirbana_postgres::statements::{Description, Type};
 
-use crate::variables::Variables;
-use crate::{Target, python, typescript};
+use crate::{Target, python, typescript, variables::Variables};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -25,13 +24,13 @@ pub struct QueryError {
     pub reason: String,
 }
 
-pub(crate) struct Values {
+pub(crate) struct QueryTypes {
     pub(crate) node: [&'static str; 2],
     pub(crate) python: [&'static str; 2],
     pub(crate) is_array: bool,
 }
 
-impl From<&Type> for Values {
+impl From<&Type> for QueryTypes {
     fn from(Type { schema, name }: &Type) -> Self {
         let (element, is_array) = name.strip_prefix('_').map_or((name.as_str(), false), |element| (element, true));
         let (node, python) = match (schema == "pg_catalog").then_some(element) {

@@ -1,22 +1,18 @@
-use core::future::ready;
-use core::num::NonZero;
+use core::{future::ready, num::NonZero};
 
 use async_trait::async_trait;
-use futures::future::join_all;
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, future::join_all, stream::BoxStream};
 use google_cloud_compute_v1::model::router_nat::{NatIpAllocateOption, SourceSubnetworkIpRangesToNat};
-use google_cloud_compute_v1::model::router_nat_subnetwork_to_nat::SourceIpRangesToNat;
-use google_cloud_compute_v1::model::routers::PatchRequest;
 use google_cloud_compute_v1::model::{self, Router, RouterNat, RouterNatSubnetworkToNat, Subnetwork};
+use google_cloud_compute_v1::{model::router_nat_subnetwork_to_nat::SourceIpRangesToNat, model::routers::PatchRequest};
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Native, current, last};
 use zirbana_accounts::google::{Mutation, Project};
 use zirbana_accounts::{Kind, Lookup, Observation, Operation, ProviderError, Refusal, Submission, uncontended};
 
-use super::{PROVIDER, is_stale, linked, regional};
+use super::{PROVIDER, is_stale, linked, regional_resource_path};
 use crate::networks::{NAME, named};
-use crate::resources::{NatGateway, Placement, State, TimeoutSeconds, Translation};
+use crate::resources::{NatGateway, NatGatewayRequest, Placement, State, TimeoutSeconds};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -31,7 +27,9 @@ impl Kind<Project> for NatGateway {
         Router::list(project, None).try_filter(|native| ready(!native.nats.is_empty())).boxed()
     }
 
-    fn id(project: &Project, wanted: &Translation<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(regional::<Router>(project, region(project, wanted)?, owner))) }
+    fn id(project: &Project, wanted: &NatGatewayRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+        Ok(Some(regional_resource_path::<Router>(project, subnet_region(project, wanted)?, owner)))
+    }
 
     async fn observe(project: &Project, native: Router) -> Result<Observation<Self>, ProviderError> {
         let network = linked(native.network.as_deref());
@@ -49,39 +47,42 @@ impl Kind<Project> for NatGateway {
         native.observation(true, gateway)
     }
 
-    async fn create(project: &Project, wanted: Translation<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(project: &Project, wanted: NatGatewayRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let served = RouterNatSubnetworkToNat::new().set_name(wanted.subnet).set_source_ip_ranges_to_nat([SourceIpRangesToNat::AllIpRanges]);
         let nat = RouterNat::new().set_name(named(owner)).set_nat_ip_allocate_option(NatIpAllocateOption::AutoOnly);
         let nat = nat.set_source_subnetwork_ip_ranges_to_nat(SourceSubnetworkIpRangesToNat::ListOfSubnetworks).set_subnetworks([served]);
-        let nat = translating(nat, &wanted, &reserved(project, &wanted).await?);
+        let nat = configure_nat(nat, &wanted, &reserved(project, &wanted).await?);
         project.insert::<Self, _>(&wanted, owner, Router::new().set_description(owner).set_network(wanted.network).set_nats([nat])).await
     }
 
-    async fn apply(project: &Project, found: &Observation<Self>, wanted: &Translation<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(project: &Project, found: &Observation<Self>, wanted: &NatGatewayRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let addresses = reserved(project, wanted).await?;
         let serves = |nat: &RouterNat| nat.subnetworks.is_empty() || nat.subnetworks.iter().any(|subnet| linked(subnet.name.as_deref()) == wanted.subnet);
         let send = async || {
             let (path, native) = current::<Router, _>(project, found).await?;
-            let nats = native.nats.into_iter().map(|nat| if serves(&nat) { translating(nat, wanted, &addresses) } else { nat });
+            let nats = native.nats.into_iter().map(|nat| if serves(&nat) { configure_nat(nat, wanted, &addresses) } else { nat });
             PatchRequest::new().set_region(path.place.name()).set_router(path.name).set_body(Router::new().set_nats(nats)).submit(project).await
         };
         uncontended(is_stale, send).await.map(Some)
     }
 }
 
-fn region<'input>(project: &'input Project, wanted: &Translation<'input>) -> Result<&'input str, ProviderError> { Ok(Subnetwork::path(project, &project.location, wanted.subnet)?.place.name()) }
+fn subnet_region<'input>(project: &'input Project, wanted: &NatGatewayRequest<'input>) -> Result<&'input str, ProviderError> {
+    Ok(Subnetwork::path(project, &project.location, wanted.subnet)?.place.name())
+}
 
-async fn reserved(project: &Project, wanted: &Translation<'_>) -> Result<Vec<String>, ProviderError> {
-    let region = region(project, wanted)?;
+async fn reserved(project: &Project, wanted: &NatGatewayRequest<'_>) -> Result<Vec<String>, ProviderError> {
+    let region = subnet_region(project, wanted)?;
     let links = wanted.addresses.iter().map(async |ip| {
-        let is_held = |native: &model::Address| native.address == Some(ip.to_string()) && last(native.region.as_deref()).as_deref() == Some(region);
+        let address = ip.to_string();
+        let is_held = |native: &model::Address| native.address.as_deref() == Some(address.as_str()) && last(native.region.as_deref()).as_deref() == Some(region);
         let held = model::Address::list(project, Some(format!("address = \"{ip}\""))).try_filter(|native| ready(is_held(native))).try_next().await?;
         held.and_then(|native| native.self_link).ok_or_else(|| PROVIDER.refuse(ip, Refusal::State("no address of the project in the region of the subnet has it reserved")))
     });
     join_all(links).await.into_iter().collect()
 }
 
-fn translating(nat: RouterNat, wanted: &Translation<'_>, addresses: &[String]) -> RouterNat {
+fn configure_nat(nat: RouterNat, wanted: &NatGatewayRequest<'_>, addresses: &[String]) -> RouterNat {
     let seconds = |timeout: Option<NonZero<u32>>| timeout.map(|seconds| i32::try_from(seconds.get()).unwrap_or(i32::MAX));
     let TimeoutSeconds { tcp, udp, icmp } = wanted.timeouts.or(timeouts(&nat));
     let nat = nat.set_or_clear_tcp_established_idle_timeout_sec(seconds(tcp)).set_or_clear_udp_idle_timeout_sec(seconds(udp)).set_or_clear_icmp_idle_timeout_sec(seconds(icmp));

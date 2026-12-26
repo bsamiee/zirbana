@@ -26,7 +26,7 @@ path = "../../../tests/crates/storage/object-storage/main.rs"
 required-features = ["tenants"]
 
 [features]
-tenants = ["dep:aws-sdk-iam", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api"]
+tenants = ["dep:aws-sdk-iam", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "uuid/v4"]
 transfers = ["dep:aws-s3-transfer", "tokio/rt", "tokio/sync"]
 
 [dependencies]

@@ -1,19 +1,14 @@
-use core::net::Ipv4Addr;
-use core::str::FromStr;
-use core::time::Duration;
-use std::borrow::Cow;
-use std::collections::BTreeMap;
+use core::{net::Ipv4Addr, str::FromStr, time::Duration};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::{env, thread};
+use std::{borrow::Cow, collections::BTreeMap};
+use std::{env, sync::Arc, thread};
 
 use docker_credential::{CredentialRetrievalError, DockerCredential};
 use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret, SecretString};
-use tokio::sync::oneshot;
-use tokio::time::timeout;
+use tokio::{sync::oneshot, time::timeout};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,8 +38,8 @@ impl FromStr for Host {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         const REPOSITORY: &str = "library/image";
-        let is_ported = text.rsplit_once(':').is_none_or(|(_, port)| !port.starts_with('0') && port.parse::<u16>().is_ok());
-        let named = format!("{text}/{REPOSITORY}").parse::<Reference>().ok().filter(|reference| is_ported && reference.repository() == REPOSITORY);
+        let has_valid_port = text.rsplit_once(':').is_none_or(|(_, port)| !port.starts_with('0') && port.parse::<u16>().is_ok());
+        let named = format!("{text}/{REPOSITORY}").parse::<Reference>().ok().filter(|reference| has_valid_port && reference.repository() == REPOSITORY);
         named.map(|reference| Self::from(&reference)).ok_or_else(|| InvalidHost(text.to_owned()))
     }
 }
@@ -104,17 +99,17 @@ impl AuthConfig {
             return Ok(Some(held.clone()));
         }
         let server = if *host == Host::DOCKER_HUB { "https://index.docker.io/v1/".to_owned() } else { host.to_string() };
-        let (answer, answered) = oneshot::channel();
+        let (sender, receiver) = oneshot::channel();
         let config = self.clone();
-        thread::spawn(move || answer.send(config.search(&server)));
-        let found = timeout(PATIENCE, answered).await.ok().and_then(Result::ok);
+        thread::spawn(move || sender.send(config.read_docker_config(&server)));
+        let found = timeout(PATIENCE, receiver).await.ok().and_then(Result::ok);
         found.unwrap_or_else(|| Err(ErrorKind::TimedOut.into())).map_err(|source| CredentialError { host: host.clone(), source: Arc::new(source) })
     }
 
-    fn search(&self, server: &str) -> io::Result<Option<Credential>> {
-        let stated = self.document.iter().map(|document| Ok(document.expose_secret().as_bytes().to_vec()));
-        let saved = self.file.iter().map(fs_err::read).filter(|saved| !matches!(saved, Err(absent) if absent.kind() == ErrorKind::NotFound));
-        let read = |document: Vec<u8>| match docker_credential::get_credential_from_reader(document.as_slice(), server) {
+    fn read_docker_config(&self, server: &str) -> io::Result<Option<Credential>> {
+        let stated = self.document.iter().map(|document| Ok(Cow::Borrowed(document.expose_secret().as_bytes())));
+        let saved = self.file.iter().map(|file| fs_err::read(file).map(Cow::Owned)).filter(|saved| !matches!(saved, Err(absent) if absent.kind() == ErrorKind::NotFound));
+        let read = |document: Cow<'_, [u8]>| match docker_credential::get_credential_from_reader(document.as_ref(), server) {
             Ok(DockerCredential::UsernamePassword(user, password)) => Ok(Some(Credential::Password(user, password.into()))),
             Ok(DockerCredential::IdentityToken(token)) => Ok(Some(Credential::Identity(token.into()))),
             Err(CredentialRetrievalError::NoCredentialConfigured) => Ok(None),

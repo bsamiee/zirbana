@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use core::mem::{Discriminant, discriminant};
+use core::mem::discriminant;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -9,15 +9,14 @@ use async_trait::async_trait;
 use futures::future::join;
 use http::{Method, StatusCode};
 use proptest::collection::{btree_map, vec};
-use proptest::option;
-use proptest::sample::select;
 use proptest::test_runner::{TestCaseError, TestRunner};
+use proptest::{option, sample::select};
 use rstest::rstest;
 use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::{Account, Client};
-use zirbana_accounts::{ProviderError, Recorded, Refusal};
+use zirbana_accounts::{ProviderError, Recorded, Refusal, http::parse};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, bought, connected, converges, keeps_the_contract, online, reply};
 use zirbana_edge::{CacheRules, Tunnel, Tunnels, check_certificate};
 
@@ -25,62 +24,60 @@ use zirbana_edge::{CacheRules, Tunnel, Tunnels, check_certificate};
 
 const ACCOUNT: &str = "00000000000000000000000000000004";
 const OWNER: Uuid = Uuid::from_u128(7);
-const HOSTS: [&str; 6] = ["shop.example.com", "api.example.com", "v1.api.example.com", "*.example.com", "*.api.example.com", "*.v1.api.example.com"];
 
 #[derive(Debug, Clone, Copy)]
-enum Look {
-    Nobody,
+enum Poll {
+    Disconnected,
     Current,
-    OneBehind,
-    Unread,
+    StaleReplica,
+    ReadFailure,
     Deleted,
     Replaced,
-    Raced,
+    ConcurrentWrite,
 }
 
 #[derive(Debug)]
-struct Connectors {
+struct TunnelApi {
     shelf: Shelf,
-    seen: AtomicUsize,
-    looks: &'static [Look],
+    next_poll: AtomicUsize,
+    polls: &'static [Poll],
 }
 
 #[async_trait]
-impl Cloud for Connectors {
+impl Cloud for TunnelApi {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
-        let asked = request.uri().path().strip_suffix("/connections").filter(|_| request.method() == Method::GET).map(str::to_owned);
-        let sent = async |method: Method, path: &str, body: Value| self.shelf.answer(Request::builder().method(method).uri(path).body(Bytes::from(body.to_string())).unwrap_or_default()).await;
-        let rival = json!({ "config": { "ingress": [{ "service": "http_status:404" }] } });
-        let Some(tunnel) = asked else {
-            if request.method() == Method::PUT && matches!(self.looks, [Look::Raced]) {
-                sent(Method::PUT, request.uri().path(), rival).await;
+        let tunnel_path = request.uri().path().strip_suffix("/connections").filter(|_| request.method() == Method::GET);
+        let send = async |method: Method, path: &str, body: Value| self.shelf.answer(Request::builder().method(method).uri(path).body(Bytes::from(body.to_string())).unwrap_or_default()).await;
+        let competing_config = || json!({ "config": { "ingress": [{ "service": "http_status:404" }] } });
+        let Some(tunnel) = tunnel_path else {
+            if request.method() == Method::PUT && matches!(self.polls, [Poll::ConcurrentWrite]) {
+                send(Method::PUT, request.uri().path(), competing_config()).await;
             }
             return self.shelf.answer(request).await;
         };
         let configurations = format!("{tunnel}/configurations");
-        let held = sent(Method::GET, &configurations, Value::Null).await;
-        let held = str::from_utf8(held.body()).ok().and_then(|text| text.parse::<Value>().ok()).unwrap_or_default();
-        let version = held.pointer("/result/version").and_then(Value::as_i64).unwrap_or_default();
-        let replica = |id: &str, runs: i64, connections: Value| json!({ "id": id, "config_version": runs, "conns": connections });
-        let connectors = match self.looks.get(self.seen.fetch_add(1, Ordering::Relaxed)).or(self.looks.last()) {
-            Some(Look::Current) => json!([replica("new", version, json!([{}])), replica("gone", version - 1, Value::Null)]),
-            Some(Look::OneBehind) => json!([replica("new", version, json!([{}])), replica("old", version - 1, json!([{}]))]),
-            Some(Look::Unread) => return reply(StatusCode::NOT_IMPLEMENTED, ""),
-            Some(Look::Replaced) => {
-                sent(Method::PUT, &configurations, rival).await;
+        let response = send(Method::GET, &configurations, Value::Null).await;
+        let version = parse::<Value>(response.body()).ok().and_then(|body| body.pointer("/result/version")?.as_i64()).unwrap_or_default();
+        let replica = |id: &str, revision: i64, connections: Value| json!({ "id": id, "config_version": revision, "conns": connections });
+        let connectors = match self.polls.get(self.next_poll.fetch_add(1, Ordering::Relaxed)).or(self.polls.last()) {
+            Some(Poll::Current) => json!([replica("new", version, json!([{}])), replica("gone", version - 1, Value::Null)]),
+            Some(Poll::StaleReplica) => json!([replica("new", version, json!([{}])), replica("old", version - 1, json!([{}]))]),
+            Some(Poll::ReadFailure) => return reply(StatusCode::NOT_IMPLEMENTED, ""),
+            Some(Poll::Replaced) => {
+                send(Method::PUT, &configurations, competing_config()).await;
                 json!([replica("new", version + 1, json!([{}]))])
             }
-            Some(Look::Deleted) => {
-                sent(Method::DELETE, &tunnel, Value::Null).await;
+            Some(Poll::Deleted) => {
+                send(Method::DELETE, tunnel, Value::Null).await;
                 json!([])
             }
-            Some(Look::Nobody | Look::Raced) | None => json!([]),
+            Some(Poll::Disconnected | Poll::ConcurrentWrite) | None => json!([]),
         };
         reply(StatusCode::OK, json!({ "success": true, "result": connectors }).to_string())
     }
 
     async fn reset(&self) -> Outcome {
-        self.seen.store(0, Ordering::Relaxed);
+        self.next_poll.store(0, Ordering::Relaxed);
         self.shelf.reset().await
     }
 }
@@ -99,25 +96,27 @@ impl Cloud for Certificates {
     }
 }
 
-fn shelf() -> Shelf { Shelf::cloudflare(|objects| objects.stock("cfd_tunnel", &format!("accounts/{ACCOUNT}/cfd_tunnel/other"), &json!({ "id": "other" }))) }
+fn tunnel_inventory() -> Shelf { Shelf::cloudflare(|objects| objects.stock("cfd_tunnel", &format!("accounts/{ACCOUNT}/cfd_tunnel/other"), &json!({ "id": "other" }))) }
 
-async fn account() -> Result<(Client, Tunnels), ProviderError> {
+async fn tunnel_client() -> Result<(Client, Tunnels), ProviderError> {
     let client = Client::connect("token")?;
     Ok((client.clone(), Tunnels::open(Account { client, id: Some(ACCOUNT.to_owned()) }).await?))
 }
 
+async fn create_tunnel(tunnels: &Tunnels, owner: Uuid) -> Outcome<Recorded> { Ok(Recorded { identity: bought::<Tunnel>(tunnels, (), owner).await?.identity, owner: Some(owner), account: None }) }
+
 fn origin(port: u16) -> String { format!("http://10.0.0.7:{port}") }
 
-fn changed(routes: impl IntoIterator<Item = (&'static str, Option<u16>)>) -> Result<BTreeMap<String, Option<Url>>, url::ParseError> {
+fn route_changes(routes: impl IntoIterator<Item = (&'static str, Option<u16>)>) -> Result<BTreeMap<String, Option<Url>>, url::ParseError> {
     routes.into_iter().map(|(host, port)| Ok((host.to_owned(), port.map(|port| origin(port).parse()).transpose()?))).collect()
 }
 
 fn covers(name: &str, visitor: &str) -> bool { name.is_empty() || name == visitor || name.strip_prefix('*').is_some_and(|suffix| visitor.ends_with(suffix)) }
 
-fn is_open(rule: &Value) -> bool { rule["path"].as_str().is_none_or(str::is_empty) }
+fn matches_all_paths(rule: &Value) -> bool { rule["path"].as_str().is_none_or(str::is_empty) }
 
-fn answering<'rules>(rules: impl IntoIterator<Item = &'rules Value>, visitor: &str) -> Option<(&'rules str, String)> {
-    let rule = rules.into_iter().find(|rule| is_open(rule) && covers(rule["hostname"].as_str().unwrap_or_default(), visitor))?;
+fn first_route<'rules>(rules: impl IntoIterator<Item = &'rules Value>, visitor: &str) -> Option<(&'rules str, String)> {
+    let rule = rules.into_iter().find(|rule| matches_all_paths(rule) && covers(rule["hostname"].as_str().unwrap_or_default(), visitor))?;
     Some((rule["hostname"].as_str().unwrap_or_default(), rule["service"].as_str()?.to_owned()))
 }
 
@@ -126,32 +125,33 @@ fn answering<'rules>(rules: impl IntoIterator<Item = &'rules Value>, visitor: &s
 // --- [TUNNELS]
 
 #[test]
-fn a_tunnel_keeps_the_contract_and_every_route_of_changes_made_together() -> Outcome {
-    online(shelf(), async |internet| {
-        let (_, tunnels) = account().await?;
+fn concurrent_tunnel_changes_preserve_both_routes() -> Outcome {
+    online(tunnel_inventory(), async |internet| {
+        let (_, tunnels) = tunnel_client().await?;
         keeps_the_contract::<Tunnel, _>(internet, &tunnels, async || Ok(()), |()| ()).await?;
-        let (shop, old) = (changed([("shop.example.com", Some(8000))])?, changed([("old.example.com", Some(8001))])?);
-        let next = changed([("api.example.com", Some(8002)), ("old.example.com", None)])?;
-        let left = async |held: &Recorded| -> Outcome<Option<BTreeMap<String, String>>> { Ok(tunnels.require(held).await?.observed.routes) };
+        let (shop, old) = (route_changes([("shop.example.com", Some(8000))])?, route_changes([("old.example.com", Some(8001))])?);
+        let next = route_changes([("api.example.com", Some(8002)), ("old.example.com", None)])?;
+        let read_routes = async |held: &Recorded| -> Outcome<Option<BTreeMap<String, String>>> { Ok(tunnels.require(held).await?.observed.routes) };
         let routed = async || -> Outcome<Recorded> {
-            let held = Recorded { identity: bought::<Tunnel>(&*tunnels, (), OWNER).await?.identity, owner: Some(OWNER), account: None };
+            let held = create_tunnel(&tunnels, OWNER).await?;
             let (first, second) = join(tunnels.change(&held, &shop, Uuid::from_u128(8)), tunnels.change(&held, &old, Uuid::from_u128(9))).await;
             first.and(second)?;
-            assert_eq!(left(&held).await?.map(|routes| routes.len()), Some(2), "both changes stay");
+            assert_eq!(read_routes(&held).await?.map(|routes| routes.len()), Some(2), "both changes stay");
             Ok(held)
         };
-        converges(internet, routed, async |held| Ok(tunnels.change(held, &next, Uuid::from_u128(10)).await.map(drop)?), left).await
+        converges(internet, routed, async |held| Ok(tunnels.change(held, &next, Uuid::from_u128(10)).await.map(drop)?), read_routes).await
     })
 }
 
 #[test]
-fn a_change_reaches_its_visitors_and_leaves_every_other_rule() -> Outcome {
+fn route_changes_preserve_unrelated_rules_and_match_the_most_specific_hostname() -> Outcome {
+    const HOSTS: [&str; 6] = ["shop.example.com", "api.example.com", "v1.api.example.com", "*.example.com", "*.api.example.com", "*.v1.api.example.com"];
     let drawn = (vec((select(&HOSTS[..]), select(&["", "^/files"][..]), 8000_u16..8003), 0..6), btree_map(select(&HOSTS[..]), option::of(8000_u16..8003), 1..4));
-    connected(shelf(), |internet, runtime| {
+    connected(tunnel_inventory(), |internet, runtime| {
         let routed = async |held: Vec<(&str, &str, u16)>, change: BTreeMap<&'static str, Option<u16>>| -> Outcome {
             internet.reset().await?;
-            let (client, tunnels) = account().await?;
-            let recorded = Recorded { identity: bought::<Tunnel>(&*tunnels, (), OWNER).await?.identity, owner: Some(OWNER), account: None };
+            let (client, tunnels) = tunnel_client().await?;
+            let recorded = create_tunnel(&tunnels, OWNER).await?;
             let at = |method| client.request(method, ["accounts", ACCOUNT, "cfd_tunnel", &recorded.identity.id, "configurations"]);
             let stated = held.iter().map(|(host, path, port)| json!({ "hostname": host, "path": path, "service": origin(*port), "originRequest": { "connectTimeout": 10 } }));
             let last = if held.is_empty() { "http_status:404" } else { "http_status:503" };
@@ -160,24 +160,25 @@ fn a_change_reaches_its_visitors_and_leaves_every_other_rule() -> Outcome {
                 client.write::<Value>(at(Method::PUT)?.json(&json!({ "config": { "ingress": before, "warp-routing": { "enabled": true } } }))).await?;
             }
 
-            tunnels.change(&recorded, &changed(change.clone())?, Uuid::from_u128(8)).await?;
+            tunnels.change(&recorded, &route_changes(change.iter().map(|(&name, &port)| (name, port)))?, Uuid::from_u128(8)).await?;
             let written = client.read::<Value>(at(Method::GET)?).await?;
             let after = written.pointer("/config/ingress").and_then(Value::as_array).unwrap_or(&before);
             let observed = tunnels.require(&recorded).await?.observed.routes.unwrap_or_default();
             for host in HOSTS {
                 let visitor = host.replace('*', "new");
-                let is_withdrawn = |rule: &&Value| change.iter().any(|(name, port)| port.is_none() && rule["hostname"] == *name);
-                let standing = answering(before.iter().filter(|rule| !(is_open(rule) && is_withdrawn(rule))), &visitor);
-                let opened = change.iter().filter_map(|(name, port)| Some((*name, origin((*port)?)))).filter(|(name, _)| covers(name, &visitor));
-                let narrowest = standing.into_iter().chain(opened).max_by_key(|(name, _)| (name.starts_with(char::is_alphanumeric), name.len()));
-                let reached = answering(after, &visitor);
+                let withdrawn = |rule: &&Value| matches_all_paths(rule) && rule["hostname"].as_str().and_then(|name| change.get(name)) == Some(&None);
+                let existing = first_route(before.iter().filter(|rule| !withdrawn(rule)), &visitor);
+                let added = change.iter().filter_map(|(name, port)| Some((*name, origin((*port)?)))).filter(|(name, _)| covers(name, &visitor));
+                let narrowest = existing.into_iter().chain(added).max_by_key(|(name, _)| (name.starts_with(char::is_alphanumeric), name.len()));
+                let reached = first_route(after, &visitor);
                 assert_eq!(reached.as_ref().map(|(_, service)| service), narrowest.as_ref().map(|(_, service)| service), "{visitor} in {after:?}");
                 assert_eq!(observed.get(host), reached.as_ref().filter(|(name, _)| *name == host).map(|(_, service)| service), "the route of {host} in {after:?}");
             }
-            let unnamed = |rules: &[Value]| rules.iter().filter(|rule| !(is_open(rule) && change.keys().any(|name| rule["hostname"] == *name))).cloned().collect::<Vec<_>>();
-            assert_eq!((unnamed(after), written.pointer("/config/warp-routing/enabled").and_then(Value::as_bool)), (unnamed(&before), (!held.is_empty()).then_some(true)));
-            let was_held = |rule: &&Value| held.iter().any(|(host, path, _)| path.is_empty() && rule["hostname"] == *host);
-            assert!(after.iter().filter(was_held).all(|rule| rule.pointer("/originRequest/connectTimeout") == Some(&json!(10))), "a route keeps its options: {after:?}");
+            let unchanged =
+                |rules: &[Value]| rules.iter().filter(|rule| !matches_all_paths(rule) || rule["hostname"].as_str().is_none_or(|name| !change.contains_key(name))).cloned().collect::<Vec<_>>();
+            assert_eq!((unchanged(after), written.pointer("/config/warp-routing/enabled").and_then(Value::as_bool)), (unchanged(&before), (!held.is_empty()).then_some(true)));
+            let had_options = |rule: &&Value| held.iter().any(|(host, path, _)| path.is_empty() && rule["hostname"] == *host);
+            assert!(after.iter().filter(had_options).all(|rule| rule.pointer("/originRequest/connectTimeout") == Some(&json!(10))), "a route keeps its options: {after:?}");
             Ok(())
         };
         Ok(TestRunner::default().run(&drawn, |(rules, change)| runtime.block_on(routed(rules, change)).map_err(|error| TestCaseError::fail(error.to_string())))?)
@@ -185,26 +186,31 @@ fn a_change_reaches_its_visitors_and_leaves_every_other_rule() -> Outcome {
 }
 
 #[rstest]
-#[case::every_connector_runs_it(&[Look::Nobody, Look::OneBehind, Look::Current], None)]
-#[case::a_look_fails_between(&[Look::OneBehind, Look::Unread, Look::Current], None)]
-#[case::another_writer_replaced_it(&[Look::Replaced, Look::Current], None)]
-#[case::deleted_meanwhile(&[Look::OneBehind, Look::Deleted, Look::Current], Some(discriminant(&Refusal::Absent)))]
-#[case::one_never_follows(&[Look::OneBehind], Some(discriminant(&Refusal::State(""))))]
-#[case::another_process_wrote_in_between(&[Look::Raced], Some(discriminant(&Refusal::State(""))))]
-fn a_hostname_is_served_once_every_connector_runs_its_route(#[case] looks: &'static [Look], #[case] refused: Option<Discriminant<Refusal>>) -> Outcome {
-    online(Connectors { shelf: shelf(), seen: AtomicUsize::new(0), looks }, async |_| {
-        let (tunnels, owner) = (account().await?.1, Uuid::new_v4());
-        let held = Recorded { identity: bought::<Tunnel>(&*tunnels, (), owner).await?.identity, owner: Some(owner), account: None };
-        let routes = changed([("shop.example.com", Some(8000))])?;
+#[case::every_connector_runs_it(&[Poll::Disconnected, Poll::StaleReplica, Poll::Current], None)]
+#[case::polling_recovers_after_a_read_failure(&[Poll::StaleReplica, Poll::ReadFailure, Poll::Current], None)]
+#[case::another_writer_replaced_it(&[Poll::Replaced, Poll::Current], None)]
+#[case::deleted_meanwhile(&[Poll::StaleReplica, Poll::Deleted, Poll::Current], Some(Refusal::Absent))]
+#[case::one_never_follows(&[Poll::StaleReplica], Some(Refusal::State("")))]
+#[case::another_process_wrote_in_between(&[Poll::ConcurrentWrite], Some(Refusal::State("")))]
+fn serving_waits_for_every_connected_replica(#[case] polls: &'static [Poll], #[case] expected: Option<Refusal>) -> Outcome {
+    online(TunnelApi { shelf: tunnel_inventory(), next_poll: AtomicUsize::new(0), polls }, async |_| {
+        let (_, tunnels) = tunnel_client().await?;
+        let held = create_tunnel(&tunnels, Uuid::new_v4()).await?;
+        let routes = route_changes([("shop.example.com", Some(8000))])?;
         let served = tunnels.serve(&held, &routes, Duration::from_mins(1), async |_| Ok::<_, ProviderError>(())).await;
-        assert_eq!(served.as_ref().err().and_then(ProviderError::refusal).map(|refusal| discriminant(&refusal)), refused, "{looks:?} ended as {served:?}");
-        if served.is_ok() {
-            let left = tunnels.require(&held).await?.observed.routes.unwrap_or_default();
-            assert_eq!(left, BTreeMap::from([("shop.example.com".to_owned(), origin(8000))]), "{looks:?}");
-        }
+        let refusal = match served {
+            Ok(_) => {
+                assert_eq!(tunnels.require(&held).await?.observed.routes, Some(BTreeMap::from([("shop.example.com".to_owned(), origin(8000))])), "{polls:?}");
+                None
+            }
+            Err(error) => Some(error.refusal().ok_or(error)?),
+        };
+        assert_eq!(refusal.as_ref().map(discriminant), expected.as_ref().map(discriminant), "{polls:?} returned {refusal:?}");
         Ok(())
     })
 }
+
+// --- [CERTIFICATES]
 
 #[rstest]
 #[case::the_zone("example.com", StatusCode::FORBIDDEN, &[], None)]
@@ -218,7 +224,7 @@ fn a_hostname_is_served_once_every_connector_runs_its_route(#[case] looks: &'sta
 #[case::a_name_that_ends_alike("v1.shopexample.com", StatusCode::OK, &["*.example.com", "example.com"], Some("v1.shopexample.com beside certificates for *.example.com, example.com"))]
 #[case::no_certificate("v1.shop.example.com", StatusCode::OK, &[], Some("v1.shop.example.com beside certificates for nothing"))]
 #[case::certificates_the_token_may_not_read("v1.shop.example.com", StatusCode::FORBIDDEN, &[], Some("the certificate of v1.shop.example.com, for which its token needs `SSL and Certificates Read`,"))]
-fn a_hostname_is_refused_that_no_certificate_covers(#[case] host: &str, #[case] status: StatusCode, #[case] hosts: &'static [&'static str], #[case] subject: Option<&str>) -> Outcome {
+fn certificates_cover_exact_names_and_one_label_under_a_wildcard(#[case] host: &str, #[case] status: StatusCode, #[case] hosts: &'static [&'static str], #[case] subject: Option<&str>) -> Outcome {
     online(Certificates { status, hosts }, async |_| {
         let refused = match check_certificate(&Client::connect("token")?, ("shop", "example.com"), host).await {
             Ok(()) => None,
@@ -234,7 +240,7 @@ fn a_hostname_is_refused_that_no_certificate_covers(#[case] host: &str, #[case] 
 // --- [CACHE_RULES]
 
 #[test]
-fn a_cache_rule_comes_back_after_an_edit_and_leaves_those_of_others() -> Outcome {
+fn restoring_a_cache_rule_preserves_its_description_and_other_rules() -> Outcome {
     let shelf = Shelf::cloudflare(|objects| {
         let rule = json!({ "id": "other", "ref": "other", "expression": "http.host eq \"api.example.com\"", "action": "set_cache_settings", "action_parameters": { "cache": false }, "enabled": true });
         objects.stock("rulesets", "zones/shop/rulesets/held", &json!({ "id": "held", "rules": [rule] }));
@@ -243,33 +249,33 @@ fn a_cache_rule_comes_back_after_an_edit_and_leaves_those_of_others() -> Outcome
         let client = Client::connect("token")?;
         let rules = CacheRules::new(client.clone(), "shop".to_owned());
         let at = |method, path: &[&str]| client.request(method, ["zones", "shop", "rulesets", "held"].into_iter().chain(path.iter().copied()));
-        let held = async || -> Outcome<Vec<Value>> { Ok(client.read::<Value>(at(Method::GET, &[])?).await?.pointer("/rules").and_then(Value::as_array).cloned().unwrap_or_default()) };
+        let read_rules = async || -> Outcome<Vec<Value>> { Ok(client.read::<Value>(at(Method::GET, &[])?).await?.get("rules").and_then(Value::as_array).cloned().unwrap_or_default()) };
         let edited = async || -> Outcome {
             rules.respect_origin("api.example.com", OWNER).await?;
-            let rule = held().await?.pop().ok_or("the rule is missing")?;
-            let stated = |field: &str| rule.get(field).and_then(Value::as_str).unwrap_or_default();
-            let by_hand = json!({
-                "ref": stated("ref"), "expression": stated("expression"), "action": stated("action"), "action_parameters": { "cache": false }, "enabled": false,
+            let rule = read_rules().await?.pop().ok_or("the rule is missing")?;
+            let id = rule.get("id").and_then(Value::as_str).ok_or("missing rule ID")?;
+            let disabled = json!({
+                "ref": rule.get("ref"), "expression": rule.get("expression"), "action": rule.get("action"), "action_parameters": { "cache": false }, "enabled": false,
                 "description": format!("keep owning-request={OWNER} until May")
             });
-            client.write::<Value>(at(Method::PATCH, &["rules", stated("id")])?.json(&by_hand)).await?;
+            client.write::<Value>(at(Method::PATCH, &["rules", id])?.json(&disabled)).await?;
             let later =
                 json!({ "ref": "later", "expression": "true", "action": "set_cache_settings", "action_parameters": { "edge_ttl": { "mode": "override_origin", "default": 60 } }, "enabled": true });
             client.write::<Value>(at(Method::POST, &["rules"])?.json(&later)).await?;
             Ok(())
         };
-        converges(internet, edited, async |()| Ok(rules.respect_origin("api.example.com", OWNER).await?), async |()| held().await).await?;
-        let rows = held().await?;
+        converges(internet, edited, async |()| Ok(rules.respect_origin("api.example.com", OWNER).await?), async |()| read_rules().await).await?;
+        let rows = read_rules().await?;
         let (last, others) = rows.split_last().ok_or("the rule is missing")?;
-        let stands = ["/enabled", "/action_parameters/edge_ttl/mode", "/description"].map(|field| last.pointer(field).cloned().unwrap_or_default());
-        let want = [json!(true), json!("bypass_by_default"), json!(format!("keep until May owning-request={OWNER}"))];
-        assert_eq!((others.len(), stands), (2, want), "it decides over a later rule and keeps a team's words: {rows:?}");
+        let settings = ["/enabled", "/action_parameters/edge_ttl/mode", "/description"].map(|field| last.pointer(field).cloned().unwrap_or_default());
+        let expected = [json!(true), json!("bypass_by_default"), json!(format!("keep until May owning-request={OWNER}"))];
+        assert_eq!((others.len(), settings), (2, expected), "it decides over a later rule and keeps a team's words: {rows:?}");
 
         internet.written();
         rules.withdraw("api.example.com", Uuid::from_u128(8)).await?;
         assert_eq!(internet.written(), 0, "another owner has no rule here");
         rules.withdraw("api.example.com", OWNER).await?;
-        assert_eq!(held().await?, others, "the rules of others stay");
+        assert_eq!(read_rules().await?, others, "the rules of others stay");
         Ok(())
     })
 }

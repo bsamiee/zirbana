@@ -3,12 +3,11 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::thread;
 
-use rmcp::model::TASKS_EXTENSION_ID;
-use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
+use rmcp::{model::TASKS_EXTENSION_ID, transport::async_rw::DEFAULT_MAX_LINE_LENGTH};
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::{Answer, Lifeline, Project, parsed, released};
+use super::{CommandOutput, ProcessFifo, Project, parse_json, wait_for_eof};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -41,7 +40,7 @@ impl Client {
     fn receive(&mut self) -> io::Result<Value> {
         let mut line = String::new();
         self.output.read_line(&mut line)?;
-        parsed(&line)
+        parse_json(&line)
     }
 
     pub(super) fn request(&mut self, method: &str, params: &Value) -> io::Result<Value> {
@@ -73,7 +72,7 @@ fn a_tool_answers_what_the_command_prints(#[case] arguments: &[&str], #[case] to
         r#"apps: [{ id: "app:web", source: { node: { path: "./web" } } }],
         environments: [{ id: "environment:production", machines: [{ id: "machine:web", capacity: { ssh: { host: "203.0.113.7" } } }] }]"#,
     )?;
-    let printed = Answer::of(&mut project.engine(arguments))?;
+    let printed = CommandOutput::capture(&mut project.engine(arguments))?;
     let mut client = Client::start(&project)?;
     let answer = client.call(tool, &input)?;
     let status = failure(&answer).map_or(0, |(class, _)| match class {
@@ -87,7 +86,7 @@ fn a_tool_answers_what_the_command_prints(#[case] arguments: &[&str], #[case] to
     let told = failure(&answer).map_or_else(String::new, |(_, message)| format!("error: {message}\n"));
     assert_eq!((printed.status, printed.stderr), (Some(status), told), "{answer}");
     let value = answer.pointer(if status == 0 { "/result/structuredContent" } else { "/result/structuredContent/partial" }).cloned().unwrap_or_default();
-    let stdout = if printed.stdout.is_empty() { Value::Null } else { parsed(&printed.stdout)? };
+    let stdout = if printed.stdout.is_empty() { Value::Null } else { parse_json(&printed.stdout)? };
     assert_eq!(value, stdout);
     Ok(())
 }
@@ -172,7 +171,7 @@ fn output_of_any_bytes_and_length_fits_the_frame_a_client_reads() -> io::Result<
     client.send("long", "tools/call", &json!({ "name": "exec", "arguments": { "app": "app:web", "command": ["sh", "-c", script], "stdin": "begin\n" } }))?;
     let mut line = String::new();
     client.output.read_line(&mut line)?;
-    let answer = parsed(&line)?;
+    let answer = parse_json(&line)?;
     let part = |name: &str| answer.pointer(&format!("/result/structuredContent/{name}"));
     let (first, last) = (part("stdout/value/first").and_then(Value::as_str).unwrap_or_default(), part("stdout/value/last").and_then(Value::as_str).unwrap_or_default());
     let omitted = part("stdout/omittedBytes").and_then(Value::as_u64).and_then(|omitted| usize::try_from(omitted).ok()).unwrap_or_default();
@@ -190,18 +189,18 @@ fn output_of_any_bytes_and_length_fits_the_frame_a_client_reads() -> io::Result<
 #[case::by_the_end_of_input(false)]
 fn a_call_that_ends_stops_its_work(#[case] is_cancelled: bool) -> io::Result<()> {
     let project = Project::declaring(APP)?;
-    let lifeline = Lifeline::new(&project.path("web"))?;
+    let fifo = ProcessFifo::new(&project.path("web"))?;
     let mut client = Client::start(&project)?;
-    client.send("work", "tools/call", &json!({ "name": "exec", "arguments": { "app": "app:web", "command": ["sh", "-c", Lifeline::HOLDING] } }))?;
-    let holders = lifeline.held()?;
+    client.send("work", "tools/call", &json!({ "name": "exec", "arguments": { "app": "app:web", "command": ["sh", "-c", ProcessFifo::HOLDING] } }))?;
+    let holders = fifo.wait_for_writer()?;
     if is_cancelled {
         client.notify("notifications/cancelled", &json!({ "requestId": "work" }))?;
-        released(holders)?;
+        wait_for_eof(holders)?;
         client.send("next", "ping", &json!({}))?;
         assert_eq!(client.receive()?.get("id"), Some(&json!("next")), "a cancelled call has no answer, and the server goes on");
     } else {
         drop(client.input);
-        released(holders)?;
+        wait_for_eof(holders)?;
         assert_eq!(client.server.wait()?.code(), Some(0));
     }
     Ok(())
@@ -210,13 +209,13 @@ fn a_call_that_ends_stops_its_work(#[case] is_cancelled: bool) -> io::Result<()>
 #[test]
 fn a_cancelled_task_stops_its_work_and_keeps_what_it_printed() -> io::Result<()> {
     let project = Project::declaring(APP)?;
-    let lifeline = Lifeline::new(&project.path("web"))?;
+    let fifo = ProcessFifo::new(&project.path("web"))?;
     let mut client = Client::with_capabilities(&project, &json!({ "extensions": { TASKS_EXTENSION_ID: {} } }))?;
-    let started = client.call("exec", &json!({ "app": "app:web", "command": ["sh", "-c", format!("echo begun; {}", Lifeline::HOLDING)] }))?;
+    let started = client.call("exec", &json!({ "app": "app:web", "command": ["sh", "-c", format!("echo begun; {}", ProcessFifo::HOLDING)] }))?;
     let task = json!({ "taskId": started.pointer("/result/taskId").or_else(|| started.pointer("/result/task/taskId")).ok_or_else(|| io::Error::other(started.to_string()))? });
-    let holders = lifeline.held()?;
+    let holders = fifo.wait_for_writer()?;
     client.request("tasks/cancel", &task)?;
-    released(holders)?;
+    wait_for_eof(holders)?;
     let ended = until_ended(&mut client, &task)?;
     let part = |name: &str| ended.pointer(&format!("/result/result/structuredContent/{name}"));
     assert_eq!((part("interruption"), part("stdout/value")), (Some(&json!("cancelled")), Some(&json!("begun\n"))), "{ended}");

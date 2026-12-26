@@ -13,29 +13,25 @@ export interface Exchange {
     readonly status?: number | null | undefined;
 }
 
-interface App {
-    readonly stop: AbortController;
-    readonly closed: Promise<unknown>;
-}
-
 const { opening: { source: { pool_url: poolUrl, ...source }, slots, worker: options } } = contract;
-export const outcomes = { ...contract.outcomes, failed: { retry: { delay: null, reason: contract.failure } }, refused: { retry: { delay: null, reason: contract.failure } } } as const;
+const FAILURE = { retry: { delay: null, reason: contract.failure } } as const;
+export const outcomes = { ...contract.outcomes, failed: FAILURE, refused: FAILURE } as const;
 export const queue = { ...source, poolUrl, store: 'postgres', role: 'receiver' } as const;
-export const quiet = { engine: ['shutdown'], worker: [] };
+export const SHUTDOWN = { engine: ['shutdown'], worker: [] };
 
-const parsed = (line: string): unknown => JSON.parse(line, (_key, value: unknown, { source: text = '' }) =>
+const parseReply = (line: string): unknown => JSON.parse(line, (_key, value: unknown, { source: text = '' }) =>
     (typeof value === 'number' && !Number.isSafeInteger(value) ? BigInt(text) : value));
 
-export const scripted = async (context: TestContext, exchange: Exchange) => {
+export const scriptEngine = async (context: TestContext, exchange: Exchange) => {
     const { path, remove } = await mkdtempDisposable(`${tmpdir()}/jobs-`);
     context.after(remove);
     await Promise.all([copyFile(new URL('../../engine.js', import.meta.url), `${path}/internal`), writeFile(`${path}/work.json`, JSON.stringify(exchange))]);
-    const answers = async () => (await readFile(`${path}/answers`, 'utf8')).trimEnd().split('\n').map((line) => parsed(line)) as (readonly unknown[])[];
+    const answers = async () => (await readFile(`${path}/answers`, 'utf8')).trimEnd().split('\n').map((line) => parseReply(line)) as (readonly unknown[])[];
     return { path, answers };
 };
 
-export const exchanged = async (context: TestContext, exchange: Exchange, handler: (job: Job, signal: AbortSignal, app: App) => ReturnType<Handler>) => {
-    const { path, answers } = await scripted(context, exchange);
+export const runWorker = async (context: TestContext, exchange: Exchange, handler: (job: Job, signal: AbortSignal, app: { readonly stop: AbortController; readonly closed: Promise<unknown> }) => ReturnType<Handler>) => {
+    const { path, answers } = await scriptEngine(context, exchange);
     const engine = new Engine({ directory: path, executable: process.execPath });
     const start = context.mock.method(engine, 'start');
     const stop = new AbortController();
@@ -46,12 +42,12 @@ export const exchanged = async (context: TestContext, exchange: Exchange, handle
     return { failure, answers: await answers() };
 };
 
-export const delivered = (payload: string, attempt = 1, headers = '{}') =>
+export const delivery = (payload: string, attempt = 1, headers = '{}') =>
     Buffer.from(`{"work":{"id":"a","delivery":"a${attempt}","attempt":${attempt},"enqueued":"2026-12-24T08:00:01Z","headers":${headers},"payload":${payload}}}\n`);
 
 export const replied = (kind: 'recorded' | 'failed', line: object) => ({ [kind]: { delivery: 'a1', request: 1, ...line } });
 
 export const asked = (kind: 'step' | 'sleep', name: string, line: object = {}) => ({ ask: { delivery: 'a1', request: 1, operation: { kind, name }, ...line } });
 
-export const played = (first: Exchange['turns'][number], ...rest: Exchange['turns']): Exchange =>
-    ({ turns: [{ ...first, raw: delivered('null').toString('latin1') }, ...rest, quiet] });
+export const workflow = (first: Exchange['turns'][number], ...rest: Exchange['turns']): Exchange =>
+    ({ turns: [{ ...first, raw: delivery('null').toString('latin1') }, ...rest, SHUTDOWN] });

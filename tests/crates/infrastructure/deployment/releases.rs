@@ -1,6 +1,4 @@
-use core::error::Error;
-use core::num::NonZero;
-use core::{assert_matches, iter};
+use core::{assert_matches, error::Error, iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::http::Method;
@@ -13,13 +11,9 @@ use proptest::test_runner::TestCaseError;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-use zirbana::app::App;
-use zirbana::app::source::Source;
-use zirbana::decoding::read;
-use zirbana::environment::Environment;
-use zirbana::literal;
 use zirbana::project::{Document, Project, Version};
 use zirbana::reference::{Address, Segment};
+use zirbana::{app::App, app::source::Source, decoding::read, environment::Environment, literal};
 use zirbana_accounts::digitalocean::Client;
 use zirbana_accounts_tests::{Shelf, connected};
 use zirbana_deployment::host::{Engine, Host, Run};
@@ -36,9 +30,7 @@ use zirbana_provisioning::graph::{Action, Graph};
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
-use zirbana_telemetry::signals::text;
-use zirbana_telemetry::storage::Query;
-use zirbana_telemetry::{Batch, TelemetryStore};
+use zirbana_telemetry::{Batch, TelemetryStore, signals::text, storage::Query};
 
 use crate::Failure;
 use crate::environments::{Checkout, Past, Recorded, Step, holder, pasts, running, runtime};
@@ -88,7 +80,7 @@ impl Edit {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn replace(state: &mut Snapshot, address: &Address) {
     let record = state.records.entry(address.clone()).or_default();
@@ -369,7 +361,7 @@ fn a_saved_removal_holds_through_the_release_of_an_app_beside_it(#[strategy = pa
 
         checkout.update(|state| replace(state, &zone)).await?;
         let refused = Box::pin(saved.apply(&run, document, host)).await;
-        assert_matches!(refused, Err(DeploymentError::Retirement(failure)) if matches!(&*failure, RemovalError::Stale { difference: Difference::Recorded(address), .. } if **address == zone), "the zone was recorded again");
+        assert_matches!(refused, Err(DeploymentError::Retirement(failure)) if matches!(&*failure, RemovalError::Stale { difference: Difference::Recorded(address), .. } if **address == zone));
 
         let beside = settled.after(&past.backend, &Step::Apply { chosen: chosen.clone(), changed: chosen.clone(), unfinished: Vec::new() })?;
         checkout.update(|state| *state = beside.state).await?;

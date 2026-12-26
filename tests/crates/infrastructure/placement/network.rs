@@ -2,20 +2,13 @@ use core::net::IpAddr;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rstest::rstest;
-use zirbana::decoding::read;
-use zirbana::environment::Environment;
-use zirbana::errors::InvalidValue;
-use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
-use zirbana_placement::PlanError;
-use zirbana_placement::errors::PlacementConflict;
-use zirbana_placement::network::PathKind;
-use zirbana_placement::scheduling::Evidence;
+use zirbana::{decoding::read, errors::InvalidValue, names::Name, project::Document};
+use zirbana_placement::{PlanError, errors::PlacementConflict, network::PathKind, scheduling::Evidence};
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::decode;
 
-use crate::{Failure, app};
+use crate::{DB, Failure, app, target};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -56,24 +49,23 @@ struct Topology {
 }
 
 impl Topology {
-    fn read(self) -> Result<(Document, Environment, Evidence), Failure> {
+    fn setup(self) -> Result<(Document, Evidence), Failure> {
         let machines = ["box", "hub", "web"].map(|name| format!(r#"{{"id":"machine:{name}","capacity":{{"digitalocean.droplet":{{"region":"fra1","size":"s-1vcpu-1gb"}}}}}}"#)).join(",");
         let place = r#"{"workload":"app:shop/process:web","on":"machine:web"},{"workload":"postgres","on":"machine:box"}"#;
         let stated = format!(r#"{{"id":"environment:production","machines":[{machines}],"networks":[{}],"place":[{place}]}}"#, self.networks);
-        let shop = app("shop", r#""db":{"postgres":{}}"#);
+        let shop = app("shop", DB);
         let document = decode(&format!(r#"{{"schema":"<version>","backend":"studio"{},"apps":[{shop}],"environments":[{stated}]}}"#, self.mesh))?;
-        let environment = document.environments.first().cloned().ok_or(Failure::Missing("environment"))?;
-        let mut evidence = observed(&environment);
+        let mut evidence = observed(target(&document)?);
         evidence.addresses.extend(read::<BTreeMap<Name, BTreeSet<IpAddr>>>(self.addresses.as_bytes())?);
         evidence.addresses.retain(|name, _| !self.starting.contains(&name.as_ref()));
         evidence.overlay_addresses = read(self.overlay.as_bytes())?;
         evidence.allocating = self.starting.iter().map(|name| name.parse::<Name>()).collect::<Result<_, InvalidValue>>()?;
         evidence.machines.iter_mut().filter(|(name, _)| self.unavailable.contains(&name.as_ref())).for_each(|(_, limits)| limits.available = false);
-        Ok((document, environment, evidence))
+        Ok((document, evidence))
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn database_from_web() -> Result<PlacementConflict, Failure> {
     Ok(PlacementConflict::Unreachable { workload: "app:shop/process:web".parse()?, machine: "web".parse()?, destination: "instance:main-app-shop-db".to_owned() })
@@ -128,15 +120,16 @@ fn conflicts<T>(outcome: Result<T, PlanError>) -> Result<Vec<PlacementConflict>,
 #[case::mesh_with_a_range_of_its_own(
     Topology { mesh: TAILNET, overlay: r#"{"web":["10.100.0.17"],"box":["10.100.0.18"]}"#, .. }, "10.100.0.18", "10.100.0.17", || Ok([Some(PathKind::Overlay), Some(PathKind::Overlay)])
 )]
-fn a_server_on_another_machine_is_reached_over_a_path_that_also_leads_back(
+fn private_paths_resolve_both_directions(
     #[case] topology: Topology,
     #[case] server: IpAddr,
     #[case] caller: IpAddr,
     #[case] kinds: fn() -> Result<[Option<PathKind>; 2], Failure>,
 ) -> Result<(), Failure> {
-    let (document, environment, evidence) = topology.read()?;
-    let placement = solved(&document, &environment, evidence.clone())?;
-    let (routes, admission) = placement.admit(&document, &environment, &evidence);
+    let (document, evidence) = topology.setup()?;
+    let environment = target(&document)?;
+    let placement = solved(&document, environment, evidence.clone())?;
+    let (routes, admission) = placement.admit(&document, environment, &evidence);
     admission?;
     let (from, to) = ("machine:web".parse::<Id<{ Kind::Machine }>>()?, "machine:box".parse::<Id<{ Kind::Machine }>>()?);
     let got = [placement.path(&from, &to), routes.between(&to, &from).first()].map(|path| path.map(|path| (path.kind.clone(), path.observed)));
@@ -164,19 +157,21 @@ fn a_server_on_another_machine_is_reached_over_a_path_that_also_leads_back(
 #[case::server_address_outside_its_subnet(Topology { networks: OFFICE, addresses: r#"{"box":["10.30.9.18"]}"#, .. })]
 #[case::caller_address_outside_its_subnet(Topology { networks: OFFICE, addresses: r#"{"web":["10.30.9.17"]}"#, .. })]
 #[case::no_address_on_a_machine_that_runs(Topology { networks: OFFICE, addresses: r#"{"box":[]}"#, .. })]
-fn a_server_without_a_private_path_is_refused_from_the_machine_that_needs_it(#[case] topology: Topology) -> Result<(), Failure> {
-    let (document, environment, evidence) = topology.read()?;
-    assert_eq!(conflicts(solved(&document, &environment, evidence))?, [database_from_web()?], "{topology:?}");
+fn missing_private_path_identifies_the_unreachable_server(#[case] topology: Topology) -> Result<(), Failure> {
+    let (document, evidence) = topology.setup()?;
+    let environment = target(&document)?;
+    assert_eq!(conflicts(solved(&document, environment, evidence))?, [database_from_web()?], "{topology:?}");
     Ok(())
 }
 
 #[rstest]
 #[case::both(OFFICE, &["box", "web"])]
 #[case::gateway(ROUTED, &["hub"])]
-fn a_machine_being_created_is_planned_for_and_admitted_once_its_address_is_seen(#[case] networks: &'static str, #[case] starting: &'static [&'static str]) -> Result<(), Failure> {
-    let (document, environment, evidence) = Topology { networks, starting, .. }.read()?;
-    let placement = solved(&document, &environment, evidence.clone())?;
-    assert_eq!(conflicts(placement.admit(&document, &environment, &evidence).1)?, [database_from_web()?], "before an address of {starting:?} is seen");
-    let addresses = observed(&environment).addresses;
-    Ok(placement.admit(&document, &environment, &Evidence { addresses, ..evidence }).1?)
+fn admission_requires_observed_addresses_for_new_machines(#[case] networks: &'static str, #[case] starting: &'static [&'static str]) -> Result<(), Failure> {
+    let (document, evidence) = Topology { networks, starting, .. }.setup()?;
+    let environment = target(&document)?;
+    let placement = solved(&document, environment, evidence.clone())?;
+    assert_eq!(conflicts(placement.admit(&document, environment, &evidence).1)?, [database_from_web()?], "before an address of {starting:?} is seen");
+    let addresses = observed(environment).addresses;
+    Ok(placement.admit(&document, environment, &Evidence { addresses, ..evidence }).1?)
 }

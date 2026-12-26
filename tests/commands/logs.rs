@@ -5,8 +5,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use rstest::rstest;
 use serde_json::{Value, json};
-use tokio::net::UnixListener;
-use tokio::process::Command;
+use tokio::{net::UnixListener, process::Command};
 use tokio_util::task::AbortOnDropHandle;
 use zirbana::literal;
 use zirbana::reference::{Address, LOCAL, ProcessReference};
@@ -14,7 +13,7 @@ use zirbana_deployment::ownership::{NAMESPACE, checkout};
 use zirbana_docker::Label;
 use zirbana_provisioning::graph::Action;
 
-use super::{Answer, Project};
+use super::{CommandOutput, Project};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -26,7 +25,7 @@ fn logs_read_what_a_local_task_printed(#[case] asked: &str) -> Result<(), Box<dy
     let task = "app:site/process:migrate".parse::<ProcessReference>()?;
     let owner = checkout(&literal!(Name, "tools"), &fs_err::canonicalize(&project.folder)?);
     let [ran, earlier] = ["9f0c", "77aa"].map(|run| format!("zirbana.{owner}.app.site.migrate.{run}"));
-    project.record(LOCAL, |state| {
+    project.update_state(LOCAL, |state| {
         let attempt = json!({ "started": { "purpose": { "seed": "app:site/database:db" }, "container": "migration", "at": "2026-12-24T10:00:00Z" } });
         state.records.entry(Address::from(&task)).or_default().intend(Action::Run, Value::Null, attempt, None);
         Ok(())
@@ -49,8 +48,8 @@ fn logs_read_what_a_local_task_printed(#[case] asked: &str) -> Result<(), Box<dy
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let answer = runtime.block_on(async {
         let _docker = AbortOnDropHandle::new(tokio::spawn(axum::serve(UnixListener::bind(project.docker())?, router).into_future()));
-        Command::from(project.engine(&["logs", asked])).output().await.map(Answer::from)
+        Command::from(project.engine(&["logs", asked])).output().await.map(CommandOutput::from)
     })?;
-    assert_eq!(answer, Answer { status: Some(0), stdout: "printed by migration\n".to_owned(), stderr: String::new() });
+    assert_eq!(answer, CommandOutput { status: Some(0), stdout: "printed by migration\n".to_owned(), stderr: String::new() });
     Ok(())
 }

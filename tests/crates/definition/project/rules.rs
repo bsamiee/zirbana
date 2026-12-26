@@ -1,21 +1,9 @@
-use itertools::{EitherOrBoth, Itertools};
+use core::error::Error;
+
+use itertools::Itertools;
 use rstest::rstest;
-use zirbana::errors::Pointer;
-use zirbana::project::{Document, DocumentError};
+use zirbana::{Document, project::DocumentError};
 use zirbana_project_tests::places::Places;
-
-type Failure = Box<dyn core::error::Error>;
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn difference<'place>(found: impl Iterator<Item = &'place Pointer>, marked: &[Pointer]) -> Vec<String> {
-    let differing = |entry| match entry {
-        EitherOrBoth::Both(..) => None,
-        EitherOrBoth::Left(place) => Some(format!("{place} is reported and unmarked")),
-        EitherOrBoth::Right(place) => Some(format!("{place} is marked and unreported")),
-    };
-    found.sorted_unstable().merge_join_by(marked.iter().sorted_unstable(), Ord::cmp).filter_map(differing).collect()
-}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -29,12 +17,13 @@ fn difference<'place>(found: impl Iterator<Item = &'place Pointer>, marked: &[Po
 #[case::access(include_str!("rules/access.json"))]
 #[case::declarations(include_str!("rules/declarations.json"))]
 #[case::renames(include_str!("rules/renames.json"))]
-fn every_broken_rule_is_reported_at_once_at_the_line_that_broke_it(#[case] marked: &str) -> Result<(), Failure> {
+fn compilation_reports_all_refusals_and_related_declarations_at_their_source_lines(#[case] marked: &str) -> Result<(), Box<dyn Error>> {
     let (stated, places) = Places::read(marked)?;
-    let Err(DocumentError::Rules { document, refusals }) = Document::decode(stated.to_string().as_bytes())?.compile() else { return Err("the definition breaks no rule".into()) };
+    let Err(DocumentError::Rules { document, refusals }) = Document::decode(stated.to_string().as_bytes())?.compile() else { return Err("no rule violations".into()) };
     let located = places.map()?.locate(&document, None, refusals);
-    let refused = difference(located.iter().filter_map(|found| places.found(found.position.as_ref())), &places.refused);
-    let related = difference(located.iter().flat_map(|found| &found.related).sorted_unstable().dedup().filter_map(|position| places.found(Some(position))), &places.related);
-    assert_eq!((refused, related), (Vec::new(), Vec::new()), "what is refused, then what is named beside it, of\n{}", located.iter().map(|found| &found.refusal).format("\n"));
+    let refused = located.iter().filter_map(|found| places.found(found.position.as_ref())).sorted_unstable().collect_vec();
+    let related = located.iter().flat_map(|found| &found.related).sorted_unstable().dedup().filter_map(|position| places.found(Some(position))).sorted_unstable().collect_vec();
+    let expected = (places.refused.iter().sorted_unstable().collect_vec(), places.related.iter().sorted_unstable().collect_vec());
+    assert_eq!((refused, related), expected, "refused and related declarations in\n{}", located.iter().map(|found| &found.refusal).format("\n"));
     Ok(())
 }

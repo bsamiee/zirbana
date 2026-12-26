@@ -1,55 +1,49 @@
-use std::collections::BTreeMap;
-
 use itertools::Itertools;
 use proptest::collection::btree_map;
 use proptest::prelude::{ProptestConfig, Strategy, prop_assert_eq};
-use proptest::sample::select;
-use proptest::{option, property_test};
+use proptest::{option, property_test, sample::select};
 use rstest::rstest;
 use zirbana::hosting::{ResourceKind, ServiceKind};
-use zirbana::names::Name;
 use zirbana::reference::Address;
-use zirbana_placement::PlanError;
-use zirbana_placement::placement::placed;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement::services::{Instance, NativeNames};
+use zirbana_placement::{PlanError, placement::placed};
 use zirbana_placement_tests::{Backend, backends};
 use zirbana_project_tests::{assert_refused, checked, decode};
 
-use crate::{Failure, app, planned, production};
+use crate::{DB, Failure, app, planned, production, target};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const DB: &str = r#""db":{"postgres":{}}"#;
-
 const S3: &str = r#","hosted":[{"aws.objectStorage":{"region":"eu-west-1"}}]"#;
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
-fn crowds() -> impl Strategy<Value = String> {
+fn resource_names() -> impl Strategy<Value = String> {
     let keys = select(["db", "api_db", "db_owner"].map(str::to_owned).into_iter().chain([48, 49].map(|length| "k".repeat(length))).collect::<Vec<_>>());
     let stated = select(vec![r#"{"postgres":{}}"#, r#"{"postgres":{}}"#, r#"{"stream":{}}"#, r#"{"bucket":{}}"#, r#"{"cache":{}}"#]);
     let drawn = || btree_map(keys.clone(), stated.clone(), 1..=3);
     (drawn(), drawn(), option::of(select(vec!["postgres", "bucket"]))).prop_map(|(shop, api, shared)| {
         let members = [("shop", shop), ("shop-api", api)].map(|(name, requests)| app(name, &requests.iter().map(|(key, request)| format!(r#""{key}":{request}"#)).join(",")));
-        let instances = shared.map(|service| format!(r#"{{"service":"{service}","id":"instance:shared"}}"#)).into_iter().join("");
+        let instances = shared.map_or_default(|service| format!(r#"{{"service":"{service}","id":"instance:shared"}}"#));
         format!(r#"{{"schema":"<version>","backend":"studio","apps":[{}],"local":{{"instances":[{instances}]}}}}"#, members.join(","))
     })
 }
 
-fn names<P>(instances: &[Instance<P>]) -> (BTreeMap<Address, Name>, BTreeMap<Address, String>) {
+fn recorded_names<P>(instances: &[Instance<P>], current: impl Fn(&Address) -> Address) -> NativeNames {
     let shares = || instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
-    let messages = shares().flat_map(|(_, share)| share.kind.messages().map(|message| (message.name.clone(), message.native_name.clone())));
-    let held = shares().map(|(instance, share)| (share.owner.clone(), instance.name.clone()));
-    let declared = instances.iter().filter_map(|instance| Some((instance.declared.as_ref()?.into(), instance.name.clone())));
-    (held.chain(declared).collect(), shares().map(|(_, share)| (share.owner.clone(), share.native_name.clone())).chain(messages).collect())
+    let messages = shares().flat_map(|(_, share)| share.kind.messages()).map(|message| (current(&message.name), message.native_name.clone()));
+    let held = shares().map(|(instance, share)| (current(&share.owner), instance.name.clone()));
+    let declared = instances.iter().filter_map(|instance| Some((current(&Address::from(instance.declared.as_ref()?)), instance.name.clone())));
+    let resources = shares().map(|(_, share)| (current(&share.owner), share.native_name.clone())).chain(messages).collect();
+    NativeNames { instances: held.chain(declared).collect(), resources }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test]
-fn accepted_names_are_distinct_and_legal_wherever_they_are_read(#[strategy = crowds()] crowd: String) {
-    let Ok(document) = checked(&crowd)? else { return Ok(()) };
+fn native_names_are_unique_and_within_length_limits(#[strategy = resource_names()] definition: String) {
+    let Ok(document) = checked(&definition)? else { return Ok(()) };
     let Ok(resources) = resolved(&document, Os::Linux, &NativeNames::default()) else { return Ok(()) };
     let instances = resources.instances.iter();
     let containers =
@@ -70,28 +64,24 @@ fn accepted_names_are_distinct_and_legal_wherever_they_are_read(#[strategy = cro
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
-fn a_renamed_app_keeps_every_recorded_name(#[strategy = backends()] backend: Backend) {
+fn app_renames_preserve_recorded_names(#[strategy = backends()] backend: Backend) {
     let Backend { document, environment } = &backend;
     let before = placed(document, environment, &NativeNames::default()).map_err(PlanError::Refused)?;
-    let mut renamed = serde_json::to_string(document)?.replace("\"app:api", "\"app:store");
-    renamed = renamed.replace(r#""id":"app:store""#, r#""id":"app:store","aliases":["app:api"]"#);
+    let renamed = serde_json::to_string(document)?.replace("\"app:api", "\"app:store");
+    let renamed = renamed.replace(r#""id":"app:store""#, r#""id":"app:store","aliases":["app:api"]"#);
     let renamed = decode(&renamed)?;
-    let scope = renamed.environments.first().ok_or(Failure::Missing("environment"))?;
+    let scope = target(&renamed)?;
     let renames = renamed.renames(Some(scope));
-    let (instances, resources) = names(&before.resources.instances);
-    let recorded = NativeNames {
-        instances: instances.into_iter().map(|(owner, name)| (renames.current(&owner), name)).collect(),
-        resources: resources.into_iter().map(|(owner, name)| (renames.current(&owner), name)).collect(),
-    };
+    let recorded = recorded_names(&before.resources.instances, |owner| renames.current(owner));
     let after = placed(&renamed, scope, &recorded).map_err(PlanError::Refused)?;
-    prop_assert_eq!(names(&after.resources.instances), (recorded.instances, recorded.resources));
+    prop_assert_eq!(recorded_names(&after.resources.instances, Address::clone), recorded);
 }
 
 #[rstest]
 #[case::roles_of_a_database(47, |length| (app("portfolio", &format!(r#""{}":{{"postgres":{{}}}}"#, "d".repeat(length))), format!("`app:portfolio/database:{}`", "d".repeat(length))))]
 #[case::a_bucket_as_a_dns_label(53, |length| (app("portfolio", &format!(r#""{}":{{"bucket":{{}}}}"#, "f".repeat(length))), format!("`app:portfolio/bucket:{}`", "f".repeat(length))))]
 #[case::login_of_a_sender_at_its_receiver(55, |length| (app(&"m".repeat(length), r#""uploads":{"queue":{"name":"uploads"}}"#), format!("`app:{}/queue:uploads`", "m".repeat(length))))]
-fn a_name_is_accepted_up_to_what_its_reader_takes(#[case] longest: usize, #[case] stated: fn(usize) -> (String, String)) -> Result<(), Failure> {
+fn derived_names_respect_provider_length_limits(#[case] longest: usize, #[case] stated: fn(usize) -> (String, String)) -> Result<(), Failure> {
     let receiver = app("desk", r#""uploads":{"receive":{"queue":{"name":"uploads"}}}"#);
     let refused = |length| planned(&production(&[stated(length).0, receiver.clone()], ""));
     assert_refused(refused(longest)?, &[], &format!("a name of {longest}"));
@@ -126,16 +116,16 @@ fn a_name_is_accepted_up_to_what_its_reader_takes(#[case] longest: usize, #[case
         "resources":{"db":{"adopt":"blog_db"}}}]"#,
     &["`app:shop/database:db` <- `app:blog/database:db`"]
 )]
-#[case::a_database_whose_name_clients_read_differently_in_a_url(&[app("shop", r#""db":{"postgres":{}}"#)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"a/b"}}}]"#,
+#[case::a_database_whose_name_clients_read_differently_in_a_url(&[app("shop", DB)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"a/b"}}}]"#,
     &["`app:shop/database:db`"])]
 #[case::a_database_whose_name_the_pooler_answers_itself(&[app("shop", DB)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"pgbouncer"}}}]"#, &["`app:shop/database:db`"])]
-#[case::a_database_whose_name_every_client_decodes(&[app("shop", r#""db":{"postgres":{}}"#)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"50% é b"}}}]"#, &[])]
+#[case::a_database_whose_name_every_client_decodes(&[app("shop", DB)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"50% é b"}}}]"#, &[])]
 #[case::long_names_no_server_reads(&[app("shop", &format!(r#""db":{{"postgres":{{}}}},"{}":{{"cache":{{}}}},"{}":{{"queue":{{}}}}"#, "c".repeat(90), "q".repeat(90)))], "", &[])]
 #[case::a_bucket_of_two_letters(&[app("shop", r#""files":{"bucket":{"name":"cv"}}"#)], "", &["`bucket:cv`"])]
 #[case::a_bucket_ending_as_an_access_point(&[app("shop", r#""S3Alias":{"bucket":{}}"#)], S3, &["`app:shop/bucket:S3Alias`"])]
 #[case::a_bucket_starting_as_amazons_own(&[app("sthree", r#""assets":{"bucket":{}}"#)], S3, &["`app:sthree/bucket:assets`"])]
 #[case::a_bucket_beside_amazons_reserved_names(&[app("sthreefold", r#""S3AliasData":{"bucket":{}}"#)], S3, &[])]
-fn a_name_two_things_would_share_or_a_server_reserves_is_refused(#[case] apps: &[String], #[case] fields: &str, #[case] want: &[&str]) -> Result<(), Failure> {
+fn name_conflicts_and_reserved_words_follow_provider_rules(#[case] apps: &[String], #[case] fields: &str, #[case] want: &[&str]) -> Result<(), Failure> {
     let text = production(apps, fields);
     assert_refused(planned(&text)?, want, &text);
     Ok(())

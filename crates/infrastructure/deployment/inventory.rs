@@ -1,12 +1,9 @@
-use core::num::NonZero;
-use core::{fmt, iter};
+use core::{fmt, iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
-use std::sync::Arc;
+use std::{error::Report, sync::Arc};
 
 use bytesize::ByteSize;
-use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future::OptionFuture, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::image::Arch;
@@ -16,13 +13,11 @@ use serde_with::{DisplayFromStr, serde_as};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject};
 use zirbana::hosting::{HostedService, Replicas};
-use zirbana::machine::Reach;
-use zirbana::names::Name;
 use zirbana::network::{Mesh, Vpc};
 use zirbana::reference::{Address, Kind, Origin, Segment};
+use zirbana::{machine::Reach, names::Name};
 use zirbana_accounts::{Lookup, Observation, Recorded, Resource, Standing};
-use zirbana_compute::machines;
-use zirbana_compute::quotas::Quota;
+use zirbana_compute::{machines, quotas::Quota};
 use zirbana_costs::prices::Price;
 use zirbana_dns::zones::Zone;
 use zirbana_managed_databases::offers;
@@ -34,10 +29,8 @@ use zirbana_provisioning::graph::Action;
 
 use self::holdings::Surveying;
 use crate::accounts::{AccountError, Accounts, AssetDetails, Offering};
-use crate::changes::Live;
+use crate::changes::ResourceObservation;
 use crate::ingress::{Exposure, dns, edge};
-use crate::machines::connections::Connections;
-use crate::machines::registries;
 use crate::machines::servers::{self, Access};
 use crate::network::Topology;
 use crate::plan::Planner;
@@ -47,6 +40,15 @@ use crate::services::bucket_spec;
 use crate::state::Snapshot;
 use crate::suppliers::unsupported_by;
 use crate::{DeploymentError, hosted, storage};
+use crate::{machines::connections::Connections, machines::registries};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub(crate) mod demand;
+pub mod holdings;
+pub mod rollout;
+pub mod ssh;
+pub(crate) mod supervision;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -100,7 +102,7 @@ pub struct Inventory {
     #[serde(skip)]
     pub(crate) standing: BTreeSet<Address>,
     #[serde(skip)]
-    pub(crate) live: BTreeMap<Address, Live>,
+    pub(crate) live: BTreeMap<Address, ResourceObservation>,
     #[serde(skip)]
     pub(crate) leaving: BTreeMap<Address, Name>,
     #[serde(skip)]
@@ -433,8 +435,6 @@ impl Inventory {
         self.outside = self.machines.keys().filter(|name| !is_ours(&Segment::Machine((*name).clone()).into())).cloned().collect();
     }
 
-    // --- [OBSERVATION]
-
     pub(crate) async fn observe(planner: &Planner<'_>, requested: &Intent, missing: Vec<Refusal>, stored: Result<Snapshot, DeploymentError>) -> Result<(Self, Observed), DeploymentError> {
         let Planner { operator, named, bound, .. } = planner;
         let topology = Topology { ingress: named.public_ingress(&requested.routes), ..operator.topology(named) };
@@ -595,7 +595,7 @@ impl Inventory {
         let buckets = self.buckets.iter().filter(|evidence| evidence.standing != Standing::Settled);
         let buckets = buckets.map(|BucketEvidence { owner, name, standing, .. }| (Some(owner.clone()), format!("its bucket {name} {standing}")));
         let is_ordered = |name: &Name| self.managed.get(name).is_none_or(|change| !matches!(change.action, Action::Keep | Action::Read));
-        let doubted = self.databases.iter().filter(|(_, offer)| !offer.doubts.is_empty()).map(|(name, offer)| (name, offer.doubts.iter().join(", ")));
+        let doubted = self.databases.iter().filter(|(_, offer)| !offer.restrictions.is_empty()).map(|(name, offer)| (name, offer.restrictions.iter().join(", ")));
         let databases = doubted.chain(self.unoffered.iter().map(|(name, error)| (name, Report::new(error).to_string()))).filter(move |(name, _)| is_ordered(name));
         let databases = databases.map(|(name, doubts)| (self.instances.get(name).cloned(), doubts));
         let machines = self.machines.iter().filter(|(name, _)| !self.outside.contains(*name));
@@ -629,11 +629,3 @@ async fn observe_machine(
     };
     Ok(Access { instance, connection: reached.await, provision })
 }
-
-// --- [COMPOSITION] ---------------------------------------------------------------------
-
-pub(crate) mod demand;
-pub mod holdings;
-pub mod rollout;
-pub mod ssh;
-pub(crate) mod supervision;

@@ -1,19 +1,11 @@
-use core::iter;
-use core::net::SocketAddr;
-use core::num::NonZero;
+use core::{iter, net::SocketAddr, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use validated::Validated;
-use zirbana::daemon::BACKUP;
-use zirbana::environment::Environment;
-use zirbana::errors::grouped;
-use zirbana::literal;
-use zirbana::machine::Machine;
-use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::{daemon::BACKUP, environment::Environment, errors::grouped, literal, machine::Machine, names::Name, project::Document};
 use zirbana_accounts::{Recorded, Refusal};
 use zirbana_docker::Docker;
 use zirbana_placement::placement::Intent;
@@ -23,16 +15,11 @@ use super::observation::{InUse, Observing, Runtime};
 use super::report::{Effect, Outcome, Reason, Target};
 use super::resources::{is_retired, retirable};
 use super::{RemovalError, Selection};
-use crate::DeploymentError;
-use crate::accounts::requirements::Scope;
 use crate::accounts::{AccountError, Accounts};
 use crate::changes::{self, Protections};
 use crate::host::{Host, Run};
-use crate::ingress::dns;
-use crate::machines::servers;
-use crate::operator::Operator;
-use crate::release::Running;
-use crate::state::Snapshot;
+use crate::{DeploymentError, accounts::requirements::Scope};
+use crate::{ingress::dns, machines::servers, operator::Operator, release::Running, state::Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -121,7 +108,7 @@ impl<'definition> Inputs<'definition> {
             let objects = async {
                 match selection {
                     Selection::Obsolete { data } => {
-                        let forgotten = self.forgotten.iter().map(|name| changes::machine(name, None).to_string()).collect::<BTreeSet<_>>();
+                        let forgotten = self.forgotten.iter().map(|name| changes::machine_address(name, None).to_string()).collect::<BTreeSet<_>>();
                         Box::pin(self.objects(state, &machines, &(data - &forgotten), bound)).await
                     }
                     Selection::Workloads => Ok(Default::default()),
@@ -144,7 +131,7 @@ impl<'definition> Inputs<'definition> {
             Selection::Workloads if outcomes.iter().any(Outcome::blocks_retirement) => vec![Segment::Daemons],
             Selection::Workloads => vec![Segment::Daemons, Segment::Daemon(literal!(Name, BACKUP))],
         };
-        let supervised = machines.keys().cartesian_product(units).map(|(machine, unit)| (Target::Resource(changes::machine(machine, Some(unit))), Effect::Units));
+        let supervised = machines.keys().cartesian_product(units).map(|(machine, unit)| (Target::Resource(changes::machine_address(machine, Some(unit))), Effect::Units));
         let (emptying, standing): (Vec<_>, Vec<_>) = self.emptying(state, (&services, &machines), &workloads, &outcomes, &emptied).await.into_iter().partition_result();
         let outcomes = outcomes.into_iter().chain(standing).chain(self.allocations(state, &machines, &emptied)?).collect();
         let actions = found.into_iter().chain(supervised).chain(workloads).chain(emptying).collect();
@@ -184,7 +171,7 @@ impl<'definition> Inputs<'definition> {
             Ok::<_, DeploymentError>(match address.segments() {
                 [app @ Segment::App(_), Segment::Release] => {
                     let replicas = Running::read(request)?.into_iter().flat_map(|running| running.containers.into_keys());
-                    replicas.filter_map(|replica| Some((changes::machine(&replica.machine?, None), [Address::from(app.clone())]))).collect::<Vec<_>>()
+                    replicas.filter_map(|replica| Some((changes::machine_address(&replica.machine?, None), [Address::from(app.clone())]))).collect::<Vec<_>>()
                 }
                 [Segment::Container(_) | Segment::Daemon(_)] => request.work.get("on").and_then(|on| on.as_str()?.parse().ok()).map(|on| (on, [address.clone()])).into_iter().collect(),
                 _ => Vec::new(),
@@ -194,7 +181,7 @@ impl<'definition> Inputs<'definition> {
         let stored = state
             .stored()
             .filter(|(instance, _)| !emptied.contains(&self.operator.project.container_name(instance)))
-            .map(|(instance, on)| (changes::machine(on, None), [state.services.address(instance)]));
+            .map(|(instance, on)| (changes::machine_address(on, None), [state.services.address(instance)]));
         Ok(grouped(assigned.into_iter().flatten().chain(stored)))
     }
 
@@ -202,9 +189,9 @@ impl<'definition> Inputs<'definition> {
         let holding = self.holding(state, emptied)?;
         let allocated = state.records.iter().filter(|(address, record)| !record.is_vacant() && matches!(address.segments(), [Segment::Machine(_)]));
         let allocated = allocated.map(|(address, _)| address.clone()).collect::<BTreeSet<_>>();
-        let enrolled = state.hosts.keys().map(|name| changes::machine(name, None)).collect::<BTreeSet<_>>();
+        let enrolled = state.hosts.keys().map(|name| changes::machine_address(name, None)).collect::<BTreeSet<_>>();
         let known = self.named.machines.iter().map(|machine| Address::from(&machine.id)).chain(self.retiring());
-        let known = known.chain(self.former.iter().chain(&self.forgotten).map(|name| changes::machine(name, None))).collect::<BTreeSet<_>>();
+        let known = known.chain(self.former.iter().chain(&self.forgotten).map(|name| changes::machine_address(name, None))).collect::<BTreeSet<_>>();
         let is_entered = |address: &Address| state.former(self.named).find(|held| Address::from(&held.id) == *address).map_or(Ok(false), |held| crate::ingress::occupied(state, &held.id));
         let dropped = allocated.iter().chain(&enrolled).chain(holding.keys()).filter(|machine| !known.contains(*machine)).collect::<BTreeSet<_>>();
         let dropped = dropped.into_iter().map(|machine| {
@@ -218,7 +205,7 @@ impl<'definition> Inputs<'definition> {
             };
             Ok(Outcome::kept(machine.clone(), reason))
         });
-        reached.keys().filter(|name| !self.former.contains(*name)).map(|name| Ok(Outcome::kept(changes::machine(name, None), Reason::Declared))).chain(dropped).collect()
+        reached.keys().filter(|name| !self.former.contains(*name)).map(|name| Ok(Outcome::kept(changes::machine_address(name, None), Reason::Declared))).chain(dropped).collect()
     }
 
     // --- [OBSERVATION]

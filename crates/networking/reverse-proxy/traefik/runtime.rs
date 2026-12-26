@@ -1,4 +1,3 @@
-use core::iter;
 use core::net::SocketAddr;
 use std::collections::BTreeMap;
 
@@ -6,7 +5,7 @@ use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 
 use super::RouteError;
-use super::configuration::{Middleware, Router, Routes, Server, Service, host_rule};
+use super::configuration::{Middleware, Router, Routes, Server, Service, host_rule, normalize_hostname};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,104 +22,102 @@ pub struct LoadedConfiguration {
 #[derive(Debug, Deserialize)]
 struct Loaded<T> {
     #[serde(flatten)]
-    stated: Option<T>,
-    #[serde(default)]
-    error: Vec<String>,
+    configuration: Option<T>,
+    #[serde(default, rename = "error")]
+    errors: Vec<String>,
 }
 
-pub(super) struct Fault {
-    pub is_refused: bool,
-    pub reason: String,
+pub(super) enum ConfigurationIssue {
+    Rejected(String),
+    Pending(String),
+}
+
+impl LoadedConfiguration {
+    #[must_use]
+    pub fn routes_host(&self, entry_point: &str, host: &str) -> bool {
+        let rule = host_rule(&normalize_hostname(host));
+        let active = self.routers.values().filter(|router| router.errors.is_empty()).filter_map(|router| router.configuration.as_ref());
+        active.filter(|router| !router.service.ends_with("@internal")).any(|router| router.entry_points.contains(entry_point) && router.rule.starts_with(&rule))
+    }
+
+    #[must_use]
+    pub fn serves(&self, file: &str, routes: &Routes) -> bool { self.issues(file, routes).is_some_and(|issues| issues.is_empty()) }
+
+    pub(super) fn issues(&self, file: &str, routes: &Routes) -> Option<Vec<ConfigurationIssue>> {
+        let loaded = self.services.get(&configuration_file(file)).and_then(|mark| mark.configuration.as_ref());
+        (loaded == revision_service(routes).ok()?.as_ref()).then(|| {
+            let middlewares = issues("middleware", &self.middlewares, &routes.middlewares, Middleware::eq);
+            let services = issues("service", &self.services, &routes.services, Service::is_loaded_as);
+            issues("router", &self.routers, &routes.routers, Router::is_loaded_as).chain(middlewares).chain(services).collect()
+        })
+    }
+
+    pub(super) fn upstreams_of(&self, routers: impl IntoIterator<Item: AsRef<str>>) -> impl Iterator<Item = SocketAddr> {
+        let services = routers.into_iter().filter_map(move |id| self.services.get(without_file_provider(&self.routers.get(id.as_ref())?.configuration.as_ref()?.service))?.configuration.as_ref());
+        services.flat_map(Service::upstreams)
+    }
+
+    pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ { self.services.values().filter_map(|service| service.configuration.as_ref()).flat_map(Service::upstreams) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [NAMES]
 
-fn from_files<'wire, D, T>(held: D) -> Result<BTreeMap<String, Loaded<T>>, D::Error>
+fn from_files<'wire, D, T>(deserializer: D) -> Result<BTreeMap<String, Loaded<T>>, D::Error>
 where
     D: Deserializer<'wire>,
     T: Deserialize<'wire>,
 {
-    let held = BTreeMap::<String, Loaded<T>>::deserialize(held)?;
-    Ok(held.into_iter().filter_map(|(id, loaded)| Some((id.strip_suffix("@file")?.to_owned(), loaded))).collect())
+    Ok(BTreeMap::<String, Loaded<T>>::deserialize(deserializer)?.into_iter().filter_map(|(id, loaded)| Some((id.strip_suffix("@file")?.to_owned(), loaded))).collect())
 }
 
-pub(super) fn local(name: &str) -> &str { name.strip_suffix("@file").unwrap_or(name) }
+pub(super) fn without_file_provider(name: &str) -> &str { name.strip_suffix("@file").unwrap_or(name) }
 
 // --- [REVISIONS]
 
-pub(super) fn document(file: &str) -> String { format!("{file}.yml") }
+pub(super) fn configuration_file(file: &str) -> String { format!("{file}.yml") }
 
-fn revision(routes: &Routes) -> Result<Option<Service>, RouteError> {
+fn revision_service(routes: &Routes) -> Result<Option<Service>, RouteError> {
     let mark = |file: Vec<u8>| Service::LoadBalancer { servers: vec![Server { url: hex::encode(Sha256::digest(file)) }], servers_transport: None };
     (*routes != Routes::default()).then(|| routes.render().map(mark)).transpose()
 }
 
-pub(super) fn marked(file: &str, routes: &Routes) -> Result<Option<Vec<u8>>, RouteError> {
-    let Some(mark) = revision(routes)? else { return Ok(None) };
-    let services = iter::chain(routes.services.clone(), [(document(file), mark)]).collect();
-    Routes { services, ..routes.clone() }.render().map(Some)
-}
-
-// --- [ROUTES]
-
-impl LoadedConfiguration {
-    #[must_use]
-    pub fn routes_host(&self, entry_point: &str, host: &str) -> bool {
-        let rule = host_rule(host);
-        let active = self.routers.values().filter(|router| router.error.is_empty()).filter_map(|router| router.stated.as_ref());
-        active.filter(|router| !router.service.ends_with("@internal")).any(|router| router.entry_points.contains(entry_point) && router.rule.starts_with(&rule))
-    }
-
-    #[must_use]
-    pub fn serves(&self, file: &str, routes: &Routes) -> bool { self.faults(file, routes).is_some_and(|faults| faults.is_empty()) }
-
-    pub(super) fn faults(&self, file: &str, routes: &Routes) -> Option<Vec<Fault>> {
-        let loaded = self.services.get(&document(file)).and_then(|mark| mark.stated.as_ref());
-        (loaded == revision(routes).ok()?.as_ref()).then(|| {
-            let middlewares = faults("middleware", &self.middlewares, &routes.middlewares, Middleware::eq);
-            let services = faults("service", &self.services, &routes.services, Service::is_loaded_as);
-            faults("router", &self.routers, &routes.routers, Router::is_loaded_as).chain(middlewares).chain(services).collect()
+pub(super) fn render_revision(file: &str, routes: &Routes) -> Result<Option<Vec<u8>>, RouteError> {
+    revision_service(routes)?
+        .map(|revision| {
+            let mut configuration = routes.clone();
+            drop(configuration.services.insert(configuration_file(file), revision));
+            configuration.render()
         })
-    }
-
-    // --- [UPSTREAMS]
-
-    pub(super) fn upstreams_of(&self, routers: impl IntoIterator<Item: AsRef<str>>) -> impl Iterator<Item = SocketAddr> {
-        let services = routers.into_iter().filter_map(move |id| self.services.get(local(&self.routers.get(id.as_ref())?.stated.as_ref()?.service))?.stated.as_ref());
-        services.flat_map(Service::upstreams)
-    }
-
-    pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ { self.services.values().filter_map(|service| service.stated.as_ref()).flat_map(Service::upstreams) }
+        .transpose()
 }
 
-fn faults<T>(kind: &str, loaded: &BTreeMap<String, Loaded<T>>, stated: &BTreeMap<String, T>, is_loaded_as: fn(&T, &T) -> bool) -> impl Iterator<Item = Fault> {
-    stated.iter().filter_map(move |(id, wanted)| {
-        let (is_refused, reason) = match loaded.get(id) {
-            Some(Loaded { error, .. }) if !error.is_empty() => (true, format!("{kind} {id}: {}", error.join(", "))),
-            Some(Loaded { stated: Some(held), .. }) if is_loaded_as(wanted, held) => return None,
-            Some(_) => (false, format!("another file states {kind} {id} in another way, and that one counts")),
-            None => (false, format!("{kind} {id} is absent")),
-        };
-        Some(Fault { is_refused, reason })
+// --- [COMPARISON]
+
+fn issues<T>(kind: &str, loaded: &BTreeMap<String, Loaded<T>>, expected: &BTreeMap<String, T>, is_loaded_as: fn(&T, &T) -> bool) -> impl Iterator<Item = ConfigurationIssue> {
+    expected.iter().filter_map(move |(id, wanted)| match loaded.get(id) {
+        Some(Loaded { errors, .. }) if !errors.is_empty() => Some(ConfigurationIssue::Rejected(format!("{kind} {id}: {}", errors.join(", ")))),
+        Some(Loaded { configuration: Some(active), .. }) if is_loaded_as(wanted, active) => None,
+        Some(_) => Some(ConfigurationIssue::Pending(format!("{kind} {id} loaded with a different configuration"))),
+        None => Some(ConfigurationIssue::Pending(format!("{kind} {id} is absent"))),
     })
 }
 
 impl Router {
     fn is_loaded_as(&self, held: &Self) -> bool {
-        let [wanted, chain] = [self, held].map(|router| router.middlewares.iter().map(|name| local(name)).collect::<Vec<_>>());
         (self.entry_points.is_empty() || self.entry_points == held.entry_points)
             && (self.priority == 0 || self.priority == held.priority)
             && (self.tls.is_none() || self.tls == held.tls)
-            && (&self.rule, local(&self.service)) == (&held.rule, local(&held.service))
-            && chain.ends_with(&wanted)
+            && (&self.rule, without_file_provider(&self.service)) == (&held.rule, without_file_provider(&held.service))
+            && held.middlewares.len() >= self.middlewares.len()
+            && held.middlewares.iter().rev().zip(self.middlewares.iter().rev()).all(|(active, expected)| without_file_provider(active) == without_file_provider(expected))
     }
 }
 
 impl Service {
     fn is_loaded_as(&self, held: &Self) -> bool {
-        let [wanted, serving] = [self, held].map(|Self::LoadBalancer { servers, servers_transport }| (servers, servers_transport.as_deref().map(local)));
+        let [wanted, serving] = [self, held].map(|Self::LoadBalancer { servers, servers_transport }| (servers, servers_transport.as_deref().map(without_file_provider)));
         wanted == serving
     }
 }

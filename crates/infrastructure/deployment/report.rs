@@ -1,7 +1,5 @@
-use core::error::Error;
-use core::num::NonZero;
-use std::collections::BTreeMap;
-use std::error::Report;
+use core::{error::Error, num::NonZero};
+use std::{collections::BTreeMap, error::Report};
 
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
@@ -10,17 +8,15 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 use serde_with::{DisplayFromStr, SerializeAs, serde_as};
 use zirbana::app::App;
-use zirbana::app::process::{Lifecycle, Ready, Supervision};
-use zirbana::app::source::Source;
-use zirbana::container::Container;
-use zirbana::daemon::Daemon;
+use zirbana::app::process::{Lifecycle, Ready};
+use zirbana::daemon::{Daemon, Supervision};
 use zirbana::environment::{Backups, Environment};
-use zirbana::errors::grouped;
-use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana::route::Addressed;
+use zirbana::{app::source::Source, container::Container};
+use zirbana::{errors::grouped, hosting::ServiceKind};
 use zirbana_docker::projects::Observation;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Routing, ServiceEngine, interface, major, ports};
@@ -29,9 +25,8 @@ use zirbana_placement::network::Routes;
 use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::resources::{Resources, Run, runs};
-use zirbana_placement::scheduling::Choice;
-use zirbana_placement::selection::Selection;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ServicePlacement, Share, ShareKind};
+use zirbana_placement::{scheduling::Choice, selection::Selection};
 use zirbana_postgres::installation::POOLER;
 use zirbana_provisioning::graph::Graph;
 use zirbana_registry::PinnedImage;
@@ -39,15 +34,11 @@ use zirbana_service_manager::supervision::{Restart, Start};
 use zirbana_state::records::Fingerprint;
 
 use self::local::observed;
-use crate::DeploymentError;
-use crate::accounts::credentials::app_variable;
 use crate::application::image::{Builds, Planned};
 use crate::continuity::Coverage;
 use crate::disclosure::{Kept, Withheld};
-use crate::inventory::Inventory;
-use crate::services::postgres::queues;
-use crate::services::postgres::schemas::SchemaInputs;
-use crate::services::readiness;
+use crate::{DeploymentError, accounts::credentials::app_variable};
+use crate::{inventory::Inventory, services::postgres::queues, services::postgres::schemas::SchemaInputs, services::readiness};
 
 // --- [MODULES] -------------------------------------------------------------------------
 

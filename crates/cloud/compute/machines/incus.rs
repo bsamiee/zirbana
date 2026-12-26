@@ -1,12 +1,10 @@
-use core::future::ready;
-use core::net::IpAddr;
+use core::{future::ready, net::IpAddr};
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
 use futures::future::{OptionFuture, join};
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use reqwest::{Method, Url};
@@ -17,9 +15,8 @@ use zirbana_accounts::incus::{Endpoint, Project, Row, snapshots};
 use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Submission, Supplier};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, Size};
-use crate::disks::check_exclusive;
-use crate::disks::incus::launch_source;
 use crate::hardware::{Hardware, architecture};
+use crate::{disks::check_exclusive, disks::incus::launch_source};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -124,8 +121,6 @@ pub(crate) struct Task {
     pub(crate) resources: Option<BTreeMap<String, Vec<String>>>,
 }
 
-// --- [SNAPSHOTS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InstanceSnapshot {
     pub instance: String,
@@ -228,7 +223,7 @@ impl Kind<Project> for Machine {
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let launch = request.launch::<Launch>(PROVIDER)?;
         request.boot.kind.is_none().ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the storage pool fixes the kind of a disk")))?;
-        let network = request.joins(PROVIDER, launch.network.as_deref(), |network| &network.network)?;
+        let network = request.resolve_network_reference(PROVIDER, launch.network.as_deref(), |network| &network.network)?;
         let limits = limits(request.size)?;
         let body = async {
             let held = project.client.read::<Vec<Profile>>(&["profiles"], &[("recursion", "1")]);

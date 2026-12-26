@@ -1,6 +1,4 @@
-use core::error::Error;
-use core::iter;
-use core::time::Duration;
+use core::{error::Error, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -13,11 +11,10 @@ use zirbana_virtual_networks::resources::{IngressRule, NextHop, Resource, State}
 use zirbana_virtual_networks::topology::{NetworkSpec, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
-use crate::cloud::{connected, started};
+use crate::RECONCILE_TIMEOUT;
+use crate::ec2::{account, account_at};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-const SETTLES: Duration = Duration::from_secs(30);
 
 fn network(range: &str, subnet: &str, peers: &[&str]) -> Result<NetworkSpec, ipnet::AddrParseError> {
     let held = SubnetSpec { location: Some("us-west-2a".to_owned()), machines: BTreeSet::from([format!("machine in {subnet}")]), ..SubnetSpec::default() };
@@ -53,7 +50,7 @@ impl Cloud for Refusing {
 
 #[tokio::test]
 async fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> Result<(), Box<dyn Error>> {
-    let account = started().await?;
+    let account = account().await?;
     let networks = Arc::new(account) as Arc<dyn Networks>;
     let declared = |peers: &[&str], ingress: Option<BTreeSet<IngressRule>>| -> Result<Topology, Box<dyn Error>> {
         let shop = NetworkSpec { ingress, ..network("10.20.0.0/16", "10.20.1.0/24", peers)? };
@@ -61,7 +58,7 @@ async fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> R
         Ok(Topology::new([("shop".to_owned(), Arc::clone(&networks), shop), ("warehouse".to_owned(), Arc::clone(&networks), warehouse)], BTreeMap::new())?)
     };
     let peered = declared(&["warehouse"], None)?;
-    let observed = peered.reconcile(None, SETTLES).await?;
+    let observed = peered.reconcile(None, RECONCILE_TIMEOUT).await?;
     let of = |part, network: &str| ResourceKey { part, network: network.to_owned() };
     let [opened, accepted] = [("shop", "warehouse"), ("warehouse", "shop")].map(|(network, peer)| observed.get(&of(Part::Peering(peer.to_owned()), network)));
     let (opened, accepted) = opened.zip(accepted).ok_or("a network has no peering")?;
@@ -77,9 +74,9 @@ async fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> R
     }
 
     let public = declared(&["warehouse"], Some(BTreeSet::new()))?;
-    public.reconcile(Some(&peered), SETTLES).await?;
+    public.reconcile(Some(&peered), RECONCILE_TIMEOUT).await?;
     let apart = declared(&[], Some(BTreeSet::new()))?;
-    let settled = apart.reconcile(Some(&public), SETTLES).await?;
+    let settled = apart.reconcile(Some(&public), RECONCILE_TIMEOUT).await?;
     assert_eq!(apart.changes("shop", &settled)?, [], "the subnet reaches the internet through the main table once its own is gone");
     let left = networks.discover().try_filter(|found| core::future::ready(found.owner.is_some())).map_ok(|found| found.observed).try_collect::<Vec<_>>().await?;
     assert!(left.iter().all(|held| matches!(held, Resource::Network(_) | Resource::Subnet(_) | Resource::Firewall(_))), "the peering leaves with its routes: {left:?}");
@@ -90,13 +87,13 @@ async fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> R
 #[test]
 fn a_peering_that_fails_tells_its_reason_and_stands_in_no_removal() -> Outcome {
     online(Refusing(Moto::ec2(cloud()?)), async |internet| {
-        let networks = Arc::new(connected(&internet.address).await) as Arc<dyn Networks>;
+        let networks = Arc::new(account_at(&internet.address).await) as Arc<dyn Networks>;
         let specs = [("shop", network("10.20.0.0/16", "10.20.1.0/24", &["warehouse"])?), ("warehouse", network("10.30.0.0/16", "10.30.1.0/24", &[])?)];
         let peered = Topology::new(specs.map(|(name, spec)| (name.to_owned(), Arc::clone(&networks), spec)), BTreeMap::new())?;
-        let refused = peered.reconcile(None, SETTLES).await.err().ok_or("a failed peering settles")?;
+        let refused = peered.reconcile(None, RECONCILE_TIMEOUT).await.err().ok_or("a failed peering settles")?;
         let causes = iter::successors(Some(&refused as &(dyn Error + 'static)), |&cause| cause.source()).map(ToString::to_string).collect::<Vec<_>>();
         assert!(causes.iter().any(|cause| cause.contains("peering with shop of warehouse: Pending Acceptance by")), "the refusal holds the status message of the provider: {causes:?}");
-        Topology::new([], BTreeMap::new())?.reconcile(Some(&peered), SETTLES).await?;
+        Topology::new([], BTreeMap::new())?.reconcile(Some(&peered), RECONCILE_TIMEOUT).await?;
         let left = networks.discover().try_filter(|found| core::future::ready(found.owner.is_some())).try_collect::<Vec<_>>().await?;
         assert_eq!(left, [], "both networks leave while the failed peering is still listed");
         Ok(())

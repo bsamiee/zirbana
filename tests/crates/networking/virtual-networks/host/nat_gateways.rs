@@ -1,24 +1,20 @@
 use core::net::Ipv4Addr;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use aws_sdk_ec2::Client;
-use aws_sdk_ec2::types::DomainType;
+use aws_sdk_ec2::{Client, types::DomainType};
 use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts_tests::{Moto, Outcome, converges, keeps_the_contract, online};
 use zirbana_docker_tests::cloud;
-use zirbana_virtual_networks::resources::{IngressRule, NatGateway, NextHop, Protocol, TimeoutSeconds, Translation};
+use zirbana_virtual_networks::resources::{IngressRule, NatGateway, NatGatewayRequest, NextHop, Protocol, TimeoutSeconds};
 use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
-use crate::cloud::connected;
+use crate::{RECONCILE_TIMEOUT, ec2::account_at};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-const SETTLES: Duration = Duration::from_secs(30);
 
 async fn reserved(client: &Client) -> Outcome<(String, Ipv4Addr)> {
     let address = client.allocate_address().domain(DomainType::Vpc).send().await?;
@@ -30,7 +26,7 @@ async fn reserved(client: &Client) -> Outcome<(String, Ipv4Addr)> {
 #[test]
 fn a_nat_gateway_keeps_the_contract_and_leaves_with_the_elastic_ip_reserved_for_it_alone() -> Outcome {
     online(Moto::ec2(cloud()?), async |internet| {
-        let account = connected(&internet.address).await;
+        let account = account_at(&internet.address).await;
         let client = Client::new(account.config());
         let beside_another = async || {
             let network = client.create_vpc().cidr_block("10.20.0.0/16").send().await?.vpc.and_then(|vpc| vpc.vpc_id).ok_or("the network has no ID")?;
@@ -40,7 +36,7 @@ fn a_nat_gateway_keeps_the_contract_and_leaves_with_the_elastic_ip_reserved_for_
             Outcome::Ok((network, subnet, BTreeSet::from([stated])))
         };
         for is_stated in [false, true] {
-            keeps_the_contract::<NatGateway, _>(internet, &account, &beside_another, |(network, subnet, stated)| Translation {
+            keeps_the_contract::<NatGateway, _>(internet, &account, &beside_another, |(network, subnet, stated)| NatGatewayRequest {
                 network,
                 subnet,
                 size: None,
@@ -57,7 +53,7 @@ fn a_nat_gateway_keeps_the_contract_and_leaves_with_the_elastic_ip_reserved_for_
 #[test]
 fn private_subnets_reach_out_through_their_uplink_and_take_ipv6_ranges_across_a_cut_at_any_write() -> Outcome {
     online(Moto::ec2(cloud()?), async |internet| {
-        let account = connected(&internet.address).await;
+        let account = account_at(&internet.address).await;
         let (client, networks) = (Client::new(account.config()), Arc::new(account) as Arc<dyn Networks>);
         let (uplink, private) = ("10.20.0.0/24".parse::<IpNet>()?, "10.20.1.0/24".parse::<IpNet>()?);
         let subnet = |nat| SubnetSpec { location: Some("us-west-2a".to_owned()), ipv6: true, nat, ..SubnetSpec::default() };
@@ -84,14 +80,14 @@ fn private_subnets_reach_out_through_their_uplink_and_take_ipv6_ranges_across_a_
             assert_eq!(world, (Vec::new(), vec![vec![(0, 64)], vec![(1, 64)]], vec![("0.0.0.0/0".parse()?, true)], 1));
             Ok(world)
         };
-        converges(internet, async || Ok(()), async |()| Ok(declared.reconcile(None, SETTLES).await.map(drop)?), left).await?;
-        let built = async || Ok(declared.reconcile(None, SETTLES).await.map(drop)?);
+        converges(internet, async || Ok(()), async |()| Ok(declared.reconcile(None, RECONCILE_TIMEOUT).await.map(drop)?), left).await?;
+        let built = async || Ok(declared.reconcile(None, RECONCILE_TIMEOUT).await.map(drop)?);
         let nothing = Topology::new([], BTreeMap::new())?;
         let gone = async |(): &()| {
             let world = (declared.observe(declared.keys()).await?, client.describe_addresses().send().await?.addresses().len());
             assert_eq!(world, (Observed::default(), 0), "the gateway leaves with its Elastic IP");
             Ok(world)
         };
-        converges(internet, built, async |()| Ok(nothing.reconcile(Some(&declared), SETTLES).await.map(drop)?), gone).await
+        converges(internet, built, async |()| Ok(nothing.reconcile(Some(&declared), RECONCILE_TIMEOUT).await.map(drop)?), gone).await
     })
 }

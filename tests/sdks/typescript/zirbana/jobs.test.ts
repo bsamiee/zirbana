@@ -4,14 +4,14 @@ import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { inspect } from 'node:util';
 import { Engine } from 'zirbana/engine';
-import { send, signal, subscribe, work, type Job, type Outcome, type SubscribeOptions } from 'zirbana/jobs';
+import { send, signal, subscribe, work, type Outcome, type SubscribeOptions } from 'zirbana/jobs';
 import { protocol } from '../../../../sdks/typescript/zirbana/protocol.ts';
 import contract from '../../jobs.json' with { type: 'json' };
-import { asked, delivered, exchanged, outcomes, played, queue, quiet, replied, scripted, type Exchange } from './exchange.ts';
+import { asked, delivery, outcomes, queue, replied, runWorker, scriptEngine, SHUTDOWN, workflow, type Exchange } from './exchange.ts';
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-interface Row extends Exchange {
+interface Scenario extends Exchange {
     readonly name: string;
     readonly reasons?: readonly string[] | undefined;
     readonly effects?: readonly string[] | undefined;
@@ -19,68 +19,69 @@ interface Row extends Exchange {
     readonly fails?: boolean | undefined;
 }
 
-type Word =
+type Instruction =
     | 'stop' | 'fail' | 'hold' | 'absorb'
-    | { readonly step: string; readonly returns?: unknown; readonly fails?: boolean; readonly asks?: readonly Word[] }
+    | { readonly step: string; readonly returns?: unknown; readonly fails?: boolean; readonly asks?: readonly Instruction[] }
     | { readonly sleep: string }
     | { readonly wait: string; readonly timeout: string }
     | { readonly answers: 'postponed' | 'rejected' | 'explained' };
 
-const settled = (answer: unknown) => {
+const TIMEOUT = { timeout: 10_000 };
+const SCENARIOS: readonly Scenario[] = [...contract.served, ...contract.faulted, ...contract.asked];
+const fail = (): never => { throw new RangeError(contract.failure); };
+
+const expectedReply = (answer: unknown) => {
     const { outcome, failed, ...lease } = { ...answer as { readonly outcome?: keyof typeof outcomes; readonly failed?: { readonly reason: 'failed' | 'refused' } } };
     if (failed !== undefined) return { failed: { ...failed, reason: outcomes[failed.reason].retry.reason } };
     return outcome === undefined ? answer : { complete: { ...lease, outcome: outcomes[outcome] } };
 };
 
-const rows: readonly Row[] = [...contract.served, ...contract.faulted, ...contract.asked];
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [CONTRACT]
 
-await Promise.all(rows.map(({ name, reasons = [], effects = [], results = [], fails = false, ...exchange }) => test(name, { timeout: 10_000 }, async (context) => {
+await Promise.all(SCENARIOS.map(({ name, reasons = [], effects = [], results = [], fails = false, ...exchange }) => test(name, TIMEOUT, async (context) => {
     const report = context.mock.method(console, 'error', () => null);
     const observed: { readonly reasons: unknown[]; readonly effects: string[]; readonly results: unknown[]; readonly raised: unknown[] } = { reasons: [], effects: [], results: [], raised: [] };
-    const fail = (): never => { throw new RangeError(contract.failure); };
-    const follow = async (word: Word, job: Job, over: AbortSignal, stop: AbortController): Promise<Outcome | undefined> => {
-        if (word === 'stop') stop.abort();
-        else if (word === 'fail') fail();
-        else if (typeof word === 'string') {
-            if (!over.aborted) await once(over, 'abort');
-            observed.reasons.push(over.reason);
-            if (word === 'hold') over.throwIfAborted();
-        } else if ('step' in word) {
-            observed.results.push(await job.step(word.step, async () => {
-                observed.effects.push(word.step);
-                await Array.fromAsync(word.asks ?? [], (inner) => follow(inner, job, over, stop));
-                return word.fails === true ? fail() : word.returns;
-            }));
-        } else if ('sleep' in word) await job.sleep(word.sleep);
-        else if ('wait' in word) observed.results.push(await job.wait(word.wait, { timeout: word.timeout }));
-        else return outcomes[word.answers];
-        return undefined;
-    };
-    const { failure, answers } = await exchanged(context, exchange, async (job, over, { stop }) => {
-        const words = (job.payload as readonly (readonly Word[])[])[job.attempt - 1] ?? [];
+    const { failure, answers } = await runWorker(context, exchange, async (job, over, { stop }) => {
+        const follow = async (instruction: Instruction): Promise<Outcome | undefined> => {
+            if (instruction === 'stop') stop.abort();
+            else if (instruction === 'fail') fail();
+            else if (typeof instruction === 'string') {
+                if (!over.aborted) await once(over, 'abort');
+                observed.reasons.push(over.reason);
+                if (instruction === 'hold') over.throwIfAborted();
+            } else if ('step' in instruction) {
+                observed.results.push(await job.step(instruction.step, async () => {
+                    observed.effects.push(instruction.step);
+                    await Array.fromAsync(instruction.asks ?? [], follow);
+                    return instruction.fails === true ? fail() : instruction.returns;
+                }));
+            } else if ('sleep' in instruction) await job.sleep(instruction.sleep);
+            else if ('wait' in instruction) observed.results.push(await job.wait(instruction.wait, { timeout: instruction.timeout }));
+            else return outcomes[instruction.answers];
+            return undefined;
+        };
+        const instructions = (job.payload as readonly (readonly Instruction[])[])[job.attempt - 1] ?? [];
         try {
-            return (await Array.fromAsync(words, (word) => follow(word, job, over, stop))).at(-1);
+            return (await Array.fromAsync(instructions, follow)).at(-1);
         } catch (error) {
             if (Error.isError(error)) observed.raised.push(error);
             throw error;
         }
     });
-    const expected = exchange.turns.map(({ worker }) => worker.map((answer) => settled(answer))).filter((worker) => worker.length > 0);
+    const expected = exchange.turns.map(({ worker }) => worker.map((answer) => expectedReply(answer))).filter((worker) => worker.length > 0);
     assert.deepEqual(answers.map((turn) => new Set(turn)), [[{ protocol, ...contract.opening }], ...expected].map((turn) => new Set<unknown>(turn)));
     const reported = report.mock.calls.flatMap((call) => call.arguments).filter((part) => Error.isError(part));
     assert.deepEqual({ ...observed, raised: reported, fails: failure instanceof Error }, { reasons, effects, results, raised: observed.raised, fails }, String(failure));
 })));
 
-// --- [ENDS]
+// --- [SHUTDOWN]
 
-await test('work settles after the cleanup of a handler whose engine has gone', { timeout: 10_000 }, async (context) => {
+await test('work settles after the cleanup of a handler whose engine has gone', TIMEOUT, async (context) => {
     let cleaned = false;
-    const exchange = { turns: [{ engine: [], raw: delivered('null').toString('latin1'), worker: [] }], status: 3 };
-    const { failure } = await exchanged(context, exchange, async (_job, over, { closed }) => {
+    const exchange = { turns: [{ engine: [], raw: delivery('null').toString('latin1'), worker: [] }], status: 3 };
+    const { failure } = await runWorker(context, exchange, async (_job, over, { closed }) => {
         await once(over, 'abort');
         await closed;
         await setImmediate();
@@ -90,8 +91,8 @@ await test('work settles after the cleanup of a handler whose engine has gone', 
     assert.ok(cleaned);
 });
 
-await test('a worker names the line that ended it, and a queue whose engine cannot start', { timeout: 10_000 }, async (context) => {
-    const { failure } = await exchanged(context, { turns: [{ engine: [{ greeting: 'hello' }], worker: [] }], status: null }, () => 'failed');
+await test('a worker names the line that ended it, and a queue whose engine cannot start', TIMEOUT, async (context) => {
+    const { failure } = await runWorker(context, { turns: [{ engine: [{ greeting: 'hello' }], worker: [] }], status: null }, () => 'failed');
     assert.match(String(failure), /worker of uploads stopped: The engine wrote \{ greeting: 'hello' \}/u);
     const unstarted = work(queue, () => 'failed', { engine: new Engine({ executable: '/absent' }), signal: new AbortController().signal });
     await assert.rejects(unstarted, (error: unknown) => /worker of uploads could not start[^]*spawn \/absent ENOENT/u.test(inspect(error)));
@@ -99,9 +100,9 @@ await test('a worker names the line that ended it, and a queue whose engine cann
 
 // --- [WORKFLOWS]
 
-await test('each call is asked for as the handler makes it, and the end of the job waits for all of them', { timeout: 10_000 }, async (context) => {
+await test('each call is asked for as the handler makes it, and the end of the job waits for all of them', TIMEOUT, async (context) => {
     const paid = new Date(0);
-    const { answers } = await exchanged(context, played(
+    const { answers } = await runWorker(context, workflow(
         { engine: [], worker: [null, null, null] },
         { engine: [replied('recorded', {})], worker: [null, null] },
         { engine: [replied('recorded', { request: 5 })], worker: [null] },
@@ -122,14 +123,14 @@ await test('each call is asked for as the handler makes it, and the end of the j
     ].map((turn) => new Set<unknown>(turn)));
 });
 
-await test('a step that fails leaves the one beside it time to be recorded', { timeout: 10_000 }, async (context) => {
+await test('a step that fails leaves the one beside it time to be recorded', TIMEOUT, async (context) => {
     context.mock.method(console, 'error', () => null);
-    const { answers } = await exchanged(context, played(
+    const { answers } = await runWorker(context, workflow(
         { engine: [], worker: [null, null] },
         { engine: [replied('recorded', {}), replied('recorded', { request: 2 })], worker: [null, null] },
         { engine: [replied('recorded', { request: 2, result: null })], worker: [null] },
     ), async ({ step }) => {
-        await Promise.all([step('charge', () => { throw new RangeError(contract.failure); }), step('mail', () => setImmediate())]);
+        await Promise.all([step('charge', fail), step('mail', () => setImmediate())]);
     });
     assert.deepEqual(answers.slice(2), [
         [replied('failed', { reason: contract.failure }), asked('step', 'mail', { request: 2, result: null })],
@@ -137,17 +138,17 @@ await test('a step that fails leaves the one beside it time to be recorded', { t
     ]);
 });
 
-await test('a handler that passes over a failed step, or answers something of its own, leaves the verdict to the engine', { timeout: 10_000 }, async (context) => {
-    const { answers } = await exchanged(context, played({ engine: [], worker: [null] }, { engine: [replied('recorded', {})], worker: [null, null] }), async ({ step }) => {
-        await step('charge', () => { throw new RangeError(contract.failure); }).catch(() => null);
+await test('a handler that passes over a failed step, or answers something of its own, leaves the verdict to the engine', TIMEOUT, async (context) => {
+    const { answers } = await runWorker(context, workflow({ engine: [], worker: [null] }, { engine: [replied('recorded', {})], worker: [null, null] }), async ({ step }) => {
+        await step('charge', fail).catch(() => null);
         return { status: 200 } as never;
     });
     assert.deepEqual(answers.at(-1), [replied('failed', { reason: contract.failure }), { complete: { id: 'a', delivery: 'a1', outcome: 'completed' } }]);
 });
 
-await test('a suspended handler reaches no catch, and its signal tells it to let go', { timeout: 10_000 }, async (context) => {
+await test('a suspended handler reaches no catch, and its signal tells it to let go', TIMEOUT, async (context) => {
     const reached: unknown[] = [];
-    await exchanged(context, played({ engine: [], worker: [null] }, { engine: [{ cancel: { id: 'a', delivery: 'a1', attempt: 1, reason: 'suspended' } }], worker: [] }), async (job, over) => {
+    await runWorker(context, workflow({ engine: [], worker: [null] }, { engine: [{ cancel: { id: 'a', delivery: 'a1', attempt: 1, reason: 'suspended' } }], worker: [] }), async (job, over) => {
         over.addEventListener('abort', () => { reached.push(over.reason); });
         reached.push(await job.sleep('1h').catch(() => 'caught'));
     });
@@ -156,11 +157,11 @@ await test('a suspended handler reaches no catch, and its signal tells it to let
 
 // --- [STREAMS]
 
-await test('a consumer of a stream reads with the group of its app, and a record prints without its headers and payload', { timeout: 10_000 }, async (context) => {
-    const { role: _, store: __, ...stream } = { ...queue, app: 'media' };
+await test('a consumer of a stream reads with the group of its app, and a record prints without its headers and payload', TIMEOUT, async (context) => {
+    const stream = { name: queue.name, url: queue.url, poolUrl: queue.poolUrl, app: 'media' };
     const record = { id: 'a', delivery: 'a1', attempt: 1, enqueued: '2026-12-24T08:00:01Z', position: 12, headers: { token: 'x' }, payload: { card: '4242' } };
     await Promise.all(([[12, { at: 12 }], ['end', 'end'], [undefined, undefined]] as const).map(([from, sent]) => context.test(String(from), async (row) => {
-        const { path, answers } = await scripted(row, { turns: [{ engine: [{ work: record }], worker: [null] }, quiet] });
+        const { path, answers } = await scriptEngine(row, { turns: [{ engine: [{ work: record }], worker: [null] }, SHUTDOWN] });
         const printed: string[] = [];
         const given: SubscribeOptions = { engine: new Engine({ directory: path, executable: process.execPath }), signal: new AbortController().signal, from, grace: '20s' };
         await subscribe(stream, 'thumbnails', (job) => { printed.push(inspect(job), JSON.stringify(job)); }, given);
@@ -173,7 +174,7 @@ await test('a consumer of a stream reads with the group of its app, and a record
 
 // --- [SENDS]
 
-await test('a send and a signal reach every shape of a transaction as one statement', { timeout: 10_000 }, async () => {
+await test('a send and a signal reach every shape of a transaction as one statement', TIMEOUT, async () => {
     const statements: unknown[][] = [];
     const answered = (...statement: unknown[]) => {
         statements.push(statement);
@@ -193,11 +194,11 @@ await test('a send and a signal reach every shape of a transaction as one statem
 
 // --- [PAYLOADS]
 
-await test('a number reaches the handler exactly, and one that cannot be sent exactly is refused before the transaction', { timeout: 10_000 }, async (context) => {
+await test('a number reaches the handler exactly, and one that cannot be sent exactly is refused before the transaction', TIMEOUT, async (context) => {
     const huge = 10n ** 310n;
     const payload = `[9007199254740993,{"ids":[9007199254740992,-9007199254740992,-9007199254740993,${huge},-${huge}],"quoted":"9007199254740993"},9007199254740991,-9007199254740991,-0,0.25,1e20,9007199254740992.0]`;
     const observed: unknown[] = [];
-    await exchanged(context, { turns: [{ engine: [], raw: delivered(payload).toString('latin1'), worker: [null] }, quiet] }, (job) => { observed.push(job.payload); });
+    await runWorker(context, { turns: [{ engine: [], raw: delivery(payload).toString('latin1'), worker: [null] }, SHUTDOWN] }, (job) => { observed.push(job.payload); });
     assert.deepEqual(observed, [[
         9_007_199_254_740_993n,
         { ids: [9_007_199_254_740_992n, -9_007_199_254_740_992n, -9_007_199_254_740_993n, huge, -huge], quoted: '9007199254740993' },
@@ -209,9 +210,9 @@ await test('a number reaches the handler exactly, and one that cannot be sent ex
     assert.equal(query.mock.callCount(), 0);
 });
 
-await test('a delivery reaches its handler whole wherever reads cut its line', { timeout: 10_000 }, async (context) => {
+await test('a delivery reaches its handler whole wherever reads cut its line', TIMEOUT, async (context) => {
     const payload = '{"title":"one\u2028two\u2029three 𐍈","lines":["a\\r\\nb",null,true,{"\u2028":[]}]}';
-    const line = (attempt: number, padding = '') => delivered(padding + payload, attempt, '{"𐍈":"north\u2028south\u2029"}');
+    const line = (attempt: number, padding = '') => delivery(padding + payload, attempt, '{"𐍈":"north\u2028south\u2029"}');
     const cuts = Array.from(line(1000), (_, cut) => ({ cut, bytes: line(1000 + cut) }));
     const lines = [...cuts, { cut: 0, bytes: line(1000 + cuts.length, ' '.repeat(2 ** 18)) }];
     const observed: unknown[] = [];
@@ -220,7 +221,7 @@ await test('a delivery reaches its handler whole wherever reads cut its line', {
         const raw = Buffer.concat([bytes.subarray(cut), ...(next === undefined ? [] : [next.bytes.subarray(0, next.cut)])]);
         return { engine: [], raw: raw.toString('latin1'), worker: [null] };
     });
-    const { failure } = await exchanged(context, { turns: [...turns, quiet] }, ({ attempt, headers, payload: received }) => { observed.push({ attempt, headers, received }); });
+    const { failure } = await runWorker(context, { turns: [...turns, SHUTDOWN] }, ({ attempt, headers, payload: received }) => { observed.push({ attempt, headers, received }); });
     assert.ifError(failure);
     assert.deepEqual(observed, lines.map((_, index) => ({
         attempt: 1000 + index,

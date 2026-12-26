@@ -9450,8 +9450,6 @@ dependencies = [
  "clap",
  "fs-err",
  "itertools 0.16.0",
- "serde_json",
- "serde_path_to_error",
  "zirbana",
  "zirbana-bindings",
  "zirbana-configuration",
@@ -10365,7 +10363,6 @@ dependencies = [
  "jiff 1.1.1",
  "jsonrpsee-types",
  "proptest",
- "rstest",
  "rustix",
  "serde",
  "serde_json",
@@ -10485,7 +10482,6 @@ name = "zirbana-mcp"
 version = "0.0.0"
 dependencies = [
  "clap",
- "derive_more",
  "fs-err",
  "futures",
  "itertools 0.16.0",

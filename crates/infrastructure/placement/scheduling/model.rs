@@ -1,6 +1,4 @@
-use core::net::Ipv4Addr;
-use core::num::NonZero;
-use core::ops::RangeInclusive;
+use core::{iter, net::Ipv4Addr, num::NonZero, ops::RangeInclusive};
 use std::collections::BTreeMap;
 
 use itertools::{Either, Itertools};
@@ -10,11 +8,11 @@ use strum::VariantArray;
 use zirbana::errors::{Site, Subject, grouped};
 use zirbana::reference::{Address, Id, Kind};
 
-use super::evidence::{Evidence, Limits, Price, Resource};
+use super::inventory::{Evidence, Limits, Price, Resource};
 use super::solver::{Search, assign};
 use super::workloads::{Demand, Prerequisite, Workloads};
 use crate::PlanError;
-use crate::errors::{PlacementConflict, none};
+use crate::errors::{PlacementConflict, require_empty};
 use crate::network::Routes;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -26,21 +24,25 @@ pub(super) struct Eligible<'model> {
 }
 
 impl<'model> Eligible<'model> {
-    fn total(&self) -> usize { self.active.values().map(RangeInclusive::end).sum() }
+    fn capacity(&self) -> usize { self.active.values().map(RangeInclusive::end).sum() }
 
-    pub(super) fn least(&self, machine: &Id<{ Kind::Machine }>, copies: &RangeInclusive<usize>) -> usize {
-        let declared = self.demand.machines.get(machine).map_or(0, |declared| *declared.end());
-        (self.demand.copies + copies.end()).saturating_sub(self.total()).min(declared).max(*copies.start())
+    pub(super) fn bounds(&self) -> impl Iterator<Item = (&'model Id<{ Kind::Machine }>, RangeInclusive<usize>)> {
+        let capacity = self.capacity();
+        self.active.iter().map(move |(&machine, copies)| {
+            let declared = self.demand.machines.get(machine).map_or(0, |declared| *declared.end());
+            let minimum = (self.demand.copies + copies.end()).saturating_sub(capacity).min(declared).max(*copies.start());
+            (machine, minimum..=*copies.end())
+        })
     }
 
     fn certain(&self) -> impl Iterator<Item = (&'model Demand, &'model Id<{ Kind::Machine }>, usize)> {
-        self.active.iter().map(|(&machine, copies)| (self.demand, machine, self.least(machine, copies))).filter(|(.., copies)| *copies > 0)
+        self.bounds().map(|(machine, copies)| (self.demand, machine, *copies.start())).filter(|(.., copies)| *copies > 0)
     }
 
     fn is_settled(&self) -> bool { self.certain().map(|(.., copies)| copies).sum::<usize>() == self.demand.copies }
 
     fn refusals(&self) -> impl Iterator<Item = PlacementConflict> {
-        let (copies, assigned) = (self.demand.copies, self.total());
+        let (copies, assigned) = (self.demand.copies, self.capacity());
         let count = (assigned < copies).then(|| PlacementConflict::Count { workload: self.demand.workload.clone(), copies, assigned });
         self.omitted.values().filter(move |(required, _)| *required || assigned < copies).map(|(_, reason)| reason.clone()).dedup().chain(count)
     }
@@ -160,13 +162,14 @@ impl<'model> Model<'model> {
 
     fn conflicts(&self) -> Vec<PlacementConflict> { self.overcommitted(self.placed()).into_iter().chain(self.misplaced()).chain(self.parted()).collect() }
 
-    pub(super) fn admit(&self) -> Result<(), PlanError> { none(self.conflicts()).map_err(PlanError::Conflicts) }
+    pub(super) fn admit(&self) -> Result<(), PlanError> { require_empty(self.conflicts()).map_err(PlanError::Conflicts) }
 
     fn eligible(&self, demand: &'model Demand, machine: &'model Id<{ Kind::Machine }>, copies: &RangeInclusive<usize>) -> Result<RangeInclusive<usize>, PlacementConflict> {
         self.suitable(demand, machine)?;
         let fits = self.room(machine).filter_map(|(limits, resource, room)| room.checked_div(demand.amount(limits, resource)));
         let most = fits.min().map_or(*copies.end(), |fits| usize::try_from(fits).unwrap_or(usize::MAX).min(*copies.end()));
-        self.unreachable(demand, machine).chain(self.overcommitted([(demand, machine, (*copies.start()).max(1))])).next().map_or_else(|| Ok(*copies.start()..=most), Err)
+        let conflict = self.unreachable(demand, machine).next().or_else(|| self.crowded(machine, &[(demand, (*copies.start()).max(1))]).next()).or_else(|| self.charged(iter::once(machine)).next());
+        conflict.map_or_else(|| Ok(*copies.start()..=most), Err)
     }
 
     pub(super) fn choice(&self, demand: &'model Demand) -> Eligible<'model> {
@@ -178,9 +181,10 @@ impl<'model> Model<'model> {
     }
 
     fn assigned(&self, placed: impl IntoIterator<Item = (&'model Demand, &'model Id<{ Kind::Machine }>, usize)>) -> Workloads {
+        let Workloads { requested, held, prerequisites } = self.workloads;
         let hosts = grouped::<_, _, Vec<_>>(placed.into_iter().map(|(demand, machine, copies)| (&demand.workload, [(machine.clone(), copies)])));
-        let requested = self.workloads.requested.iter().map(|(workload, demand)| (workload.clone(), demand.clone().assigned(hosts.get(workload).into_iter().flatten().cloned())));
-        Workloads { requested: requested.collect(), ..self.workloads.clone() }
+        let requested = requested.iter().map(|(workload, demand)| (workload.clone(), demand.clone().assigned(hosts.get(workload).into_iter().flatten().cloned())));
+        Workloads { requested: requested.collect(), held: held.clone(), prerequisites: prerequisites.clone() }
     }
 
     fn shortages(&self, choices: &[Eligible<'model>], options: &mut SolveOptions) -> Vec<PlacementConflict> {
@@ -193,7 +197,7 @@ impl<'model> Model<'model> {
     pub(super) fn solve(&self, search: Search, options: &mut SolveOptions) -> Result<(Workloads, Option<TerminationReason>), PlanError> {
         let choices = self.workloads.requested.values().map(|demand| self.choice(demand)).collect_vec();
         let certain = choices.iter().flat_map(Eligible::certain).collect_vec();
-        none(choices.iter().flat_map(Eligible::refusals).chain(self.overcommitted(certain.iter().copied())).chain(self.parted())).map_err(PlanError::Conflicts)?;
+        require_empty(choices.iter().flat_map(Eligible::refusals).chain(self.overcommitted(certain.iter().copied())).chain(self.parted())).map_err(PlanError::Conflicts)?;
         let settled = choices.iter().all(Eligible::is_settled).then_some((certain, None));
         let solved = settled.map_or_else(|| assign(self, &choices, search, options), Ok);
         let (placed, termination) = solved.map_err(|error| match error {

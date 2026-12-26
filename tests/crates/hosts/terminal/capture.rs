@@ -1,8 +1,6 @@
 use core::num::NonZero;
 
-use proptest::collection::vec;
-use proptest::prelude::*;
-use proptest::property_test;
+use proptest::{collection::vec, prop_assert, prop_assert_eq, property_test};
 use zirbana_terminal::capture::{Capture, Contents};
 
 // --- [TESTS] ---------------------------------------------------------------------------

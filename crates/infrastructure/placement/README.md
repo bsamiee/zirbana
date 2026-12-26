@@ -119,6 +119,6 @@ Each request of an app for a database, cache or bucket gets a server of its own,
 
 Engines that no deployment can run, as Zitadel for `identity()`, are `Hosting::Unserved`. They get no machine, memory or port, and nothing that needs them is refused, so hold back the apps that use them.
 
-Self-hosted servers run the images pinned in [`images.toml`](images.toml). `postgres::image` and `postgres::parameters` return image and settings for the extensions its databases request.
+Self-hosted servers run the images pinned in [`images.toml`](images.toml). `Instance::postgres_installation` collects the requested extensions. `postgres::image` picks its image, and `Installation::parameters` derives the required settings.
 
 For a definition that runs on one computer, `resources::resolved` returns the servers, containers and daemons, and `resources::runs` the processes. Neither takes evidence.

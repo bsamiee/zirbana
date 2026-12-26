@@ -1,13 +1,9 @@
-use core::net::IpAddr;
-use core::num::NonZero;
-use core::ops::Not;
+use core::{net::IpAddr, num::NonZero, ops::Not};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use crate::commands::Privilege;
-use crate::errors::MachineError;
-use crate::machine::Machine;
+use crate::{commands::Privilege, errors::MachineError, machine::Machine};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -59,7 +55,7 @@ pub enum Scope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Address {
-    #[serde(flatten, deserialize_with = "prefixed", serialize_with = "stated")]
+    #[serde(flatten, deserialize_with = "deserialize_prefix", serialize_with = "serialize_network")]
     pub network: IpNet,
     pub scope: Option<Scope>,
     #[serde(default, skip_serializing_if = "Not::not")]
@@ -80,10 +76,10 @@ pub struct DuplicateDetection {
 
 impl Interface {
     pub fn routable_addresses(&self) -> impl Iterator<Item = IpAddr> {
-        let settled = self.addresses.iter().filter(|Address { scope, temporary, deprecated, duplicate_detection: DuplicateDetection { tentative, failed }, .. }| {
+        let addresses = self.addresses.iter().filter(|Address { scope, temporary, deprecated, duplicate_detection: DuplicateDetection { tentative, failed }, .. }| {
             matches!(self.state, LinkState::Up | LinkState::Unknown) && matches!(scope, Some(Scope::Global | Scope::Site)) && !(*temporary || *deprecated || *tentative || *failed)
         });
-        settled.map(|address| address.network.addr()).filter(|address| !(address.is_multicast() || matches!(address, IpAddr::V4(ip) if ip.is_link_local())))
+        addresses.map(|address| address.network.addr()).filter(|address| !(address.is_multicast() || matches!(address, IpAddr::V4(ip) if ip.is_link_local())))
     }
 
     pub async fn observe(machine: &Machine) -> Result<Vec<Self>, MachineError> {
@@ -132,14 +128,14 @@ impl Route {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn stated<S: Serializer>(network: &IpNet, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_map([("network", network)]) }
+fn serialize_network<S: Serializer>(network: &IpNet, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_map([("network", network)]) }
 
-fn prefixed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<IpNet, D::Error> {
+fn deserialize_prefix<'de, D: Deserializer<'de>>(deserializer: D) -> Result<IpNet, D::Error> {
     #[derive(Deserialize)]
-    struct Prefixed {
+    struct AddressPrefix {
         local: IpAddr,
         prefixlen: u8,
     }
-    let Prefixed { local, prefixlen } = Prefixed::deserialize(deserializer)?;
+    let AddressPrefix { local, prefixlen } = AddressPrefix::deserialize(deserializer)?;
     IpNet::new(local, prefixlen).map_err(de::Error::custom)
 }

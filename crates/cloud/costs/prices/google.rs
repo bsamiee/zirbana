@@ -3,8 +3,7 @@ use std::sync::Arc;
 use futures::TryStreamExt;
 use google_cloud_billing_v1::client::CloudCatalog;
 use google_cloud_billing_v1::model::{Sku, geo_taxonomy};
-use rust_decimal::Decimal;
-use rust_decimal::prelude::FromPrimitive;
+use rust_decimal::{Decimal, prelude::FromPrimitive};
 use zirbana_accounts::google::{Client, items};
 use zirbana_accounts::{Provider, ProviderError};
 
@@ -15,8 +14,8 @@ use super::Price;
 pub async fn skus(client: &Client, service: &str, currency: &str) -> Result<Arc<[Sku]>, ProviderError> {
     let read = async || {
         let catalog = client.open(CloudCatalog::builder()).await?;
-        let listed = items(catalog.list_skus().set_parent(format!("services/{service}")).set_currency_code(currency).by_item());
-        listed.try_collect::<Vec<_>>().await.map(Arc::from).map_err(ProviderError::sdk(Provider::Google, "read the Cloud Billing catalog"))
+        let skus = items(catalog.list_skus().set_parent(format!("services/{service}")).set_currency_code(currency).by_item());
+        skus.try_collect::<Vec<_>>().await.map(Arc::from).map_err(ProviderError::sdk(Provider::Google, "read the Cloud Billing catalog"))
     };
     client.cache.get(&format!("{service}/{currency}"), read).await
 }
@@ -30,7 +29,7 @@ pub fn covers(sku: &Sku, region: &str) -> bool {
 
 pub fn price(sku: &Sku) -> Result<Price, ProviderError> {
     let product = format!("{} ({})", sku.description, sku.sku_id);
-    let rate = || {
+    let read_rate = || {
         let pricing = sku.pricing_info.last()?.pricing_expression.as_ref()?;
         let tiers = pricing.tiered_rates.iter().map(|tier| {
             let money = tier.unit_price.as_ref()?;
@@ -38,11 +37,11 @@ pub fn price(sku: &Sku) -> Result<Price, ProviderError> {
         });
         let tiers = tiers.collect::<Option<Vec<_>>>()?;
         let (_, amount, currency) = *tiers.last()?;
-        let is_flat = tiers.is_sorted_by(|(left, ..), (right, ..)| left < right) && tiers.iter().skip_while(|(_, rate, _)| rate.is_zero()).all(|(_, rate, _)| *rate == amount);
-        Some(((amount, currency.clone()), &pricing.usage_unit, if is_flat { "" } else { ", with other rates for other amounts" }))
+        let has_flat_rate = tiers.is_sorted_by(|(left, ..), (right, ..)| left < right) && tiers.iter().skip_while(|(_, rate, _)| rate.is_zero()).all(|(_, rate, _)| *rate == amount);
+        Some(((amount, currency.clone()), &pricing.usage_unit, if has_flat_rate { "" } else { ", with other rates for other amounts" }))
     };
-    let (rate, unit, limits) = rate().ok_or_else(|| {
+    let (rate, unit, limits) = read_rate().ok_or_else(|| {
         ProviderError::sdk(Provider::Google, "read a price")(format!("{product}: Cloud Billing lists no rate for it, or one without an amount. Look it up at https://cloud.google.com/skus"))
     })?;
-    Price::read(Provider::Google, product, rate, unit, limits)
+    Price::from_rate(Provider::Google, product, rate, unit, limits)
 }

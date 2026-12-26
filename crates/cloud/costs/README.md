@@ -1,10 +1,10 @@
 # [CLOUD_COSTS]
 
-`zirbana-costs` reads what a cloud or hosting account was charged, day by day, and what the public catalogs ask for a product. Charges of all providers have the same fields, which serialize under the column names of the [FOCUS](https://focus.finops.org) billing specification.
+`zirbana-costs` reads daily account charges and public catalog rates. Charge fields serialize under [FOCUS](https://focus.finops.org) column names.
 
-Sign in with [`zirbana-accounts`](../accounts/README.md). This package never changes an account, but AWS and Google Cloud bill what it reads. It needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
+Sign in with [`zirbana-accounts`](../accounts/README.md). Reads leave account resources unchanged. AWS and Google Cloud bill some reads. Use the nightly Rust selected by [`rust-toolchain.toml`](../../../rust-toolchain.toml).
 
-## [01]-[ADD_UP_A_MONTH]
+## [01]-[MONTHLY_TOTALS]
 
 ```toml
 [dependencies]
@@ -14,7 +14,7 @@ zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
 zirbana-costs = { version = "0.0.0", features = ["digitalocean"] }
 ```
 
-This function adds up the charges of November by currency, and fails when one could not be read.
+Sum November charges by currency. Return a warning as an error when the provider returns an incomplete statement.
 
 ```rust
 use std::collections::BTreeMap;
@@ -40,11 +40,11 @@ pub async fn november(token: &str) -> Result<BTreeMap<String, Decimal>, Box<dyn 
 }
 ```
 
-Periods end on the first day that is not in them. `Ok` does not mean complete: what could not be read is named in `warnings`. Look there before you add anything up.
+Periods start inclusively and end exclusively. Check `Statement::warnings` before computing totals.
 
 ## [02]-[CHARGES]
 
-Each provider is a feature, and no feature is on by default. `statement` covers the whole account, subscription or project, whoever ordered what is in it.
+Provider features are disabled by default. `Billing::statement` covers the whole account, subscription or project regardless of resource ownership.
 
 | [INDEX] | [FEATURE]      | [ACCOUNT]                 | [DETAIL]                                                 |
 | :-----: | :------------- | :------------------------ | :------------------------------------------------------- |
@@ -61,9 +61,7 @@ Credentials need these rights to read charges:
 - Google Cloud: `resourcemanager.projects.get`, `bigquery.jobs.create`, `bigquery.tables.getData`
 - Hostinger: any API token, which can also buy
 
-Hostinger reports what each subscription costs and not what it charged, so `charges` stays empty there and `warnings` says so.
-
-Taxes, purchases, credits and adjustments are charges too, told apart by `Charge::category`. Credits are negative.
+Hostinger returns subscription prices and warns that billed charges are unavailable. `Charge::category` distinguishes usage, purchases, taxes, credits and adjustments. Credits are negative.
 
 - AWS bills $0.01 for each page of Cost Explorer. A statement reads up to four lists, with one page or more each
 - AWS names resources only if you turn that on in the preferences of Cost Management. The amounts are complete without it, but a warning remains
@@ -71,7 +69,7 @@ Taxes, purchases, credits and adjustments are charges too, told apart by `Charge
 - Google Cloud has charges only in a billing export to BigQuery. Name its table in `Export::table`. Only the detailed export names resources
 - BigQuery bills each scan. Name the export table itself, as a view is scanned whole
 
-Reading charges is tested with answers written from the API references. Compare the first statement of an account with its invoice.
+Compare an account's first statement with its invoice.
 
 ## [03]-[PRICES]
 
@@ -84,4 +82,4 @@ Reading charges is tested with answers written from the API references. Compare 
 
 AWS, Azure and DigitalOcean return a `Listing`. `Listing::quote` returns the prices of the products you select, with a warning for each rate it could not read. `Listing::prices` returns all of them or fails. For Google Cloud, `prices::google::price` reads one SKU.
 
-Prices are public rates without the discounts of your account. A rate that depends on the amount used, or has a unit other than an item, a GiB or a GB for a time, gives no `Price`. Its error states the rate as published, for an estimate of your own. `Price::of_bytes` turns a rate per GiB or GB into the price of a size. `Charge::Cap` is not a further cost, but the most a month of the same product can cost.
+Prices exclude account discounts. Rates with unsupported units or quantity tiers return an error with the published rate. `Price::of_bytes` converts a rate per GiB or GB to the price of a size. `prices::Charge::Cap` gives the maximum monthly charge for that product.

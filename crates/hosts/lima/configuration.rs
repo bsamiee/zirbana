@@ -73,9 +73,9 @@ impl Configuration {
     #[must_use]
     pub fn template(&self) -> Map<String, Value> {
         const MEBIBYTE: u64 = 1 << 20;
-        let whole = |size: NonZero<u64>| (size.get().max(MEBIBYTE).div_euclid(MEBIBYTE) * MEBIBYTE).to_string();
+        let size = |bytes: NonZero<u64>| Value::String((bytes.get().div_euclid(MEBIBYTE).max(1) * MEBIBYTE).to_string());
         let settings = [
-            ("vmType", json!("vz")),
+            ("vmType", "vz".into()),
             ("images", json!(self.images)),
             ("containerd", json!({ "system": false, "user": false })),
             ("param", json!(self.parameters)),
@@ -83,21 +83,22 @@ impl Configuration {
             ("hostResolver", json!({ "hosts": self.hosts })),
             ("portForwards", json!(self.forwards)),
             ("cpus", json!(self.cpus)),
-            ("memory", json!(self.memory.map(whole))),
+            ("memory", self.memory.map(size).into()),
         ];
-        settings.into_iter().chain(self.disk.map(|size| ("disk", json!(whole(size))))).map(|(key, value)| (key.to_owned(), value)).collect()
+        settings.into_iter().chain(self.disk.map(|bytes| ("disk", size(bytes)))).map(|(key, value)| (key.to_owned(), value)).collect()
     }
 
     #[must_use]
-    pub fn change(&self, held: Option<&Instance>) -> Change {
-        let Some(Instance { status, template }) = held else { return Change::Create };
-        let applies = |key: &str| key != "images" || *status == Status::Uninitialized;
-        let settings = self.template().into_iter().filter(|(key, value)| applies(key) && template.get(key).unwrap_or(&Value::Null) != value).collect::<Map<_, _>>();
-        match status {
-            Status::Running if settings.is_empty() => Change::Unchanged,
-            Status::Running | Status::Outdated => Change::Restart(settings),
-            Status::Uninitialized | Status::Stopped if settings.is_empty() => Change::Start,
-            Status::Uninitialized | Status::Stopped => Change::Edit(settings),
-        }
+    pub fn change(&self, instance: Option<&Instance>) -> Change {
+        instance.map_or(Change::Create, |Instance { status, template }| {
+            let mut settings = self.template();
+            settings.retain(|key, value| (key != "images" || *status == Status::Uninitialized) && template.get(key).unwrap_or(&Value::Null) != value);
+            match (status, settings.is_empty()) {
+                (Status::Running, true) => Change::Unchanged,
+                (Status::Running | Status::Outdated, _) => Change::Restart(settings),
+                (Status::Uninitialized | Status::Stopped, true) => Change::Start,
+                (Status::Uninitialized | Status::Stopped, false) => Change::Edit(settings),
+            }
+        })
     }
 }

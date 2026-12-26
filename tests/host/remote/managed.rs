@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
 use async_trait::async_trait;
-use base64::Engine as _;
+use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use http::StatusCode;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
@@ -16,7 +16,7 @@ use sqlx::AssertSqlSafe;
 use tokio::runtime::Runtime;
 use tokio::time::timeout;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, online, reply};
-use zirbana_docker_tests::docker as native;
+use zirbana_docker_tests::docker;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::installation::PORT;
 
@@ -175,8 +175,8 @@ fn a_database_ordered_at_a_provider_is_filled_once_and_admits_the_engine_while_i
         machine.converge().await?;
         let own = Own::start("host-ordered", ServiceEngine::Postgres.image(), &BTreeMap::new()).await?;
         let (network, server) = (machine.project.network().name, own.container());
-        native(&["network", "connect", &network, &server], "")?;
-        let address = native(&["inspect", &server, "--format", &format!("{{{{(index .NetworkSettings.Networks {network:?}).IPAddress}}}}")], "")?;
+        docker(&["network", "connect", &network, &server], "")?;
+        let address = docker(&["inspect", &server, "--format", &format!("{{{{(index .NetworkSettings.Networks {network:?}).IPAddress}}}}")], "")?;
         let cloud = served_over_tls(&own, (address.trim(), PORT), None).await?;
         Ok::<_, Box<dyn Error>>((own, machine, cloud))
     })?;

@@ -16,18 +16,18 @@ use zirbana_accounts::{
 use zirbana_accounts_tests::{Bytes, Cloud, Objects, Outcome, Reply, Request, Shelf, bought, census, google_key, keeps_the_contract, online, reply, swept};
 use zirbana_managed_databases::servers::{Change, Engine, Login, Point, Role, Server, Software, Source, State};
 
-use crate::laws::{Order, REMOVAL, capacity, changes_what_is_stated_alone, leaves_one_copy};
+use crate::scenarios::{Order, REMOVAL, capacity, resizes_and_replaces_firewall_rules, retains_a_restorable_backup};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod laws;
+mod scenarios;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const OWNER: Uuid = Uuid::from_u128(1);
 
-const UNABLE: &[&str] = &["creating", "failed", "incompatible-create", "incompatible-network", "incompatible-restore", "insufficient-capacity", "restore-error", "upgrade-failed"];
-const ABLE: &[&str] = &["available", "storage-full"];
+const WITHOUT_FINAL_SNAPSHOT: &[&str] = &["creating", "failed", "incompatible-create", "incompatible-network", "incompatible-restore", "insufficient-capacity", "restore-error", "upgrade-failed"];
+const WITH_FINAL_SNAPSHOT: &[&str] = &["available", "storage-full"];
 const REPLICA: &str = "replica";
 
 #[derive(Debug)]
@@ -41,7 +41,7 @@ impl Cloud for Rds {
         let removed = field("DBInstanceIdentifier").map(|_| ["FinalDBSnapshotIdentifier", "SkipFinalSnapshot", "DeleteAutomatedBackups"].map(field));
         removed.into_iter().for_each(|removal| drop(self.0.send(removal)));
         let action = field("Action").unwrap_or_default();
-        let instances = UNABLE.iter().chain(ABLE).chain(&[REPLICA]).format_with("", |state, out| {
+        let instances = WITHOUT_FINAL_SNAPSHOT.iter().chain(WITH_FINAL_SNAPSHOT).chain(&[REPLICA]).format_with("", |state, out| {
             let source = if *state == REPLICA { "orders" } else { "" };
             out(&format_args!(
                 "<DBInstance><DBInstanceIdentifier>{state}</DBInstanceIdentifier><DbiResourceId>db-{state}</DbiResourceId><Engine>postgres</Engine><DBInstanceStatus>{state}</DBInstanceStatus>\
@@ -69,7 +69,7 @@ fn clusters(objects: &mut Objects) {
 
 fn team() -> Result<digitalocean::Team, ProviderError> { Ok(digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()))) }
 
-fn held(failure: Option<&str>, state: Option<State>) -> Observation<Server> {
+fn observed_server(failure: Option<&str>, state: Option<State>) -> Observation<Server> {
     let (capacity, sources) = (Some(capacity("large", Some(2), Some(100))), Some([Source::SecurityGroup("sg-1".to_owned())].into()));
     let server = Server { engine: Engine::Postgres.into(), version: None, capacity, state, role: Role::Primary, zone: None, network: None, sources, endpoints: Vec::new(), connection_name: None };
     Observation { failure: failure.map(str::to_owned), ..Observation::new("orders", "orders", None, false, server) }
@@ -80,7 +80,7 @@ fn held(failure: Option<&str>, state: Option<State>) -> Observation<Server> {
 // --- [SUPPLIERS]
 
 #[test]
-fn cloud_sql_keeps_the_contract_and_never_restores_over_a_server_that_stands() -> Outcome {
+fn cloud_sql_retries_restores_without_overwriting_an_existing_server() -> Outcome {
     const BACKUP: &str = "projects/shop/backups/1";
     let shelf = Shelf::google(|objects| {
         objects.publish("instances", &json!({ "state": "RUNNABLE", "instanceType": "CLOUD_SQL_INSTANCE", "databaseVersion": "POSTGRES_18", "region": "europe-west1", "gceZone": "europe-west1-c" }));
@@ -121,8 +121,8 @@ fn cloud_sql_keeps_the_contract_and_never_restores_over_a_server_that_stands() -
             assert_eq!((refusal.is_some(), internet.written()), (true, 0), "a size that is not the source's, or a time before its log: {refusal:?}");
         }
         let sources = [json!([[{ "network": "10.0.0.0/16" }, { "network": "198.51.100.0/24" }], []]), json!([[{ "machine": "7" }]])];
-        changes_what_is_stated_alone(internet, project, order, "db-custom-4-15360", async || Ok(()), sources).await?;
-        leaves_one_copy(internet, project, order, "projects/shop/backups/2").await
+        resizes_and_replaces_firewall_rules(internet, project, order, "db-custom-4-15360", async || Ok(()), sources).await?;
+        retains_a_restorable_backup(internet, project, order, "projects/shop/backups/2").await
     })
 }
 
@@ -135,7 +135,7 @@ fn digitalocean_keeps_the_contract() -> Outcome {
         keeps_the_contract::<Server, _>(internet, team, copied, Order::request).await?;
         let admitted = json!([[{ "network": "10.0.0.0/16" }, { "network": "203.0.113.7/32" }, { "machine": "163973392" }, { "tag": "web" }], [{ "network": "0.0.0.0/0" }]]);
         let refused = json!([[], [{ "securityGroup": "sg-1" }]]);
-        changes_what_is_stated_alone(internet, team, order, "db-s-2vcpu-4gb", async || Ok(()), [admitted, refused]).await
+        resizes_and_replaces_firewall_rules(internet, team, order, "db-s-2vcpu-4gb", async || Ok(()), [admitted, refused]).await
     })
 }
 
@@ -158,7 +158,7 @@ fn azure_keeps_the_contract() -> Outcome {
         keeps_the_contract::<Server, _>(internet, subscription, copied, Order::request).await?;
         let admitted = json!([[{ "network": "1.2.3.0/31" }, { "network": "203.0.113.0/24" }], []]);
         let refused = json!([[{ "network": "10.0.0.7/16" }], [{ "tag": "AzureCloud" }], [{ "network": "2001:db8::/32" }], [{ "securityGroup": "sg-1" }]]);
-        changes_what_is_stated_alone(internet, subscription, order, "Standard_D4s_v3", async || Ok(()), [admitted, refused]).await
+        resizes_and_replaces_firewall_rules(internet, subscription, order, "Standard_D4s_v3", async || Ok(()), [admitted, refused]).await
     })
 }
 
@@ -170,7 +170,7 @@ fn rds_is_asked_for_a_final_snapshot_wherever_it_can_take_one() -> Outcome {
         let config = aws::connect(credential, Some("us-east-1")).await.into_builder().endpoint_url(&internet.address).build();
         let servers: &dyn Supplier<Server> = &aws::Account::new(&config, Location { region: Some("us-east-1".to_owned()), zone: Some("us-east-1a".to_owned()) });
         let copy = format!("final-{}", REMOVAL.simple());
-        for (states, removal) in [(UNABLE, [None, Some("true"), Some("false")]), (ABLE, [Some(copy.as_str()), None, None]), (&[REPLICA], [None, Some("true"), None])] {
+        for (states, removal) in [(WITHOUT_FINAL_SNAPSHOT, [None, Some("true"), Some("false")]), (WITH_FINAL_SNAPSHOT, [Some(copy.as_str()), None, None]), (&[REPLICA], [None, Some("true"), None])] {
             for state in states {
                 let identity = Identity { id: (*state).to_owned(), immutable: format!("db-{state}") };
                 servers.remove(&Recorded { identity, owner: Some(OWNER), account: None }, REMOVAL).await?;
@@ -181,10 +181,10 @@ fn rds_is_asked_for_a_final_snapshot_wherever_it_can_take_one() -> Outcome {
     })
 }
 
-// --- [OBSERVED]
+// --- [OBSERVATIONS]
 
 #[test]
-fn a_survey_tells_the_servers_of_a_project_from_every_other() -> Outcome {
+fn a_survey_distinguishes_project_servers() -> Outcome {
     online(Shelf::digitalocean(clusters), async |_| {
         let (owner, larger, team) = (Uuid::new_v4(), capacity("db-s-2vcpu-4gb", None, None), &team()?);
         let servers: &dyn Supplier<Server> = team;
@@ -200,7 +200,7 @@ fn a_survey_tells_the_servers_of_a_project_from_every_other() -> Outcome {
 }
 
 #[test]
-fn a_team_without_clusters_lists_none() -> Outcome {
+fn a_team_without_clusters_lists_no_servers() -> Outcome {
     online(Shelf::digitalocean(|_| ()), async |_| {
         assert_eq!(census::<Server>(&team()?).await?, []);
         Ok(())
@@ -210,12 +210,12 @@ fn a_team_without_clusters_lists_none() -> Outcome {
 #[rstest]
 #[case::failed_server_is_repaired(Some("the storage is full"), None, Standing::Differs)]
 #[case::busy_server_waits(None, None, Standing::Refused(Refusal::State("it is not ready for a change")))]
-#[case::server_on_its_way_out(None, Some(State::Deleting), Standing::Refused(Refusal::State("it is being deleted")))]
-fn a_change_reaches_a_failed_server_and_no_busy_one(#[case] failure: Option<&str>, #[case] state: Option<State>, #[case] expected: Standing) {
-    assert_eq!(Server::compare(&held(failure, state), &Change::Resize(&capacity("large", None, Some(200))), Provider::Aws), expected);
+#[case::deleting_server_rejects_changes(None, Some(State::Deleting), Standing::Refused(Refusal::State("it is being deleted")))]
+fn a_failed_server_can_resize_while_busy_servers_cannot(#[case] failure: Option<&str>, #[case] state: Option<State>, #[case] expected: Standing) {
+    assert_eq!(Server::compare(&observed_server(failure, state), &Change::Resize(&capacity("large", None, Some(200))), Provider::Aws), expected);
 }
 
 #[test]
-fn a_repeated_removal_sends_nothing() {
-    assert_eq!([None, Some(State::Deleting)].map(|state| Server::removal(&held(None, state))), [Standing::Differs, Standing::Underway]);
+fn a_deleting_server_needs_no_removal() {
+    assert_eq!([None, Some(State::Deleting)].map(|state| Server::removal(&observed_server(None, state))), [Standing::Differs, Standing::Underway]);
 }

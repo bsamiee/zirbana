@@ -1,18 +1,13 @@
-use core::error::Error;
-use core::time::Duration;
-use core::{fmt, iter};
-use std::io;
-use std::path::PathBuf;
+use core::{error::Error, fmt, iter, time::Duration};
+use std::{io, path::PathBuf};
 
 use itertools::Itertools;
 use jiff::fmt::friendly::SpanPrinter;
 use nonempty_collections::NEVec;
 use zirbana_machine::MachineError;
 
-use crate::readiness::CheckError;
-use crate::service::ServiceId;
-use crate::status::ProcessState;
 use crate::supervision::{Check, Field, Manager, Scope};
+use crate::{readiness::CheckError, service::ServiceId, status::ProcessState};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -57,7 +52,7 @@ impl ServiceError {
     pub(crate) fn is_connection_lost(&self) -> bool {
         match self {
             Self::Machine(source) => source.is_connection_lost(),
-            Self::Bus { error, .. } => transport(error).is_some_and(|broken| broken.get_ref().and_then(|cause| cause.downcast_ref()).is_none_or(MachineError::is_connection_lost)),
+            Self::Bus { error, .. } => io_error(error).is_some_and(|broken| broken.get_ref().and_then(|cause| cause.downcast_ref()).is_none_or(MachineError::is_connection_lost)),
             Self::NotReady { source, .. } => matches!(source.as_ref(), CheckError::Machine(source) if source.is_connection_lost()),
             _ => false,
         }
@@ -70,10 +65,15 @@ impl From<io::Error> for ServiceError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn transport(error: &zbus::Error) -> Option<&io::Error> { if let zbus::Error::InputOutput(broken) = error { Some(broken) } else { None } }
+fn io_error(error: &zbus::Error) -> Option<&io::Error> {
+    match error {
+        zbus::Error::InputOutput(source) => Some(source),
+        _ => None,
+    }
+}
 
 fn causes(error: &zbus::Error) -> impl fmt::Display {
-    iter::successors(transport(error).and_then(Error::source), |&cause| cause.source()).format_with("", |cause, write| write(&format_args!(": {cause}")))
+    iter::successors(io_error(error).and_then(Error::source), |&cause| cause.source()).format_with("", |cause, write| write(&format_args!(": {cause}")))
 }
 
 pub(crate) fn duration(within: Duration) -> String { SpanPrinter::new().unsigned_duration_to_string(&within) }

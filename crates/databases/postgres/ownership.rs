@@ -1,8 +1,6 @@
-use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
+use base64::{Engine, prelude::BASE64_STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
 use pbkdf2::pbkdf2_hmac_array;
 use secrecy::{ExposeSecret, SecretString};
@@ -13,16 +11,14 @@ use stringprep::saslprep;
 
 use crate::connection::{execute, identifier, literal};
 use crate::databases::{Acquisition, Claim, SchemaState};
-use crate::errors::PostgresError;
-use crate::extensions;
-use crate::installation::RoleNames;
+use crate::{errors::PostgresError, extensions, installation::RoleNames};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [MARKS]
+// --- [OWNERSHIP_COMMENTS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Mark {
+pub(crate) struct OwnershipComment {
     pub(crate) owner: String,
     pub(crate) schema: Option<SchemaState>,
     pub(crate) schema_basis: Option<String>,
@@ -30,7 +26,7 @@ pub(crate) struct Mark {
     pub(crate) settings_pending: bool,
 }
 
-impl Mark {
+impl OwnershipComment {
     pub(crate) fn decode(comment: Option<&str>, owner: &str) -> (Claim, Option<Self>) {
         let held = comment.and_then(|comment| comment.parse::<serde_json::Value>().ok());
         match held.as_ref().and_then(|held| held.get("owner")?.as_str()) {
@@ -53,32 +49,50 @@ impl Mark {
     }
 }
 
-// --- [HOLDERS]
+// --- [CATALOG_ENTRIES]
 
 #[derive(Debug, FromRow)]
-pub(crate) struct Cluster {
+pub(crate) struct ClusterCatalog {
     pub(crate) max_connections: i32,
     pub(crate) reserved_connections: i32,
     #[sqlx(json)]
     pub(crate) library_paths: BTreeMap<String, String>,
     #[sqlx(json)]
-    pub(crate) databases: BTreeMap<String, HeldDatabase>,
+    pub(crate) databases: BTreeMap<String, DatabaseEntry>,
     #[sqlx(json)]
-    pub(crate) roles: BTreeMap<String, HeldRole>,
+    pub(crate) roles: BTreeMap<String, RoleEntry>,
+}
+
+impl ClusterCatalog {
+    pub(crate) async fn read(connection: &mut PgConnection, shows_verifiers: bool, (databases, roles): (&[&str], &[&str])) -> Result<Self, sqlx::Error> {
+        let accounts = if shows_verifiers { "pg_authid" } else { "pg_roles" };
+        let query = format!("WITH accounts AS (SELECT * FROM pg_catalog.{accounts}) {}", include_str!("ownership.sql"));
+        sqlx::query_as(AssertSqlSafe(query)).bind(databases).bind(roles).bind(extensions::PATHS).fetch_one(connection).await
+    }
+
+    pub(crate) fn withholds_database(&self, (name, roles): (&str, &RoleNames), owner: &str, acquisition: Acquisition) -> bool {
+        self.databases.get(name).is_some_and(|held| match (held.ownership_comment(owner).0, acquisition) {
+            (Claim::Own, _) | (_, Acquisition::Read) | (Claim::Nobody, Acquisition::Adopt) => false,
+            (Claim::Another, Acquisition::Create | Acquisition::Adopt) => true,
+            (Claim::Nobody, Acquisition::Create) => !(self.owns_role(&held.owner, owner) && roles.iter().any(|role| role == held.owner)),
+        })
+    }
+
+    pub(crate) fn owns_role(&self, role: &str, owner: &str) -> bool { self.roles.get(role).is_some_and(|held| held.claim(owner) == Claim::Own) }
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct HeldDatabase {
+pub(crate) struct DatabaseEntry {
     pub(crate) owner: String,
     comment: Option<String>,
 }
 
-impl HeldDatabase {
-    pub(crate) fn mark(&self, owner: &str) -> (Claim, Option<Mark>) { Mark::decode(self.comment.as_deref(), owner) }
+impl DatabaseEntry {
+    pub(crate) fn ownership_comment(&self, owner: &str) -> (Claim, Option<OwnershipComment>) { OwnershipComment::decode(self.comment.as_deref(), owner) }
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct HeldRole {
+pub(crate) struct RoleEntry {
     comment: Option<String>,
     pub(crate) is_enabled: bool,
     pub(crate) needs_password: bool,
@@ -89,8 +103,8 @@ pub(crate) struct HeldRole {
     pub(crate) verifier: Option<Verifier>,
 }
 
-impl HeldRole {
-    pub(crate) fn claim(&self, owner: &str) -> Claim { Mark::decode(self.comment.as_deref(), owner).0 }
+impl RoleEntry {
+    pub(crate) fn claim(&self, owner: &str) -> Claim { OwnershipComment::decode(self.comment.as_deref(), owner).0 }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -114,24 +128,6 @@ impl Verifier {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Cluster {
-    pub(crate) async fn read(connection: &mut PgConnection, shows_verifiers: bool, (databases, roles): (&[&str], &[&str])) -> Result<Self, sqlx::Error> {
-        let accounts = if shows_verifiers { "pg_authid" } else { "pg_roles" };
-        let query = format!("WITH accounts AS (SELECT * FROM pg_catalog.{accounts}) {}", include_str!("ownership.sql"));
-        sqlx::query_as(AssertSqlSafe(query)).bind(databases).bind(roles).bind(extensions::PATHS).fetch_one(connection).await
-    }
+pub(crate) fn role_comment(owner: &str) -> String { serde_json::json!({ "owner": owner }).to_string() }
 
-    pub(crate) fn withholds_database(&self, (name, roles): (&str, &RoleNames), owner: &str, acquisition: Acquisition) -> bool {
-        self.databases.get(name).is_some_and(|held| match (held.mark(owner).0, acquisition) {
-            (Claim::Own, _) | (_, Acquisition::Read) | (Claim::Nobody, Acquisition::Adopt) => false,
-            (Claim::Another, Acquisition::Create | Acquisition::Adopt) => true,
-            (Claim::Nobody, Acquisition::Create) => !(self.is_own(&held.owner, owner) && roles.iter().any(|role| role == held.owner)),
-        })
-    }
-
-    pub(crate) fn is_own(&self, role: &str, owner: &str) -> bool { self.roles.get(role).is_some_and(|held| held.claim(owner) == Claim::Own) }
-}
-
-pub(crate) fn role_mark(owner: &str) -> String { serde_json::json!({ "owner": owner }).to_string() }
-
-pub(crate) fn unowned(kind: &str, name: &str) -> PostgresError { PostgresError::refused(format_args!("{kind} `{name}`"), "exists without this owner's mark") }
+pub(crate) fn unowned(kind: &str, name: &str) -> PostgresError { PostgresError::refused(format_args!("{kind} `{name}`"), "exists without this owner's comment") }

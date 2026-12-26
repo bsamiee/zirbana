@@ -39,7 +39,10 @@ pub async fn enroll(token: &str, request: Uuid, join: impl AsyncFnOnce(IssuedKey
     let peers: &dyn Supplier<Peer> = &tailnet;
     let found = peers.discover().try_filter(|peer| ready(peer.observed.addresses.contains(&address))).try_next().await?;
     tailnet.delete_enrollment_keys(request).await?;
-    Ok(found.map(|peer| Recorded { identity: peer.identity, owner: Some(request) }))
+    Ok(match found {
+        Some(peer) => Some(peers.record(peer.identity, Some(request)).await?),
+        None => None,
+    })
 }
 ```
 

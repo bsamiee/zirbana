@@ -1,8 +1,7 @@
 use std::error::Report;
 
 use async_trait::async_trait;
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
+use futures::{StreamExt, TryFutureExt, TryStreamExt, stream, stream::BoxStream};
 use google_cloud_compute_v1::{client, model};
 use google_cloud_gax::error::Error;
 use reqwest::StatusCode;
@@ -56,12 +55,12 @@ pub trait Native: Sized + Send + 'static {
     fn place<'place>(_: &'place Project, _: &'place resource::Location) -> Result<Location<&'place str>, ProviderError> { Ok(Location::Global) }
 
     fn path<'path>(project: &'path Project, location: &'path resource::Location, id: &'path str) -> Result<Path<'path>, ProviderError> {
-        let is_own = |held: &str, collection: &str| held == project.id && collection == Self::COLLECTION;
+        let matches_resource = |project_id: &str, collection: &str| project_id == project.id && collection == Self::COLLECTION;
         match *resource_path(id).split('/').collect::<Vec<_>>() {
             [name] => Ok(Path { place: Self::place(project, location)?, name }),
-            ["projects", held, "global", collection, name] if is_own(held, collection) => Ok(Path { place: Location::Global, name }),
-            ["projects", held, "regions", region, collection, name] if is_own(held, collection) => Ok(Path { place: Location::Region(region), name }),
-            ["projects", held, "zones", zone, collection, name] if is_own(held, collection) => Ok(Path { place: Location::Zone(zone), name }),
+            ["projects", project_id, "global", collection, name] if matches_resource(project_id, collection) => Ok(Path { place: Location::Global, name }),
+            ["projects", project_id, "regions", region, collection, name] if matches_resource(project_id, collection) => Ok(Path { place: Location::Region(region), name }),
+            ["projects", project_id, "zones", zone, collection, name] if matches_resource(project_id, collection) => Ok(Path { place: Location::Zone(zone), name }),
             _ => Err(PROVIDER.refuse(id, "it is in another project or of another kind")),
         }
     }
@@ -80,6 +79,137 @@ pub trait Native: Sized + Send + 'static {
 
     async fn delete(project: &Project, path: Path<'_>) -> Result<Operation, ProviderError>;
 }
+
+macro_rules! mutation {
+    ($client:ident $module:ident ($place:ident $($field:ident)?) $($call:ident $request:ident),+) => {
+        mutations!(self, client::$client, concat!("compute.", stringify!($module)), Service::Compute(Location::$place$((self.$field.clone()))?), is_unready, $($call model::$module::$request),+);
+    };
+}
+
+macro_rules! with_location {
+    ($request:expr, (Global)) => { $request };
+    ($request:expr, ($place:ident $field:ident)) => { $request.${concat(set_, $field)}($field) };
+}
+
+macro_rules! listing {
+    ($client:ident, $project:ident, $filter:ident, $module:ident) => {
+        items($client.list().set_project(&$project.id).set_or_clear_filter($filter).by_item()).map_err(ProviderError::sdk(PROVIDER, concat!("call compute.", stringify!($module), ".list")))
+    };
+    ($client:ident, $project:ident, $filter:ident, $module:ident, $field:ident) => {{
+        const CALL: &str = concat!("call compute.", stringify!($module), ".aggregated_list");
+        let pages = items($client.aggregated_list().set_project(&$project.id).set_or_clear_filter($filter).by_item()).map_err(ProviderError::sdk(PROVIDER, CALL));
+        let rows = pages.map_ok(|(place, held)| {
+            let warning = held.warning.filter(|warning| warning.code.as_ref().and_then(|code| code.name()) != Some("NO_RESULTS_ON_PAGE")).and_then(|warning| warning.message);
+            let unread = warning.map(|reason| Err(ProviderError::unread(place)(ProviderError::sdk(PROVIDER, CALL)(reason))));
+            stream::iter(held.$module.into_iter().map(Ok).chain(unread))
+        });
+        rows.try_flatten()
+    }};
+}
+
+macro_rules! resource_identity {
+    ($native:ident labels $($field:ident)?) => {
+        (
+            $native.name.as_deref()$(.filter(|_| $native.$field.is_some()))?.or_else(|| $native.self_link.as_deref().map(resource_path)),
+            Owner::among($native.labels.iter().map(|(key, value)| (key.as_str(), value.as_str()))),
+        )
+    };
+    ($native:ident description $($field:ident)?) => { ($native.self_link.as_deref().map(resource_path), described($native.description.as_deref())) };
+}
+
+macro_rules! implement_resources {
+    ($($native:ident $mark:ident $name:ident of $own:ident $collection:ident ($($place:ident $field:ident)?) {
+        $($at:pat => $client:ident $module:ident $scope:tt ($($labels:ident on $labeled:ident)?) [$($call:ident $request:ident),*];)+
+    })+) => {$(
+        $(mutation!($client $module $scope insert InsertRequest, delete DeleteRequest $(, $call $request)*);)+
+
+        #[async_trait]
+        impl Native for model::$native {
+            const COLLECTION: &'static str = stringify!($collection);
+
+            $(fn place<'place>(project: &'place Project, location: &'place resource::Location) -> Result<Location<&'place str>, ProviderError> {
+                ${concat($field, _of)}(project, location).map(Location::$place)
+            })?
+
+            fn observation<T>(&self, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
+                let (id, owner) = resource_identity!(self $mark $($field)?);
+                let location = resource::Location { $($field: last(self.$field.as_deref()),)? ..resource::Location::default() };
+                observation(self.name.as_deref(), (id, self.id), location, owner, ready, observed)
+            }
+
+            fn list(project: &Project, filter: Option<String>) -> BoxStream<'_, Result<Self, ProviderError>> {
+                let listed = async move {
+                    let client = project.client.open(client::$own::builder()).await?;
+                    Ok(listing!(client, project, filter, $collection $(, $field)?))
+                };
+                listed.try_flatten_stream().boxed()
+            }
+
+            async fn read(project: &Project, path: Path<'_>) -> Result<Option<Self>, ProviderError> {
+                match path.place {
+                    $($at => {
+                        let call = project.client.open(client::$client::builder()).await?.get().set_project(&project.id).${concat(set_, $name)}(path.name);
+                        optional(with_location!(call, $scope).send().await, concat!("call compute.", stringify!($module), ".get"))
+                    })+
+                    _ => path.misplaced(),
+                }
+            }
+
+            async fn insert(self, project: &Project, path: Path<'_>) -> Result<Operation, ProviderError> {
+                match path.place {
+                    $($at => with_location!(model::$module::InsertRequest::new().set_body(self.set_name(path.name)), $scope).submit(project).await,)+
+                    _ => path.misplaced(),
+                }
+            }
+
+            async fn mark(self, project: &Project, path: Path<'_>, owner: Uuid) -> Result<Operation, ProviderError> {
+                match (path.place, project, marks(owner)) {
+                    $($(($at, project, own) => {
+                        let body = model::$labels::new().set_or_clear_label_fingerprint(self.label_fingerprint).set_labels(self.labels.into_iter().chain(own));
+                        with_location!(model::$module::SetLabelsRequest::new().${concat(set_, $labeled)}(path.name).set_body(body), $scope).submit(project).await
+                    })?)+
+                    _ => Err(PROVIDER.unmarkable(path.name)),
+                }
+            }
+
+            async fn delete(project: &Project, path: Path<'_>) -> Result<Operation, ProviderError> {
+                match path.place {
+                    $($at => with_location!(model::$module::DeleteRequest::new().${concat(set_, $name)}(path.name), $scope).submit(project).await,)+
+                    _ => path.misplaced(),
+                }
+            }
+        }
+    )+};
+}
+
+implement_resources! {
+    Address labels address of Addresses addresses (Region region) {
+        Location::Global => GlobalAddresses global_addresses (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest];
+        Location::Region(region) => Addresses addresses (Region region) (RegionSetLabelsRequest on resource) [set_labels SetLabelsRequest];
+    }
+    Disk labels disk of Disks disks (Zone zone) {
+        Location::Region(region) => RegionDisks region_disks (Region region) (RegionSetLabelsRequest on resource) [resize ResizeRequest, set_labels SetLabelsRequest];
+        Location::Zone(zone) => Disks disks (Zone zone) (ZoneSetLabelsRequest on resource) [resize ResizeRequest, set_labels SetLabelsRequest];
+    }
+    Firewall description firewall of Firewalls firewalls () { Location::Global => Firewalls firewalls (Global) () [update UpdateRequest]; }
+    Image labels image of Images images () { Location::Global => Images images (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest]; }
+    Instance labels instance of Instances instances (Zone zone) {
+        Location::Zone(zone) => Instances instances (Zone zone) (InstancesSetLabelsRequest on instance) [
+            add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest, resume ResumeRequest,
+            set_disk_auto_delete SetDiskAutoDeleteRequest, set_labels SetLabelsRequest, set_machine_type SetMachineTypeRequest, set_tags SetTagsRequest, start StartRequest, stop StopRequest,
+            update UpdateRequest, update_network_interface UpdateNetworkInterfaceRequest
+        ];
+    }
+    Network description network of Networks networks () { Location::Global => Networks networks (Global) () [add_peering AddPeeringRequest, remove_peering RemovePeeringRequest]; }
+    Route description route of Routes routes () { Location::Global => Routes routes (Global) () []; }
+    Router description router of Routers routers (Region region) { Location::Region(region) => Routers routers (Region region) () [patch PatchRequest]; }
+    Snapshot labels snapshot of Snapshots snapshots () { Location::Global => Snapshots snapshots (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest]; }
+    Subnetwork description subnetwork of Subnetworks subnetworks (Region region) { Location::Region(region) => Subnetworks subnetworks (Region region) () []; }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [PROJECTS]
 
 #[async_trait]
 impl<N: Native> Natives<N> for Project {
@@ -114,136 +244,7 @@ impl Project {
     }
 }
 
-// --- [CALLS]
-
-macro_rules! mutation {
-    ($client:ident $module:ident ($place:ident $($field:ident)?) $($call:ident $request:ident),+) => {
-        mutations!(self, client::$client, concat!("compute.", stringify!($module)), Service::Compute(Location::$place$((self.$field.clone()))?), is_unready, $($call model::$module::$request),+);
-    };
-}
-
-macro_rules! placed {
-    ($request:expr, (Global)) => { $request };
-    ($request:expr, ($place:ident $field:ident)) => { $request.${concat(set_, $field)}($field) };
-}
-
-macro_rules! listing {
-    ($client:ident, $project:ident, $filter:ident, $module:ident) => {
-        items($client.list().set_project(&$project.id).set_or_clear_filter($filter).by_item()).map_err(ProviderError::sdk(PROVIDER, concat!("call compute.", stringify!($module), ".list")))
-    };
-    ($client:ident, $project:ident, $filter:ident, $module:ident, $field:ident) => {{
-        const CALL: &str = concat!("call compute.", stringify!($module), ".aggregated_list");
-        let pages = items($client.aggregated_list().set_project(&$project.id).set_or_clear_filter($filter).by_item()).map_err(ProviderError::sdk(PROVIDER, CALL));
-        let rows = pages.map_ok(|(place, held)| {
-            let warning = held.warning.filter(|warning| warning.code.as_ref().and_then(|code| code.name()) != Some("NO_RESULTS_ON_PAGE")).and_then(|warning| warning.message);
-            let unread = warning.map(|reason| Err(ProviderError::unread(place)(ProviderError::sdk(PROVIDER, CALL)(reason))));
-            stream::iter(held.$module.into_iter().map(Ok).chain(unread))
-        });
-        rows.try_flatten()
-    }};
-}
-
-macro_rules! identity {
-    ($native:ident labels $($field:ident)?) => {
-        (
-            $native.name.as_deref()$(.filter(|_| $native.$field.is_some()))?.or_else(|| $native.self_link.as_deref().map(resource_path)),
-            Owner::among($native.labels.iter().map(|(key, value)| (key.as_str(), value.as_str()))),
-        )
-    };
-    ($native:ident description $($field:ident)?) => { ($native.self_link.as_deref().map(resource_path), described($native.description.as_deref())) };
-}
-
-macro_rules! resources {
-    ($($native:ident $mark:ident $name:ident of $own:ident $collection:ident ($($place:ident $field:ident)?) {
-        $($at:pat => $client:ident $module:ident $scope:tt ($($labels:ident on $labeled:ident)?) [$($call:ident $request:ident),*];)+
-    })+) => {$(
-        $(mutation!($client $module $scope insert InsertRequest, delete DeleteRequest $(, $call $request)*);)+
-
-        #[async_trait]
-        impl Native for model::$native {
-            const COLLECTION: &'static str = stringify!($collection);
-
-            $(fn place<'place>(project: &'place Project, location: &'place resource::Location) -> Result<Location<&'place str>, ProviderError> {
-                ${concat($field, _of)}(project, location).map(Location::$place)
-            })?
-
-            fn observation<T>(&self, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
-                let (id, owner) = identity!(self $mark $($field)?);
-                let location = resource::Location { $($field: last(self.$field.as_deref()),)? ..resource::Location::default() };
-                observation(self.name.as_deref(), (id, self.id), location, owner, ready, observed)
-            }
-
-            fn list(project: &Project, filter: Option<String>) -> BoxStream<'_, Result<Self, ProviderError>> {
-                let listed = async move {
-                    let client = project.client.open(client::$own::builder()).await?;
-                    Ok(listing!(client, project, filter, $collection $(, $field)?))
-                };
-                listed.try_flatten_stream().boxed()
-            }
-
-            async fn read(project: &Project, path: Path<'_>) -> Result<Option<Self>, ProviderError> {
-                match path.place {
-                    $($at => {
-                        let call = project.client.open(client::$client::builder()).await?.get().set_project(&project.id).${concat(set_, $name)}(path.name);
-                        optional(placed!(call, $scope).send().await, concat!("call compute.", stringify!($module), ".get"))
-                    })+
-                    _ => path.misplaced(),
-                }
-            }
-
-            async fn insert(self, project: &Project, path: Path<'_>) -> Result<Operation, ProviderError> {
-                match path.place {
-                    $($at => placed!(model::$module::InsertRequest::new().set_body(self.set_name(path.name)), $scope).submit(project).await,)+
-                    _ => path.misplaced(),
-                }
-            }
-
-            async fn mark(self, project: &Project, path: Path<'_>, owner: Uuid) -> Result<Operation, ProviderError> {
-                match (path.place, project, marks(owner)) {
-                    $($(($at, project, own) => {
-                        let body = model::$labels::new().set_or_clear_label_fingerprint(self.label_fingerprint).set_labels(self.labels.into_iter().chain(own));
-                        placed!(model::$module::SetLabelsRequest::new().${concat(set_, $labeled)}(path.name).set_body(body), $scope).submit(project).await
-                    })?)+
-                    _ => Err(PROVIDER.unmarkable(path.name)),
-                }
-            }
-
-            async fn delete(project: &Project, path: Path<'_>) -> Result<Operation, ProviderError> {
-                match path.place {
-                    $($at => placed!(model::$module::DeleteRequest::new().${concat(set_, $name)}(path.name), $scope).submit(project).await,)+
-                    _ => path.misplaced(),
-                }
-            }
-        }
-    )+};
-}
-
-resources! {
-    Address labels address of Addresses addresses (Region region) {
-        Location::Global => GlobalAddresses global_addresses (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest];
-        Location::Region(region) => Addresses addresses (Region region) (RegionSetLabelsRequest on resource) [set_labels SetLabelsRequest];
-    }
-    Disk labels disk of Disks disks (Zone zone) {
-        Location::Region(region) => RegionDisks region_disks (Region region) (RegionSetLabelsRequest on resource) [resize ResizeRequest, set_labels SetLabelsRequest];
-        Location::Zone(zone) => Disks disks (Zone zone) (ZoneSetLabelsRequest on resource) [resize ResizeRequest, set_labels SetLabelsRequest];
-    }
-    Firewall description firewall of Firewalls firewalls () { Location::Global => Firewalls firewalls (Global) () [update UpdateRequest]; }
-    Image labels image of Images images () { Location::Global => Images images (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest]; }
-    Instance labels instance of Instances instances (Zone zone) {
-        Location::Zone(zone) => Instances instances (Zone zone) (InstancesSetLabelsRequest on instance) [
-            add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest, resume ResumeRequest,
-            set_disk_auto_delete SetDiskAutoDeleteRequest, set_labels SetLabelsRequest, set_machine_type SetMachineTypeRequest, set_tags SetTagsRequest, start StartRequest, stop StopRequest,
-            update UpdateRequest, update_network_interface UpdateNetworkInterfaceRequest
-        ];
-    }
-    Network description network of Networks networks () { Location::Global => Networks networks (Global) () [add_peering AddPeeringRequest, remove_peering RemovePeeringRequest]; }
-    Route description route of Routes routes () { Location::Global => Routes routes (Global) () []; }
-    Router description router of Routers routers (Region region) { Location::Region(region) => Routers routers (Region region) () [patch PatchRequest]; }
-    Snapshot labels snapshot of Snapshots snapshots () { Location::Global => Snapshots snapshots (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest]; }
-    Subnetwork description subnetwork of Subnetworks subnetworks (Region region) { Location::Region(region) => Subnetworks subnetworks (Region region) () []; }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [RESOURCES]
 
 fn is_unready(error: &ProviderError) -> bool {
     let is_told = |reason: &str| Report::new(error).to_string().contains(reason);

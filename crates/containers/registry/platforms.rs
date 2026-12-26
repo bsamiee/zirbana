@@ -1,5 +1,4 @@
-use core::cmp::Ordering;
-use core::fmt;
+use core::{cmp::Ordering, fmt};
 
 use itertools::Itertools;
 use oci_spec::image::{Arch, Os, Platform};
@@ -37,7 +36,7 @@ pub fn compare(one: &Platform, other: &Platform) -> Option<Ordering> {
     match (is_one_system, one.variant() == other.variant()) {
         (false, _) => None,
         (true, true) => Some(Ordering::Equal),
-        (true, false) => level(one)?.partial_cmp(&level(other)?),
+        (true, false) => Some(level(one)?.cmp(&level(other)?)),
     }
 }
 

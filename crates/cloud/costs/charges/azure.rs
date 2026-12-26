@@ -1,25 +1,20 @@
-use core::iter;
-use core::ops::Range;
+use core::{iter, ops::Range};
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use jiff::Timestamp;
-use jiff::civil::Date;
+use jiff::{Timestamp, civil::Date};
 use reqwest::StatusCode;
 use rust_decimal::Decimal;
-use serde::Deserialize;
-use serde::de::value::MapDeserializer;
+use serde::{Deserialize, de::value::MapDeserializer};
 use serde_json::{Value, json};
-use zirbana_accounts::azure::Subscription;
-use zirbana_accounts::http::pages;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Provider, ProviderError, azure::Subscription, http::pages};
 
 use super::{Billing, Charge, ChargeCategory, Statement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct Answer {
+struct QueryResponse {
     properties: Page,
 }
 
@@ -59,7 +54,7 @@ impl Billing for Subscription {
     async fn statement(&self, period: Range<Date>, _: Timestamp) -> Result<Statement, ProviderError> {
         let first = self.resource_url(["providers", "Microsoft.CostManagement", "query"], "2026-06-01")?;
         let last = period.end.yesterday().map_err(ProviderError::sdk(Provider::Azure, "form the inclusive billing period"))?;
-        let payload = json!({
+        let query = json!({
             "type": "ActualCost",
             "timeframe": "Custom",
             "timePeriod": { "from": format!("{}T00:00:00Z", period.start), "to": format!("{last}T23:59:59Z") },
@@ -70,8 +65,8 @@ impl Billing for Subscription {
             },
         });
         let read = async |link: String| {
-            let answer = self.client.query(&link, &payload).await?;
-            let page = if answer.status == StatusCode::NO_CONTENT { Page::default() } else { answer.decode::<Answer>()?.properties };
+            let response = self.client.query(&link, &query).await?;
+            let page = if response.status == StatusCode::NO_CONTENT { Page::default() } else { response.decode::<QueryResponse>()?.properties };
             let charges = page.rows.iter().map(|row| charge(&page.columns, row)).collect::<Vec<_>>();
             Ok((charges, Ok(page.next_link.filter(|next| !next.is_empty()))))
         };
@@ -83,8 +78,8 @@ impl Billing for Subscription {
 fn charge(columns: &[Column], cells: &[Value]) -> Result<Charge, ProviderError> {
     let fields = iter::zip(columns, cells).map(|(column, cell)| (column.name.as_str(), cell));
     let row = serde_path_to_error::deserialize::<_, Row>(MapDeserializer::new(fields)).map_err(ProviderError::sdk(Provider::Azure, "read a Cost Management row"))?;
-    let stated = |text: Option<String>| text.filter(|text| !matches!(text.as_str(), "" | "Unassigned" | "Unknown"));
-    let resource_id = stated(row.resource_id);
+    let assigned = |text: Option<String>| text.filter(|text| !matches!(text.as_str(), "" | "Unassigned" | "Unknown"));
+    let resource_id = assigned(row.resource_id);
     let mut segments = resource_id.iter().flat_map(|id| id.split('/').skip(3));
     let resource_group = segments.next().filter(|segment| segment.eq_ignore_ascii_case("resourceGroups")).and_then(|_| segments.next()).map(str::to_owned);
     Ok(Charge {
@@ -98,12 +93,12 @@ fn charge(columns: &[Column], cells: &[Value]) -> Result<Charge, ProviderError> 
         billed_cost: row.pre_tax_cost,
         billing_currency: row.currency,
         quantity: row.usage_quantity,
-        service_name: stated(row.service_name),
-        region_id: stated(row.resource_location),
-        sku_id: stated(row.part_number),
+        service_name: assigned(row.service_name),
+        region_id: assigned(row.resource_location),
+        sku_id: assigned(row.part_number),
         resource_id,
         resource_group,
-        description: stated(row.meter),
+        description: assigned(row.meter),
         ..
     })
 }

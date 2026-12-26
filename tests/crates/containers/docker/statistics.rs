@@ -4,8 +4,7 @@ use std::io;
 use bollard::models::ContainerStatsResponse;
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point};
-use proptest::prelude::prop_assert_eq;
-use proptest::property_test;
+use proptest::{prelude::prop_assert_eq, property_test};
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_docker::DockerError;
@@ -51,7 +50,7 @@ fn cores_are_measured_only_between_two_samples_of_one_run(
 #[case::quota_of_its_own_period(json!({ "NanoCpus": 2_500_000_000_u64, "CpuQuota": 180_000, "CpuPeriod": 120_000, "CpusetCpus": "0-1,7" }), Some(1.5))]
 #[case::pins_below_a_quota_of_the_default_period(json!({ "CpuQuota": 400_000, "CpusetCpus": "1,3-4" }), Some(3.0))]
 #[case::unlimited(json!({ "NanoCpus": 0, "CpuQuota": 0, "CpusetCpus": "" }), None)]
-fn a_cpu_limit_is_the_tightest_one_stated(#[case] limits: Value, #[case] cores: Option<f64>) -> io::Result<()> {
+fn the_cpu_limit_is_the_minimum_of_quotas_and_pinned_cores(#[case] limits: Value, #[case] cores: Option<f64>) -> io::Result<()> {
     assert_eq!(inspected(json!({ "State": { "Status": "running" }, "HostConfig": limits }))?.cpu_limit, cores, "{limits}");
     Ok(())
 }
@@ -66,7 +65,7 @@ fn interfaces_are_counted_for_the_container_that_owns_them(#[case] mode: &str, #
 }
 
 #[test]
-fn a_blank_sample_is_no_measurement_and_an_unreadable_time_is_refused() {
+fn a_zero_timestamp_skips_the_sample_and_a_malformed_timestamp_fails() {
     let read = |time: &str| Measurements::new(ContainerStatsResponse { read: Some(time.to_owned()), ..ContainerStatsResponse::default() }, None, None);
     assert_matches!((read("0001-01-01T00:00:00Z"), read("soon")), (Ok(None), Err(DockerError::Malformed { .. })));
 }

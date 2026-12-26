@@ -1,25 +1,19 @@
-use core::net::Ipv4Addr;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{net::Ipv4Addr, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, HostConfig};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use zirbana_docker::containers::ports::{PublishedPort, publish, served};
-use zirbana_docker::expiry::Lifetime;
-use zirbana_docker::{ContainerSpec, DockerError, Gateway, Project};
+use zirbana_docker::{ContainerSpec, DockerError, Gateway, Project, expiry::Lifetime};
 use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_postgres::installation::POOLER;
 
 use super::containers::{Definition, ServiceInstance, ServiceLifetime, specs};
 use super::postgres::{configuration, invalid, role_names};
 use super::{ServiceTarget, container, object_storage, valkey};
-use crate::DeploymentError;
-use crate::changes::within;
-use crate::containers::pinned;
-use crate::ownership::unit;
 use crate::record::{Instance, InstanceRecord, Ownership};
+use crate::{DeploymentError, changes::operation_timeout, containers::pinned, ownership::unit};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -124,7 +118,7 @@ impl ServiceTarget<'_> {
         let published = publish(instance.ports.keys().map(|&port| PublishedPort::tcp(port, Ipv4Addr::LOCALHOST.into(), None)));
         let body = ContainerCreateBody {
             exposed_ports: Some(published.keys().cloned().sorted().collect()),
-            labels: Some(expiring(project, within(&instance.address(name)))?),
+            labels: Some(expiring(project, operation_timeout(&instance.address(name)))?),
             host_config: Some(HostConfig { network_mode: None, port_bindings: Some(published), restart_policy: None, ..server.body.host_config.unwrap_or_default() }),
             networking_config: None,
             ..server.body

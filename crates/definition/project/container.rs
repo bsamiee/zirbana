@@ -1,5 +1,4 @@
-use core::num::NonZero;
-use core::str::FromStr;
+use core::{num::NonZero, str::FromStr};
 use std::collections::BTreeMap;
 
 use nonempty_collections::NEVec;
@@ -9,14 +8,12 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use zirbana_service_manager::supervision::Logs;
 
-use crate::app::process::Lifecycle;
-use crate::app::source::referenced;
-use crate::decoding::variables;
 use crate::errors::{InvalidValue, Refusal, Site};
 use crate::names::ContainerVariable;
 use crate::quantities::{Duration, Size};
 use crate::reference::{Id, Kind, Origin, ResourceOptions};
 use crate::schema::{builder, record};
+use crate::{app::process::Lifecycle, app::source::parse_image_reference, decoding::variables};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -71,7 +68,7 @@ pub struct ImageReference(Reference);
 impl FromStr for ImageReference {
     type Err = InvalidValue;
 
-    fn from_str(text: &str) -> Result<Self, Self::Err> { referenced(text).map(|(reference, _)| Self(reference)) }
+    fn from_str(text: &str) -> Result<Self, Self::Err> { parse_image_reference(text).map(|(reference, _)| Self(reference)) }
 }
 
 #[record(Copy, Default)]

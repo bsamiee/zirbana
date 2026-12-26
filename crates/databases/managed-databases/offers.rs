@@ -1,5 +1,4 @@
-use core::fmt;
-use core::num::NonZero;
+use core::{fmt, num::NonZero};
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
@@ -38,23 +37,24 @@ pub struct Terms<'input> {
 pub trait Catalog: Scope {
     fn engines(&self) -> &'static [Engine] { &[Engine::Postgres] }
 
-    async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError>;
+    async fn lookup(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError>;
 }
 
 impl dyn Catalog + '_ {
     pub async fn offer(&self, terms: &Terms<'_>) -> Result<Offer, ProviderError> {
         let Terms { engine, size, major, .. } = terms;
-        let listed = if self.engines().contains(engine) { self.list(terms).await? } else { None };
-        let region = self.location().region.as_deref().unwrap_or("the account");
-        let unsupported = || self.provider().refuse(format_args!("{engine} {size} in {region}"), Refusal::Unsupported("the provider lists no offer of this size there"));
-        let offer = listed.ok_or_else(unsupported)?;
-        let versions = offer.versions.as_ref().and_then(|versions| match major {
-            _ if versions.is_empty() => Some(Doubt::Unversioned),
-            Some(major) if !versions.iter().any(|version| major_version(version) == Some(*major)) => Some(Doubt::Unlisted { major: *major }),
+        let listed = if self.engines().contains(engine) { self.lookup(terms).await? } else { None };
+        let offer = listed.ok_or_else(|| {
+            let region = self.location().region.as_deref().unwrap_or("the account");
+            self.provider().refuse(format_args!("{engine} {size} in {region}"), Refusal::Unsupported("the provider lists no offer of this size there"))
+        })?;
+        let version_restriction = offer.versions.as_ref().and_then(|versions| match major {
+            _ if versions.is_empty() => Some(Restriction::Unversioned),
+            Some(major) if !versions.iter().any(|version| major_version(version) == Some(*major)) => Some(Restriction::Unlisted { major: *major }),
             _ => None,
         });
         let unreported = offer.high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}"));
-        Ok(Offer { notes: offer.notes.into_iter().chain(unreported).collect(), doubts: offer.doubts.into_iter().chain(versions).collect(), ..offer })
+        Ok(Offer { notes: offer.notes.into_iter().chain(unreported).collect(), restrictions: offer.restrictions.into_iter().chain(version_restriction).collect(), ..offer })
     }
 }
 
@@ -76,12 +76,12 @@ pub struct Offer {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String> = Vec::new(),
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub doubts: Vec<Doubt> = Vec::new(),
+    pub restrictions: Vec<Restriction> = Vec::new(),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
-pub enum Doubt {
+pub enum Restriction {
     #[display("no version of the engine is available")]
     Unversioned,
     #[display("version {major} is not listed for this size")]
@@ -109,7 +109,7 @@ impl fmt::Display for Offer {
         self.extensions.iter().try_for_each(|extensions| write!(formatter, ", {} extensions", extensions.len()))?;
         self.prices.iter().try_for_each(|price| write!(formatter, ", {price}"))?;
         self.notes.iter().try_for_each(|note| write!(formatter, "\n  note: {note}"))?;
-        self.doubts.iter().try_for_each(|doubt| write!(formatter, "\n  doubt: {doubt}"))
+        self.restrictions.iter().try_for_each(|restriction| write!(formatter, "\n  restriction: {restriction}"))
     }
 }
 

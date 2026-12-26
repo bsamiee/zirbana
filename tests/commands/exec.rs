@@ -6,13 +6,12 @@ use std::process::{Command, Stdio};
 
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
-use zirbana::literal;
-use zirbana::reference::LOCAL;
+use zirbana::{literal, reference::LOCAL};
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::ownership::checkout;
 use zirbana_filesystem::locks::{Access, Lock};
 
-use super::{Answer, Lifeline, Project};
+use super::{CommandOutput, ProcessFifo, Project};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -62,7 +61,7 @@ fn a_command_gets_the_settings_of_its_app_and_of_no_other() -> io::Result<()> {
 #[case::undeclared_app("app:ghost", "`worker`")]
 fn a_command_that_cannot_get_its_settings_never_starts(#[case] app: &str, #[case] named: &str) -> io::Result<()> {
     let project = Project::declaring(APPS)?;
-    let answer = Answer::of(&mut project.engine(&["exec", app, "--", "touch", "started"]))?;
+    let answer = CommandOutput::capture(&mut project.engine(&["exec", app, "--", "touch", "started"]))?;
     assert_eq!((answer.status, answer.stderr.contains(named), fs_err::exists(project.path("web/started"))?), (Some(65), true, false), "{}", answer.stderr);
     Ok(())
 }
@@ -70,12 +69,12 @@ fn a_command_that_cannot_get_its_settings_never_starts(#[case] app: &str, #[case
 #[test]
 fn a_signal_reaches_the_command_which_decides_how_it_ends() -> io::Result<()> {
     let project = Project::declaring(APPS)?;
-    let lifeline = Lifeline::new(&project.path("web"))?;
+    let fifo = ProcessFifo::new(&project.path("web"))?;
     let script = "exec 3>alive; trap 'echo asked; exit 9' INT; echo ready >&3; while :; do sleep 0.05; done";
     let engine = shell(&project, script).stdout(Stdio::piped()).spawn()?;
-    let _alive = lifeline.held()?;
+    let _alive = fifo.wait_for_writer()?;
     kill_process(Pid::from_child(&engine), Signal::INT)?;
-    let ended = Answer::from(engine.wait_with_output()?);
+    let ended = CommandOutput::from(engine.wait_with_output()?);
     assert_eq!((ended.status, ended.stdout.as_str()), (Some(9), "asked\n"));
     Ok(())
 }
@@ -85,7 +84,7 @@ fn a_command_keeps_its_status_when_nobody_reads_it() -> io::Result<()> {
     let project = Project::declaring(APPS)?;
     let (reader, writer) = io::pipe()?;
     drop(reader);
-    let ended = Answer::from(shell(&project, "yes | head -n 100000; echo finished >&2; exit 3").stdout(writer).stderr(Stdio::piped()).spawn()?.wait_with_output()?);
+    let ended = CommandOutput::from(shell(&project, "yes | head -n 100000; echo finished >&2; exit 3").stdout(writer).stderr(Stdio::piped()).spawn()?.wait_with_output()?);
     assert_eq!((ended.status, ended.stderr.as_str()), (Some(3), "finished\n"));
     Ok(())
 }
@@ -93,10 +92,10 @@ fn a_command_keeps_its_status_when_nobody_reads_it() -> io::Result<()> {
 #[test]
 fn a_command_without_services_starts_beside_a_run_that_holds_the_checkout() -> Result<(), Box<dyn Error>> {
     let project = Project::new(&[("backend.ts", &format!(r#"export default {{ schema: "<version>", backend: "tools", {APPS} }};"#)), ("web/package.json", "{}")])?;
-    let generated = Answer::of(&mut project.engine(&["generate"]))?;
-    project.claim(LOCAL)?;
-    let answer = Answer::of(&mut shell(&project, "echo started"))?;
-    assert_eq!(answer, Answer { status: Some(0), stdout: "started\n".to_owned(), stderr: String::new() }, "after {generated:?}");
+    let generated = CommandOutput::capture(&mut project.engine(&["generate"]))?;
+    let _claim = project.claim(LOCAL)?;
+    let answer = CommandOutput::capture(&mut shell(&project, "echo started"))?;
+    assert_eq!(answer, CommandOutput { status: Some(0), stdout: "started\n".to_owned(), stderr: String::new() }, "after {generated:?}");
     Ok(())
 }
 
@@ -105,8 +104,8 @@ fn a_command_without_services_starts_before_the_run_that_holds_the_checkout_has_
     let project = Project::new(&[("backend.ts", &format!(r#"export default {{ schema: "<version>", backend: "tools", {APPS} }};"#)), ("web/package.json", "{}")])?;
     let checkout = checkout(&literal!(Name, "tools"), &fs_err::canonicalize(&project.folder)?).name;
     let _starting = Lock::acquire(&EngineHome::User(project.home.path()).path(Location::CheckoutLock { project: &checkout }), Access::Exclusive)?;
-    let answer = Answer::of(shell(&project, "echo started").env("ZIRBANA_TIMEOUT", "10s"))?;
-    assert_eq!(answer, Answer { status: Some(0), stdout: "started\n".to_owned(), stderr: String::new() });
+    let answer = CommandOutput::capture(shell(&project, "echo started").env("ZIRBANA_TIMEOUT", "10s"))?;
+    assert_eq!(answer, CommandOutput { status: Some(0), stdout: "started\n".to_owned(), stderr: String::new() });
     Ok(())
 }
 
@@ -116,10 +115,10 @@ fn a_command_without_services_starts_before_the_run_that_holds_the_checkout_has_
 #[case::two_processes_that_serve("web: { port: 8080 }, admin: { port: 9090 }", "3000")]
 fn a_command_starts_in_the_folder_of_its_app_with_the_port_the_app_serves_on(#[case] processes: &str, #[case] port: &str) -> io::Result<()> {
     let project = Project::declaring(&format!(r#"apps: [{{ id: "app:web", source: {{ node: {{ path: "./web" }} }}, processes: {{ {processes} }} }}]"#))?;
-    let answer = Answer::of(project.engine(&["exec", "app:web", "--", "sh", "-c", r#"pwd -P; echo "$PORT""#]).env("PORT", "3000"))?;
-    let stated = Answer::of(project.engine(&["exec", "app:web", "--", "printenv", "PWD", "PORT"]).env("PORT", "3000").env("PWD", project.folder.path()))?;
+    let answer = CommandOutput::capture(project.engine(&["exec", "app:web", "--", "sh", "-c", r#"pwd -P; echo "$PORT""#]).env("PORT", "3000"))?;
+    let stated = CommandOutput::capture(project.engine(&["exec", "app:web", "--", "printenv", "PWD", "PORT"]).env("PORT", "3000").env("PWD", project.folder.path()))?;
     let folder = fs_err::canonicalize(project.path("web"))?;
-    let want = Answer { status: Some(0), stdout: format!("{}\n{port}\n", folder.display()), stderr: String::new() };
+    let want = CommandOutput { status: Some(0), stdout: format!("{}\n{port}\n", folder.display()), stderr: String::new() };
     assert_eq!((&answer, &stated), (&want, &want));
     Ok(())
 }

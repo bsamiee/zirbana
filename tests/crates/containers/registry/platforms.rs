@@ -1,8 +1,10 @@
 use core::cmp::Ordering;
 
 use rstest::rstest;
+#[cfg(feature = "layout")]
 use zirbana_registry::layout::{Kind, Layer};
 use zirbana_registry::platforms::{compare, display, parse};
+#[cfg(feature = "layout")]
 use zirbana_registry::{Layout, RegistryError};
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -22,6 +24,7 @@ fn a_machine_runs_the_images_of_its_own_variant_and_of_those_below(#[case] machi
     assert_eq!([ordered(machine, image), ordered(image, machine)], [Some(order), Some(order.map(Ordering::reverse))]);
 }
 
+#[cfg(feature = "layout")]
 #[rstest]
 #[case::between_two("linux/amd64/v3", Some("linux/amd64/v2"))]
 #[case::lowest("linux/amd64", Some("linux/amd64"))]

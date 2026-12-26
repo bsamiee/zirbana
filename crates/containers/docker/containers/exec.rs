@@ -1,14 +1,12 @@
-use core::future::ready;
-use core::num::NonZero;
 use core::pin::{Pin, pin};
 use core::time::Duration;
+use core::{future::ready, num::NonZero};
 use std::collections::HashMap;
 
-use bollard::container::LogOutput;
-use bollard::errors::Error;
 use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerState, ExecConfig, ExecInspectResponse, HostConfig};
 use bollard::query_parameters::{EventsOptions, LogsOptions, WaitContainerOptions};
+use bollard::{container::LogOutput, errors::Error};
 use futures::future::{self, Either, OptionFuture};
 use futures::{Stream, TryStreamExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -17,9 +15,7 @@ use zirbana_terminal::capture::Capture;
 use zirbana_terminal::process::{CommandOutput, ExitStatus, is_closed, line};
 
 use crate::client::{Docker, within};
-use crate::containers::is_active;
-use crate::errors::DockerError;
-use crate::projects::Namespace;
+use crate::{containers::is_active, errors::DockerError, projects::Namespace};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -50,7 +46,7 @@ impl ExitCause {
 impl From<&ContainerState> for Exit {
     fn from(state: &ContainerState) -> Self {
         let killed = (state.oom_killed == Some(true)).then_some(ExitCause::OutOfMemory);
-        Self { status: state.exit_code.map_or_default(code), cause: killed.or_else(|| ExitCause::engine(state.error.clone())) }
+        Self { status: state.exit_code.map_or_default(exit_code), cause: killed.or_else(|| ExitCause::engine(state.error.clone())) }
     }
 }
 
@@ -114,7 +110,7 @@ impl Docker {
 
     pub async fn exit_status(&self, id: &str) -> Result<u32, DockerError> {
         match self.api().inspect_exec(id).await? {
-            ExecInspectResponse { running: Some(false), exit_code: Some(status), .. } => Ok(code(status)),
+            ExecInspectResponse { running: Some(false), exit_code: Some(status), .. } => Ok(exit_code(status)),
             ExecInspectResponse { running: Some(true), .. } => {
                 let filters = HashMap::from([("event".to_owned(), vec!["exec_die".to_owned()]), ("label".to_owned(), vec![format!("execID={id}")])]);
                 let options = EventsOptions { since: Some("0".to_owned()), filters: Some(filters), ..EventsOptions::default() };
@@ -156,8 +152,8 @@ impl Docker {
     pub async fn wait_exit(&self, container: &str, options: Option<WaitContainerOptions>) -> Result<Exit, DockerError> {
         loop {
             let (status, error) = match pin!(self.api().wait_container(container, options.clone())).try_next().await {
-                Ok(Some(ended)) => (code(ended.status_code), ended.error.and_then(|error| error.message)),
-                Err(Error::DockerContainerWaitError { error, code: status }) => (code(status), Some(error)),
+                Ok(Some(ended)) => (exit_code(ended.status_code), ended.error.and_then(|error| error.message)),
+                Err(Error::DockerContainerWaitError { error, code: status }) => (exit_code(status), Some(error)),
                 Ok(None) => return Err(DockerError::missing(container)),
                 Err(source) => return Err(source.into()),
             };
@@ -173,11 +169,11 @@ impl Docker {
 
     pub async fn tail_logs(&self, container: &str, lines: usize, limits: Limits) -> Result<String, DockerError> {
         let options = LogsOptions { stderr: true, stdout: true, tail: lines.to_string(), ..LogsOptions::default() };
-        within(limits.within, container, printed(self.api().logs(container, Some(options)), limits.bytes)).await
+        within(limits.within, container, collect_logs(self.api().logs(container, Some(options)), limits.bytes)).await
     }
 }
 
-pub(super) async fn printed(output: impl Stream<Item = Result<LogOutput, Error>>, bytes: usize) -> Result<String, DockerError> {
+pub(super) async fn collect_logs(output: impl Stream<Item = Result<LogOutput, Error>>, bytes: usize) -> Result<String, DockerError> {
     let each_end = NonZero::new(bytes / 2).unwrap_or(NonZero::<usize>::MIN);
     let held = output.try_fold(Capture::new(each_end), |mut held, frame| {
         held.push(frame.as_ref());
@@ -186,4 +182,4 @@ pub(super) async fn printed(output: impl Stream<Item = Result<LogOutput, Error>>
     Ok(String::from_utf8_lossy(&Vec::from(held.await?.finish())).trim_end().to_owned())
 }
 
-pub(super) fn code(status: i64) -> u32 { u32::try_from(status).unwrap_or(u32::MAX) }
+pub(super) fn exit_code(status: i64) -> u32 { u32::try_from(status).unwrap_or(u32::MAX) }

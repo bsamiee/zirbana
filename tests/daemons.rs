@@ -1,11 +1,8 @@
-use core::error::Error;
-use core::num::NonZero;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use core::{error::Error, num::NonZero};
+use std::{collections::BTreeMap, path::PathBuf};
 
 use nonempty_collections::NEVec;
-use zirbana::app::process::Supervision;
-use zirbana::daemon::{CommandLine, Daemon, Program};
+use zirbana::daemon::{CommandLine, Daemon, Program, Supervision};
 use zirbana::errors::{InvalidValue, Refusal};
 use zirbana_deployment::machines::daemons::resolve_programs;
 use zirbana_placement::resources::{Os, resolved};

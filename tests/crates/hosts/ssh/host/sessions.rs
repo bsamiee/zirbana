@@ -1,58 +1,46 @@
-use core::assert_matches;
-use core::error::Error;
-use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use core::num::NonZero;
-use core::time::Duration;
-use std::ffi::OsString;
-use std::io::{self, Cursor, ErrorKind};
-use std::process::Stdio;
-use std::sync::Arc;
+use core::{assert_matches, error::Error, num::NonZero, time::Duration};
+use std::{ffi::OsString, io::Cursor, process::Stdio, sync::Arc};
 
 use futures::future::join_all;
-use rand::rand_core::UnwrapErr;
-use rand::rngs::SysRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use rstest::rstest;
-use russh::keys::agent::AgentIdentity;
-use russh::keys::agent::client::AgentClient;
 use russh::keys::ssh_key::certificate::{Builder, CertType};
 use russh::keys::{Algorithm, PrivateKey};
+use russh::{keys::agent::AgentIdentity, keys::agent::client::AgentClient};
 use rustix::process::Signal;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy, duplex, empty, repeat, sink};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncBufReadExt, BufReader, duplex, empty, repeat, sink};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use zirbana_faults::abandoned;
-use zirbana_ssh::authentication::Auth;
-use zirbana_ssh::forwarding::Target;
-use zirbana_ssh::{Client, ClientConfig, ConnectionGroup, SshError};
+use zirbana_ssh::{Client, ClientConfig, ConnectionGroup, SshError, authentication::Auth};
 use zirbana_ssh_tests::Container;
 use zirbana_terminal::console::Console;
-use zirbana_terminal::process::{CommandError, CommandOutput, ExitStatus, is_closed};
+use zirbana_terminal::process::{CommandOutput, ExitStatus};
+
+use super::{DEADLINE, read};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const DEADLINE: Duration = Duration::from_secs(30);
+const FIND_SLEEP: &[&str] = &["pgrep", "--exact", "--full", "sleep 60"];
 
-const ANY: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-
-fn random() -> Result<PrivateKey, Box<dyn Error>> { Ok(PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?) }
-
-async fn read<const LENGTH: usize>(peer: &mut (impl AsyncReadExt + Unpin)) -> io::Result<[u8; LENGTH]> {
-    let mut held = [0; LENGTH];
-    peer.read_exact(&mut held).await.map(|_| held)
+async fn wait_for_sleep(container: &Container) {
+    while container.exec(FIND_SLEEP).is_err() {
+        sleep(Duration::from_millis(100)).await;
+    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn each_kind_of_identity_signs_in_through_a_jump_host() -> Result<(), Box<dyn Error>> {
+async fn a_jump_host_supports_keys_certificates_and_agent_identities() -> Result<(), Box<dyn Error>> {
     let (container, jump) = Container::start().await?;
     let Auth::Key(login) = &container.options.auth else { return Err("the fixture signs in with a key".into()) };
+    let random = || PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519);
     let (authority, signed, folder) = (random()?, Arc::new(random()?), TempDir::new()?);
     container.configure("TrustedUserCAKeys /etc/ssh/authority.pub", &authority.public_key().to_openssh()?)?;
-    let mut issue = Builder::new_with_random_nonce(&mut UnwrapErr(SysRng), signed.public_key().key_data().clone(), 0, u64::from(u32::MAX))?;
-    issue.cert_type(CertType::User)?.valid_principal("trial")?;
+    let mut certificate = Builder::new_with_random_nonce(&mut UnwrapErr(SysRng), signed.public_key().key_data().clone(), 0, u64::from(u32::MAX))?;
+    certificate.cert_type(CertType::User)?.valid_principal("trial")?;
 
     let socket = folder.path().join("agent");
     let mut agent = Command::new("ssh-agent").arg("-D").arg("-a").arg(&socket).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
@@ -60,7 +48,7 @@ async fn each_kind_of_identity_signs_in_through_a_jump_host() -> Result<(), Box<
     assert!(announced.next_line().await?.is_some(), "the agent listens once it names its socket");
     AgentClient::connect_uds(&socket).await?.add_identity(login, &[]).await?;
 
-    let identities = [Auth::Key(Arc::clone(login)), Auth::Certificate { key: signed, certificate: Arc::new(issue.sign(&authority)?) }, Auth::Agent {
+    let identities = [Auth::Key(Arc::clone(login)), Auth::Certificate { key: signed, certificate: Arc::new(certificate.sign(&authority)?) }, Auth::Agent {
         socket: Some(socket),
         identity: Arc::new(AgentIdentity::PublicKey { key: login.public_key().clone(), comment: String::new() }),
     }];
@@ -76,7 +64,7 @@ async fn each_kind_of_identity_signs_in_through_a_jump_host() -> Result<(), Box<
 }
 
 #[tokio::test]
-async fn a_dropped_client_call_gives_its_session_back_at_every_await() -> Result<(), Box<dyn Error>> {
+async fn cancelling_a_command_at_any_await_releases_the_session() -> Result<(), Box<dyn Error>> {
     let (container, _) = Container::start().await?;
     container.configure("MaxSessions 1", "")?;
     let client = Client::open(ClientConfig { max_sessions: NonZero::<usize>::MIN, ..container.options.clone() }).await?;
@@ -95,27 +83,11 @@ async fn a_dropped_client_call_gives_its_session_back_at_every_await() -> Result
     Ok(timeout(DEADLINE, work).await??)
 }
 
-#[tokio::test]
-async fn a_dropped_remote_forward_gives_its_port_back_at_every_await() -> Result<(), Box<dyn Error>> {
-    let (_container, client) = Container::start().await?;
-    let port = Target::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 7_400)));
-    let work = async {
-        for polls in 0.. {
-            if let Some(forward) = abandoned(polls, client.forward_remote(port.clone(), None)).await.transpose()? {
-                return forward.close().await;
-            }
-            client.forward_remote(port.clone(), None).await?.close().await?;
-        }
-        Ok(())
-    };
-    Ok(timeout(DEADLINE, work).await??)
-}
-
 #[rstest]
 #[case::exit("exit 7", ExitStatus::Exited(7))]
 #[case::signal("kill -USR2 $$", ExitStatus::Signalled(Signal::USR2.as_raw()))]
 #[tokio::test]
-async fn a_command_keeps_its_words_its_streams_and_its_end(#[case] ending: &str, #[case] status: ExitStatus) -> Result<(), Box<dyn Error>> {
+async fn commands_preserve_arguments_streams_and_exit_status(#[case] ending: &str, #[case] status: ExitStatus) -> Result<(), Box<dyn Error>> {
     let (_container, client) = Container::start().await?;
     let input = b"frame\0\xff\nlast line";
     let argument = "one word with 'quotes', \\ and $HOME";
@@ -126,27 +98,20 @@ async fn a_command_keeps_its_words_its_streams_and_its_end(#[case] ending: &str,
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let words = command.map(OsString::from);
     let console = Console::new(Cursor::new(input), &mut stdout, &mut stderr, None);
-    let ((run, checked), attached) =
-        timeout(DEADLINE, async { tokio::join!(async { tokio::join!(client.run(command, &input[..]), client.exec(command, &input[..])) }, client.attach(Some(&words), console, "dumb")) }).await?;
+    let (run, checked, attached) = timeout(DEADLINE, async { tokio::join!(client.run(command, &input[..]), client.exec(command, &input[..]), client.attach(Some(&words), console, "dumb")) }).await?;
     assert_eq!(run?, want);
     assert_eq!(CommandOutput { status: attached?, stdout, stderr }, want, "attached to a console");
-    let Err(SshError::Command { host, source: CommandError { status: ended, diagnostic, .. } }) = checked else { return Err(format!("the command passed: {checked:?}").into()) };
-    assert_eq!((host.as_str(), ended, diagnostic.as_str()), (client.host(), status, "diagnostic"));
+    assert_matches!(checked, Err(SshError::Command { host, source }) if (host.as_str(), source.status, source.diagnostic.as_str()) == (client.host(), status, "diagnostic"));
     Ok(())
 }
 
 #[tokio::test]
-async fn an_attached_command_ends_when_the_reader_of_its_output_leaves() -> Result<(), Box<dyn Error>> {
+async fn closing_the_output_reader_stops_an_attached_command_with_sigpipe() -> Result<(), Box<dyn Error>> {
     let (container, client) = Container::start().await?;
-    let (mut reader, output) = duplex(64);
+    let (reader, output) = duplex(64);
     let words = [OsString::from("yes")];
     let attaching = client.attach(Some(&words), Console::new(empty(), output, sink(), None), "dumb");
-    let reading = async move {
-        let printed = read::<2>(&mut reader).await;
-        drop(reader);
-        printed
-    };
-    let (ended, printed) = timeout(DEADLINE, async { tokio::join!(attaching, reading) }).await?;
+    let (ended, printed) = timeout(DEADLINE, async { tokio::join!(attaching, read::<2>(reader)) }).await?;
     assert_eq!((ended?, printed?), (ExitStatus::Signalled(Signal::PIPE.as_raw()), *b"y\n"));
     client.disconnect().await;
     assert!(container.exec(&["pgrep", "--exact", "yes"]).is_err(), "nothing of the command runs");
@@ -154,31 +119,23 @@ async fn an_attached_command_ends_when_the_reader_of_its_output_leaves() -> Resu
 }
 
 #[tokio::test]
-async fn a_group_ends_the_command_of_a_connection_its_client_opened_itself() -> Result<(), Box<dyn Error>> {
+async fn disconnecting_a_group_stops_commands_on_extra_connections() -> Result<(), Box<dyn Error>> {
     let (container, _) = Container::start().await?;
     let group = ConnectionGroup::default();
     let client = Client::open(ClientConfig { max_sessions: NonZero::<usize>::MIN, group: Some(group.clone()), ..container.options.clone() }).await?;
     let held = client.hold(["sleep", "60"]).await?;
-    let is_running = || container.exec(&["pgrep", "--exact", "--full", "sleep 60"]).is_ok();
-    timeout(DEADLINE, async {
-        while !is_running() {
-            sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await?;
+    timeout(DEADLINE, wait_for_sleep(&container)).await?;
     drop((held, client));
     group.disconnect().await;
-    assert!(!is_running(), "the command outlived its group");
+    assert!(container.exec(FIND_SLEEP).is_err(), "the command outlived its group");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_command_cut_off_before_its_output_ended_is_no_success() -> Result<(), Box<dyn Error>> {
+async fn losing_the_connection_before_eof_reports_a_missing_exit_status() -> Result<(), Box<dyn Error>> {
     let (container, client) = Container::start().await?;
     let cutting = async {
-        while container.exec(&["pgrep", "--exact", "--full", "sleep 60"]).is_err() {
-            sleep(Duration::from_millis(100)).await;
-        }
+        wait_for_sleep(&container).await;
         sleep(Duration::from_secs(1)).await;
         container.exec(&["pkill", "--oldest", "--full", "^sshd-session: trial"])
     };
@@ -189,75 +146,8 @@ async fn a_command_cut_off_before_its_output_ended_is_no_success() -> Result<(),
     Ok(())
 }
 
-#[rstest]
-#[case::port(ANY.into())]
-#[case::unix_socket(Target::Unix("/tmp/service.sock".into()))]
 #[tokio::test]
-async fn a_closed_or_dropped_remote_forward_ends_its_relays_and_frees_its_address(#[case] stated: Target) -> Result<(), Box<dyn Error>> {
-    let (container, _) = Container::start().await?;
-    container.configure("StreamLocalBindUnlink yes", "")?;
-    let client = container.connect().await?;
-    let work = async {
-        let listener = TcpListener::bind(ANY).await?;
-        let mut forward = client.forward_remote(stated.clone(), Some(listener.local_addr()?.into())).await?;
-        let address = forward.address().clone();
-        for is_closed in [true, false] {
-            let mut there = client.direct(address.clone()).await?;
-            let (mut here, _) = listener.accept().await?;
-            there.write_all(b"question").await?;
-            assert_eq!(&read(&mut here).await?, b"question");
-            here.write_all(b"answer").await?;
-            assert_eq!(&read(&mut there).await?, b"answer");
-            if is_closed {
-                forward.close().await?;
-                assert_matches!(client.direct(address.clone()).await.map(drop), Err(SshError::ChannelOpen { .. }), "nothing listens at {address}");
-                forward = client.forward_remote(address.clone(), Some(listener.local_addr()?.into())).await?;
-            } else {
-                drop(forward);
-                forward = client.forward_remote(stated.clone(), None).await?;
-            }
-            assert_eq!((here.read(&mut [0]).await?, there.read(&mut [0]).await?), (0, 0), "both peers see the end");
-        }
-        Ok::<_, Box<dyn Error>>(())
-    };
-    timeout(DEADLINE, work).await?
-}
-
-#[tokio::test]
-async fn a_closed_local_forward_ends_its_relays_and_leaves_its_connection_open() -> Result<(), Box<dyn Error>> {
-    let (_container, client) = Container::start().await?;
-    let work = async {
-        let forward = client.forward_local(ANY, SocketAddr::from((Ipv4Addr::LOCALHOST, 22)).into()).await?;
-        let address = *forward.address();
-        let mut banner = TcpStream::connect(address).await?;
-        assert_eq!(&read(&mut banner).await?, b"SSH-2.0-");
-        forward.close().await?;
-        assert_matches!(banner.read_to_end(&mut Vec::new()).await, Ok(_));
-        assert_matches!(TcpStream::connect(address).await, Err(refused) if refused.kind() == ErrorKind::ConnectionRefused);
-        assert_eq!(client.exec(["echo", "open"], empty()).await?, b"open\n");
-        Ok::<_, Box<dyn Error>>(())
-    };
-    timeout(DEADLINE, work).await?
-}
-
-#[tokio::test]
-async fn a_far_end_that_hangs_up_ends_a_forward_that_still_has_data_to_send() -> Result<(), Box<dyn Error>> {
-    let (_container, client) = Container::start().await?;
-    let work = async {
-        let listener = TcpListener::bind(ANY).await?;
-        let there = client.forward_remote(ANY.into(), Some(listener.local_addr()?.into())).await?;
-        let here = client.forward_local(ANY, there.address().clone()).await?;
-        let mut sender = TcpStream::connect(here.address()).await?;
-        drop(listener.accept().await?);
-        let sent = copy(&mut repeat(0), &mut sender).await;
-        assert_matches!(sent, Err(ended) if is_closed(&ended));
-        Ok::<_, Box<dyn Error>>(())
-    };
-    timeout(DEADLINE, work).await?
-}
-
-#[tokio::test]
-async fn a_host_that_falls_silent_ends_an_upload_and_holds_back_no_goodbye() -> Result<(), Box<dyn Error>> {
+async fn a_silent_host_cannot_block_uploads_or_disconnect_indefinitely() -> Result<(), Box<dyn Error>> {
     let (container, _) = Container::start().await?;
     let watched = Client::open(ClientConfig { keepalive: Some((Duration::from_millis(500), const { NonZero::new(2).unwrap() })), ..container.options.clone() }).await?;
     let silent = Client::open(ClientConfig { timeout: Some(Duration::from_secs(1)), ..container.options.clone() }).await?;

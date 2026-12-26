@@ -1,10 +1,4 @@
-pub mod plan;
-pub mod removal;
-pub mod replacement;
-
-use core::fmt;
-use core::hash::BuildHasher;
-use core::num::NonZero;
+use core::{fmt, hash::BuildHasher, num::NonZero};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -20,6 +14,12 @@ use crate::client::Docker;
 use crate::containers::{mounted_volumes, names, summary_id};
 use crate::errors::{ConflictOwner, DockerError};
 use crate::networks::members;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub mod plan;
+pub mod removal;
+pub mod replacement;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -176,26 +176,24 @@ pub struct Observation {
     pub retain_others: bool,
 }
 
-impl Observation {
-    #[must_use]
-    pub fn lacks_volume(&self, name: &str) -> bool { self.volumes_complete && self.volumes.iter().all(|held| held.name != name) }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Storage<'held> {
     pub kept: BTreeSet<&'held str>,
     pub removed: BTreeSet<&'held str>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl Observation {
+    #[must_use]
+    pub fn lacks_volume(&self, name: &str) -> bool { self.volumes_complete && self.volumes.iter().all(|held| held.name != name) }
+
     #[must_use]
     pub fn storage<'held>(&self, container: &'held ContainerInspectResponse) -> Storage<'held> {
         let (kept, removed) = mounted_volumes(container).partition(|name| self.volumes.iter().any(|volume| volume.name == *name));
         Storage { kept, removed }
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
     pub async fn project_containers(&self, project: &Project) -> Result<Vec<ContainerSummary>, DockerError> { self.containers(project.filter()).await }
@@ -206,7 +204,7 @@ impl Docker {
         let inspecting = async {
             let listed = self.containers(HashMap::new()).await?;
             let owned = listed.iter().filter(|held| project.owns(held.labels.as_ref())).map(async |held| self.container(summary_id(held)?).await);
-            let containers = each(owned.collect(), bound).await?.into_iter().flatten().collect::<Vec<_>>();
+            let containers = run_bounded(owned.collect(), bound).await?.into_iter().flatten().collect::<Vec<_>>();
             Ok::<_, NEVec<DockerError>>((listed, containers))
         };
         let networks = self.api().list_networks(None::<ListNetworksOptions>).map_err(|refused| NEVec::new(DockerError::from(refused)));
@@ -225,7 +223,7 @@ impl Docker {
     }
 }
 
-pub(crate) async fn each<T>(attempts: Vec<impl Future<Output = Result<T, DockerError>>>, bound: NonZero<usize>) -> Result<Vec<T>, NEVec<DockerError>> {
+pub(crate) async fn run_bounded<T>(attempts: Vec<impl Future<Output = Result<T, DockerError>>>, bound: NonZero<usize>) -> Result<Vec<T>, NEVec<DockerError>> {
     stream::iter(attempts).buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Validated<Vec<_>, _>>().ok()
 }
 

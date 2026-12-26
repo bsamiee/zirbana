@@ -1,6 +1,4 @@
-use core::future::pending;
-use core::iter;
-use core::time::Duration;
+use core::{future::pending, iter, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -23,19 +21,19 @@ use zirbana::decoding::read;
 use zirbana_deployment::host::Engine;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 
-use super::{Answer, Project, parsed};
+use super::{CommandOutput, Project, parse_json};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 // --- [DOCKER]
 
-struct Docker {
+struct DockerStub {
     ended: UnboundedReceiver<String>,
     pulled: UnboundedReceiver<String>,
     _serving: AbortOnDropHandle<io::Result<()>>,
 }
 
-impl Docker {
+impl DockerStub {
     fn serve(project: &Project) -> io::Result<Self> {
         let ((sender, ended), (pulling, pulled)) = (unbounded_channel(), unbounded_channel());
         let router = Router::new().fallback(async move |asked: Uri| -> Response {
@@ -67,36 +65,34 @@ fn session(asked: &Uri) -> Option<String> {
 
 // --- [STREAMS]
 
-type Lines<S> = Framed<S, LinesCodec>;
+async fn send_message(stream: &mut Framed<impl AsyncWrite + Unpin, LinesCodec>, message: &Value) -> io::Result<()> { stream.send(message.to_string()).await.map_err(io::Error::other) }
 
-async fn tell(stream: &mut Lines<impl AsyncWrite + Unpin>, message: &Value) -> io::Result<()> { stream.send(message.to_string()).await.map_err(io::Error::other) }
-
-async fn told(stream: &mut Lines<impl AsyncRead + Unpin>) -> io::Result<Value> {
+async fn receive_message(stream: &mut Framed<impl AsyncRead + Unpin, LinesCodec>) -> io::Result<Value> {
     let line = stream.next().await.ok_or(ErrorKind::UnexpectedEof)?.map_err(io::Error::other)?;
-    parsed(&line)
+    parse_json(&line)
 }
 
-fn held(answer: &Value) -> io::Result<String> { answer.get("result").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| io::Error::other(answer.to_string())) }
+fn session_id(answer: &Value) -> io::Result<String> { answer.get("result").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| io::Error::other(answer.to_string())) }
 
 // --- [PROCESSES]
 
-fn located(project: &Project, location: fn(&str) -> Location<'_>) -> io::Result<PathBuf> {
+fn engine_path(project: &Project, location: fn(&str) -> Location<'_>) -> io::Result<PathBuf> {
     let version = Engine::read(env!("CARGO_BIN_EXE_zirbana").into())?.version;
     Ok(EngineHome::User(project.home.path()).path(location(&version)))
 }
 
-async fn serving(project: &Project) -> io::Result<Child> {
+async fn start_lease_server(project: &Project) -> io::Result<Child> {
     let mut server = Command::from(project.engine(&["internal", "leases", "--grace", "0s"])).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
     let mut started = Framed::new(server.stdout.take().ok_or(ErrorKind::NotConnected)?, LinesCodec::new());
-    held(&told(&mut started).await?).map(|_| server)
+    session_id(&receive_message(&mut started).await?).map(|_| server)
 }
 
-async fn holding(project: &Project, folder: &Path) -> io::Result<(Child, Lines<Join<ChildStdout, ChildStdin>>, String)> {
+async fn start_session(project: &Project, folder: &Path) -> io::Result<(Child, Framed<Join<ChildStdout, ChildStdin>, LinesCodec>, String)> {
     let mut command = Command::from(project.engine(&["internal", "hold"]));
     let mut child = command.current_dir(folder).process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
     let (output, input) = child.stdout.take().zip(child.stdin.take()).ok_or(ErrorKind::NotConnected)?;
     let mut stream = Framed::new(join(output, input), LinesCodec::new());
-    let session = held(&told(&mut stream).await?)?;
+    let session = session_id(&receive_message(&mut stream).await?)?;
     Ok((child, stream, session))
 }
 
@@ -108,10 +104,10 @@ async fn holding(project: &Project, folder: &Path) -> io::Result<(Child, Lines<J
 #[tokio::test]
 async fn what_a_test_run_holds_goes_with_it_and_nothing_of_another_run(#[case] is_killed: bool) -> io::Result<()> {
     let project = Project::new(&[])?;
-    let mut docker = Docker::serve(&project)?;
-    let _server = serving(&project).await?;
-    let (mut first, stream, ending) = holding(&project, project.folder.path()).await?;
-    let (mut second, other, staying) = holding(&project, project.folder.path()).await?;
+    let mut docker = DockerStub::serve(&project)?;
+    let _server = start_lease_server(&project).await?;
+    let (mut first, stream, ending) = start_session(&project, project.folder.path()).await?;
+    let (mut second, other, staying) = start_session(&project, project.folder.path()).await?;
     if is_killed {
         first.kill().await?;
     } else {
@@ -127,22 +123,22 @@ async fn what_a_test_run_holds_goes_with_it_and_nothing_of_another_run(#[case] i
 #[tokio::test]
 async fn one_session_process_serves_a_home_and_a_second_one_says_who_does() -> io::Result<()> {
     let project = Project::new(&[])?;
-    let _docker = Docker::serve(&project)?;
-    let _server = serving(&project).await?;
-    let refused = Answer::from(Command::from(project.engine(&["internal", "leases"])).output().await?);
-    let lock = located(&project, |version| Location::SessionLock { version })?.display().to_string();
-    let named = [parsed(&refused.stdout)?.pointer("/error/message").and_then(Value::as_str).unwrap_or_default(), &refused.stderr].map(|text| text.contains(&lock));
+    let _docker = DockerStub::serve(&project)?;
+    let _server = start_lease_server(&project).await?;
+    let refused = CommandOutput::from(Command::from(project.engine(&["internal", "leases"])).output().await?);
+    let lock = engine_path(&project, |version| Location::SessionLock { version })?.display().to_string();
+    let named = [parse_json(&refused.stdout)?.pointer("/error/message").and_then(Value::as_str).unwrap_or_default(), &refused.stderr].map(|text| text.contains(&lock));
     assert_eq!((refused.status, named), (Some(75), [true, true]), "{refused:?}");
-    holding(&project, project.folder.path()).await.map(drop)
+    start_session(&project, project.folder.path()).await.map(drop)
 }
 
 #[tokio::test]
 async fn a_test_run_whose_session_cannot_start_is_told_why() -> io::Result<()> {
     let project = Project::new(&[])?;
-    let socket = located(&project, |version| Location::Socket { version })?;
+    let socket = engine_path(&project, |version| Location::Socket { version })?;
     fs_err::create_dir_all(socket.with_file_name(""))?;
     fs_err::write(&socket, "a file of somebody else")?;
-    let refused = Answer::from(Command::from(project.engine(&["internal", "hold"])).output().await?);
+    let refused = CommandOutput::from(Command::from(project.engine(&["internal", "hold"])).output().await?);
     assert_eq!((refused.status, refused.stdout.as_str(), refused.stderr.contains(&socket.display().to_string())), (Some(69), "", true), "{}", refused.stderr);
     Ok(())
 }
@@ -150,18 +146,18 @@ async fn a_test_run_whose_session_cannot_start_is_told_why() -> io::Result<()> {
 #[tokio::test]
 async fn each_fixture_request_is_answered_by_its_own_id() -> io::Result<()> {
     let project = Project::new(&[])?;
-    let _docker = Docker::serve(&project)?;
-    let _server = serving(&project).await?;
-    let (mut child, mut stream, _) = holding(&project, project.folder.path()).await?;
+    let _docker = DockerStub::serve(&project)?;
+    let _server = start_lease_server(&project).await?;
+    let (mut child, mut stream, _) = start_session(&project, project.folder.path()).await?;
     let requests = [
         (json!({ "request": { "postgres": { "bogus": true } } }), (json!(-32602), json!("request.postgres"))),
         (json!({ "request": { "cache": {} }, "instance": "every" }), (json!(-32602), json!("instance"))),
         (json!({ "request": { "stream": {} } }), (json!(-32603), Value::Null)),
     ];
     for (id, (params, _)) in iter::zip(1_u64.., &requests) {
-        tell(&mut stream, &json!({ "jsonrpc": "2.0", "id": id, "method": "fixture", "params": params })).await?;
+        send_message(&mut stream, &json!({ "jsonrpc": "2.0", "id": id, "method": "fixture", "params": params })).await?;
     }
-    let answers = stream.by_ref().take(requests.len()).map(|line| parsed(&line.map_err(io::Error::other)?)).try_collect::<Vec<_>>().await?;
+    let answers = stream.by_ref().take(requests.len()).map(|line| parse_json(&line.map_err(io::Error::other)?)).try_collect::<Vec<_>>().await?;
     drop(stream);
     let part = |answer: &Value, path: &str| answer.pointer(path).cloned().unwrap_or_default();
     let answers = answers.iter().map(|answer| (part(answer, "/id").as_u64(), (part(answer, "/error/code"), part(answer, "/error/data")))).collect::<BTreeMap<_, _>>();
@@ -176,21 +172,21 @@ async fn each_fixture_request_is_answered_by_its_own_id() -> io::Result<()> {
 #[tokio::test]
 async fn a_fixture_that_is_withdrawn_waits_for_no_image(#[case] is_asked: bool) -> io::Result<()> {
     let project = Project::new(&[])?;
-    let mut docker = Docker::serve(&project)?;
-    let _server = serving(&project).await?;
-    let (mut child, mut stream, _) = holding(&project, project.folder.path()).await?;
-    tell(&mut stream, &json!({ "jsonrpc": "2.0", "id": 1, "method": "fixture", "params": { "request": { "postgres": {} }, "instance": "own" } })).await?;
+    let mut docker = DockerStub::serve(&project)?;
+    let _server = start_lease_server(&project).await?;
+    let (mut child, mut stream, _) = start_session(&project, project.folder.path()).await?;
+    send_message(&mut stream, &json!({ "jsonrpc": "2.0", "id": 1, "method": "fixture", "params": { "request": { "postgres": {} }, "instance": "own" } })).await?;
     let pulling = async {
         while !docker.pulled.recv().await.ok_or(ErrorKind::NotConnected)?.contains("postgres") {}
         Ok::<_, io::Error>(())
     };
     tokio::select! {
         pulled = pulling => pulled?,
-        refused = told(&mut stream) => return Err(io::Error::other(refused?.to_string())),
+        refused = receive_message(&mut stream) => return Err(io::Error::other(refused?.to_string())),
     }
     if is_asked {
-        tell(&mut stream, &json!({ "jsonrpc": "2.0", "method": "$/cancel", "params": { "id": 1 } })).await?;
-        assert_eq!(told(&mut stream).await?.pointer("/error/code"), Some(&json!(-32800)));
+        send_message(&mut stream, &json!({ "jsonrpc": "2.0", "method": "$/cancel", "params": { "id": 1 } })).await?;
+        assert_eq!(receive_message(&mut stream).await?.pointer("/error/code"), Some(&json!(-32800)));
     }
     drop(stream);
     let ended = timeout(Duration::from_secs(10), child.wait()).await.map_err(|_| io::Error::new(ErrorKind::TimedOut, "the test run waits for the image nobody needs"))??;
@@ -206,7 +202,7 @@ async fn a_fixture_that_is_withdrawn_waits_for_no_image(#[case] is_asked: bool) 
 #[tokio::test]
 async fn a_fixture_reads_its_schema_from_the_nearest_project_that_generated_its_files(#[case] roots: &[&str], #[case] working: &str, #[case] read_from: &str) -> io::Result<()> {
     let project = Project::new(&[])?;
-    let _docker = Docker::serve(&project)?;
+    let _docker = DockerStub::serve(&project)?;
     let tree = fs_err::canonicalize(&project.folder)?;
     ["repo/apps/api/bin", "repo/.worktrees/w/apps/api", "repo/.worktrees/v/apps/api"].into_iter().try_for_each(|inside| fs_err::create_dir_all(tree.join(inside)))?;
     fs_err::os::unix::fs::symlink(tree.join("repo"), tree.join("link"))?;
@@ -214,13 +210,13 @@ async fn a_fixture_reads_its_schema_from_the_nearest_project_that_generated_its_
     roots.iter().try_for_each(|root| {
         fs_err::write(tree.join(root).join("backend.ts"), &source)?;
         fs_err::write(tree.join(root).join("apps/api/package.json"), "{}")?;
-        let generated = Answer::from(project.engine(&["generate"]).current_dir(tree.join(root)).output()?);
+        let generated = CommandOutput::from(project.engine(&["generate"]).current_dir(tree.join(root)).output()?);
         (generated.status == Some(0)).then_some(()).ok_or_else(|| io::Error::other(generated.stderr))
     })?;
-    let _server = serving(&project).await?;
-    let (_child, mut stream, _) = holding(&project, &tree.join(working)).await?;
-    tell(&mut stream, &json!({ "jsonrpc": "2.0", "id": 1, "method": "fixture", "params": { "request": { "postgres": { "structure": "absent" } } } })).await?;
-    let answer = told(&mut stream).await?;
+    let _server = start_lease_server(&project).await?;
+    let (_child, mut stream, _) = start_session(&project, &tree.join(working)).await?;
+    send_message(&mut stream, &json!({ "jsonrpc": "2.0", "id": 1, "method": "fixture", "params": { "request": { "postgres": { "structure": "absent" } } } })).await?;
+    let answer = receive_message(&mut stream).await?;
     let path = format!("`{}`", tree.join(read_from).join("absent").display());
     assert!(answer.pointer("/error/message").and_then(Value::as_str).is_some_and(|message| message.contains(&path)), "{path}: {answer}");
     Ok(())

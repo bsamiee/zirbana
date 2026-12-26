@@ -35,7 +35,7 @@ Credentials come from the environment of the server. Many clients start a server
 
 ## [01]-[TOOLS]
 
-Tools are named after commands, with hyphens for spaces, as in `state-repair`. Options have the names of the CLI in camel case. `telemetry serve` has no tool, and `logs` cannot follow.
+Tool names replace spaces in command names with hyphens (`state-repair`). Arguments use the CLI option names in camel case. `telemetry serve` has no tool, and `logs` returns a snapshot.
 
 Each tool carries a hint, by which a client can decide whether to ask you:
 
@@ -57,7 +57,9 @@ Hints confine nobody:
 
 Operations end with their client. When the agent cancels a call or closes the connection, or you stop the server, each operation [ends in order](../../../docs/design/releases.md#03-interruption). Call `apply` again to continue.
 
-`up` answers once the apps run, and the server holds the [session](../../../docs/design/development.md#01-sessions) until `down`, the next `up` for the folder or its own end. Read `failures` in the answer, as the call succeeds when one app serves. The session [follows edits](../../../docs/design/development.md#011-edits), and the resource `zirbana://sessions` holds its state after the last one: `failures` says why an edit is not live, and `earlier` names the processes that stay at their version from before. Call `down` before a local `apply`.
+`up` answers once an app serves. Inspect `failures` for any apps that failed to start. The server owns the [session](../../../docs/design/development.md#01-sessions) until `down`, a replacement `up` for the directory, or server shutdown. Call `down` before a local `apply`.
+
+Sessions [follow edits](../../../docs/design/development.md#011-edits). In `zirbana://sessions`, each directory's `running` record contains the latest reply, including `failures` from the last edit and `earlier` processes still serving their previous version. A `lost` record contains the error that ended its session.
 
 When a local operation has added your user to the group `docker`, the call fails with a message that names the group. Log in again and start the client from there.
 

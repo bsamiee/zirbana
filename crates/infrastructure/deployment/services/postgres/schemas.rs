@@ -6,17 +6,12 @@ use std::sync::Arc;
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use serde_json::{Value, json};
-use zirbana::names::Name;
-use zirbana::reference::Address;
-use zirbana::resource::postgres::Structure;
+use zirbana::{names::Name, reference::Address, resource::postgres::Structure};
 use zirbana_placement::services::{Instance, ShareKind};
 use zirbana_postgres::hazards::HazardKind;
 use zirbana_postgres::schema::{Declaration, Desired, read};
 
-use crate::DeploymentError;
-use crate::changes::Live;
-use crate::report::Schema;
-use crate::state::Snapshot;
+use crate::{DeploymentError, changes::ResourceObservation, report::Schema, state::Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -92,7 +87,7 @@ impl SchemaInputs {
         Self(held.filter_map(|(instance, owner)| Some(((instance.clone(), owner.clone()), SchemaInput::Applied(applied(state, owner)?.to_owned())))).collect())
     }
 
-    pub(crate) fn first(&self) -> impl Iterator<Item = (&Address, Live)> { self.0.iter().map(|((_, owner), input)| (owner, Live::ordered(input.first()))) }
+    pub(crate) fn first(&self) -> impl Iterator<Item = (&Address, ResourceObservation)> { self.0.iter().map(|((_, owner), input)| (owner, ResourceObservation::absent(input.first()))) }
 
     pub(crate) fn digests(&self) -> impl Iterator<Item = Schema> { self.0.iter().map(|((instance, owner), input)| Schema { instance: instance.clone(), owner: owner.clone(), digest: input.digest() }) }
 

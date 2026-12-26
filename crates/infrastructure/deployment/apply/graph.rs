@@ -1,57 +1,49 @@
-use core::net::Ipv4Addr;
-use core::num::NonZero;
-use core::{iter, slice};
+use core::{iter, net::Ipv4Addr, num::NonZero, slice};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use bollard::models::HostConfig;
 use itertools::Itertools;
 use serde_json::{Value, json};
-use zirbana::app::App;
-use zirbana::app::process::Trigger;
-use zirbana::container::Lifetime;
-use zirbana::errors::grouped;
-use zirbana::hosting::ServiceKind;
-use zirbana::machine::Capacity;
-use zirbana::machine::assets::Asset;
 use zirbana::names::{Domain, Name};
 use zirbana::reference::{Address, Id, Kind, Origin, ResourceOptions, Segment};
 use zirbana::route::{Addressed, Route, Visibility};
+use zirbana::{app::App, app::process::Trigger, container::Lifetime, errors::grouped, hosting::ServiceKind, machine::Capacity, machine::assets::Asset};
 use zirbana_docker::Label;
 use zirbana_docker::containers::ports::{PublishedPort, publish};
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::replacement::stops_first;
 use zirbana_docker::projects::{Observation, Storage};
 use zirbana_machine::facts::Fact;
-use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::placement::Placement;
-use zirbana_placement::selection::Role;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
+use zirbana_placement::{catalog::ServiceEngine, placement::Placement, selection::Role};
 use zirbana_postgres::installation::POOLER;
 use zirbana_provisioning::graph::{Action, Change, DataEffect, Graph, Interruption, Reason};
 use zirbana_state::Scope;
 
-use crate::DeploymentError;
-use crate::application::application;
-use crate::application::container::process_name;
 use crate::application::task::{TaskRun, data_shares};
-use crate::changes::{Decisions, EDGES, Goal, Live, Order, Standing, Wanted, above, acquisition, apps, contents, daemons, machine, protected, services, stated};
+use crate::changes::{
+    DesiredAction, DesiredChange, EDGES, ObservedState, Order, Reconciliation, ResourceObservation, acquisition_action, ancestors, apps, contents, daemons, machine_address, protected,
+    resource_settings, services,
+};
 use crate::hosted::unclaimed;
 use crate::ingress::{Publication, ROUTES, dns, edge, publications, routed};
 use crate::inventory::{Inventory, Provision, Reached, ssh};
-use crate::machines::servers;
-use crate::network::Topology;
 use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::plan::Planner;
 use crate::release::{Contents, Running, evidence, is_resumed};
 use crate::state::{Snapshot, claimed, environment};
 use crate::storage::{self, Place};
+use crate::{DeploymentError, application::application, application::container::process_name};
+use crate::{machines::servers, network::Topology};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const CONTAINERS: &str = "containers";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [PLANS]
 
 #[derive(Debug)]
 pub(crate) struct Proposed {
@@ -66,7 +58,7 @@ pub(crate) struct Assignment<'project> {
     pub planner: Planner<'project>,
     pub placement: Placement,
     pub machines: BTreeMap<Name, Reached>,
-    pub works: BTreeMap<Address, Value>,
+    pub specifications: BTreeMap<Address, Value>,
     pub contents: BTreeMap<Name, Contents>,
 }
 
@@ -83,8 +75,6 @@ pub(crate) struct Planning<'plan> {
     running: OnceLock<BTreeMap<Name, BTreeSet<Name>>>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl<'plan> Planning<'plan> {
     pub(crate) fn new(assignment: &'plan Assignment<'plan>, inventory: &'plan Inventory, state: &'plan Snapshot) -> Result<Self, DeploymentError> {
         let gateway = crate::ingress::owner(&assignment.placement, state)?;
@@ -98,15 +88,15 @@ impl<'plan> Planning<'plan> {
         let unresolved = self.inventory.unresolved().filter_map(|(subject, reason)| Some((subject.filter(|subject| !matches!(subject.root(), Segment::Environment(_)))?, [reason])));
         let removing = relations.unclaimed.iter().map(|(name, left)| {
             let data = if left.values().all(|storage| storage.removed.is_empty()) { DataEffect::Retained } else { DataEffect::Deleted };
-            Ok((machine(name, Some(Segment::Release)), Live { standing: Standing::Same, effects: (Interruption::Service, data), shown: serde_json::to_value(left)? }))
+            Ok((machine_address(name, Some(Segment::Release)), ResourceObservation { status: ObservedState::Same, effects: (Interruption::Service, data), shown: serde_json::to_value(left)? }))
         });
-        let closing = Live { standing: Standing::Same, effects: (Interruption::None, DataEffect::None), shown: json!({ "hostnames": relations.former }) };
+        let closing = ResourceObservation { status: ObservedState::Same, effects: (Interruption::None, DataEffect::None), shown: json!({ "hostnames": relations.former }) };
         let closing = relations.entered().map(|entered| Ok((entered, closing)));
         let live = self.inventory.live.iter().map(|(address, live)| Ok((address.clone(), live.clone()))).chain(removing).chain(closing).collect::<Result<_, serde_json::Error>>()?;
-        let decisions = Decisions {
+        let decisions = Reconciliation {
             state: self.state,
             standing: self.standing(),
-            works: &self.works,
+            specifications: &self.specifications,
             live: &live,
             protected: protected(self.operator.document, Some(self.named)),
             stopping: self.stopping(),
@@ -153,7 +143,7 @@ impl<'plan> Planning<'plan> {
         let servers = self.placement.resources.instances.iter().filter(|instance| instance.category != ServiceKind::ReverseProxy).map(Instance::address).filter(|address| self.includes(address));
         let is_enrolled = |name: &Name| self.state.hosts.get(name).is_some_and(|known| self.presented(name).is_none_or(|presented| presented == *known));
         let enrolling = graph.iter().filter_map(|change| match change.address.segments() {
-            [Segment::Machine(name), Segment::Runtime] if !is_enrolled(name) => Some(machine(name, None)),
+            [Segment::Machine(name), Segment::Runtime] if !is_enrolled(name) => Some(machine_address(name, None)),
             _ => None,
         });
         let is_restated = self.state.key().is_none() || self.state.declared.as_deref() != Some(&self.state.declaration(self.named));
@@ -165,9 +155,9 @@ impl<'plan> Planning<'plan> {
 
     pub(crate) fn includes(&self, address: &Address) -> bool { self.is_whole() || self.placement.selection.role(address) == Some(Role::Included) }
 
-    fn covers(&self, address: &Address) -> bool { above(address).any(|above| self.includes(&above)) }
+    fn covers(&self, address: &Address) -> bool { ancestors(address).any(|above| self.includes(&above)) }
 
-    pub(crate) fn includes_placed(&self, address: &Address) -> bool { above(address).any(|above| self.placement.selection.role(&above).is_some()) }
+    pub(crate) fn includes_placed(&self, address: &Address) -> bool { ancestors(address).any(|above| self.placement.selection.role(&above).is_some()) }
 
     pub(crate) fn is_complete(&self) -> bool { self.is_whole() && self.placement.refused.is_empty() && !self.inventory.is_partial() }
 
@@ -262,7 +252,7 @@ impl<'plan> Planning<'plan> {
     }
 
     fn leaves(&self, address: &Address) -> bool {
-        let is_moved = self.works.contains_key(address) || self.placement.dependencies.declares(address);
+        let is_moved = self.specifications.contains_key(address) || self.placement.dependencies.declares(address);
         !is_moved && !self.keeps(address) && (self.includes(address) || address.segments().len() > 1 && self.is_whole())
     }
 
@@ -332,35 +322,36 @@ impl<'plan> Planning<'plan> {
 
     // --- [DECLARATIONS]
 
-    fn infrastructure(&self) -> Result<Vec<Wanted>, DeploymentError> {
+    fn infrastructure(&self) -> Result<Vec<DesiredChange>, DeploymentError> {
         let zones = dns::followed(self.named, self.state).map(|(address, zone, origin)| {
             let first = if matches!(origin, Origin::Adopt(_)) { Action::Adopt } else { Action::Read };
-            Ok(Wanted::new(address, Goal::Supplied(first), stated(zone, &["aliases", "protect"])?))
+            Ok(DesiredChange::new(address, DesiredAction::Supplied(first), resource_settings(zone, &["aliases", "protect"])?))
         });
         let networks = self.topology.declared_parts()?.into_iter().map(|part| {
-            let first = if part.address.kind() == Kind::Peering { Action::Create } else { part.origin.map_or(Action::Update, acquisition) };
-            Ok(Wanted::new(part.address, Goal::Supplied(first), part.work))
+            let first = if part.address.kind() == Kind::Peering { Action::Create } else { part.origin.map_or(Action::Update, acquisition_action) };
+            Ok(DesiredChange::new(part.address, DesiredAction::Supplied(first), part.work))
         });
         let assets = self.named.assets().flat_map(|asset| {
-            let held = storage::work(asset, self.named).map(|work| Wanted::new(asset.address(), Goal::Supplied(acquisition(asset.origin())), work).needing(asset.dependency()));
+            let held = storage::work(asset, self.named).map(|work| DesiredChange::new(asset.address(), DesiredAction::Supplied(acquisition_action(asset.origin())), work).needing(asset.dependency()));
             let attachment = asset.address().child(Segment::Attachment);
             let attached = match asset.attachment() {
-                Some(target) => Some(serde_json::to_value(target).map(|work| Wanted::new(attachment, Goal::Supplied(Action::Update), work).needing([asset.address(), target.into()]))),
-                None => self.state.record(&attachment).filter(|record| !record.is_vacant()).map(|_| Ok(Wanted::new(attachment, Goal::Withdrawn, Value::Null).needing([asset.address()]))),
+                Some(target) => Some(serde_json::to_value(target).map(|work| DesiredChange::new(attachment, DesiredAction::Supplied(Action::Update), work).needing([asset.address(), target.into()]))),
+                None =>
+                    self.state.record(&attachment).filter(|record| !record.is_vacant()).map(|_| Ok(DesiredChange::new(attachment, DesiredAction::Withdrawn, Value::Null).needing([asset.address()]))),
             };
             iter::once(held).chain(attached)
         });
         let is_reviewed = |address: &Address| !matches!(address.segments(), [Segment::Network(name), Segment::Subnet(_), ..] if !self.inventory.connectivity.contains_key(name));
-        let left = self.topology.obsolete(self.state).into_iter().filter(is_reviewed).map(|address| Ok(Wanted::new(address, Goal::Withdrawn, Value::Null)));
+        let left = self.topology.obsolete(self.state).into_iter().filter(is_reviewed).map(|address| Ok(DesiredChange::new(address, DesiredAction::Withdrawn, Value::Null)));
         Ok(zones.chain(networks).chain(assets).chain(left).collect::<Result<_, serde_json::Error>>()?)
     }
 
-    fn machines(&self) -> Result<Vec<Wanted>, DeploymentError> {
+    fn machines(&self) -> Result<Vec<DesiredChange>, DeploymentError> {
         let machines = self.named.machines.iter().flat_map(|host| {
             let (name, observed) = (host.id.name(), self.inventory.machines.get(host.id.name()));
             let held = match host.capacity {
-                Capacity::Ssh(_) => Ok(Wanted::new(machine(name, None), Goal::Step(Action::Check), json!({ "hostKey": self.presented(name) }))),
-                _ => servers::work(host).map(|work| Wanted::new(machine(name, None), Goal::Supplied(acquisition(&host.origin)), work)),
+                Capacity::Ssh(_) => Ok(DesiredChange::new(machine_address(name, None), DesiredAction::Step(Action::Check), json!({ "hostKey": self.presented(name) }))),
+                _ => servers::work(host).map(|work| DesiredChange::new(machine_address(name, None), DesiredAction::Supplied(acquisition_action(&host.origin)), work)),
             };
             let facts = observed.filter(|seen| seen.provision != Some(Provision::Allocate)).and_then(|seen| seen.host.as_ref()).filter(|facts| !facts.bootstrap);
             let (action, work) = match facts {
@@ -370,22 +361,22 @@ impl<'plan> Planning<'plan> {
                 None if self.is_silent(name) => (Action::Check, Value::Null),
                 None => (Action::Create, json!({ "docker": zirbana_machine::docker::RELEASE.to_string() })),
             };
-            [held, Ok(Wanted::new(machine(name, Some(Segment::Runtime)), Goal::Step(action), work))]
+            [held, Ok(DesiredChange::new(machine_address(name, Some(Segment::Runtime)), DesiredAction::Step(action), work))]
         });
         Ok(machines.collect::<Result<_, serde_json::Error>>()?)
     }
 
-    fn workloads(&self) -> Result<Vec<Wanted>, DeploymentError> {
+    fn workloads(&self) -> Result<Vec<DesiredChange>, DeploymentError> {
         let (resources, includes) = (&self.placement.resources, |address: &Address| self.includes(address));
         let recorded = &self.state.services;
         let hosted = self.hosts().map(|name| {
             let here = resources.instances.iter().filter(|instance| instance.placed.machine().is_some_and(|on| on.name() == name)).collect::<Vec<_>>();
-            let whole = machine(name, Some(Segment::Daemons));
+            let whole = machine_address(name, Some(Segment::Daemons));
             let serves = here.iter().flat_map(|instance| &instance.shares).any(|share| self.includes(&share.owner));
-            let kept = self.works.keys().filter(|address| serves && matches!(address.segments(), [Segment::Machine(on), Segment::Daemon(_)] if on == name));
+            let kept = self.specifications.keys().filter(|address| serves && matches!(address.segments(), [Segment::Machine(on), Segment::Daemon(_)] if on == name));
             let left = self.inventory.leaving.iter().filter(|(address, on)| *on == name && self.leaves(address));
-            let left = left.map(|(address, _)| Wanted { part_of: Some(whole.clone()), ..Wanted::new(address.clone(), Goal::Withdrawn, Value::Null) });
-            let kept = kept.map(|daemon| Wanted::part(daemon.clone(), &whole, Value::Null)).chain(left).collect();
+            let left = left.map(|(address, _)| DesiredChange { part_of: Some(whole.clone()), ..DesiredChange::new(address.clone(), DesiredAction::Withdrawn, Value::Null) });
+            let kept = kept.map(|daemon| DesiredChange::part(daemon.clone(), &whole, Value::Null)).chain(left).collect();
             let services = services(name, &here, resources.containers.iter().filter(|container| container.on.name() == name), recorded, &includes)?;
             Ok([services, daemons(name, resources.daemons.iter().filter(|daemon| daemon.on.name() == name && includes(&(&daemon.id).into())))?, kept].concat())
         });
@@ -393,9 +384,9 @@ impl<'plan> Planning<'plan> {
             let (address, runtime) = (instance.address(), instance.address().child(Segment::Runtime));
             let is_open = self.includes(&address) || self.state.record(&runtime).is_none_or(|record| record.standing.is_none());
             let held = match self.inventory.managed.get(instance.name()).filter(|_| is_open) {
-                Some(managed) => Wanted::new(runtime, Goal::Supplied(acquisition(&managed.configuration.origin)), serde_json::to_value(&managed.configuration)?)
+                Some(managed) => DesiredChange::new(runtime, DesiredAction::Supplied(acquisition_action(&managed.configuration.origin)), serde_json::to_value(&managed.configuration)?)
                     .needing(managed.configuration.machines.iter().map(Address::from)),
-                None => Wanted::step(runtime, Action::Check),
+                None => DesiredChange::step(runtime, Action::Check),
             };
             Ok([contents(instance, &[], recorded, &includes), vec![held]].concat())
         });
@@ -413,7 +404,7 @@ impl<'plan> Planning<'plan> {
     }
 }
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [RELATIONS]
 
 struct Relations<'plan> {
     planning: &'plan Planning<'plan>,
@@ -460,66 +451,68 @@ impl<'plan> Relations<'plan> {
 
     fn entered(&self) -> Option<Address> {
         let gateway = self.planning.gateway.as_ref().filter(|_| !self.former.is_empty())?;
-        Some(machine(gateway.name(), Some(Segment::Ingress)).child(Segment::Release))
+        Some(machine_address(gateway.name(), Some(Segment::Ingress)).child(Segment::Release))
     }
 
-    fn traffic(&self) -> Result<Vec<Wanted>, DeploymentError> {
+    fn traffic(&self) -> Result<Vec<DesiredChange>, DeploymentError> {
         let Self { planning, routes: owners, withdrawn, .. } = self;
         let (named, gateway) = (planning.named, &planning.gateway);
         let Some(gateway) = gateway.as_ref().filter(|_| !owners.is_empty() || !withdrawn.is_empty()) else { return Ok(Vec::new()) };
         let is_proxied =
             |zone: &Address| owners.values().flatten().any(|route| route.route.visibility == Visibility::Public && route.route.edge.is_some() && Address::from(route.address.zone.id()) == *zone);
         let tunnels = edge::tunnels(named).into_iter().filter(|(tunnel, _)| tunnel.parent().is_some_and(|zone| is_proxied(&zone))).flat_map(|(tunnel, (_, declared))| {
-            let held = serde_json::to_value(&declared.origin).map(|work| Wanted::new(tunnel.clone(), Goal::Supplied(acquisition(&declared.origin)), work));
-            [held, Ok(Wanted::step(tunnel.child(Segment::Runtime), Action::Check))]
+            let held = serde_json::to_value(&declared.origin).map(|work| DesiredChange::new(tunnel.clone(), DesiredAction::Supplied(acquisition_action(&declared.origin)), work));
+            [held, Ok(DesiredChange::step(tunnel.child(Segment::Runtime), Action::Check))]
         });
         let publications = owners.iter().flat_map(|(owner, routes)| {
             let stated = routes.iter().map(|route| (route.address.fqdn.to_string(), Route { options: ResourceOptions::default(), edge: None, ..route.route.clone() })).collect::<Vec<_>>();
             let edges = routes.iter().filter_map(|route| Some((route.address.fqdn.to_string(), route.route.edge.as_ref()?))).collect::<BTreeMap<_, _>>();
-            let goal = if owner.kind() == Kind::Container { Goal::Recorded } else { Goal::Workload };
+            let intent = if owner.kind() == Kind::Container { DesiredAction::Recorded } else { DesiredAction::Workload };
             let hosts = routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| {
                 let zone = Address::from(route.address.zone.id());
                 let tunnel = route.route.edge.is_some().then(|| zone.child(Segment::Tunnel).child(Segment::Runtime));
                 let entry = named.ingress.as_ref().filter(|_| route.route.edge.is_none());
                 let (machine, addresses, ttl) = (entry.map(|entry| &entry.machine), entry.map(|entry| &entry.addresses), entry.and_then(|entry| entry.ttl));
                 let work = json!({ "zone": zone, "edge": route.route.edge, "machine": machine, "addresses": addresses, "ttl": ttl });
-                Wanted::new(Segment::Route(route.address.fqdn.clone()).into(), Goal::Recorded, work).needing(tunnel.into_iter().chain([zone, owner.child(Segment::Ingress)]))
+                DesiredChange::new(Segment::Route(route.address.fqdn.clone()).into(), DesiredAction::Recorded, work).needing(tunnel.into_iter().chain([zone, owner.child(Segment::Ingress)]))
             });
-            hosts.chain([Wanted::new(owner.child(Segment::Ingress), goal, json!({ "routes": stated, EDGES: edges }))]).collect::<Vec<_>>()
+            hosts.chain([DesiredChange::new(owner.child(Segment::Ingress), intent, json!({ "routes": stated, EDGES: edges }))]).collect::<Vec<_>>()
         });
-        let left = withdrawn.iter().map(|owner| Wanted::new(owner.child(Segment::Ingress), if owner.kind() == Kind::Container { Goal::Withdrawn } else { Goal::Step(Action::Remove) }, Value::Null));
-        let proxy = serde_json::to_value(&named.ingress).map(|work| Wanted::new(machine(gateway.name(), Some(Segment::Ingress)), Goal::Workload, work));
+        let left = withdrawn
+            .iter()
+            .map(|owner| DesiredChange::new(owner.child(Segment::Ingress), if owner.kind() == Kind::Container { DesiredAction::Withdrawn } else { DesiredAction::Step(Action::Remove) }, Value::Null));
+        let proxy = serde_json::to_value(&named.ingress).map(|work| DesiredChange::new(machine_address(gateway.name(), Some(Segment::Ingress)), DesiredAction::Workload, work));
         Ok(tunnels.chain([proxy]).chain(publications.chain(left).map(Ok)).collect::<Result<_, serde_json::Error>>()?)
     }
 
-    fn releases(&self) -> Vec<Wanted> {
+    fn releases(&self) -> Vec<DesiredChange> {
         let planning = self.planning;
         let deployed = planning.deployed().map(|app| {
             let work = json!({ "identity": planning.contents.get(app.id.name()).map(|contents| contents.identity) });
-            Wanted::new(Address::from(&app.id).child(Segment::Release), Goal::Step(Action::Check), work)
+            DesiredChange::new(Address::from(&app.id).child(Segment::Release), DesiredAction::Step(Action::Check), work)
         });
-        let unused = planning.hosts().map(|name| Wanted::step(machine(name, Some(Segment::Artifacts)), Action::Check));
+        let unused = planning.hosts().map(|name| DesiredChange::step(machine_address(name, Some(Segment::Artifacts)), Action::Check));
         let kept = deployed.chain(unused).collect::<Vec<_>>();
         let created = planning.topology.provided().filter(|network| network.origin == Origin::Create);
-        let closing = created.map(|network| Wanted::step(Address::from(&network.id).child(Segment::Ingress).child(Segment::Release), Action::Check));
+        let closing = created.map(|network| DesiredChange::step(Address::from(&network.id).child(Segment::Ingress).child(Segment::Release), Action::Check));
         if !planning.is_complete() {
             let refused = planning.inventory.unresolved().filter_map(|(subject, _)| subject).collect::<BTreeSet<_>>();
             return kept.into_iter().chain(closing.filter(|step| refused.contains(&step.address))).collect();
         }
         let retained = planning.published.iter().flat_map(|(_, held)| held.backends.keys()).collect::<BTreeSet<_>>();
         let has_routes = self.routes.keys().chain(&self.withdrawn).any(|owner| owner.kind() == Kind::Container);
-        let removed = planning.undeclared().into_iter().map(|name| Wanted::new(Address::from(Segment::App(name)).child(Segment::Release), Goal::Withdrawn, Value::Null));
+        let removed = planning.undeclared().into_iter().map(|name| DesiredChange::new(Address::from(Segment::App(name)).child(Segment::Release), DesiredAction::Withdrawn, Value::Null));
         let is_shared = |instance: &&Instance<InstancePlacement>| matches!(instance.placed.hosting, Hosting::Machine { engine: ServiceEngine::Postgres, .. } | Hosting::Provider(_));
         let shares = planning.placement.resources.instances.iter().filter(is_shared).map(|instance| {
             let action = if unclaimed(instance, planning.state).is_empty() { Action::Check } else { Action::Remove };
-            Wanted::step(instance.address().child(Segment::Release), action)
+            DesiredChange::step(instance.address().child(Segment::Release), action)
         });
         let hosts = planning.hosts().filter_map(|name| {
             let action = if self.unclaimed.contains_key(name) { Action::Remove } else { Action::Check };
-            (action == Action::Remove || has_routes || retained.contains(name)).then(|| Wanted::step(machine(name, Some(Segment::Release)), action))
+            (action == Action::Remove || has_routes || retained.contains(name)).then(|| DesiredChange::step(machine_address(name, Some(Segment::Release)), action))
         });
-        let entrances = self.leaving.iter().map(|left| machine(left, Some(Segment::Ingress)).child(Segment::Release));
-        let entrances = entrances.chain(self.entered()).map(|entrance| Wanted::step(entrance, Action::Remove));
+        let entrances = self.leaving.iter().map(|left| machine_address(left, Some(Segment::Ingress)).child(Segment::Release));
+        let entrances = entrances.chain(self.entered()).map(|entrance| DesiredChange::step(entrance, Action::Remove));
         kept.into_iter().chain(removed).chain(shares).chain(hosts).chain(closing).chain(entrances).collect()
     }
 
@@ -543,7 +536,7 @@ impl<'plan> Relations<'plan> {
         runs.flat_map(|run| run.on.keys()).any(|on| on.name() == host)
     }
 
-    fn order(&self, of: &Wanted, on: &Wanted) -> Option<Order> {
+    fn order(&self, of: &DesiredChange, on: &DesiredChange) -> Option<Order> {
         let Self { planning, routes, callers, started, restoring, leaving, .. } = self;
         let (topology, gateway) = (&planning.topology, &planning.gateway);
         let (needs, after) = (|holds: bool| holds.then_some(Order::Needs), |holds: bool| holds.then_some(Order::After));

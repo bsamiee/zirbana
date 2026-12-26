@@ -10,15 +10,15 @@ categories = ["config", "data-structures"]
 
 [lib]
 path    = "lib.rs"
-test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
-doctest = false # No doc comment holds an example to run
-bench   = false # No benchmark exists, so no harness builds
+test    = false
+doctest = false
+bench   = false
 
 [dependencies]
-croner.workspace = true
-email_address.workspace = true
 bytesize.workspace = true
+croner.workspace = true
 derive_more = { workspace = true, features = ["as_ref", "debug", "display", "from", "from_str"] }
+email_address.workspace = true
 gix-validate.workspace = true
 heck.workspace = true
 hex.workspace = true
@@ -41,7 +41,7 @@ sha2.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 url = { workspace = true, features = ["serde"] }
-uuid ={ workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde"] }
 zirbana-postgres = { workspace = true, features = ["schema"] }
 zirbana-service-manager = { workspace = true, features = ["schema"] }
 zirbana-telemetry = { workspace = true, features = ["schema"] }

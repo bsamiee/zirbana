@@ -1,9 +1,7 @@
-use core::error::Error;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{error::Error, num::NonZero, time::Duration};
 use std::path::PathBuf;
 
-use nonempty_collections::NEVec;
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::{Action, Plan};
 use zirbana_service_manager::supervision::{Period, Restart, Scope, Stop};
@@ -36,6 +34,6 @@ pub(super) fn sleeper(name: &str, scope: Scope, seconds: &str) -> Service {
     }
 }
 
-pub(super) fn first(failures: NEVec<ServiceError>) -> ServiceError { Vec::from(failures).swap_remove(0) }
+pub(super) fn first(failures: NEVec<ServiceError>) -> ServiceError { failures.into_nonempty_iter().next().0 }
 
 pub(super) fn actions(plan: &Plan) -> Vec<Action> { plan.stages().flatten().map(|change| change.action.clone()).collect() }

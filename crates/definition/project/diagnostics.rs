@@ -1,16 +1,14 @@
-use core::iter;
-use core::num::NonZero;
+use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 
-use crate::decoding::read;
-use crate::environment::Environment;
 use crate::errors::{Pointer, Refusal, Segment, Site, Subject, grouped};
 use crate::project::Document;
 use crate::reference::{Address, LOCAL};
+use crate::{decoding::read, environment::Environment};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -56,10 +54,10 @@ impl SourceMap {
 
     #[must_use]
     pub fn locate(&self, document: &Document, environment: Option<&Environment>, refusals: NEVec<Refusal>) -> NEVec<Diagnostic> {
-        let others = document.environments.iter().filter(|_| environment.is_none()).flat_map(Environment::declarations);
-        let declared = iter::chain(document.declarations(environment), others).map(|declaration| (declaration.address, declaration.at)).collect_vec();
-        let declared = declared.into_iter().rev().collect::<BTreeMap<_, _>>();
-        let position = |site: &Site| self.position(&pointer(&declared, environment.map(|scope| Address::from(&scope.id)).as_ref(), site));
+        let others = document.environments.iter().rev().filter(|_| environment.is_none()).flat_map(|environment| environment.declarations().into_iter().rev());
+        let declared = others.chain(document.declarations(environment).into_iter().rev()).map(|declaration| (declaration.address, declaration.at)).collect::<BTreeMap<_, _>>();
+        let within = environment.map(|environment| Address::from(&environment.id));
+        let position = |site: &Site| self.position(&pointer(&declared, within.as_ref(), site));
         refusals
             .into_nonempty_iter()
             .map(|refusal| {

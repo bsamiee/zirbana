@@ -1,26 +1,17 @@
-use core::future::ready;
-use core::iter;
-use core::num::NonZero;
+use core::{future::ready, iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
-use futures::future::join_all;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future::join_all, stream};
 use itertools::{Either, Itertools};
-use zirbana::machine::Machine;
-use zirbana::names::Name;
+use zirbana::{machine::Machine, names::Name};
 use zirbana_docker::{Docker, Host};
 use zirbana_machine::docker::{GROUP, Installation};
 use zirbana_service_manager::ServiceManager;
 
-use super::RemovalError;
-use super::discovery::Inputs;
-use super::observation::Runtime;
 use super::report::{Effect, Outcome, Reason, Target};
-use crate::machines::daemons::manager;
-use crate::machines::removal::Emptying;
-use crate::state::Snapshot;
-use crate::{DeploymentError, changes};
+use super::{RemovalError, discovery::Inputs, observation::Runtime};
+use crate::{DeploymentError, changes, machines::daemons::manager, machines::removal::Emptying, state::Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -81,11 +72,11 @@ impl Inputs<'_> {
             let stored = stored.filter_map(|(instance, _)| Some(state.services.instances.get(instance)?.data(instance))).flatten().collect::<BTreeSet<_>>();
             match staying.as_slice() {
                 [] => match Emptying::observe(services, &self.operator.project, runtime.map(|runtime| &runtime.docker), &gone).await {
-                    Ok(found) if found.is_done() && !stored.is_empty() => Err(Outcome::kept(changes::machine(name, None), Reason::Data(stored))),
-                    Ok(found) => Ok((changes::machine(name, None).into(), Effect::Host(found))),
+                    Ok(found) if found.is_done() && !stored.is_empty() => Err(Outcome::kept(changes::machine_address(name, None), Reason::Data(stored))),
+                    Ok(found) => Ok((changes::machine_address(name, None).into(), Effect::Host(found))),
                     Err(error) => Err(unread(name, error)),
                 },
-                staying => Err(Outcome::kept(changes::machine(name, None), Reason::Stated(format!("{} stays, and with it the units, the engine and Docker", staying.iter().format(", "))))),
+                staying => Err(Outcome::kept(changes::machine_address(name, None), Reason::Stated(format!("{} stays, and with it the units, the engine and Docker", staying.iter().format(", "))))),
             }
         });
         join_all(judging).await
@@ -93,12 +84,12 @@ impl Inputs<'_> {
 }
 
 fn abandoned(name: &Name) -> (Target, Effect) {
-    let address = changes::machine(name, None);
+    let address = changes::machine_address(name, None);
     (address.clone().into(), Effect::Abandoned(address))
 }
 
 fn unread(name: &Name, error: DeploymentError) -> Outcome {
-    let address = changes::machine(name, None);
+    let address = changes::machine_address(name, None);
     let reason = format!("the definition dropped it, and it was not read: {}. Run `destroy` once it answers, or forget it with `--delete {address}`", Report::new(error));
     Outcome::kept(address, Reason::Unnamed(reason))
 }

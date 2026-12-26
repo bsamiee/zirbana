@@ -1,5 +1,4 @@
-use core::fmt;
-use core::future::pending;
+use core::{fmt, future::pending};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::nonpoison::Mutex;
@@ -8,26 +7,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_with::serde_as;
 use shlex::Quoter;
-use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, Kind, Segment};
+use zirbana::{names::Name, project::Document};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 
 use self::discovery::{Discovery, Inputs};
-use self::execution::Removing;
-use self::observation::Runtime;
 use self::report::{Effect, Outcome, Stage, Target};
-use crate::DeploymentError;
-use crate::apply::execute;
+use self::{execution::Removing, observation::Runtime};
 use crate::changes::{self, change};
 use crate::disclosure::Kept;
 use crate::host::{Host, Run};
 use crate::report::ErrorReport;
 use crate::state::{Claim, Snapshot, claimed, environment, is_released};
 use crate::suppliers::Suppliers;
+use crate::{DeploymentError, apply::execute};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -170,9 +166,9 @@ impl Role {
 fn changed(target: &Target, effect: &Effect) -> Address {
     match (target, effect) {
         (Target::Resource(address), _) => address.clone(),
-        (Target::Container { machine, .. }, Effect::Container { stage: Stage::ServiceFrontend | Stage::Service, .. }) => changes::machine(machine.name(), Some(Segment::Services)),
-        (Target::Container { machine, .. } | Target::Volume { machine, .. }, _) => changes::machine(machine.name(), Some(Segment::Release)),
-        (Target::Network { machine, .. }, _) => changes::machine(machine.name(), Some(Segment::Runtime)),
+        (Target::Container { machine, .. }, Effect::Container { stage: Stage::ServiceFrontend | Stage::Service, .. }) => changes::machine_address(machine.name(), Some(Segment::Services)),
+        (Target::Container { machine, .. } | Target::Volume { machine, .. }, _) => changes::machine_address(machine.name(), Some(Segment::Release)),
+        (Target::Network { machine, .. }, _) => changes::machine_address(machine.name(), Some(Segment::Runtime)),
     }
 }
 
@@ -215,8 +211,8 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
     let inputs = Inputs::read(run, document, environment, host, &selection).await?;
     let Discovery { machines, actions, outcomes } = run.observing(async || inputs.discover(&inputs.state, &selection, run.parallel).await).await?;
     let emptied = machines.keys().filter(|_| selection.is_whole());
-    let emptied = emptied.flat_map(|machine| [Segment::Ingress, Segment::Release].map(|part| changes::machine(machine, Some(part))));
-    let left = machines.keys().filter(|machine| inputs.former.contains(*machine)).map(|machine| changes::machine(machine, Some(Segment::Release)));
+    let emptied = emptied.flat_map(|machine| [Segment::Ingress, Segment::Release].map(|part| changes::machine_address(machine, Some(part))));
+    let left = machines.keys().filter(|machine| inputs.former.contains(*machine)).map(|machine| changes::machine_address(machine, Some(Segment::Release)));
     let steps = actions.iter().map(|(target, effect)| changed(target, effect)).chain(emptied).chain(left).collect::<BTreeSet<_>>();
     let planned = Retirement {
         backend: document.backend.clone(),

@@ -50,15 +50,6 @@ def _is_text(value: object, /) -> bool:
     return isinstance(value, str) and (value.isascii() or not any("\ud800" <= letter <= "\udfff" for letter in value))
 
 
-def _keys(app: App, request: Declaration, /) -> Sequence[str]:
-    """Return the keys an app declares a request under."""
-    match app:
-        case App(_record={"resources": Owned(_record=resources)}):
-            return [str(key) for key, row in resources.items() if row is request]
-        case _:
-            return ()
-
-
 def serialize(declaration: Declaration, /) -> tuple[object, Mapping[_Path, _Site]]:
     """Return the document of a declaration, and the file and line that wrote each path of it.
 
@@ -76,13 +67,15 @@ def serialize(declaration: Declaration, /) -> tuple[object, Mapping[_Path, _Site
         refusals.append(f"{site[0]}:{site[1]}: the value at `{place}` holds {held}")
 
     def rows(held: Any, stated: _Stated, path: _Path, site: _Site, above: tuple[object, ...]) -> object:
-        items = dict(held if isinstance(held, Mapping) else enumerate(held))
-        written = {key: ((site[0], line), source) for key, (line, source) in stated.items() if key in items}
+        items = dict(held) if isinstance(held, Mapping) else tuple(held)
+        keys = items.keys() if isinstance(items, dict) else range(len(items))
+        written = {key: ((site[0], line), source) for key, (line, source) in stated.items() if key in keys}
         sites.update({(*path, key): place for key, (place, _) in written.items()})
-        for key in filterfalse(_is_text, held) if isinstance(held, Mapping) else ():
-            refused(f"{key!r} as a key", path, written.get(key, (site,))[0])
-        body = {key: walk(item, (*path, key), *written.get(key, (site, None)), above) for key, item in items.items()}
-        return body if isinstance(held, Mapping) else list(body.values())
+        if isinstance(items, dict):
+            for key in filterfalse(_is_text, items):
+                refused(f"{key!r} as a key", path, written.get(key, (site,))[0])
+            return {key: walk(item, (*path, key), *written.get(key, (site, None)), above) for key, item in items.items()}
+        return [walk(item, (*path, index), *written.get(index, (site, None)), above) for index, item in enumerate(items)]
 
     def walk(value: Any, path: _Path, site: _Site, source: ast.expr | None, above: tuple[object, ...]) -> object:
         is_reference = above and not isinstance(above[-1], Owned)
@@ -96,7 +89,11 @@ def serialize(declaration: Declaration, /) -> tuple[object, Mapping[_Path, _Site
             case Declaration(_reference=str(reference)) if is_reference:
                 return reference
             case Postgres() if is_reference and (app := next((holder for holder in above if isinstance(holder, App)), None)):
-                keys = _keys(app, value)
+                match app:
+                    case App(_record={"resources": Owned(_record=resources)}):
+                        keys = [str(key) for key, row in resources.items() if row is value]
+                    case _:
+                        keys = []
                 declared = f"as {' and '.join(keys)}. State one of these keys" if keys else "under no key"
                 return keys[0] if len(keys) == 1 else refused(f"{value!r}, which {app!r} declares {declared}", path, site)
             case Owned(_record=held):

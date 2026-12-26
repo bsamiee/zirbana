@@ -1,13 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
-use std::io;
-use std::sync::Arc;
 use std::sync::nonpoison::{Mutex, MutexGuard};
+use std::{error::Report, io, sync::Arc};
 
-use axum::Router;
-use axum::body::Body;
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use axum::{Router, body::Body};
 use futures::stream;
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -16,24 +13,15 @@ use serde_json::{Value, json};
 use tokio::net::UnixListener;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::{Uuid, uuid};
-use zirbana::decoding::read;
-use zirbana::environment::Environment;
-use zirbana::errors::Subject;
-use zirbana::literal;
-use zirbana::machine::Retirement;
 use zirbana::project::{Document, DocumentError, Project};
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Adoption, Id, Origin};
+use zirbana::{decoding::read, environment::Environment, errors::Subject, literal, machine::Retirement};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf};
-use zirbana_deployment::DeploymentError;
-use zirbana_deployment::host::Run;
-use zirbana_deployment::plan::Proposal;
-use zirbana_deployment::retirement::report::Settlement;
 use zirbana_deployment::retirement::{Selection, plan};
 use zirbana_deployment::state::Snapshot;
-use zirbana_provisioning::execution::Outputs;
-use zirbana_provisioning::graph::Action;
-use zirbana_provisioning::record::Record;
+use zirbana_deployment::{DeploymentError, host::Run, plan::Proposal, retirement::report::Settlement};
+use zirbana_provisioning::{execution::Outputs, graph::Action, record::Record};
 
 use crate::environments::Checkout;
 
@@ -50,8 +38,6 @@ const ELSEWHERE: Uuid = uuid!("9ef941d1-8d13-4a98-94b7-4e58ea3c86bb");
 const ORIGINAL: Uuid = uuid!("6d1f0c52-93b7-4e08-a5c4-27e81b90d3f6");
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [SUPPLIER]
 
 #[derive(Debug, Clone, Copy)]
 enum Answer {

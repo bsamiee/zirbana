@@ -1,0 +1,41 @@
+use std::collections::BTreeMap;
+
+use sqlx::{Connection, PgConnection, types::Json};
+
+use crate::{connection::execute, errors::PostgresError};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const CHANGES: &str = include_str!("settings.sql");
+
+const LOAD_LIBRARIES: &str = r"DO $body$ DECLARE library text; BEGIN
+    FOR library IN SELECT DISTINCT regexp_replace(probin, '^\$libdir/([^/]+)$', '\1')
+        FROM pg_catalog.pg_proc JOIN pg_catalog.pg_depend ON classid = 'pg_catalog.pg_proc'::regclass AND objid = pg_proc.oid
+        WHERE refclassid = 'pg_catalog.pg_extension'::regclass AND deptype = 'e' AND probin IS NOT NULL AND current_setting('is_superuser')::bool
+    LOOP EXECUTE format('LOAD %L', library); END LOOP;
+END $body$";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) async fn pending(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<Option<String>, PostgresError> {
+    match changes(connection, database, settings).await? {
+        Some(_) if settings.keys().any(|name| name.contains('.')) => {
+            sqlx::raw_sql(LOAD_LIBRARIES).execute(&mut *connection).await?;
+            changes(connection, database, settings).await
+        }
+        settled => Ok(settled),
+    }
+}
+
+pub(crate) async fn apply(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<(), PostgresError> {
+    let mut savepoint = connection.begin().await?;
+    let changes = pending(&mut savepoint, database, settings).await?;
+    savepoint.rollback().await?;
+    Ok(execute(connection, changes.unwrap_or_default()).await?)
+}
+
+async fn changes(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<Option<String>, PostgresError> {
+    let query = sqlx::query_as::<_, (Option<String>, Option<String>)>(CHANGES).bind(Json(settings));
+    let (unusable, changes) = query.fetch_one(connection).await?;
+    unusable.map_or(Ok(changes), |names| Err(PostgresError::refused(format_args!("database `{database}`"), format_args!("cannot hold settings {names}"))))
+}

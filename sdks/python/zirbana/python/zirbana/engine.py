@@ -50,17 +50,17 @@ class Engine:
     executable: str | os.PathLike[str] = field(default_factory=_executable)
 
     @property
-    def _inherited(self) -> dict[str, str]:
-        inherited = {**os.environ, **self.environment}
-        return {**inherited, "PATH": os.pathsep.join((str(Path(sys.executable).parent), inherited.get("PATH", os.defpath)))}
+    def _environment(self) -> dict[str, str]:
+        path = self.environment.get("PATH", os.environ.get("PATH", os.defpath))
+        return {**os.environ, **self.environment, "PATH": os.pathsep.join((str(Path(sys.executable).parent), path))}
 
     def start(self, *arguments: str, **streams: Unpack[_Streams]) -> Popen[bytes]:
         """Start a command on this program's own streams, or on the ones given."""
-        return Popen((self.executable, *arguments), cwd=self.directory, env=self._inherited, **streams)
+        return Popen((self.executable, *arguments), cwd=self.directory, env=self._environment, **streams)
 
     async def start_async(self, *arguments: str, limit: int = 2**16, **streams: Unpack[_Streams]) -> Process:
         """Start a command with streams that the event loop can drive. `limit` is the longest line its readers accept."""
-        return await create_subprocess_exec(self.executable, *arguments, cwd=self.directory, env=self._inherited, limit=limit, **streams)
+        return await create_subprocess_exec(self.executable, *arguments, cwd=self.directory, env=self._environment, limit=limit, **streams)
 
     def run(self, *arguments: str, timeout: float | None = None) -> CompletedProcess[bytes]:
         """Run a command and return its exit status and both output streams as bytes. Past `timeout` seconds, ask it to stop and wait until it has."""

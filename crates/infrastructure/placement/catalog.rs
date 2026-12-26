@@ -1,16 +1,13 @@
-use core::num::NonZero;
-use core::ops::RangeInclusive;
-use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use core::{num::NonZero, ops::RangeInclusive};
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use serde::{Deserialize, Serialize};
 use zirbana::app::source::ImageDigest;
 use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
-use zirbana::names::Name;
-use zirbana::quantities::Size;
+use zirbana::{names::Name, quantities::Size};
 use zirbana_postgres::installation::{POOLER_PORT, PORT};
 
-use crate::postgres::longest_name;
+use crate::postgres::max_login_length;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -129,7 +126,7 @@ pub fn engines(selected: SelfHostedService) -> impl Iterator<Item = (ServiceKind
 #[must_use]
 pub fn interface(category: ServiceKind) -> Interface {
     match category {
-        ServiceKind::Resource(ResourceKind::Postgres | ResourceKind::Stream) | ServiceKind::Queue => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=longest_name(), .. },
+        ServiceKind::Resource(ResourceKind::Postgres | ResourceKind::Stream) | ServiceKind::Queue => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=max_login_length(), .. },
         ServiceKind::Resource(ResourceKind::Bucket) => Interface { engine: Some(ServiceEngine::Seaweedfs), lengths: 3..=63, separator: '-', routing: Routing::Proxied, .. },
         ServiceKind::Resource(ResourceKind::Cache) => Interface { engine: Some(ServiceEngine::Valkey), keeps_data: false, .. },
         ServiceKind::Resource(ResourceKind::Kv) => Interface { engine: Some(ServiceEngine::Valkey), .. },

@@ -1,16 +1,16 @@
-use core::net::IpAddr;
-use core::num::NonZero;
-use core::{fmt, iter};
+use core::{fmt, iter, net::IpAddr, num::NonZero};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use email_address::{EmailAddress, Options};
+use http::uri::PathAndQuery;
 use itertools::Itertools;
+use percent_encoding::percent_decode_str;
 use serde::Serialize;
 
 use crate::app::App;
-use crate::app::process::RoutePath;
 use crate::environment::{Environment, Scope, divided};
-use crate::errors::{InvalidValue, Refusal, Site, contested, grouped, led, repeated};
+use crate::errors::{InvalidValue, Refusal, Site, contested, grouped, prefixed, repeated};
 use crate::names::{Domain, HttpsEndpoint, text};
 use crate::provider::{DnsZone, cloudflare};
 use crate::quantities::Duration;
@@ -18,6 +18,8 @@ use crate::reference::{Address, Id, Kind, Origin, ProcessReference, ResourceOpti
 use crate::schema::{Annotation, builder, record, words};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [ROUTES]
 
 #[record]
 #[schemars(description = "Map a hostname and path to an app process, container, or identity endpoint.", transform = builder(&["target"]))]
@@ -60,7 +62,7 @@ pub struct Addressed {
 impl fmt::Display for Addressed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { address, route: Route { target, path, timeout, visibility, edge, .. } } = self;
-        let (path, edge, timeout) = (led("", path.as_ref()), led(" via ", edge.as_ref()), led(" with a timeout of ", *timeout));
+        let (path, edge, timeout) = (prefixed("", path.as_ref()), prefixed(" via ", edge.as_ref()), prefixed(" with a timeout of ", *timeout));
         write!(f, "{visibility} route {}{path} to {target}{edge}{timeout}", address.fqdn)
     }
 }
@@ -99,6 +101,16 @@ where Address: From<T>
     fn from(value: T) -> Self { Self::Declared(value.into()) }
 }
 
+// --- [PATHS]
+
+text! {
+    RoutePath(withheld "a path such as `/api`, with no query, fragment or space", "/[^?#]*") where |path: &str| !path.contains(char::is_whitespace) && path.parse::<PathAndQuery>().is_ok();
+}
+
+impl RoutePath {
+    pub fn segments(&self) -> impl Iterator<Item = Cow<'_, [u8]>> { self.0.split('/').map(|segment| percent_decode_str(segment).into()) }
+}
+
 // --- [EDGE]
 
 #[record(derive_more::Display, derive_more::From)]
@@ -134,8 +146,8 @@ impl Ingress {
 impl fmt::Display for Ingress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { machine, addresses, ttl, certificates } = self;
-        write!(f, "{machine}{}{}", led(" at ", (!addresses.is_empty()).then(|| addresses.iter().format(", "))), led(" with DNS TTL ", ttl.map(|ttl| format!("{ttl}s"))))?;
-        certificates.iter().try_for_each(|Acme { email, directory }| write!(f, " with ACME for {email}{}", led(" via ", directory.as_ref())))
+        write!(f, "{machine}{}{}", prefixed(" at ", (!addresses.is_empty()).then(|| addresses.iter().format(", "))), prefixed(" with DNS TTL ", ttl.map(|ttl| format!("{ttl}s"))))?;
+        certificates.iter().try_for_each(|Acme { email, directory }| write!(f, " with ACME for {email}{}", prefixed(" via ", directory.as_ref())))
     }
 }
 
@@ -262,7 +274,7 @@ fn check_hosts(Scope { routes, .. }: &Scope<'_>) -> Vec<Refusal> {
         if directories.contains(host) {
             format!("`identity` takes all of `{name}`. Give the other route a subdomain of its own")
         } else {
-            format!("has the same path as the {}, at {}", led("", earlier), first.field)
+            format!("has the same path as the {}, at {}", prefixed("", earlier), first.field)
         }
     });
     let public = routes.iter().filter(|(_, held)| held.route.visibility == Visibility::Public);

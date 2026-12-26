@@ -1,8 +1,6 @@
-use core::num::NonZero;
-use core::pin::Pin;
 use core::task::{Context, Poll};
-use std::collections::VecDeque;
-use std::io;
+use core::{num::NonZero, pin::Pin};
+use std::{collections::VecDeque, io};
 
 use tokio::io::AsyncWrite;
 
@@ -29,10 +27,10 @@ impl Capture {
     pub fn push(&mut self, bytes: &[u8]) {
         let limit = self.limit.get();
         let (start, rest) = bytes.split_at(bytes.len().min(limit - self.first.len()));
-        let (_, end) = rest.split_at(rest.len().saturating_sub(limit));
+        let (_, tail) = rest.split_at(rest.len().saturating_sub(limit));
         self.first.extend_from_slice(start);
-        self.last.retain_back(limit - end.len());
-        self.last.extend(end);
+        self.last.retain_back(limit - tail.len());
+        self.last.extend(tail);
         self.written = self.written.saturating_add(bytes.len());
     }
 
@@ -41,14 +39,14 @@ impl Capture {
         let Self { mut first, mut last, written, .. } = self;
         match written - first.len() - last.len() {
             0 => {
-                first.append(&mut last.into());
+                first.extend(last);
                 Contents::Whole(first)
             }
             _ => {
-                let begun = first.utf8_chunks().last().map_or(0, |chunk| chunk.invalid().len());
-                let ended = last.iter().take(char::MAX_LEN_UTF8 - 1).take_while(|byte| matches!(byte, 0x80..=0xBF)).count();
-                first.truncate(first.len() - begun);
-                last.retain_back(last.len() - ended);
+                let incomplete_suffix = first.utf8_chunks().last().map_or(0, |chunk| chunk.invalid().len());
+                let incomplete_prefix = last.iter().take(char::MAX_LEN_UTF8 - 1).take_while(|byte| matches!(byte, 0x80..=0xBF)).count();
+                first.truncate(first.len() - incomplete_suffix);
+                last.retain_back(last.len() - incomplete_prefix);
                 let omitted = written - first.len() - last.len();
                 Contents::Ends { first: String::from_utf8_lossy_owned(first), last: String::from_utf8_lossy_owned(last.into()), omitted }
             }

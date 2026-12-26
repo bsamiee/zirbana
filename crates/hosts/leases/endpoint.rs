@@ -1,9 +1,7 @@
-use core::mem::DropGuard;
-use core::time::Duration;
+use core::{mem::DropGuard, time::Duration};
 use std::io::{self, ErrorKind};
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
+use std::{os::fd::OwnedFd, os::unix::fs::FileTypeExt};
 
 use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
@@ -34,7 +32,7 @@ impl Endpoint {
     pub fn try_reclaim(&self) -> Result<Option<[Lock; 2]>, LeaseError> {
         let Some(socket) = try_lock(&self.socket_lock)? else { return Ok(None) };
         let Some(session) = try_lock(&self.session_lock)? else { return Ok(None) };
-        unlink(&self.socket)?;
+        unlink_socket(&self.socket)?;
         Ok(Some([socket, session]))
     }
 
@@ -49,7 +47,7 @@ impl Endpoint {
     pub async fn hold_or_start(&self, key: &LeaseKey, startup: Duration, start: impl AsyncFnOnce(OwnedFd) -> io::Result<Child>) -> Result<Client<UnixStream>, LeaseError> {
         let held = async {
             loop {
-                match self.held(key).await? {
+                match self.try_hold(key).await? {
                     Some(client) => break Ok(client),
                     None if let Some(_vacant) = self.try_reclaim()?.map(|[socket, _session]| socket) => break self.start(key, start).await,
                     None => sleep(Duration::from_millis(20)).await,
@@ -59,7 +57,7 @@ impl Endpoint {
         timeout(startup, held).await.unwrap_or(Err(LeaseError::Timeout { operation: "waiting for a lease server to start or stop", limit: startup }))
     }
 
-    async fn held(&self, key: &LeaseKey) -> Result<Option<Client<UnixStream>>, LeaseError> {
+    async fn try_hold(&self, key: &LeaseKey) -> Result<Option<Client<UnixStream>>, LeaseError> {
         let _shared = Lock::acquire_async(&self.socket_lock, Access::Shared).await.map_err(at(&self.socket_lock))?;
         let Some(mut client) = self.connect().await? else { return Ok(None) };
         match client.hold(key, None).await {
@@ -111,14 +109,14 @@ pub struct Claim {
 
 impl Claim {
     pub fn bind(self) -> Result<Listener, LeaseError> {
-        unlink(&self.endpoint.socket)?;
+        unlink_socket(&self.endpoint.socket)?;
         let socket = UnixListener::bind(&self.endpoint.socket).map_err(at(&self.endpoint.socket))?;
         Ok(Listener { socket, claim: self })
     }
 }
 
 impl Drop for Claim {
-    fn drop(&mut self) { unlink(&self.endpoint.socket).unwrap_or_else(|error| tracing::warn!(%error, "could not remove the lease socket")); }
+    fn drop(&mut self) { unlink_socket(&self.endpoint.socket).unwrap_or_else(|error| tracing::warn!(%error, "could not remove the lease socket")); }
 }
 
 #[derive(Debug)]
@@ -142,7 +140,7 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> LeaseError + '_ { |source| Lease
 
 fn try_lock(path: &Path) -> Result<Option<Lock>, LeaseError> { Lock::try_acquire(path, Access::Exclusive).map_err(at(path)) }
 
-fn unlink(path: &Path) -> Result<(), LeaseError> {
+fn unlink_socket(path: &Path) -> Result<(), LeaseError> {
     match existing(fs_err::symlink_metadata(path)).map_err(at(path))? {
         None => Ok(()),
         Some(held) if held.file_type().is_socket() => fs_err::remove_file(path).map_err(at(path)),

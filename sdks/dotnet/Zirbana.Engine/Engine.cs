@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace Zirbana;
 
@@ -10,53 +11,47 @@ public sealed class EngineException(string message, Exception? source = null) : 
 
 public sealed partial class Engine
 {
-    private static readonly TimeSpan Held = TimeSpan.FromSeconds(1);
-
     public string Directory { get; init; } = "";
 
     public IReadOnlyDictionary<string, string> Environment { get; init; } = ReadOnlyDictionary<string, string>.Empty;
 
     public string Executable
     {
-        get => field ??= PackagedExecutable();
+        get => field ??= FindExecutable();
         init;
     }
 
     public ProcessStartInfo Command(params IEnumerable<string> arguments)
     {
         ProcessStartInfo command = new(Executable, arguments) { WorkingDirectory = Directory };
-        foreach ((string name, string value) in Environment)
-        {
-            command.Environment[name] = value;
-        }
-
+        foreach ((string name, string value) in Environment) command.Environment[name] = value;
         return command;
     }
 
     public async Task<ProcessTextOutput> RunAsync(IEnumerable<string> arguments, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        using Microsoft.Win32.SafeHandles.SafeFileHandle input = File.OpenNullHandle();
+        using SafeFileHandle input = File.OpenNullHandle();
         ProcessStartInfo command = Command(arguments);
         (command.StandardInputHandle, command.RedirectStandardOutput, command.RedirectStandardError) = (input, true, true);
         using Process engine = Process.Start(command)!;
         using CancellationTokenRegistration interruption = cancellationToken.Register(() => engine.Signal(PosixSignal.SIGTERM));
         using CancellationTokenSource stopped = new();
-        Task<string> output = TextAsync(engine.StandardOutput, stopped.Token);
-        Task<string> error = TextAsync(engine.StandardError, stopped.Token);
+        Task<string> output = ReadOutputAsync(engine.StandardOutput, stopped.Token);
+        Task<string> error = ReadOutputAsync(engine.StandardError, stopped.Token);
         ProcessExitStatus ended = await engine.WaitForExitStatusAsync(CancellationToken.None).ConfigureAwait(false);
-        stopped.CancelAfter(cancellationToken.IsCancellationRequested ? Held : Timeout.InfiniteTimeSpan);
+        stopped.CancelAfter(cancellationToken.IsCancellationRequested ? TimeSpan.FromSeconds(1) : Timeout.InfiniteTimeSpan);
         string reported = await error.ConfigureAwait(false);
         return ended.ExitCode is 0 || !cancellationToken.IsCancellationRequested
             ? new ProcessTextOutput(ended, await output.ConfigureAwait(false), reported, engine.Id)
             : throw new OperationCanceledException(reported, cancellationToken);
     }
 
-    private static async Task<string> TextAsync(StreamReader stream, CancellationToken stopped)
+    private static async Task<string> ReadOutputAsync(StreamReader stream, CancellationToken stopped)
     {
-        using MemoryStream read = new();
-        await stream.BaseStream.CopyToAsync(read, stopped).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        return stream.CurrentEncoding.GetString(read.GetBuffer(), 0, (int)read.Length);
+        using MemoryStream buffer = new();
+        await stream.BaseStream.CopyToAsync(buffer, stopped).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return stream.CurrentEncoding.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
     }
 
     private Process Attach(string exchange)
@@ -76,7 +71,7 @@ public sealed partial class Engine
         }
     }
 
-    private static string PackagedExecutable()
+    private static string FindExecutable()
     {
         string executable = (AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES") as string ?? "")
             .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)

@@ -1,5 +1,3 @@
-use core::num::NonZero;
-
 use serde_json::{Value, json};
 use serde_path_to_error::Error;
 use zirbana::decoding;
@@ -11,7 +9,7 @@ use zirbana::project::Version;
 
 #[derive(Debug, Default)]
 pub struct Places {
-    every: Vec<Pointer>,
+    paths: Vec<Pointer>,
     pub refused: Vec<Pointer>,
     pub related: Vec<Pointer>,
     pub excluded: Vec<(Pointer, Value)>,
@@ -29,41 +27,37 @@ impl Places {
         (document, places)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Pointer> { self.every.iter() }
+    pub fn iter(&self) -> impl Iterator<Item = &Pointer> { self.paths.iter() }
 
     pub fn map(&self) -> Result<SourceMap, Error<serde_json::Error>> {
-        let rows = self.every.iter().zip(1_u32..).map(|(place, line)| json!([place, "backend.ts", line])).collect::<Vec<_>>();
-        SourceMap::read(json!(rows).to_string().as_bytes())
+        let rows = self.paths.iter().zip(1_u32..).map(|(path, line)| json!([path, "backend.ts", line])).collect::<Value>();
+        SourceMap::read(rows.to_string().as_bytes())
     }
 
     #[must_use]
-    pub fn found(&self, position: Option<&SourcePosition>) -> Option<&Pointer> { self.every.get(usize::try_from(NonZero::get(position?.1)).ok()?.checked_sub(1)?) }
+    pub fn found(&self, position: Option<&SourcePosition>) -> Option<&Pointer> { self.paths.get(usize::try_from(position?.1.get() - 1).ok()?) }
 
-    fn visit(&mut self, value: &Value, place: Pointer) -> Value {
+    fn visit(&mut self, value: &Value, path: Pointer) -> Value {
         match value {
             Value::Object(fields) if let (Some(admitted), Some(Value::Array(excluded))) = (fields.get("admitted"), fields.get("excluded")) => {
-                self.excluded.extend(excluded.iter().map(|wrong| (place.clone(), wrong.clone())));
-                self.visit(admitted, place)
+                self.excluded.extend(excluded.iter().map(|invalid| (path.clone(), invalid.clone())));
+                self.visit(admitted, path)
             }
-            Value::Object(fields) if let Some(marked) = fields.get("refused") => {
-                self.refused.push(place.clone());
-                self.visit(marked, place)
+            Value::Object(fields) if let Some(refused) = fields.get("refused") => {
+                self.refused.push(path.clone());
+                self.visit(refused, path)
             }
-            Value::Object(fields) if let Some(marked) = fields.get("related") => {
-                self.related.push(place.clone());
-                self.visit(marked, place)
-            }
-            Value::Object(fields) => {
-                self.every.push(place.clone());
-                fields.iter().map(|(key, field)| (key.clone(), self.visit(field, place.join([Segment::Key(key.clone())])))).collect()
-            }
-            Value::Array(items) => {
-                self.every.push(place.clone());
-                items.iter().enumerate().map(|(index, item)| self.visit(item, place.join([Segment::Index(index)]))).collect()
+            Value::Object(fields) if let Some(related) = fields.get("related") => {
+                self.related.push(path.clone());
+                self.visit(related, path)
             }
             _ => {
-                self.every.push(place);
-                value.clone()
+                self.paths.push(path.clone());
+                match value {
+                    Value::Object(fields) => fields.iter().map(|(key, field)| (key.clone(), self.visit(field, path.join([Segment::Key(key.clone())])))).collect(),
+                    Value::Array(items) => items.iter().enumerate().map(|(index, item)| self.visit(item, path.join([Segment::Index(index)]))).collect(),
+                    _ => value.clone(),
+                }
             }
         }
     }

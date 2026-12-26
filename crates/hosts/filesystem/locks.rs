@@ -1,17 +1,11 @@
 #[cfg(feature = "async-locks")]
 use core::time::Duration;
-use std::fs::TryLockError;
-use std::io;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::{fs::TryLockError, io, os::unix::fs::MetadataExt, path::Path};
 
 #[cfg(feature = "async-locks")]
 use backon::{BackoffBuilder, ExponentialBuilder};
 
-#[cfg(feature = "async-locks")]
-use crate::blocking;
-use crate::existing;
-use crate::replacement::prepared;
+use crate::{existing, replacement::prepare_parent};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,6 +21,8 @@ pub struct Lock {
 }
 
 impl Lock {
+    fn open(path: &Path) -> io::Result<Self> { fs_err::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(prepare_parent(path)?).map(|file| Self { file }) }
+
     pub fn acquire(path: &Path, access: Access) -> io::Result<Self> {
         let lock = Self::open(path)?;
         match access {
@@ -41,27 +37,22 @@ impl Lock {
         let path = path.into();
         let mut delays = ExponentialBuilder::new().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_millis(250)).without_max_times().with_jitter().build();
         loop {
-            let asked = path.clone();
-            if let Some(lock) = blocking(move || Self::try_acquire(&asked, access)).await? {
-                return Ok(lock);
+            let path = path.clone();
+            match crate::blocking(move || Self::try_acquire(&path, access)).await? {
+                Some(lock) => break Ok(lock),
+                None => tokio::time::sleep(delays.next().unwrap_or_default()).await,
             }
-            tokio::time::sleep(delays.next().unwrap_or_default()).await;
         }
     }
 
     pub fn try_acquire(path: &Path, access: Access) -> io::Result<Option<Self>> {
         let lock = Self::open(path)?;
-        Ok((lock.is_granted(access)? && lock.file.metadata()?.nlink() > 0).then_some(lock))
+        Ok((lock.try_lock(access)? && lock.file.metadata()?.nlink() > 0).then_some(lock))
     }
 
-    pub fn is_held(path: &Path) -> io::Result<bool> {
-        let held = existing(fs_err::File::open(path))?;
-        held.map_or(Ok(false), |file| Self { file }.is_granted(Access::Shared).map(|granted| !granted))
-    }
+    pub fn is_held(path: &Path) -> io::Result<bool> { existing(fs_err::File::open(path))?.map_or(Ok(false), |file| Self { file }.try_lock(Access::Shared).map(|acquired| !acquired)) }
 
-    fn open(path: &Path) -> io::Result<Self> { fs_err::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(prepared(path)?).map(|file| Self { file }) }
-
-    fn is_granted(&self, access: Access) -> io::Result<bool> {
+    fn try_lock(&self, access: Access) -> io::Result<bool> {
         let attempt = match access {
             Access::Shared => self.file.try_lock_shared(),
             Access::Exclusive => self.file.try_lock(),

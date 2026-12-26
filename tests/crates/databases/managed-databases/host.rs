@@ -8,11 +8,11 @@ use zirbana_accounts_tests::{Moto, Outcome, keeps_the_contract, online};
 use zirbana_docker_tests::cloud;
 use zirbana_managed_databases::servers::Server;
 
-use crate::laws::{Order, REMOVAL, changes_what_is_stated_alone, leaves_one_copy};
+use crate::scenarios::{Order, REMOVAL, resizes_and_replaces_firewall_rules, retains_a_restorable_backup};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod laws;
+mod scenarios;
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -34,7 +34,7 @@ fn rds_keeps_the_contract() -> Outcome {
         };
         keeps_the_contract::<Server, _>(internet, account, opened, Order::request).await?;
         let sources = [json!([[{ "securityGroup": "sg-2" }, { "securityGroup": "sg-3" }]]), json!([[], [{ "network": "10.0.0.0/16" }]])];
-        changes_what_is_stated_alone(internet, account, order, "db.m7g.xlarge", stage, sources).await?;
-        leaves_one_copy(internet, account, order, &format!("final-{}", REMOVAL.simple())).await
+        resizes_and_replaces_firewall_rules(internet, account, order, "db.m7g.xlarge", stage, sources).await?;
+        retains_a_restorable_backup(internet, account, order, &format!("final-{}", REMOVAL.simple())).await
     })
 }

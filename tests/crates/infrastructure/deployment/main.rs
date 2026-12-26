@@ -1,12 +1,10 @@
 #![feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison)]
 
-use core::assert_matches;
-use core::error::Error;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::{NonZero, TryFromIntError};
+use core::{assert_matches, error::Error};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
-use std::net::TcpListener;
+use std::{io, net::TcpListener};
 
 use aws_credential_types::provider::error::CredentialsError;
 use bollard::models::Volume;
@@ -16,17 +14,12 @@ use proptest::collection::{btree_map, btree_set};
 use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof};
 use proptest::sample::{Index, select, subsequence};
 use proptest::{option, property_test};
-use rand::SeedableRng;
-use rand::rngs::StdRng;
+use rand::{SeedableRng, rngs::StdRng};
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
-use zirbana::decoding::read;
-use zirbana::errors::InvalidValue;
-use zirbana::literal;
-use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
+use zirbana::{decoding::read, errors::InvalidValue, literal, names::Name, project::Document};
 use zirbana_accounts::{Provider, ProviderError};
 use zirbana_deployment::continuity::{Database, Recovery, Rehearsal};
 use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Loss, Record, Retained, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
@@ -94,7 +87,7 @@ enum Holder {
     Stranger(IpAddr),
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn instances() -> impl Strategy<Value = Instance> {
     let text = || "[a-z]{4}".prop_map(SecretString::from);
@@ -294,6 +287,14 @@ fn a_docker_group_nobody_joined_yet_is_known_wherever_it_stopped_the_run() -> Re
     Ok(())
 }
 
+#[rstest]
+#[case::its_token_was_refused(ProviderError::sdk(Provider::Aws, "issue credentials")(CredentialsError::not_loaded("the login ended")).into(), FailureClass::Forbidden)]
+#[case::its_connection_was_lost("connection reset by peer".into(), FailureClass::Unavailable)]
+fn an_unread_state_says_whether_a_credential_or_time_helps(#[case] source: Box<dyn Error + Send + Sync>, #[case] class: FailureClass) {
+    let failure = DeploymentError::from(StateFailure::from(object_store::Error::Generic { store: "account", source }));
+    assert_eq!(failure.class(), class, "{failure}");
+}
+
 // --- [VOLUMES]
 
 #[rstest]
@@ -306,14 +307,4 @@ fn a_docker_group_nobody_joined_yet_is_known_wherever_it_stopped_the_run() -> Re
 fn a_volume_is_the_recorded_one_by_its_creation(#[case] created: Option<Timestamp>, #[case] found: Option<Volume>, #[case] want: Option<Loss>) {
     let kept = Retained { volume: "studio.postgres".to_owned(), created };
     assert_eq!(kept.loss(found.as_ref()), want, "recorded {created:?}, found {found:?}");
-}
-
-// --- [FAILURES]
-
-#[rstest]
-#[case::its_token_was_refused(ProviderError::sdk(Provider::Aws, "issue credentials")(CredentialsError::not_loaded("the login ended")).into(), FailureClass::Forbidden)]
-#[case::its_connection_was_lost("connection reset by peer".into(), FailureClass::Unavailable)]
-fn an_unread_state_says_whether_a_credential_or_time_helps(#[case] source: Box<dyn Error + Send + Sync>, #[case] class: FailureClass) {
-    let failure = DeploymentError::from(StateFailure::from(object_store::Error::Generic { store: "account", source }));
-    assert_eq!(failure.class(), class, "{failure}");
 }

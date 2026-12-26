@@ -3,9 +3,7 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
-use google_cloud_compute_v1::model::network_peering::State as PeeringState;
 use google_cloud_compute_v1::model::networks::{AddPeeringRequest, RemovePeeringRequest};
-use google_cloud_compute_v1::model::subnetwork::State as SubnetworkState;
 use google_cloud_compute_v1::model::{self, Instance, NetworkPeering, NetworksAddPeeringRequest, NetworksRemovePeeringRequest, Subnetwork};
 use itertools::Itertools;
 use uuid::Uuid;
@@ -14,7 +12,7 @@ use zirbana_accounts::google::{Mutation, Project};
 use zirbana_accounts::{Discovery, Kind, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier, present};
 
 use super::{Capabilities, Claim, NAME, Networks, Reach, named};
-use crate::resources::{Connection, NatGateway, Network, Occupant, Peering, Segment, State, Subnet};
+use crate::resources::{NatGateway, Network, Occupant, Peering, PeeringRequest, State, Subnet, SubnetRequest};
 use crate::topology::NetworkSpec;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -57,11 +55,11 @@ fn linked(link: Option<&str>) -> String { link.map_or_default(resource_path).to_
 
 fn mark(description: Option<&str>) -> Option<Uuid> { described(description)?.request() }
 
-fn regional<N: Native>(project: &Project, region: &str, owner: Uuid) -> String { format!("projects/{}/regions/{region}/{}/{}", project.id, N::COLLECTION, named(owner)) }
+fn regional_resource_path<N: Native>(project: &Project, region: &str, owner: Uuid) -> String { format!("projects/{}/regions/{region}/{}/{}", project.id, N::COLLECTION, named(owner)) }
 
-async fn within<N: Native>(project: &Project, network: &str) -> Result<Vec<N>, ProviderError> { N::list(project, Some(format!("network eq \".*/{network}\""))).try_collect().await }
+async fn list_in_network<N: Native>(project: &Project, network: &str) -> Result<Vec<N>, ProviderError> { N::list(project, Some(format!("network eq \".*/{network}\""))).try_collect().await }
 
-fn by_network<N: Native, T: zirbana_accounts::Resource>(project: &Project, network: fn(&N) -> Option<&str>, observe: fn(&str, &[N]) -> Vec<Observation<T>>) -> Discovery<'_, T> {
+fn discover_by_network<N: Native, T: zirbana_accounts::Resource>(project: &Project, network: fn(&N) -> Option<&str>, observe: fn(&str, &[N]) -> Vec<Observation<T>>) -> Discovery<'_, T> {
     let grouped = stream::once(N::list(project, None).try_collect::<Vec<_>>()).map_ok(move |natives| {
         let networks = natives.into_iter().into_group_map_by(|native| linked(network(native)));
         stream::iter(networks.into_iter().flat_map(|(id, held)| observe(&id, &held)).map(Ok).collect_vec())
@@ -103,20 +101,20 @@ impl Kind<Project> for Subnet {
     const ENDPOINT: &'static str = NAME;
     const MARKS: bool = false;
 
-    fn id(project: &Project, wanted: &Segment<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+    fn id(project: &Project, wanted: &SubnetRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
         let region = wanted.location.map_or_else(|| region_of(project, &project.location), Ok)?;
-        Ok(Some(regional::<Subnetwork>(project, region, owner)))
+        Ok(Some(regional_resource_path::<Subnetwork>(project, region, owner)))
     }
 
     async fn observe(_: &Project, native: Subnetwork) -> Result<Observation<Self>, ProviderError> {
         let own = [&native.ip_cidr_range, &native.internal_ipv_6_prefix, &native.external_ipv_6_prefix].into_iter().flatten();
         let ranges = own.chain(native.secondary_ip_ranges.iter().filter_map(|range| range.ip_cidr_range.as_ref()));
         let prefixes = ranges.map(|range| range.parse()).collect::<Result<BTreeSet<_>, _>>().map_err(ProviderError::sdk(PROVIDER, "decode address ranges"))?;
-        let ready = native.state.as_ref().is_none_or(|state| *state == SubnetworkState::Ready);
+        let ready = native.state.as_ref().is_none_or(|state| *state == model::subnetwork::State::Ready);
         native.observation(ready, Self { network: linked(native.network.as_deref()), prefixes, assigns_ipv6: false, location: last(native.region.as_deref()), default: false })
     }
 
-    async fn create(project: &Project, wanted: Segment<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(project: &Project, wanted: SubnetRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let body = Subnetwork::new().set_description(owner).set_network(wanted.network).set_ip_cidr_range(wanted.prefix.to_string());
         project.insert::<Self, _>(&wanted, owner, body).await
     }
@@ -128,13 +126,13 @@ impl Kind<Project> for Subnet {
 impl Supplier<Peering> for Project {
     fn list(&self) -> Discovery<'_, Peering> { model::Network::list(self, None).map_ok(|native| stream::iter(peerings(&native).into_iter().map(Ok))).try_flatten().boxed() }
 
-    async fn recover(&self, wanted: &Connection<'_>, owner: Uuid) -> Result<Option<Observation<Peering>>, ProviderError> {
+    async fn recover(&self, wanted: &PeeringRequest<'_>, owner: Uuid) -> Result<Option<Observation<Peering>>, ProviderError> {
         let native = Natives::<model::Network>::fetch(self, NAME, wanted.network).await?;
         let held = native.iter().flat_map(peerings).filter(|held| held.observed.remote == wanted.remote);
         Ok(held.max_by_key(|held| held.is_owned_by(owner)))
     }
 
-    async fn create(&self, wanted: Connection<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(&self, wanted: PeeringRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let name = named(owner);
         let peering = NetworkPeering::new().set_name(&name).set_network(wanted.remote).set_exchange_subnet_routes(true).set_import_subnet_routes_with_public_ip(true);
         let call = AddPeeringRequest::new().set_network(model::Network::path(self, &self.location, wanted.network)?.name);
@@ -144,7 +142,7 @@ impl Supplier<Peering> for Project {
 
     fn marks(&self) -> bool { false }
 
-    async fn apply(&self, _: &Observation<Peering>, _: &Connection<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Ok(None) }
+    async fn apply(&self, _: &Observation<Peering>, _: &PeeringRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Ok(None) }
 
     async fn delete(&self, found: &Observation<Peering>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let call = RemovePeeringRequest::new().set_network(model::Network::path(self, &self.location, &found.observed.network)?.name);
@@ -157,7 +155,7 @@ fn peerings(native: &model::Network) -> Vec<Observation<Peering>> {
     let network = linked(native.self_link.as_deref());
     let observed = native.peerings.iter().map(|held| {
         let name = held.name.as_deref().unwrap_or_default();
-        let state = if held.state == Some(PeeringState::Active) { State::Active } else { State::Pending };
+        let state = if held.state == Some(model::network_peering::State::Active) { State::Active } else { State::Pending };
         let id = format!("{network}/{name}");
         let found = Observation::new(&id, &id, Owner::named(NAME, name), state == State::Active, Peering { network: network.clone(), remote: linked(held.network.as_deref()), state });
         Observation { name: Some(name.to_owned()), ..found }

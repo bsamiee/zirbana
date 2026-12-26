@@ -4,9 +4,8 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use zirbana::errors::{Refusal, Site, Subject, repeated};
 use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
-use zirbana::names::Name;
-use zirbana::provider::aws;
 use zirbana::reference::{Address, Origin, Segment};
+use zirbana::{names::Name, provider::aws};
 use zirbana_postgres::installation::{MAX_IDENTIFIER_LENGTH, POOLER};
 
 use super::{Instance, ServicePlacement, Share, ShareKind};
@@ -41,23 +40,25 @@ enum Claim<'instance> {
 
 // --- [NAMES]
 
-fn spelled(owner: &Address, separator: &str) -> String { owner.segments().iter().filter_map(Segment::name).map(|name| name.to_string().replace('_', separator)).join(separator).to_ascii_lowercase() }
+fn join_address(owner: &Address, separator: &str) -> String {
+    owner.segments().iter().filter_map(Segment::name).map(|name| name.to_string().replace('_', separator)).join(separator).to_ascii_lowercase()
+}
 
 #[must_use]
-pub fn resource_name(owner: &Address, category: ServiceKind) -> String { spelled(owner, &interface(category).separator.to_string()) }
+pub fn resource_name(owner: &Address, category: ServiceKind) -> String { join_address(owner, &interface(category).separator.to_string()) }
 
 pub(crate) fn sender_role(sender: &Address) -> String { resource_name(sender, ServiceKind::Resource(ResourceKind::Postgres)) }
 
-fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::Resource(ResourceKind::Postgres)).then_some(POOLER) }
+fn pooler_suffix(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::Resource(ResourceKind::Postgres)).then_some(POOLER) }
 
 #[expect(clippy::expect_used, reason = "A category's word, `-` and the 32 digits of a digest are a name, with room for the pooler's suffix")]
-pub(super) fn derived(category: ServiceKind, claim: &str) -> Name { Name::derived(&instance(category), claim, companion(category)).expect("a category's word and a digest") }
+pub(super) fn derived(category: ServiceKind, claim: &str) -> Name { Name::derived(&instance(category), claim, pooler_suffix(category)).expect("a category's word and a digest") }
 
-pub(super) fn server(category: ServiceKind, owner: &Address) -> Name { derived(category, &format!("{}-{}", owner.parent().map_or("shared", |_| "app"), spelled(owner, "-"))) }
+pub(super) fn server(category: ServiceKind, owner: &Address) -> Name { derived(category, &format!("{}-{}", owner.parent().map_or("shared", |_| "app"), join_address(owner, "-"))) }
 
 // --- [REFUSALS]
 
-fn unusable<P: ServicePlacement>(instance: &Instance<P>, share: &Share) -> impl Iterator<Item = Refusal> {
+fn invalid_identifiers<P: ServicePlacement>(instance: &Instance<P>, share: &Share) -> impl Iterator<Item = Refusal> {
     let object = share.object();
     let own = if matches!(share.kind, ShareKind::Bucket(_)) { object } else { share.native_name.as_str() };
     let reserved = match (instance.placed.provider(), &share.kind) {
@@ -77,7 +78,7 @@ fn unusable<P: ServicePlacement>(instance: &Instance<P>, share: &Share) -> impl 
 
 pub(crate) fn collisions<P: ServicePlacement>(instances: &[Instance<P>], within: &Subject) -> Vec<Refusal> {
     let services = instances.iter().flat_map(|instance| {
-        let pooler = companion(instance.category).filter(|_| instance.placed.engine().is_some()).map(|suffix| Name::try_new(format!("{}-{suffix}", instance.name())));
+        let pooler = pooler_suffix(instance.category).filter(|_| instance.placed.engine().is_some()).map(|suffix| Name::try_new(format!("{}-{suffix}", instance.name())));
         iter::chain([Ok(instance.name().clone())], pooler).map(move |name| match name {
             Ok(name) => Ok((Claim::Service(name), instance.site(within))),
             Err(invalid) => Err(instance.site(within).refuse(invalid.to_string())),
@@ -101,5 +102,5 @@ pub(crate) fn collisions<P: ServicePlacement>(instances: &[Instance<P>], within:
     let clashes = repeated(services.into_iter().chain(claimed), |claim| format!("{claim} also belongs to"));
     let clashes = clashes.into_iter().unique_by(|Refusal { at, related, .. }| iter::chain([at], related).join(" "));
     let clashes = clashes.map(|refusal| Refusal { reason: format!("{} {}", refusal.reason, refusal.related.iter().format(", ")).into(), ..refusal });
-    long.into_iter().chain(shares.flat_map(|(instance, share)| unusable(instance, share))).chain(clashes).collect()
+    long.into_iter().chain(shares.flat_map(|(instance, share)| invalid_identifiers(instance, share))).chain(clashes).collect()
 }

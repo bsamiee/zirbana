@@ -5,8 +5,7 @@ use tokio::time::{Instant, timeout};
 use zirbana_terminal::process::{CommandError, ExitStatus};
 
 use crate::commands::{Privilege, shell};
-use crate::errors::MachineError;
-use crate::machine::Machine;
+use crate::{errors::MachineError, machine::Machine};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,18 +21,18 @@ pub enum CloudInit {
 
 pub async fn wait(machine: &mut Machine, within: Duration) -> Result<CloudInit, MachineError> {
     let started = Instant::now();
-    let left = || within.saturating_sub(started.elapsed());
-    let look = async || {
+    let remaining = || within.saturating_sub(started.elapsed());
+    let observe = async || {
         let current = if machine.is_disconnected() { machine.reconnect().await? } else { machine.clone() };
-        status(&current, left()).await.map(|state| (current, state))
+        status(&current, remaining()).await.map(|state| (current, state))
     };
     let pauses = ExponentialBuilder::default().with_jitter().with_max_delay(Duration::from_secs(15)).without_max_times();
-    let (current, state) = look.retry(pauses).when(is_passing).adjust(|_, pause| pause.filter(|&pause| pause < left())).await?;
+    let (current, state) = observe.retry(pauses).when(should_retry).adjust(|_, pause| pause.filter(|&pause| pause < remaining())).await?;
     *machine = current;
     Ok(state)
 }
 
-fn is_passing(failure: &MachineError) -> bool {
+fn should_retry(failure: &MachineError) -> bool {
     match failure {
         MachineError::Timeout { .. } => true,
         MachineError::Command { source, .. } => matches!(source.status, ExitStatus::Signalled(_)),

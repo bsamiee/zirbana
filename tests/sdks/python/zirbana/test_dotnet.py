@@ -42,13 +42,14 @@ try
     {
         using JsonDocument contract = JsonDocument.Parse(File.ReadAllText(args[2]));
         (JsonElement outcomes, string failure) = (contract.RootElement.GetProperty("outcomes"), contract.RootElement.GetProperty("failure").GetString()!);
-        (JsonElement source, JsonElement worker) = (contract.RootElement.GetProperty("opening").GetProperty("source"), contract.RootElement.GetProperty("opening").GetProperty("worker"));
+        JsonElement opening = contract.RootElement.GetProperty("opening");
+        (JsonElement source, JsonElement worker) = (opening.GetProperty("source"), opening.GetProperty("worker"));
         JsonElement retry = worker.GetProperty("retry");
         QueueReceiverConnection queue = new("postgres", source.GetProperty("url").GetString()!, source.GetProperty("pool_url").GetString()!, source.GetProperty("name").GetString()!, false);
         using CancellationTokenSource stop = new();
         WorkOptions options = new()
         {
-            Slots = contract.RootElement.GetProperty("opening").GetProperty("slots").GetUInt16(),
+            Slots = opening.GetProperty("slots").GetUInt16(),
             Timeout = Span(worker.GetProperty("timeout")),
             Retry = new(retry.GetProperty("attempts").GetInt32(), Span(retry.GetProperty("initial")), Span(retry.GetProperty("cap"))),
             Version = worker.GetProperty("version").GetString(),
@@ -151,15 +152,14 @@ try
             ? engine.SubscribeAsync(
                 new MessageConnection<StreamConnection, Order>(new("postgres", "postgresql://direct", "postgresql://pool", "shop_events", "shop", false)), "thumbnails", handle, new() { From = InitialPosition.At(12), Json = JsonSerializerOptions.Web }, stop.Token)
             : engine.WorkAsync(
-                new MessageConnection<QueueReceiverConnection, Order>(new("postgres", "postgresql://direct", "postgresql://pool", "receipts", false)),
+                new MessageConnection<QueueReceiverConnection, Order>(Receipts()),
                 handle,
                 new() { Json = JsonSerializerOptions.Web, Failed = failed, Schedules = args[1] is "schedule" ? [new("0 4 * * * [Europe/Vienna]", "digest", MissedTimes.Skip), new("@hourly")] : [] },
                 stop.Token));
     }
     else if (args[1] is "together")
     {
-        QueueReceiverConnection queue = new("postgres", "postgresql://direct", "postgresql://pool", "receipts", false);
-        await engine.WorkAsync(queue, async (job, cancelled) =>
+        await engine.WorkAsync(Receipts(), async (job, cancelled) =>
         {
             TaskCompletionSource met = new();
             string[] taken = await Task.WhenAll(
@@ -190,7 +190,6 @@ try
     }
     else
     {
-        QueueReceiverConnection queue = new("postgres", "postgresql://direct", "postgresql://pool", "receipts", false);
         using CancellationTokenSource stop = new();
         TaskCompletionSource stopped = new();
         SafeWaitHandle? kept = null;
@@ -204,7 +203,7 @@ try
                 if (args[1] == "unreported") throw new ObjectDisposedException("logger");
             },
         };
-        await engine.WorkAsync(queue, async (job, cancelled) =>
+        await engine.WorkAsync(Receipts(), async (job, cancelled) =>
         {
             switch (job.Payload.ValueKind is JsonValueKind.Array ? "stop" : job.Payload.GetString())
             {
@@ -224,6 +223,8 @@ catch (Exception error)
 }
 
 Console.WriteLine(JsonSerializer.Serialize(seen));
+
+static QueueReceiverConnection Receipts() => new("postgres", "postgresql://direct", "postgresql://pool", "receipts", false);
 
 internal sealed record Order(string Card);
 """
@@ -275,8 +276,6 @@ def exchange(client: Path, tmp_path: Path) -> Callable[[str, str], tuple[list[st
     return run
 
 
-# --- [TESTS] ----------------------------------------------------------------------------
-
 LEASE = """\
 emit({{"jsonrpc": "2.0", "id": 0, "result": "session"}})
 read()
@@ -284,20 +283,23 @@ emit({{"jsonrpc": "2.0", "id": 1, {answer}}})
 read()
 """
 
+# --- [TESTS] ----------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize(
     ("answer", "seen"),
     [
-        pytest.param(f'"result": {{"handle": 1, "values": {VALUES}}}', ["leased"], id="read"),
-        pytest.param(f'"result": {{"handle": 1, "values": {VALUES | {"PORT": "0"}}}}', ["ZIRBANA_DB_PORT"], id="malformed"),
-        pytest.param('"error": {"code": -32603, "message": "no image for postgres"}', ["no image for postgres"], id="refused"),
+        pytest.param(f'"result": {{"handle": 1, "values": {VALUES}}}', "leased", id="read"),
+        pytest.param(f'"result": {{"handle": 1, "values": {VALUES | {"PORT": "0"}}}}', "ZIRBANA_DB_PORT", id="malformed"),
+        pytest.param('"error": {"code": -32603, "message": "no image for postgres"}', "no image for postgres", id="refused"),
     ],
 )
-def test_a_leased_database_is_given_back_however_its_scope_ends(exchange: Callable[[str, str], tuple[list[str], list[Any]]], answer: str, seen: list[str]) -> None:
+def test_a_leased_database_is_given_back_however_its_scope_ends(exchange: Callable[[str, str], tuple[list[str], list[Any]]], answer: str, seen: str) -> None:
     """Ask for what the resource declares, and close the session after a read, a malformed value and a refusal."""
-    found, received = exchange("fixture", LEASE.format(answer=answer))
+    (message,), received = exchange("fixture", LEASE.format(answer=answer))
 
-    assert [want in text and "zirbana exec" not in text for want, text in zip(seen, found, strict=True)] == [True]
+    assert seen in message
+    assert "zirbana exec" not in message
     request = {"request": {"postgres": {"extensions": ["pg_trgm"]}}, "instance": "own"}
     assert received == [{"jsonrpc": "2.0", "id": 1, "method": "fixture", "params": request}, "closed"]
 

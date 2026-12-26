@@ -16,7 +16,7 @@ use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, reply};
 use zirbana_docker::Docker;
-use zirbana_docker_tests::{Object, docker as native};
+use zirbana_docker_tests::Object;
 
 use crate::support::{home, own, unique};
 
@@ -90,13 +90,13 @@ impl Names {
         files.iter().try_for_each(|(file, text)| fs_err::write(self.folder.path().join(file), text))?;
         own(docker, &[Object::Named(&name)])?;
         let volume = format!("{}:/names:ro", self.folder.path().display());
-        native(&["run", "--detach", "--name", &name, "--network", "host", "--user", "0", "--volume", &volume, "--workdir", "/names", NAME_SERVER], "")?;
+        zirbana_docker_tests::docker(&["run", "--detach", "--name", &name, "--network", "host", "--user", "0", "--volume", &volume, "--workdir", "/names", NAME_SERVER], "")?;
         let answers = async {
             while TcpStream::connect((address.as_str(), 53)).await.is_err() {
                 sleep(Duration::from_millis(50)).await;
             }
         };
-        timeout(WITHIN, answers).await.map_err(|_| format!("no name server answers at {address}: {}", native(&["logs", &name], "").unwrap_or_default()))?;
+        timeout(WITHIN, answers).await.map_err(|_| format!("no name server answers at {address}: {}", zirbana_docker_tests::docker(&["logs", &name], "").unwrap_or_default()))?;
         Ok(())
     }
 

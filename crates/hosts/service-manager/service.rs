@@ -10,15 +10,6 @@ use crate::supervision::{Attempts, Check, Limits, Logs, Restart, Scope, Start, S
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-impl From<Scope> for Privilege {
-    fn from(scope: Scope) -> Self {
-        match scope {
-            Scope::User => Self::User,
-            Scope::System => Self::Root,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize, derive_more::Display)]
 #[display("`{name}` in {scope} scope")]
 pub struct ServiceId {
@@ -78,9 +69,19 @@ impl FileKind {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl From<Scope> for Privilege {
+    fn from(scope: Scope) -> Self {
+        match scope {
+            Scope::User => Self::User,
+            Scope::System => Self::Root,
+        }
+    }
+}
+
 pub(crate) fn grouped<Key: Ord, Values: IntoIterator, Group: Default + Extend<Values::Item>>(pairs: impl IntoIterator<Item = (Key, Values)>) -> BTreeMap<Key, Group> {
-    pairs.into_iter().fold(BTreeMap::new(), |mut groups, (key, values)| {
+    let mut groups = BTreeMap::<Key, Group>::new();
+    for (key, values) in pairs {
         groups.entry(key).or_default().extend(values);
-        groups
-    })
+    }
+    groups
 }

@@ -1,5 +1,4 @@
-use core::time::Duration;
-use core::{error, fmt, iter};
+use core::{error, fmt, iter, time::Duration};
 use std::sync::Arc;
 
 use hyper_util::client::legacy;
@@ -65,8 +64,10 @@ impl ProviderError {
     where E: Into<Box<dyn error::Error + Send + Sync>> {
         move |source| {
             let source = source.into();
-            let Answer { status, after, .. } = Answer::of(source.as_ref());
-            Self::unreachable(source.as_ref()).unwrap_or(Self::Sdk { provider, operation, status, after, source })
+            Self::unreachable(source.as_ref()).unwrap_or_else(|| {
+                let Answer { status, after, .. } = Answer::of(source.as_ref());
+                Self::Sdk { provider, operation, status, after, source }
+            })
         }
     }
 

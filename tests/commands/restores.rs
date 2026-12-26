@@ -5,10 +5,9 @@ use tokio::process::Command;
 use uuid::Uuid;
 use zirbana::reference::Address;
 use zirbana_accounts_tests::{Outcome, Shelf, connected};
-use zirbana_provisioning::execution::Outputs;
-use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::{execution::Outputs, graph::Action};
 
-use super::{Project, parsed};
+use super::{Project, parse_json};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -44,7 +43,7 @@ fn declared() -> Value {
 fn a_hosted_server_is_restored_beside_itself_and_replaced_once() -> Outcome {
     let project = Project::declaring(&format!("...{}", declared()))?;
     let (runtime, order) = ("instance:rows/runtime".parse::<Address>()?, "instance:rows/backup".parse::<Address>()?);
-    project.record("production", |state| {
+    project.update_state("production", |state| {
         let held = state.records.entry(runtime.clone()).or_default();
         let provider = declared().pointer("/environments/0/instances/0/hosted").cloned();
         held.intend(Action::Create, json!({ "instance": "rows", "resource": "db-rows", "provider": provider, "major": 18, "machines": [], "origin": {} }), Value::Null, None);
@@ -59,7 +58,7 @@ fn a_hosted_server_is_restored_beside_itself_and_replaced_once() -> Outcome {
             Ok((serving.block_on(async { command.output().await })?, internet.written()))
         };
         let (listed, _) = restoring(&[])?;
-        let backups = parsed(&String::from_utf8_lossy(&listed.stdout))?.pointer("/backups/0/id").cloned();
+        let backups = parse_json(&String::from_utf8_lossy(&listed.stdout))?.pointer("/backups/0/id").cloned();
         assert_eq!(backups, Some(json!(TAKEN)), "backups DigitalOcean holds: {listed:?}");
 
         let (planned, sent) = restoring(&[TAKEN])?;
@@ -70,7 +69,7 @@ fn a_hosted_server_is_restored_beside_itself_and_replaced_once() -> Outcome {
         let (first, ordered) = restoring(&[TAKEN, "--apply"])?;
         let (again, repeated) = restoring(&[TAKEN, "--apply"])?;
         assert_eq!((ordered, repeated), (2, 0), "one order with its standby, though the apps cannot follow to an absent machine: {first:?}, then {again:?}");
-        project.record("production", |state| {
+        project.update_state("production", |state| {
             let object = |address: &Address, name: &str| state.record(address)?.outputs()?.values.get(name)?.pointer("/identity/id").cloned();
             let (current, restored, former) = (object(&runtime, "object"), object(&order, "object"), object(&order, "former"));
             assert_eq!((current == restored, former), (true, Some(json!(SERVER))), "the server of the instance, and the one it replaced");

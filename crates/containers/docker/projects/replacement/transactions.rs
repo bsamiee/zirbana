@@ -15,13 +15,13 @@ use crate::projects::{Label, Observation, Project};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Named<'held> {
+pub(crate) struct NamedContainer<'held> {
     pub name: &'held str,
     pub id: Option<&'held str>,
     pub labels: Option<&'held HashMap<String, String>>,
 }
 
-impl<'held> Named<'held> {
+impl<'held> NamedContainer<'held> {
     pub(crate) fn listed(held: &'held ContainerSummary) -> impl Iterator<Item = Self> { names(held).map(|name| Self { name, id: held.id.as_deref(), labels: held.labels.as_ref() }) }
 
     pub(crate) fn inspected(held: &'held ContainerInspectResponse) -> Option<Self> { Some(Self { name: name_of(held)?, id: held.id.as_deref(), labels: labels(held) }) }
@@ -53,7 +53,7 @@ pub(super) struct Former {
 #[derive(Debug)]
 pub(crate) struct Record {
     pub(super) id: String,
-    pub(crate) address: String,
+    pub(crate) container_name: String,
     pub(super) name: String,
     pub(super) position: usize,
     pub(super) stage: Option<Stage>,
@@ -61,19 +61,19 @@ pub(crate) struct Record {
 }
 
 impl Record {
-    fn read<'held>(project: &Project, Named { name: address, id, labels }: Named<'held>) -> Option<(&'held str, Self)> {
-        let (transaction, position, stage, name) = match address.strip_prefix(&staged_prefix(project)) {
+    fn read<'held>(project: &Project, NamedContainer { name: container_name, id, labels }: NamedContainer<'held>) -> Option<(&'held str, Self)> {
+        let (transaction, position, stage, name) = match container_name.strip_prefix(&staged_prefix(project)) {
             Some(staged) => {
                 let [transaction, stage, position, name] = staged.splitn(4, '.').collect_array()?;
                 (transaction, position, Some(stage.parse().ok()?), name)
             }
             None => {
                 let (transaction, position) = project.namespace.value(labels, Label::Replacement)?.split_once('.')?;
-                (transaction, position, None, address)
+                (transaction, position, None, container_name)
             }
         };
         let former = project.namespace.value(labels, Label::Predecessor).and_then(|recorded| decode("aliases of a former container", recorded.as_bytes()).ok());
-        Some((transaction, Self { id: id?.to_owned(), address: address.to_owned(), name: name.to_owned(), position: position.parse().ok()?, stage, former }))
+        Some((transaction, Self { id: id?.to_owned(), container_name: container_name.to_owned(), name: name.to_owned(), position: position.parse().ok()?, stage, former }))
     }
 
     pub(super) const fn is_candidate(&self) -> bool { matches!(self.stage, None | Some(Stage::Incoming)) }
@@ -89,13 +89,13 @@ pub(crate) struct Transaction {
 }
 
 impl Transaction {
-    pub(crate) fn read<'held>(project: &Project, containers: impl IntoIterator<Item = Named<'held>>) -> Vec<Self> {
+    pub(crate) fn read<'held>(project: &Project, containers: impl IntoIterator<Item = NamedContainer<'held>>) -> Vec<Self> {
         let containers = containers.into_iter().collect::<Vec<_>>();
         let departed = |Former { id, .. }: &Former| {
             let names = containers.iter().filter(|held| held.id == Some(id.as_str())).map(|held| held.name).collect::<Vec<_>>();
             match names.as_slice() {
                 [] => Some(Handover::Complete),
-                names => names.contains(&retained_address(project, id).as_str()).then_some(Handover::Archive),
+                names => names.contains(&retained_name(project, id).as_str()).then_some(Handover::Archive),
             }
         };
         let read = containers.iter().filter_map(|held| Record::read(project, *held)).into_group_map();
@@ -174,9 +174,9 @@ pub(super) fn transaction_id(name: &str, retention: Retention) -> String { forma
 
 fn staged_prefix(project: &Project) -> String { format!("{}.replacement.", project.namespace) }
 
-pub(super) fn staged_address(project: &Project, transaction: &str, stage: Stage, position: usize, name: &str) -> String { format!("{}{transaction}.{stage}.{position}.{name}", staged_prefix(project)) }
+pub(super) fn staged_name(project: &Project, transaction: &str, stage: Stage, position: usize, name: &str) -> String { format!("{}{transaction}.{stage}.{position}.{name}", staged_prefix(project)) }
 
-pub(super) fn retained_address(project: &Project, id: &str) -> String { format!("{}.retained.{id}", project.namespace) }
+pub(super) fn retained_name(project: &Project, id: &str) -> String { format!("{}.retained.{id}", project.namespace) }
 
 impl Docker {
     pub(super) async fn transactions(&self, project: &Project) -> Result<Vec<Transaction>, DockerError> {
@@ -187,27 +187,26 @@ impl Docker {
     pub(super) async fn read_transactions(&self, project: &Project) -> Result<Vec<Transaction>, DockerError> {
         let containers = self.project_containers(project).await?;
         let own = containers.iter().filter(|held| project.matches(held.labels.as_ref())).filter_map(|held| held.id.as_ref()).collect::<BTreeSet<_>>();
-        let mut transactions = Transaction::read(project, containers.iter().flat_map(Named::listed));
-        transactions.retain(|transaction| transaction.records.iter().any(|record| own.contains(&record.id)));
-        Ok(transactions)
+        let transactions = Transaction::read(project, containers.iter().flat_map(NamedContainer::listed));
+        Ok(transactions.into_iter().filter(|transaction| transaction.records.iter().any(|record| own.contains(&record.id))).collect())
     }
 }
 
 impl Project {
     #[must_use]
     pub fn runs_currently(&self, held: &ContainerSummary) -> bool {
-        let aside = [staged_prefix(self), retained_address(self, "")];
+        let aside = [staged_prefix(self), retained_name(self, "")];
         self.owns(held.labels.as_ref()) && names(held).any(|name| !aside.iter().any(|prefix| name.starts_with(prefix)))
     }
 
     #[must_use]
-    pub fn retains(&self, held: &ContainerSummary) -> bool { self.owns(held.labels.as_ref()) && names(held).any(|name| name.starts_with(&retained_address(self, ""))) }
+    pub fn retains(&self, held: &ContainerSummary) -> bool { self.owns(held.labels.as_ref()) && names(held).any(|name| name.starts_with(&retained_name(self, ""))) }
 }
 
 impl Observation {
     #[must_use]
     pub fn replacing(&self, project: &Project) -> BTreeSet<String> {
-        let transactions = Transaction::read(project, self.containers.iter().filter_map(Named::inspected));
-        transactions.into_iter().flat_map(|transaction| transaction.records).map(|record| record.address).collect()
+        let transactions = Transaction::read(project, self.containers.iter().filter_map(NamedContainer::inspected));
+        transactions.into_iter().flat_map(|transaction| transaction.records).map(|record| record.container_name).collect()
     }
 }

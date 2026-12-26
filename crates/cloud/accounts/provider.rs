@@ -1,14 +1,10 @@
-use core::error::Error;
-use core::fmt;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{error::Error, fmt, num::NonZero, time::Duration};
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, Retryable};
 use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal};
@@ -111,13 +107,13 @@ pub enum Progress {
 }
 
 #[derive(Debug)]
-pub struct Looks(ExponentialBackoff);
+pub struct PollingBackoff(ExponentialBackoff);
 
-impl Default for Looks {
-    fn default() -> Self { Self(waits().build()) }
+impl Default for PollingBackoff {
+    fn default() -> Self { Self(retry_backoff().build()) }
 }
 
-impl Looks {
+impl PollingBackoff {
     pub fn after(&mut self, asked: Option<Duration>) -> Duration { asked.or_else(|| self.0.next()).unwrap_or_default() }
 }
 
@@ -133,20 +129,23 @@ impl Submission {
 }
 
 #[derive(Debug, Default)]
-pub struct Writes {
+pub struct MutationBatch {
     pub is_begun: bool,
     pub operation: Option<Operation>,
 }
 
-impl Writes {
-    pub fn then(self, writes: impl IntoIterator<Item = impl Future<Output = Result<Option<Operation>, ProviderError>>>) -> impl Future<Output = Result<Self, ProviderError>> {
-        let written = join_all(writes);
+impl MutationBatch {
+    pub fn then(self, mutations: impl IntoIterator<Item = impl Future<Output = Result<Option<Operation>, ProviderError>>>) -> impl Future<Output = Result<Self, ProviderError>> {
+        let results = join_all(mutations);
         async move {
-            let (sent, refused): (Vec<_>, Vec<_>) = written.await.into_iter().partition_result();
-            let is_begun = self.is_begun || !sent.is_empty();
-            match refused.into_iter().min_by_key(ProviderError::is_rejected) {
-                Some(error) => Err(if is_begun { error.unconfirmed() } else { error }),
-                None => Ok(Self { is_begun, operation: sent.into_iter().flatten().next_back().or(self.operation) }),
+            let (batch, failure) = results.await.into_iter().fold((self, None), |(batch, failure), result| match result {
+                Ok(operation) => (Self { is_begun: true, operation: operation.or(batch.operation) }, failure),
+                Err(error) => (batch, failure.filter(|first: &ProviderError| !first.is_rejected() || error.is_rejected()).or(Some(error))),
+            });
+            match failure {
+                Some(error) if batch.is_begun => Err(error.unconfirmed()),
+                Some(error) => Err(error),
+                None => Ok(batch),
             }
         }
     }
@@ -174,9 +173,9 @@ impl Replay {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const fn waits() -> ExponentialBuilder { ExponentialBuilder::new().with_jitter().with_max_delay(Duration::from_secs(15)).without_max_times() }
+const fn retry_backoff() -> ExponentialBuilder { ExponentialBuilder::new().with_jitter().with_max_delay(Duration::from_secs(15)).without_max_times() }
 
 pub async fn uncontended<T, Sent>(is_contended: fn(&ProviderError) -> bool, send: impl FnMut() -> Sent + Send) -> Result<T, ProviderError>
 where Sent: Future<Output = Result<T, ProviderError>> + Send {
-    send.retry(waits().with_total_delay(Some(Duration::from_mins(4)))).when(is_contended).await
+    send.retry(retry_backoff().with_total_delay(Some(Duration::from_mins(4)))).when(is_contended).await
 }

@@ -12,11 +12,12 @@ use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
 use zirbana_accounts::{Discovery, Kind, Lookup, Observation, Operation, Provider, ProviderError, Replay, Submission, Supplier};
 
-use super::{Zone, ZoneProvider, apex, bare_name, sought_names, unused};
-use crate::changes::{Capabilities, Record, RecordChange, batched, row_changes, sequence};
+use super::record_requests::{batch_by_name, individual_record_changes, record_names, submit_changes};
+use super::{Zone, ZoneProvider, apex, bare_name, unused};
+use crate::changes::{Capabilities, Record, RecordChange};
 use crate::errors::DnsError;
-use crate::records::presentation::{TextForm, decode, encode};
-use crate::records::{RecordKey, RecordSet, relative};
+use crate::records::presentation::{PresentationFormat, decode, encode};
+use crate::records::{RecordKey, RecordSet, relative_name};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -48,7 +49,7 @@ impl NativeRecord {
         {
             *data = format!("{domain}.").into();
         }
-        RecordSet::held(key, self.ttl, [decode(key, names(key.kind), &self.fields)])
+        RecordSet::from_provider(key, self.ttl, [decode(key, names(key.kind), &self.fields)])
     }
 }
 
@@ -85,10 +86,10 @@ impl ZoneProvider for Team {
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let (domain, apex) = (&zone.observed.domain, zone.observed.apex()?);
-        let name = keys.map(sought_names).and_then(|names| names.into_iter().exactly_one().ok()).map(bare_name);
+        let name = keys.map(record_names).and_then(|names| names.into_iter().exactly_one().ok()).map(bare_name);
         let filter = name.as_deref().map(|name| ("name", name));
         let observe = |row: NativeRecord| {
-            let (id, key) = (row.id.to_string(), RecordKey::within(&apex, &row.name, &row.kind, TextForm::ZONE)?);
+            let (id, key) = (row.id.to_string(), RecordKey::from_provider(&apex, &row.name, &row.kind, PresentationFormat::ZONE)?);
             let value = row.decode(domain, &key);
             Ok(Record::observe(key, Some(id), Some(value), Value::Null))
         };
@@ -97,7 +98,7 @@ impl ZoneProvider for Team {
 
     async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], _: Uuid) -> Result<Vec<Operation>, DnsError> {
         let (records, apex) = (["domains", &zone.identity.id, "records"], zone.observed.apex()?);
-        let rows = row_changes(changes, held).into_iter().map(|(name, change)| {
+        let rows = individual_record_changes(changes, held).into_iter().map(|(name, change)| {
             let (row, wanted) = change.left_and_right();
             Ok((name, (row.map(|row| &row.identity.id), wanted.map(|(set, value)| body(&apex, set, value)).transpose()?)))
         });
@@ -106,7 +107,7 @@ impl ZoneProvider for Team {
             let method = row.map_or(Method::POST, |_| Method::PUT);
             if body.is_some() { self.client.submit(method, path, body.as_ref()).await } else { self.client.delete(path).await }.map(|()| None)
         };
-        sequence(batched(rows.collect::<Result<Vec<_>, DnsError>>()?, |_, _| false).map(|requests| requests.into_iter().map(send))).await
+        submit_changes(batch_by_name(rows.collect::<Result<Vec<_>, DnsError>>()?, |_, _| false).map(|requests| requests.into_iter().map(send))).await
     }
 }
 
@@ -133,6 +134,6 @@ fn body(apex: &Name, set: &RecordSet, value: &RData) -> Result<Value, DnsError> 
     fields.extend(data.map(|data| ("data".to_owned(), data)));
     let has_escape = matches!(value, RData::TXT(_)) && fields.get("data").and_then(Value::as_str).is_some_and(|text| text.contains('\\'));
     (!has_escape).ok_or_else(|| DnsError::refused(key, "the provider holds no TXT value that needs a backslash"))?;
-    fields.extend([("name", relative(&key.name, apex).into()), ("type", json!(key.kind)), ("ttl", set.seconds()?.into())].map(|(field, stated)| (field.to_owned(), stated)));
+    fields.extend([("name", relative_name(&key.name, apex).into()), ("type", json!(key.kind)), ("ttl", set.seconds()?.into())].map(|(field, stated)| (field.to_owned(), stated)));
     Ok(fields.into())
 }

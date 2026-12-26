@@ -30,7 +30,7 @@ impl<'held> Mounted<'held> {
         Some(Self { source: Path::new(source), is_read_only: options.split(',').any(|option| option == "ro") })
     }
 
-    fn conflicts(&self, other: &Self) -> bool { !(self.is_read_only && other.is_read_only) && are_nested(self.source, other.source) }
+    fn conflicts(&self, other: &Self) -> bool { !(self.is_read_only && other.is_read_only) && paths_overlap(self.source, other.source) }
 }
 
 impl<'held> From<&'held ContainerCreateBody> for Occupancy<'held> {
@@ -38,7 +38,7 @@ impl<'held> From<&'held ContainerCreateBody> for Occupancy<'held> {
         let host = body.host_config.as_ref();
         let networks = body.networking_config.as_ref().and_then(|config| config.endpoints_config.as_ref());
         let mounts = host.into_iter().flat_map(|host| host.mounts.iter().flatten());
-        let mounts = mounts.filter_map(|mount| Some(Mounted { source: stated(mount)?, is_read_only: mount.read_only == Some(true) }));
+        let mounts = mounts.filter_map(|mount| Some(Mounted { source: mount_source(mount)?, is_read_only: mount.read_only == Some(true) }));
         let binds = host.into_iter().flat_map(|host| host.binds.iter().flatten()).filter_map(|bind| Mounted::bind(bind));
         Self {
             host,
@@ -57,7 +57,7 @@ impl<'held> From<&'held ContainerInspectResponse> for Occupancy<'held> {
         let environment = held.config.as_ref().and_then(|config| config.env.as_deref());
         let mounts = held.mounts.iter().flatten().flat_map(|mount| {
             let is_read_only = mount.rw == Some(false);
-            mounted(mount).map(move |source| Mounted { source, is_read_only })
+            mount_sources(mount).map(move |source| Mounted { source, is_read_only })
         });
         Self { host, addresses: addresses(networks), mounts: mounts.collect(), nodes: host.into_iter().flat_map(mapped).collect(), devices: host.map_or_default(|host| requested(host, environment)) }
     }
@@ -80,7 +80,7 @@ impl Occupancy<'_> {
     }
 
     fn shares_device(&self, held: &Occupancy<'_>) -> bool {
-        iproduct!(&self.nodes, &held.nodes).any(|(next, held)| are_nested(next, held))
+        iproduct!(&self.nodes, &held.nodes).any(|(next, held)| paths_overlap(next, held))
             || !self.nodes.is_empty() && !held.devices.is_empty()
             || !self.devices.is_empty() && !held.nodes.is_empty()
             || iproduct!(&self.devices, &held.devices).any(|(next, held)| !are_apart(next, held))
@@ -105,16 +105,16 @@ fn addresses(networks: Option<&HashMap<String, EndpointSettings>>) -> BTreeSet<(
     held.filter(|(_, address)| !address.is_empty()).map(|(network, address)| (network, normal(address))).collect()
 }
 
-fn are_nested(one: &Path, other: &Path) -> bool { one.starts_with(other) || other.starts_with(one) }
+fn paths_overlap(one: &Path, other: &Path) -> bool { one.starts_with(other) || other.starts_with(one) }
 
-fn stated(mount: &Mount) -> Option<&Path> {
+fn mount_source(mount: &Mount) -> Option<&Path> {
     let source = mount.source.as_deref().filter(|source| !source.is_empty())?;
     matches!(mount.typ, Some(MountType::VOLUME | MountType::BIND)).then(|| Path::new(source))
 }
 
-fn mounted(held: &MountPoint) -> impl Iterator<Item = &Path> {
+fn mount_sources(held: &MountPoint) -> impl Iterator<Item = &Path> {
     let is_shareable = held.typ.as_deref().is_none_or(|typ| matches!(typ, "bind" | "volume"));
     [&held.name, &held.source].into_iter().filter(move |_| is_shareable).flatten().filter(|source| !source.is_empty()).map(Path::new)
 }
 
-pub(super) fn is_same_storage(mount: &Mount, held: &MountPoint) -> bool { stated(mount).is_some_and(|source| mounted(held).any(|held| are_nested(source, held))) }
+pub(super) fn is_same_storage(mount: &Mount, held: &MountPoint) -> bool { mount_source(mount).is_some_and(|source| mount_sources(held).any(|held| paths_overlap(source, held))) }

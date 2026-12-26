@@ -1,22 +1,15 @@
-use core::error::Error;
-use core::net::Ipv4Addr;
-use core::num::NonZero;
-use core::{fmt, iter};
+use core::{fmt, iter, net::Ipv4Addr, num::NonZero};
 
 use nonempty_collections::{NEVec, nev};
 use proptest::array::{uniform3, uniform4};
-use proptest::bool::weighted;
-use proptest::collection::vec;
-use proptest::option;
 use proptest::prelude::{Just, Strategy, any};
 use proptest::sample::subsequence;
+use proptest::{bool::weighted, collection::vec, option};
 use zirbana::app::App;
-use zirbana::app::process::{Lifecycle, Process, Supervision, Trigger};
+use zirbana::app::process::{Lifecycle, Process, Trigger};
 use zirbana::app::source::{Base, Source};
 use zirbana::container::Container;
-use zirbana::daemon::{CommandLine, Daemon};
-use zirbana::environment::Environment;
-use zirbana::errors::InvalidValue;
+use zirbana::daemon::{CommandLine, Daemon, Supervision};
 use zirbana::hosting::{HostedService, Instance, Place, Replicas, ResourceKind, Workload};
 use zirbana::machine::{Capacity, Machine, Ssh};
 use zirbana::names::{Domain, Host, Key, Name};
@@ -24,13 +17,12 @@ use zirbana::network::{Subnet, Vpc};
 use zirbana::project::Document;
 use zirbana::provider::{DnsZone, Zone, cloudflare};
 use zirbana::reference::{Address, Id, Kind, Origin, ResourceOptions};
-use zirbana::resource::Request;
-use zirbana::resource::bucket::Bucket;
-use zirbana::resource::postgres::Postgres;
 use zirbana::resource::queue::{Queue, Receive};
 use zirbana::resource::stream::Stream;
 use zirbana::route::{Ingress, Route, Target};
-use zirbana_placement::scheduling::Evidence;
+use zirbana::{environment::Environment, errors::InvalidValue};
+use zirbana::{resource::Request, resource::bucket::Bucket, resource::postgres::Postgres};
+use zirbana_placement::scheduling::{Evidence, Limits};
 use zirbana_service_manager::supervision::Logs;
 
 use crate::solutions::observed;
@@ -39,9 +31,9 @@ use crate::solutions::observed;
 
 const APPS: [&str; 4] = ["api", "blog", "desk", "shop"];
 
-const MACHINES: [&str; 3] = ["box", "far", "web"];
+const FEATURES: [Feature; 4] = [Feature::Ingress, Feature::HostedBuckets, Feature::PinnedInstance, Feature::Programs];
 
-const PARTS: [Part; 4] = [Part::Ingress, Part::ObjectSupplier, Part::PinnedServers, Part::Programs];
+const MACHINES: [&str; 3] = ["box", "far", "web"];
 
 const REQUESTS: [&str; 8] = ["audit", "cache", "db", "events", "files", "jobs", "media", "sessions"];
 
@@ -58,47 +50,48 @@ impl fmt::Debug for Backend {
 }
 
 #[derive(Debug, Clone)]
-struct Member {
+struct AppDefinition {
     name: &'static str,
     requests: Vec<&'static str>,
     calls: Vec<&'static str>,
-    tasks: Vec<&'static str>,
+    tasks: Vec<(&'static str, Trigger)>,
     copies: NonZero<u16>,
     sends: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Part {
+enum Feature {
     Ingress,
-    ObjectSupplier,
-    PinnedServers,
+    HostedBuckets,
+    PinnedInstance,
     Programs,
-}
-
-#[derive(Debug, Clone)]
-struct Surroundings {
-    machines: usize,
-    receiver: Option<usize>,
-    servers: [Option<Vec<&'static str>>; 3],
-    parts: Vec<Part>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn backends() -> impl Strategy<Value = Backend> {
-    let requested = (subsequence(&REQUESTS[..], 0..=REQUESTS.len()), uniform3(any::<bool>()), subsequence(&["migrate", "work"][..], 0..=2), 1_u16..=3, any::<bool>());
+    let processes = subsequence(vec![("migrate", Trigger::Release), ("work", Trigger::Continuous)], 0..=2);
+    let replicas = (1_u16..=3).prop_filter_map("positive replica count", NonZero::new);
+    let requested = (subsequence(&REQUESTS[..], 0..=REQUESTS.len()), uniform3(any::<bool>()), processes, replicas, any::<bool>());
     vec(requested, 1..=APPS.len()).prop_flat_map(|drawn| {
-        let members = APPS.into_iter().enumerate().zip(drawn).map(|((index, name), (requests, calls, tasks, copies, sends))| {
+        let definitions = APPS.into_iter().enumerate().zip(drawn).map(|((index, name), (requests, calls, tasks, copies, sends))| {
             let calls = APPS.into_iter().take(index).zip(calls).filter_map(|(app, called)| called.then_some(app)).collect();
-            Member { name, requests, calls, tasks, copies: NonZero::new(copies).unwrap_or(NonZero::<u16>::MIN), sends }
+            AppDefinition { name, requests, calls, tasks, copies, sends }
         });
-        let members = members.collect::<Vec<_>>();
-        let names = members.iter().map(|member| member.name).collect::<Vec<_>>();
-        let server = option::of(subsequence(names, 0..=members.len()));
-        let surroundings = (1..=MACHINES.len(), option::of(0..members.len()), uniform3(server), subsequence(&PARTS[..], 0..=PARTS.len()));
-        surroundings.prop_map(move |(machines, receiver, servers, parts)| {
+        let definitions = definitions.collect::<Vec<_>>();
+        let names = definitions.iter().map(|definition| definition.name).collect::<Vec<_>>();
+        let server = option::of(subsequence(names, 0..=definitions.len()));
+        let options = (1..=MACHINES.len(), option::of(0..definitions.len()), uniform3(server), subsequence(&FEATURES[..], 0..=FEATURES.len()));
+        options.prop_map(move |(machines, receiver, servers, features)| {
+            let compile = || -> Result<Backend, Box<dyn core::error::Error>> {
+                let apps = definitions.iter().enumerate().map(|(index, definition)| app(index, definition, receiver)).collect::<Result<_, _>>()?;
+                let hosted = features.contains(&Feature::HostedBuckets).then_some(HostedService::CloudflareR2 {}).into_iter().collect();
+                let environment = environment(&definitions, machines, &servers, &features)?;
+                let document = Document { apps, hosted, environments: vec![environment.clone()], ..Document::new(Name::try_new("studio")?) };
+                Ok(Backend { document: document.compile()?.into_document(), environment })
+            };
             #[expect(clippy::expect_used, reason = "Each draw names what the same draw declares")]
-            backend(&members, &Surroundings { machines, receiver, servers, parts }).expect("a drawn backend compiles")
+            compile().expect("a drawn backend compiles")
         })
     })
 }
@@ -107,28 +100,19 @@ pub fn partly_read() -> impl Strategy<Value = (Backend, Evidence)> {
     backends().prop_flat_map(|backend| {
         let machines = vec(uniform4(weighted(0.7)), backend.environment.machines.len());
         (Just(backend), machines).prop_map(|(backend, machines)| {
-            let mut evidence = observed(&backend.environment);
-            for (limits, [cpus, memory, gpus, disk]) in evidence.machines.values_mut().zip(machines) {
-                limits.cpus = limits.cpus.filter(|_| cpus);
-                limits.memory_bytes = limits.memory_bytes.filter(|_| memory);
-                limits.gpus = limits.gpus.filter(|_| gpus);
-                limits.disk_bytes = limits.disk_bytes.filter(|_| disk);
-            }
-            (backend, evidence)
+            let evidence = observed(&backend.environment);
+            let machines = evidence.machines.into_iter().zip(machines).map(|((name, limits), [cpus, memory, gpus, disk])| {
+                let cpus = limits.cpus.filter(|_| cpus);
+                let gpus = limits.gpus.filter(|_| gpus);
+                (name, Limits { cpus, gpus, memory_bytes: limits.memory_bytes.filter(|_| memory), disk_bytes: limits.disk_bytes.filter(|_| disk), ..limits })
+            });
+            (backend, Evidence { machines: machines.collect(), ..evidence })
         })
     })
 }
 
-fn backend(members: &[Member], stated: &Surroundings) -> Result<Backend, Box<dyn Error>> {
-    let apps = members.iter().enumerate().map(|(index, member)| app(index, member, stated.receiver)).collect::<Result<_, _>>()?;
-    let hosted = stated.parts.contains(&Part::ObjectSupplier).then_some(HostedService::CloudflareR2 {}).into_iter().collect();
-    let environment = environment(members, stated)?;
-    let document = Document { apps, hosted, environments: vec![environment.clone()], ..Document::new(Name::try_new("studio")?) };
-    Ok(Backend { document: document.compile()?.into_document(), environment })
-}
-
-fn app(index: usize, member: &Member, receiver: Option<usize>) -> Result<App, InvalidValue> {
-    let Member { name, requests, calls, tasks, sends, .. } = member;
+fn app(index: usize, definition: &AppDefinition, receiver: Option<usize>) -> Result<App, InvalidValue> {
+    let AppDefinition { name, requests, calls, tasks, sends, .. } = definition;
     let database = requests.iter().find(|key| matches!(**key, "audit" | "db")).copied().map(Key::try_new).transpose()?;
     let mail = Queue { name: Some(Name::try_new("mail")?), .. };
     let mail = match receiver {
@@ -150,7 +134,7 @@ fn app(index: usize, member: &Member, receiver: Option<usize>) -> Result<App, In
     });
     let called = calls.iter().map(|&key| Ok((Key::try_new(key)?, Request::Process(format!("app:{key}/process:web").parse()?))));
     let web = Process { port: u16::try_from(3000 + index).ok().and_then(NonZero::new), ..Process::default() };
-    let tasks = tasks.iter().map(|&task| Ok((Name::try_new(task)?, Process { run: if task == "migrate" { Trigger::Release } else { Trigger::Continuous }, ..Process::default() })));
+    let tasks = tasks.iter().map(|(task, run)| Ok((Name::try_new(*task)?, Process { run: run.clone(), ..Process::default() })));
     let source = Source::Base(Base::Node(format!("apps/{name}").parse()?));
     Ok(App {
         id: Id::parse_name(name)?,
@@ -161,46 +145,44 @@ fn app(index: usize, member: &Member, receiver: Option<usize>) -> Result<App, In
     })
 }
 
-fn environment(members: &[Member], stated: &Surroundings) -> Result<Environment, Box<dyn Error>> {
-    let web = |member: &Member| format!("app:{}/process:web", member.name).parse::<Address>();
-    let has = |part| stated.parts.contains(&part);
-    let ids = MACHINES.iter().take(stated.machines).map(|name| Id::parse_name(name)).collect::<Result<Vec<Id<{ Kind::Machine }>>, _>>()?;
+fn environment(definitions: &[AppDefinition], count: usize, servers: &[Option<Vec<&str>>; 3], features: &[Feature]) -> Result<Environment, Box<dyn core::error::Error>> {
+    let web = |definition: &AppDefinition| format!("app:{}/process:web", definition.name).parse::<Address>();
+    let has = |feature| features.contains(&feature);
+    let ids = MACHINES.iter().take(count).map(|name| Id::parse_name(name)).collect::<Result<Vec<Id<{ Kind::Machine }>>, _>>()?;
     let machines = ids.iter().map(|id| {
         let host = Host::try_new(format!("{}.example.net", id.name()))?;
         Ok(Machine { id: id.clone(), capacity: Capacity::Ssh(Ssh { host, .. }), .. })
     });
-    let declared = [("primary", ResourceKind::Postgres), ("fast", ResourceKind::Cache), ("store", ResourceKind::Bucket)]
-        .into_iter()
-        .zip(&stated.servers)
-        .filter_map(|(server, apps)| Some((server, apps.as_ref()?)));
+    let declared =
+        [("primary", ResourceKind::Postgres), ("fast", ResourceKind::Cache), ("store", ResourceKind::Bucket)].into_iter().zip(servers).filter_map(|(server, apps)| Some((server, apps.as_ref()?)));
     let instances = declared.map(|((name, service), apps)| {
-        let serves = apps.iter().map(|app| format!("app:{app}").parse::<Address>()).collect::<Result<Vec<_>, _>>()?;
-        Ok(Instance { service, id: Id::parse_name(name)?, serves: NEVec::try_from_vec(serves), .. })
+        let addresses = apps.iter().map(|app| format!("app:{app}").parse::<Address>()).collect::<Result<Vec<_>, _>>()?;
+        Ok(Instance { service, id: Id::parse_name(name)?, serves: NEVec::try_from_vec(addresses), .. })
     });
     let instances = instances.collect::<Result<Vec<_>, InvalidValue>>()?;
-    let copied = members.iter().map(|member| Ok(Place { workload: Workload::Declared(web(member)?), replicas: Replicas::Count(member.copies), .. }));
+    let copied = definitions.iter().map(|definition| Ok(Place { workload: Workload::Declared(web(definition)?), replicas: Replicas::Count(definition.copies), .. }));
     let pinned =
-        instances.iter().zip(ids.last()).filter(|_| has(Part::PinnedServers)).map(|(instance, machine)| Ok(Place { workload: Workload::from(&instance.id), on: Some(nev![machine.clone()]), .. }));
+        instances.iter().zip(ids.last()).filter(|_| has(Feature::PinnedInstance)).map(|(instance, machine)| Ok(Place { workload: Workload::from(&instance.id), on: Some(nev![machine.clone()]), .. }));
     let place = copied.chain(pinned).collect::<Result<_, InvalidValue>>()?;
-    let routes = members.iter().enumerate().map(|(index, member)| {
-        let subdomain = (index > 0).then(|| Domain::try_new(member.name)).transpose()?;
-        Ok(Route { target: Target::Declared(web(member)?), subdomain, .. })
+    let routes = definitions.iter().enumerate().map(|(index, definition)| {
+        let subdomain = (index > 0).then(|| Domain::try_new(definition.name)).transpose()?;
+        Ok(Route { target: Target::Declared(web(definition)?), subdomain, .. })
     });
     let zone = Zone { id: "zone:example.com".parse()?, at: cloudflare::Zone { account: None }, credential: None, origin: Origin::Create, options: ResourceOptions::default() };
-    let office = Subnet { cidr: "10.30.1.0/24".parse()?, machines: ids.clone(), origin: Origin::Create, options: ResourceOptions::default(), .. };
+    let office = Subnet { cidr: "10.30.1.0/24".parse()?, machines: ids.clone(), .. };
     let search = Container { id: Id::parse_name("search")?, image: "busybox:1.37.0".parse()?, keep: Lifecycle::default(), logs: Logs::default(), on: (), .. };
     let agent = Daemon { id: Id::parse_name("agent")?, command: CommandLine { program: "agent".parse()?, arguments: Vec::new() }, scope: None, keep: Supervision::default(), on: (), .. };
     Ok(Environment {
         id: Id::parse_name("production")?,
         machines: machines.collect::<Result<_, InvalidValue>>()?,
-        networks: vec![Vpc { id: Id::parse_name("office")?, blocks: nev!["10.30.0.0/16".parse()?], subnets: vec![office], origin: Origin::Create, options: ResourceOptions::default(), .. }],
+        networks: vec![Vpc { id: Id::parse_name("office")?, blocks: nev!["10.30.0.0/16".parse()?], subnets: vec![office], .. }],
         instances,
         place,
-        zone: has(Part::Ingress).then_some(DnsZone::Cloudflare(zone)),
-        routes: if has(Part::Ingress) { routes.collect::<Result<_, InvalidValue>>()? } else { Vec::new() },
-        ingress: ids.into_iter().next().filter(|_| has(Part::Ingress)).map(|machine| Ingress { machine, addresses: vec![Ipv4Addr::new(203, 0, 113, 7).into()], .. }),
-        containers: has(Part::Programs).then_some(search).into_iter().collect(),
-        daemons: has(Part::Programs).then_some(agent).into_iter().collect(),
+        zone: has(Feature::Ingress).then_some(DnsZone::Cloudflare(zone)),
+        routes: if has(Feature::Ingress) { routes.collect::<Result<_, InvalidValue>>()? } else { Vec::new() },
+        ingress: ids.into_iter().next().filter(|_| has(Feature::Ingress)).map(|machine| Ingress { machine, addresses: vec![Ipv4Addr::new(203, 0, 113, 7).into()], .. }),
+        containers: has(Feature::Programs).then_some(search).into_iter().collect(),
+        daemons: has(Feature::Programs).then_some(agent).into_iter().collect(),
         ..
     })
 }

@@ -1,8 +1,12 @@
-use core::error::Error;
-use core::net::IpAddr;
+use core::{error::Error, net::IpAddr};
 
 use serde_json::{Value, json};
 use zirbana_machine::facts::network::Interface;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+#[cfg(feature = "opentelemetry")]
+mod metrics;
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

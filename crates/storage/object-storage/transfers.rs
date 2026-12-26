@@ -1,22 +1,17 @@
 use core::error;
-use std::fs::File;
-use std::path::Path;
+use std::{fs::File, path::Path};
 
 use aws_s3_transfer::config::RuntimeConfig;
 use aws_s3_transfer::error::{Error, ErrorKind};
-use aws_s3_transfer::io::InputStream;
-use aws_s3_transfer::operation::download::DownloadOutput;
 use aws_s3_transfer::types::{ChecksumStrategy, ObjectLockMode};
-use aws_sdk_s3::error::SdkError;
-use aws_sdk_s3::operation::head_object::HeadObjectError;
-use aws_sdk_s3::primitives::DateTime;
-use aws_sdk_s3::types::ObjectLockRetentionMode;
+use aws_s3_transfer::{io::InputStream, operation::download::DownloadOutput};
+use aws_sdk_s3::{error::SdkError, operation::head_object::HeadObjectError, primitives::DateTime, types::ObjectLockRetentionMode};
 use futures::future::OptionFuture;
 use http::StatusCode;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use zirbana_accounts::{Provider, ProviderError, aws_sdk, present};
 
-use crate::client::ObjectStorage;
+use crate::s3::ObjectStorage;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

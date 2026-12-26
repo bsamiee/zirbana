@@ -1,8 +1,7 @@
 use std::collections::BTreeSet;
 
 use strum::VariantArray;
-use zirbana::app::source::ImageDigest;
-use zirbana::resource::postgres::Extension;
+use zirbana::{app::source::ImageDigest, resource::postgres::Extension};
 use zirbana_postgres::installation::{Installation, InvalidSettings, MAX_IDENTIFIER_LENGTH, RoleNames};
 
 use crate::catalog::{IMAGES, ServiceEngine};
@@ -25,7 +24,7 @@ pub fn installation<'request>(requests: impl IntoIterator<Item = (&'request str,
 #[must_use]
 pub fn image(installation: &Installation) -> ImageDigest { if installation.is_spatial() { &IMAGES.postgres_spatial } else { ServiceEngine::Postgres.image() }.clone() }
 
-pub(crate) fn longest_name() -> usize { MAX_IDENTIFIER_LENGTH - EngineRole::VARIANTS.iter().map(|&role| engine_role("", role).len()).max().unwrap_or_default() }
+pub(crate) fn max_login_length() -> usize { MAX_IDENTIFIER_LENGTH - EngineRole::VARIANTS.iter().map(|&role| engine_role("", role).len()).max().unwrap_or_default() }
 
 #[must_use]
 pub fn engine_role(login: &str, role: EngineRole) -> String {

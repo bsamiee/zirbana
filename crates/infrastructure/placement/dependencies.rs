@@ -2,18 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use serde::Serialize;
-use zirbana::app::App;
-use zirbana::errors::grouped;
-use zirbana::hosting::ServiceKind;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
-use zirbana::resource::Request;
-use zirbana::resource::queue::Role;
+use zirbana::{app::App, errors::grouped, hosting::ServiceKind};
+use zirbana::{resource::Request, resource::queue::Role};
 
 use crate::catalog::{Routing, interface};
-use crate::resources::Resources;
-use crate::scheduling::Evidence;
-use crate::selection::Change;
-use crate::services::DeliveryMode;
+use crate::{resources::Resources, scheduling::Evidence, selection::Change, services::DeliveryMode};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -98,7 +92,7 @@ impl Dependencies {
     #[must_use]
     pub const fn links(&self) -> &BTreeSet<Link> { &self.links }
 
-    pub(crate) fn indexed(&self, end: fn(&Link) -> &Address) -> Links<'_> { Links(grouped(self.links.iter().map(|link| (end(link), [link])))) }
+    pub(crate) fn indexed(&self, end: fn(&Link) -> &Address) -> LinkIndex<'_> { LinkIndex(grouped(self.links.iter().map(|link| (end(link), [link])))) }
 
     fn addresses(&self) -> impl Iterator<Item = &Address> { self.links.iter().flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
 
@@ -116,7 +110,7 @@ impl Dependencies {
         let links = self.indexed(|link| &link.from);
         let runs = |address| links.of(address).any(|link| link.relation == Relation::Runs && evidence.lists(&link.to));
         let listed = self.addresses().filter(|&address| evidence.lists(address) || runs(address));
-        reach(listed, |_, address| links.of(address).filter(|link| link.relation == Relation::Needs && link.to.kind() != Kind::Instance).map(|link| &link.to).collect())
+        reachable(listed, |_, address| links.of(address).filter(|link| link.relation == Relation::Needs && link.to.kind() != Kind::Instance).map(|link| &link.to).collect())
     }
 
     #[must_use]
@@ -131,8 +125,8 @@ impl Dependencies {
         let links = self.indexed(|link| &link.from);
         let apps = self.roots.iter().filter(|root| root.kind() == Kind::App);
         let calls = |app| links.of(app).filter(|link| link.relation == Relation::Uses).filter_map(|link| self.roots.get(&link.to.parent()?));
-        let called = apps.map(|app| (app, reach([app], |_, app| calls(app).collect()))).collect::<BTreeMap<_, _>>();
-        let ranked = reach(called.keys().map(|&app| (app, 0_usize)), |_, (producer, wave)| {
+        let called = apps.map(|app| (app, reachable([app], |_, app| calls(app).collect()))).collect::<BTreeMap<_, _>>();
+        let ranked = reachable(called.keys().map(|&app| (app, 0_usize)), |_, (producer, wave)| {
             let callers = called.iter().filter(|(_, reached)| reached.contains(producer) && called.get(producer) != Some(*reached));
             callers.map(|(&caller, _)| (caller, wave + 1)).collect()
         });
@@ -143,19 +137,19 @@ impl Dependencies {
     #[must_use]
     pub fn needed(&self, app: &Id<{ Kind::App }>) -> BTreeSet<&Address> {
         let links = self.indexed(|link| &link.from);
-        reach(self.roots.get(&app.into()), |_, address| links.of(address).map(|link| &link.to).collect())
+        reachable(self.roots.get(&app.into()), |_, address| links.of(address).map(|link| &link.to).collect())
     }
 }
 
-pub(crate) struct Links<'link>(BTreeMap<&'link Address, Vec<&'link Link>>);
+pub(crate) struct LinkIndex<'link>(BTreeMap<&'link Address, Vec<&'link Link>>);
 
-impl<'link> Links<'link> {
+impl<'link> LinkIndex<'link> {
     pub(crate) fn of(&self, address: &Address) -> impl Iterator<Item = &'link Link> { self.0.get(address).into_iter().flatten().copied() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn reach<Fact: Copy + Ord>(from: impl IntoIterator<Item = Fact>, next: impl Fn(&BTreeSet<Fact>, Fact) -> Vec<Fact>) -> BTreeSet<Fact> {
+pub(crate) fn reachable<Fact: Copy + Ord>(from: impl IntoIterator<Item = Fact>, next: impl Fn(&BTreeSet<Fact>, Fact) -> Vec<Fact>) -> BTreeSet<Fact> {
     let mut reached = from.into_iter().collect::<BTreeSet<_>>();
     let mut pending = reached.iter().copied().collect_vec();
     while let Some(fact) = pending.pop() {

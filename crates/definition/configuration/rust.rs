@@ -1,11 +1,9 @@
-use genco::lang::rust;
-use genco::quote;
-use genco::tokens::quoted;
+use genco::{lang::rust, quote, tokens::quoted};
 use heck::{AsShoutySnakeCase, AsSnakeCase};
 use zirbana::resource::connection::Encoding;
 
-use crate::location::Library;
-use crate::variables::{LIBRARY, Record, Variables, WHOLE, formatted, passage};
+use crate::discovery::Library;
+use crate::variables::{LIBRARY, Record, Variables, WHOLE, format_source, template};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -41,7 +39,7 @@ fn declaration(name: &str, description: &str, fields: impl IntoIterator<Item = (
 }
 
 fn connection(record: Record) -> rust::Tokens {
-    let fields = record.fields().map(|field| (field.property.to_string(), field.doc, scalar(field.encoding).to_owned()));
+    let fields = record.fields().map(|field| (field.property.to_string(), field.description, scalar(field.encoding).to_owned()));
     declaration(&record.interface.to_string(), record.interface.description(), fields)
 }
 
@@ -56,14 +54,14 @@ pub fn library() -> String {
             $(for record in Record::shared() join ($['\n']) => $(connection(record)))
         }
     };
-    formatted::<rust::Rust>(&tokens)
+    format_source::<rust::Rust>(&tokens)
 }
 
 pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
     let app = &quote!($(quoted(variables.app.as_ref())));
     let source = if library == Library::Embedded { "self::reading" } else { "zirbana_resources" };
-    let (shared, own) = variables.shared_and_own(library);
-    let entries = variables.entries.iter().map(|entry| (AsShoutySnakeCase(entry.key.as_ref()).to_string(), entry.variable.as_ref(), entry.typed.name(scalar)));
+    let (shared, own) = variables.referenced_and_embedded(library);
+    let entries = variables.entries.iter().map(|entry| (AsShoutySnakeCase(entry.key.as_ref()).to_string(), entry.variable.as_ref(), entry.value_type.name(scalar)));
     let entries = &entries.collect::<Vec<_>>();
     let fields = entries.iter().map(|(property, _, typed)| (property.clone(), None, typed.clone()));
     let tokens: rust::Tokens = quote! {
@@ -88,9 +86,9 @@ pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
         $(if library == Library::Embedded {
             $['\n']
             mod reading {
-                $(passage(zirbana_resources::SOURCE.lines().filter(|line| *line != "#[macro_export]")))
+                $(template(zirbana_resources::SOURCE.lines().filter(|line| *line != "#[macro_export]")))
             }
         })
     };
-    formatted(&tokens)
+    format_source(&tokens)
 }

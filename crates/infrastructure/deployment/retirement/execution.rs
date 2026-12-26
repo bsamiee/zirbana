@@ -5,28 +5,22 @@ use std::sync::nonpoison::Mutex;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use tokio::time::sleep;
-use zirbana::daemon::BACKUP;
-use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::{daemon::BACKUP, names::Name};
 use zirbana_compute::machines::Removal;
 use zirbana_docker::containers::{is_running, labels};
 use zirbana_machine::Machine;
 use zirbana_provisioning::execution::{Execution, Outputs, Step};
 use zirbana_state::StateFailure;
 
-use super::data::Cleared;
-use super::discovery::Inputs;
-use super::observation::Runtime;
 use super::report::{Allocation, Effect, Outcome, ProviderImpact, Reason, Settlement, Stage, Target};
 use super::{Applied, Difference, RemovalError, Retirement, Role, Selection, changed, in_use};
-use crate::DeploymentError;
-use crate::application::image::discard_unneeded;
-use crate::changes::within;
+use super::{data::Cleared, discovery::Inputs, observation::Runtime};
 use crate::ingress::{detach, dns};
 use crate::machines::daemons::{manager, service_prefix, supervise};
 use crate::ownership::{WorkloadLabel, labelled};
-use crate::release::Running;
-use crate::suppliers::Suppliers;
+use crate::{DeploymentError, application::image::discard_unneeded, changes::operation_timeout};
+use crate::{release::Running, suppliers::Suppliers};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -136,7 +130,7 @@ impl Removing<'_> {
                 &services,
                 self.suppliers.connections.project,
                 runtime.map(|runtime| &runtime.docker),
-                within(address) / 2,
+                operation_timeout(address) / 2,
                 self.bound,
             );
             step.bounded(Box::pin(emptying)).await??;

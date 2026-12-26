@@ -1,5 +1,4 @@
-use core::num::NonZero;
-use core::time::Duration;
+use core::{num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
@@ -100,10 +99,10 @@ impl Installation {
             Ok(database) => Either::Left((setting.to_owned(), (*database).to_owned())),
             Err(several) => Either::Right(InvalidSetting::new(setting, format!("names one database of a server, requested by {}", several.format(", ")))),
         });
-        let (spatial, loaded): (Vec<_>, Vec<_>) = required.iter().partition(|(_, requirement, _)| *requirement == Requirement::Spatial);
-        let libraries = loaded.into_iter().map(|(name, ..)| (*name).to_owned()).collect();
+        let spatial = required.iter().any(|(_, requirement, _)| *requirement == Requirement::Spatial);
+        let libraries = required.into_iter().filter(|(_, requirement, _)| *requirement != Requirement::Spatial).map(|(name, ..)| name.to_owned()).collect();
         accepted(conflicts.into_iter().chain(unavailable(&libraries)))?;
-        Ok(Self { spatial: !spatial.is_empty(), libraries, databases })
+        Ok(Self { spatial, libraries, databases })
     }
 
     #[must_use]
@@ -142,12 +141,15 @@ impl Installation {
         let quoted = loaded.iter().filter(|(_, listed, _)| listed.contains('"')).map(|(name, ..)| InvalidSetting::new(name, unquoted));
         accepted(owned.chain(differing).chain(quoted))?;
 
-        let libraries = loaded.iter().map(|(name, listed, added)| {
-            let listed = listed.split(',').map(str::trim_ascii).filter(|library| !library.is_empty());
-            ((*name).to_owned(), listed.chain(added.iter().copied()).unique().join(","))
-        });
+        let libraries = loaded
+            .into_iter()
+            .map(|(name, listed, added)| {
+                let listed = listed.split(',').map(str::trim_ascii).filter(|library| !library.is_empty());
+                (name.to_owned(), listed.chain(added).unique().join(","))
+            })
+            .collect_vec();
         let defaults = replication.chain([IDLE_IN_TRANSACTION]).chain(self.databases.iter().map(|(key, database)| (key.as_str(), database.as_str())));
-        Ok(defaults.map(|(name, value)| (name.to_owned(), value.to_owned())).chain(settings.clone()).chain(libraries).collect())
+        Ok(defaults.map(|(name, value)| (name.to_owned(), value.to_owned())).chain(settings).chain(libraries).collect())
     }
 }
 

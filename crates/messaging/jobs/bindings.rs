@@ -1,24 +1,17 @@
 use core::future::{pending, ready};
-use core::iter;
-use core::num::NonZero;
-use core::pin::pin;
-use core::sync::atomic::Ordering;
-use std::collections::BTreeMap;
-use std::env;
-use std::error::Report;
+use core::{iter, num::NonZero, pin::pin, sync::atomic::Ordering};
 use std::io::{Error, ErrorKind};
 use std::path::PathBuf;
+use std::{collections::BTreeMap, env, error::Report};
 
 use futures::future::FutureExt;
 use futures::stream::{self, FuturesUnordered, StreamExt};
 use md5::{Digest, Md5};
 use schemars::schema_for;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
-use tokio::sync::mpsc;
-use tokio::time;
+use tokio::{sync::mpsc, time};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -58,8 +51,6 @@ pub struct Group {
     pub from: InitialPosition,
 }
 
-const fn one() -> NonZero<u16> { NonZero::<u16>::MIN }
-
 impl Source {
     pub async fn open(self, config: WorkerConfig) -> Result<Worker, JobsError> {
         let Self { url, pool_url, name, group } = self;
@@ -81,12 +72,12 @@ pub enum Request {
 }
 
 #[derive(Deserialize)]
-struct Spoken {
+struct ProtocolVersion {
     protocol: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Addressed {
+struct DeliveryId {
     delivery: Uuid,
 }
 
@@ -123,6 +114,8 @@ pub enum ServeError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+const fn one() -> NonZero<u16> { NonZero::<u16>::MIN }
+
 #[must_use]
 pub fn protocol() -> String {
     let mut messages = schema_for!((WorkerOptions, Request, Response)).to_value();
@@ -137,18 +130,18 @@ pub async fn serve(input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpi
     let options = tokio::select! {
         biased;
         () = &mut stopped => None,
-        line = requests.next_line() => Some(opening(&line?.ok_or_else(|| Error::from(ErrorKind::UnexpectedEof))?)?),
+        line = requests.next_line() => Some(decode_options(&line?.ok_or_else(|| Error::from(ErrorKind::UnexpectedEof))?)?),
     };
     let Some(WorkerOptions { source, worker: config, slots, .. }) = options else {
         drop(lines);
-        return write(output, outgoing).await;
+        return write_responses(output, outgoing).await;
     };
     let (stop, grace_period) = (&CancellationToken::new(), config.grace_period.get());
     let mut connected = pin!(async {
         tokio::select! {
             biased;
-            ended = write(output, outgoing) => ended,
-            ended = read(requests, started, stop) => ended,
+            ended = write_responses(output, outgoing) => ended,
+            ended = route_requests(requests, started, stop) => ended,
             () = async {
                 stopped.await;
                 stop.cancel();
@@ -163,7 +156,7 @@ pub async fn serve(input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpi
     };
     let mut working = pin!(async move {
         match opened {
-            Some(worker) => worker.run(slots, stop.cancelled(), async |delivery| handle(delivery, &starting, &lines).await).await,
+            Some(worker) => worker.run(slots, stop.cancelled(), async |delivery| handle_delivery(delivery, &starting, &lines).await).await,
             None => Ok(()),
         }
     });
@@ -178,29 +171,29 @@ pub async fn serve(input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpi
     finished.map_err(ServeError::from).and(ended)
 }
 
-fn opening(line: &str) -> Result<WorkerOptions, ServeError> {
-    let Spoken { protocol: client } = decoded(line)?;
+fn decode_options(line: &str) -> Result<WorkerOptions, ServeError> {
+    let ProtocolVersion { protocol: client } = decode(line)?;
     match client {
-        Some(spoken) if spoken == protocol() => Ok(decoded(line)?),
+        Some(spoken) if spoken == protocol() => Ok(decode(line)?),
         client => Err(ServeError::Protocol { client, engine: env::current_exe().unwrap_or_default() }),
     }
 }
 
-async fn read(
+async fn route_requests(
     mut requests: Lines<BufReader<impl AsyncRead + Unpin>>,
     mut started: mpsc::UnboundedReceiver<(Uuid, mpsc::UnboundedSender<Result<Request, JobsError>>)>,
     stop: &CancellationToken,
 ) -> Result<(), ServeError> {
     let mut handlers = BTreeMap::<Uuid, mpsc::UnboundedSender<_>>::new();
     while let Some(line) = requests.next_line().await? {
-        let (delivery, request) = match decoded(&line) {
+        let (delivery, request) = match decode(&line) {
             Ok(Request::Shutdown) => {
                 stop.cancel();
                 continue;
             }
             Ok(request @ (Request::Complete(Completion { delivery, .. }) | Request::Ask(Ask { delivery, .. }) | Request::Failed { delivery, .. })) => (delivery, Ok(request)),
-            Err(malformed) => match decoded::<BTreeMap<String, Addressed>>(&line).ok().and_then(|stated| stated.into_values().next()) {
-                Some(Addressed { delivery }) => (delivery, Err(malformed)),
+            Err(malformed) => match decode::<BTreeMap<String, DeliveryId>>(&line).ok().and_then(|stated| stated.into_values().next()) {
+                Some(DeliveryId { delivery }) => (delivery, Err(malformed)),
                 None => return Err(malformed.into()),
             },
         };
@@ -211,7 +204,7 @@ async fn read(
     Ok(())
 }
 
-async fn write(mut output: impl AsyncWrite + Unpin, mut lines: mpsc::UnboundedReceiver<serde_json::Result<Vec<u8>>>) -> Result<(), ServeError> {
+async fn write_responses(mut output: impl AsyncWrite + Unpin, mut lines: mpsc::UnboundedReceiver<serde_json::Result<Vec<u8>>>) -> Result<(), ServeError> {
     let last = serde_json::to_vec(&Response::Event(WorkerEvent::Shutdown));
     let mut outgoing = stream::poll_fn(|context| lines.poll_recv(context)).chain(stream::once(ready(last)));
     while let Some(encoded) = outgoing.next().await {
@@ -224,7 +217,7 @@ async fn write(mut output: impl AsyncWrite + Unpin, mut lines: mpsc::UnboundedRe
     Ok(())
 }
 
-async fn handle(
+async fn handle_delivery(
     delivery: &Delivery<'_>,
     starting: &mpsc::UnboundedSender<(Uuid, mpsc::UnboundedSender<Result<Request, JobsError>>)>,
     lines: &mpsc::UnboundedSender<serde_json::Result<Vec<u8>>>,
@@ -236,7 +229,7 @@ async fn handle(
     drop(lines.send(serde_json::to_vec(&BTreeMap::from([("work", delivery.envelope())]))));
     let cancel = |reason| respond(Response::Event(WorkerEvent::Cancel(Cancellation { lease, reason })));
     let cancelling = async {
-        cancel(delivery.reason().await);
+        cancel(delivery.cancellation_reason().await);
         pending().await
     };
     let answering = async {
@@ -281,7 +274,7 @@ async fn handle(
     }
 }
 
-fn decoded<T: DeserializeOwned>(line: &str) -> Result<T, JobsError> {
+fn decode<T: DeserializeOwned>(line: &str) -> Result<T, JobsError> {
     let mut text = serde_json::Deserializer::from_str(line);
     let value = serde_path_to_error::deserialize(&mut text)?;
     text.end()?;

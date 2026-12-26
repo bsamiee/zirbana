@@ -8,19 +8,19 @@ use reqwest::Url;
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_accounts::{ProviderError, aws, digitalocean};
+use zirbana_accounts::{ProviderError, aws, aws_sdk::AccessKey, digitalocean};
 use zirbana_accounts_tests::{Answers, Bytes, Outcome, Request, online};
 use zirbana_costs::prices::Charge::{Cap, Usage};
 use zirbana_costs::prices::Measure::{Gibibyte, Gigabyte, Item};
 use zirbana_costs::prices::Period::{Hour, Month, Second};
-use zirbana_costs::prices::aws::on_demand;
-use zirbana_costs::prices::digitalocean::skus;
 use zirbana_costs::prices::{Charge, Listing, Measure, Period, Product, azure};
+use zirbana_costs::{prices::aws::on_demand, prices::digitalocean::skus};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+type ExpectedRate<'text> = (&'text str, &'text str, Charge, Measure, Period);
 
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-type Quoted<'text> = (&'text str, &'text str, Charge, Measure, Period);
 
 fn aws(request: &Request<Bytes>) -> Option<Value> {
     let product = |(field, sold, market, unit, currency, tiers): (&str, &str, &str, &str, &str, &[[&str; 3]])| {
@@ -42,9 +42,9 @@ fn aws(request: &Request<Bytes>) -> Option<Value> {
     ];
     let query = str::from_utf8(request.body()).ok()?.parse::<Value>().ok()?;
     let filters = query.get("Filters")?.as_array()?;
-    let is_asked = |row: &Value| filters.iter().all(|filter| filter.get("Field").and_then(Value::as_str).and_then(|field| row.pointer("/product/attributes")?.get(field)) == filter.get("Value"));
+    let matches_filter = |row: &Value| filters.iter().all(|filter| filter.get("Field").and_then(Value::as_str).and_then(|field| row.pointer("/product/attributes")?.get(field)) == filter.get("Value"));
     let first = query.get("NextToken").and_then(Value::as_str).map_or(Some(0), |token| token.parse::<usize>().ok())?;
-    let mut rows = listed.into_iter().map(product).filter(is_asked).skip(first);
+    let mut rows = listed.into_iter().map(product).filter(matches_filter).skip(first);
     let page = rows.next().map(|row| row.to_string());
     Some(json!({ "FormatVersion": "aws_v1", "PriceList": page.into_iter().collect::<Vec<_>>(), "NextToken": rows.next().map(|_| (first + 1).to_string()) }))
 }
@@ -70,14 +70,14 @@ fn azure(request: &Request<Bytes>) -> Option<Value> {
     let address = Url::parse("https://prices.azure.com").ok()?.join(&request.uri().to_string()).ok()?;
     let (_, filter) = address.query_pairs().find(|(name, _)| name == "$filter")?;
     let terms = filter.split(" and ").map(|term| term.split_once(" eq ")).collect::<Option<Vec<_>>>()?;
-    let is_asked = |row: &&Value| {
+    let matches_filter = |row: &&Value| {
         terms.iter().all(|(field, value)| {
             let lowered = field.strip_prefix("tolower(").and_then(|field| field.strip_suffix(')'));
             let held = row.get(lowered.unwrap_or(field)).and_then(Value::as_str).unwrap_or_default();
             value.trim_matches('\'') == if lowered.is_some() { held.to_ascii_lowercase() } else { held.to_owned() }
         })
     };
-    Some(json!({ "Items": rows.iter().filter(is_asked).collect::<Vec<_>>(), "NextPageLink": null }))
+    Some(json!({ "Items": rows.iter().filter(matches_filter).collect::<Vec<_>>(), "NextPageLink": null }))
 }
 
 fn digitalocean(request: &Request<Bytes>) -> Option<Value> {
@@ -111,7 +111,7 @@ async fn frankfurt(address: &str, term: (&str, &str)) -> Listing {
 }
 
 #[track_caller]
-fn assert_quoted(listing: &Listing, subject: &str, sells: impl Fn(&Product) -> bool, prices: &[Quoted<'_>]) -> Outcome {
+fn assert_quoted(listing: &Listing, subject: &str, sells: impl Fn(&Product) -> bool, prices: &[ExpectedRate<'_>]) -> Outcome {
     let (quoted, warnings) = listing.quote(subject, sells);
     let quoted = quoted.iter().map(|price| (price.amount, price.currency.as_str(), price.charge, price.measure, price.period)).collect::<Vec<_>>();
     let stated = prices.iter().map(|&(amount, currency, charge, measure, period)| Ok((amount.parse::<Decimal>()?, currency, charge, measure, period)));
@@ -122,19 +122,19 @@ fn assert_quoted(listing: &Listing, subject: &str, sells: impl Fn(&Product) -> b
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::capacity_block_is_no_plain_rate(("instanceType", "p5.4xlarge"), &[("8.60", "USD", Usage, Item, Hour)])]
+#[case::capacity_block_excluded(("instanceType", "p5.4xlarge"), &[("8.60", "USD", Usage, Item, Hour)])]
 #[case::sovereign_partition_charges_euros(("instanceType", "db.m7g.large"), &[("0.19737151", "EUR", Usage, Item, Hour)])]
 #[case::disk_by_the_month(("volumeApiName", "gp2"), &[("0.119", "USD", Usage, Gibibyte, Month)])]
 #[case::stored_data_by_the_hour(("cacheEngine", "Redis"), &[("0.151", "USD", Usage, Gibibyte, Hour)])]
 #[case::unknown_unit(("databaseEngine", "Aurora PostgreSQL"), &[])]
 #[case::tiers(("volumeType", "Standard"), &[])]
 #[case::unlisted(("instanceType", "mac2.metal"), &[])]
-fn aws_charges_what_its_price_list_states(#[case] term: (&str, &str), #[case] prices: &[Quoted<'_>]) -> Outcome {
+fn aws_quotes_rates_from_its_price_list(#[case] term: (&str, &str), #[case] prices: &[ExpectedRate<'_>]) -> Outcome {
     online(Answers(aws), async |internet| assert_quoted(&frankfurt(&internet.address, term).await, term.1, |_| true, prices))
 }
 
 #[test]
-fn a_whole_listing_tells_nothing_sold_from_a_rate_it_cannot_read() -> Outcome {
+fn the_full_catalog_distinguishes_missing_products_from_unsupported_rates() -> Outcome {
     online(Answers(aws), async |internet| {
         assert_matches!(frankfurt(&internet.address, ("volumeApiName", "gp9")).await.prices().as_deref(), Ok([]), "no volume of this kind is sold");
         assert_matches!(frankfurt(&internet.address, ("volumeType", "Standard")).await.prices(), Err(ProviderError::Sdk { .. }), "storage is sold in tiers");
@@ -150,7 +150,7 @@ fn a_whole_listing_tells_nothing_sold_from_a_rate_it_cannot_read() -> Outcome {
 #[case::another_measure("Storage", None, "Backup LRS", &[])]
 #[case::tiers("Automation", None, "Basic", &[])]
 #[case::unlisted("Virtual Machines", Some(("armSkuName", "Standard_D2s_v9")), "Standard_D2s_v9", &[])]
-fn azure_charges_what_its_retail_prices_state(#[case] service: &str, #[case] attribute: Option<(&str, &str)>, #[case] sku: &str, #[case] prices: &[Quoted<'_>]) -> Outcome {
+fn azure_quotes_rates_from_its_retail_catalog(#[case] service: &str, #[case] attribute: Option<(&str, &str)>, #[case] sku: &str, #[case] prices: &[ExpectedRate<'_>]) -> Outcome {
     online(Answers(azure), async |_| {
         let listing = azure::on_demand(service, "WestEurope", attribute, "2026-12-24T00:00:00Z".parse::<Timestamp>()?).await;
         assert_quoted(&listing, sku, |product| product.has("skuName", sku), prices)
@@ -166,7 +166,7 @@ fn azure_charges_what_its_retail_prices_state(#[case] service: &str, #[case] att
 #[case::percentage(&["droplet-backups"], "", &[])]
 #[case::tiers(&["secrets-manager"], "", &[])]
 #[case::unlisted(&["droplets"], "s-64vcpu-1gb", &[])]
-fn digitalocean_charges_what_its_catalog_states(#[case] groups: &[&str], #[case] size: &str, #[case] prices: &[Quoted<'_>]) -> Outcome {
+fn digitalocean_quotes_rates_from_its_sku_catalog(#[case] groups: &[&str], #[case] size: &str, #[case] prices: &[ExpectedRate<'_>]) -> Outcome {
     online(Answers(digitalocean), async |_| {
         let listing = skus(&digitalocean::Client::connect("token")?, groups).await;
         assert_quoted(&listing, size, |product| product.has("size_slug", size), prices)
@@ -174,7 +174,7 @@ fn digitalocean_charges_what_its_catalog_states(#[case] groups: &[&str], #[case]
 }
 
 #[test]
-fn a_group_that_fails_leaves_the_prices_of_the_others() -> Outcome {
+fn digitalocean_keeps_prices_from_successful_groups() -> Outcome {
     online(Answers(digitalocean), async |_| {
         let listing = skus(&digitalocean::Client::connect("token")?, &["unknown", "volume-volumes"]).await;
         assert_eq!((listing.failure.is_some(), listing.products.len()), (true, 1), "the unknown group is named, and the volume keeps its price");

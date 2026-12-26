@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
-import { played, queue, quiet, scripted } from './exchange.ts';
+import { queue, scriptEngine, SHUTDOWN, workflow } from './exchange.ts';
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -26,8 +26,8 @@ await test('SIGTERM drains a worker, and a second one ends its program', { timeo
         { name: 'drained', rest: 0, output: ['running', 'draining', '0'], ended: [0, null] },
         { name: 'ended', rest: 60_000, output: ['running', 'draining'], ended: [null, 'SIGTERM'] },
     ].map(({ name, rest, output, ended }) => context.test(name, async (row) => {
-        const { turns } = played({ engine: [], worker: ['shutdown', null] });
-        const { path } = await scripted(row, { turns: turns.slice(0, rest > 0 ? 1 : 2) });
+        const { turns } = workflow({ engine: [], worker: ['shutdown', null] });
+        const { path } = await scriptEngine(row, { turns: rest > 0 ? turns.slice(0, 1) : turns });
         const child = spawn(process.execPath, ['--input-type=module', '--eval', program, path, String(rest)], { cwd: import.meta.dirname, stdio: ['ignore', 'pipe', 'inherit'] });
         const closed = once(child, 'close');
         const printed: string[] = [];
@@ -40,7 +40,7 @@ await test('SIGTERM drains a worker, and a second one ends its program', { timeo
 });
 
 await test('one signal drains every worker of a program, and Node warns of no leak', { timeout: 20_000 }, async (context) => {
-    const { path } = await scripted(context, { turns: [{ engine: [], worker: ['shutdown'] }, quiet] });
+    const { path } = await scriptEngine(context, { turns: [{ engine: [], worker: ['shutdown'] }, SHUTDOWN] });
     const program = `
         import { setImmediate } from 'node:timers/promises';
         import { Engine } from 'zirbana/engine';

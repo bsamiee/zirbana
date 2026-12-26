@@ -1,6 +1,4 @@
-use core::future::ready;
-use core::num::NonZero;
-use core::pin::pin;
+use core::{future::ready, num::NonZero, pin::pin};
 
 use async_trait::async_trait;
 use aws_sdk_ec2::error::{ProvideErrorMetadata, SdkError};
@@ -17,10 +15,9 @@ use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{Regional, made, owner_tags};
 use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission};
 
-use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes, check_stopped};
-use crate::hardware::architecture;
-use crate::machines::Machine;
+use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes, require_stopped_machine};
 use crate::machines::aws::{PROVIDER, TOKEN, performance, zone};
+use crate::{hardware::architecture, machines::Machine};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -150,7 +147,7 @@ impl Kind<Account> for Image {
     }
 
     async fn create(account: &Account, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
-        check_stopped(machine, PROVIDER)?;
+        require_stopped_machine(machine, PROVIDER)?;
         let tags = [ResourceType::Image, ResourceType::Snapshot].map(|kind| owner_tags(kind, owner)).to_vec();
         let call = account.writer(&machine.location).create_image().instance_id(&machine.identity.id).name(Owner::name("image", owner)).no_reboot(true).set_tag_specifications(Some(tags));
         made(call.send().await.map_err(write_error("capture the EC2 image"))?.image_id, owner)

@@ -20,7 +20,7 @@ export type Undeclared = { readonly [declaration]?: never };
 
 export type Keyed<Table, Row> = { readonly [Key in keyof Table as Extract<Table[Key], Row> extends never ? never : Key]?: Extract<Table[Key], Row> extends { valueOf(): infer Plain } ? Plain : never };
 
-type Rows<Row> = { readonly [key: string]: Row };
+type Rows<Row> = Readonly<Record<string, Row>>;
 
 type Child = Readonly<Record<'kind' | 'implied' | 'field' | 'row' | 'builder', string>>;
 
@@ -63,9 +63,9 @@ const choice = (words: Iterable<string>): string => new Intl.ListFormat('en', { 
 
 // --- [BUILDING]
 
-const marked = (record: object, mark: Declaration): object => Object.defineProperty(record, declaration, { value: mark });
+const markDeclaration = (record: object, mark: Declaration): object => Object.defineProperty(record, declaration, { value: mark });
 
-const chosen = (value: unknown, { builder, field, kind, implied }: Child): unknown => {
+const selectChild = (value: unknown, { builder, field, kind, implied }: Child): unknown => {
     const parent = declared(value);
     if (parent?.kind !== builder) return value;
     const rows = Object.entries((value as Rows<object>)[field] ?? {});
@@ -73,21 +73,22 @@ const chosen = (value: unknown, { builder, field, kind, implied }: Child): unkno
     return rows[0]?.[1] ?? `${parent.name}/${kind}:${implied}`;
 };
 
-const converted = (value: unknown, { children, linked, sole, copied }: Partial<Conversion>, parent: string | undefined): unknown =>
-    sole ? chosen(value, sole)
+const convertField = (value: unknown, { children, linked, sole, copied }: Partial<Conversion>, parent: string | undefined): unknown => {
+    const source = copied && isRecord(value) ? value[copied.tag] : undefined;
+    return sole ? selectChild(value, sole)
     : children ? mapped(value, (options, key) => {
         const reference = `${parent}/${children.kind}:${key}`;
-        return isRecord(options) ? marked({ ...options }, { kind: children.row, name: reference, reference }) : options;
+        return isRecord(options) ? markDeclaration({ ...options }, { kind: children.row, name: reference, reference }) : options;
     })
     : linked ? mapped(value, (row) => {
-        const target = chosen(row, linked.child);
+        const target = selectChild(row, linked.child);
         return typeof target === 'string' || declared(target)?.kind === linked.child.row ? { [linked.tag]: target } : target;
     })
-    : copied && isRecord(value) && isRecord(value[copied.tag])
-        ? Object.fromEntries(Object.entries(value[copied.tag] as object).filter(([key]) => !copied.dropped.includes(key)))
+    : copied && isRecord(source) ? Object.fromEntries(Object.entries(source).filter(([key]) => !copied.dropped.includes(key)))
     : value;
+};
 
-const composed = (builder: string, declarations: Rows<string | readonly [string]>, given: ReadonlyArray<unknown>) => {
+const collectDeclarations = (builder: string, declarations: Rows<string | readonly [string]>, given: ReadonlyArray<unknown>) => {
     const rows = Map.groupBy(given, (item) => {
         const kind = declared(item)?.kind;
         if (kind === undefined ? isRecord(item) : kind in declarations) return kind;
@@ -105,14 +106,15 @@ export const build = (call: Call, stated: ReadonlyArray<unknown>): unknown => {
     const { builder, kind, tag, leading, identity, shared, constants, declarations, converted: changes = {}, arguments: positional = [] } = call;
     const names = leading === undefined || isRecord(stated[0]) ? positional : [leading];
     const options = stated.slice(names.length);
-    const { rows, fields } = declarations === undefined ? { rows: [], fields: Object.entries(options[0] ?? {}) } : composed(builder, declarations, options);
-    const given: Rows<unknown> = { ...Object.fromEntries([...fields, ...names.slice(0, stated.length).map((name, index) => [name, stated[index]] as const)]), ...constants };
+    const { rows, fields } = declarations === undefined ? { rows: [], fields: Object.entries(options[0] ?? {}) } : collectDeclarations(builder, declarations, options);
+    const argumentsByName = names.slice(0, stated.length).map((name, index) => [name, stated[index]] as const);
+    const given: Rows<unknown> = { ...Object.fromEntries([...fields, ...argumentsByName]), ...constants };
     const address = ([field, prefix]: readonly [string, string]): string | undefined => (typeof given[field] === 'string' ? `${prefix}:${given[field]}` : undefined);
     const id = identity && address(identity);
     if (identity && id === undefined) throw new TypeError(`${builder}() takes its name as text, and was given ${shown(given[identity[0]])}`);
-    const record = mapped({ ...given, ...identity && { [identity[0]]: id } }, (value, field) => converted(value, changes[field] ?? {}, id)) as Rows<unknown>;
+    const record = mapped({ ...given, ...identity && { [identity[0]]: id } }, (value, field) => convertField(value, changes[field] ?? {}, id)) as Rows<unknown>;
     const parts = Object.entries(changes).map(([field, { children, linked }]) => [children?.row ?? linked?.shape, record[field] ?? {}] as const);
     const reference = tag === undefined ? id : shared && address(shared);
     const mark = { kind, name: reference ?? `${builder}(...)`, reference, rows: new Map<string | undefined, unknown>([...rows, ...parts]), call: new Error(builder) };
-    return marked(tag === undefined ? record : { [tag]: record }, mark);
+    return markDeclaration(tag === undefined ? record : { [tag]: record }, mark);
 };

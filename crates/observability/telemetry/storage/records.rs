@@ -3,18 +3,14 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
-use opentelemetry_proto::tonic::common::v1::KeyValue;
-use opentelemetry_proto::tonic::common::v1::any_value::Value;
+use opentelemetry_proto::{tonic::common::v1::KeyValue, tonic::common::v1::any_value::Value};
 use serde::Serialize;
 use sqlx::types::Json;
 use sqlx_sqlite::SqliteConnection;
 
-use super::database::UnixNanos;
-use super::errors::ErrorRow;
-use super::latency::RequestRow;
-use crate::Batch;
-use crate::metrics::points;
+use super::{database::UnixNanos, errors::ErrorRow, latency::RequestRow};
 use crate::signals::{self, record_time, timestamp};
+use crate::{Batch, metrics::points};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -42,7 +38,7 @@ impl Batch {
         let measured = self.metrics().flat_map(|(attributes, metric)| {
             points(metric).map(move |point| {
                 let at = timestamp(point.time_unix_nano).unwrap_or(received).into();
-                RecordRow { attributes, first: at, last: at, traces: point.exemplars.iter().filter_map(|sample| identifier::<16>(&sample.trace_id)).collect(), metric: Some(&metric.name), .. }
+                RecordRow { attributes, first: at, last: at, traces: point.exemplars.iter().filter_map(|sample| hex_identifier::<16>(&sample.trace_id)).collect(), metric: Some(&metric.name), .. }
             })
         });
         let logs = self.log_records().map(|(attributes, log)| {
@@ -52,7 +48,7 @@ impl Batch {
                 _ => Some(Cow::Owned(signals::json(body).to_string())),
             });
             let errors = ErrorRow::from_log(log, text.as_deref(), at).into_iter().collect();
-            RecordRow { attributes, first: at.into(), last: at.into(), traces: identifier::<16>(&log.trace_id).into_iter().collect(), severity: Some(log.severity_number), text, errors, .. }
+            RecordRow { attributes, first: at.into(), last: at.into(), traces: hex_identifier::<16>(&log.trace_id).into_iter().collect(), severity: Some(log.severity_number), text, errors, .. }
         });
         let spans = self.spans().map(|(attributes, span)| {
             let (start, end) = (timestamp(span.start_time_unix_nano), timestamp(span.end_time_unix_nano));
@@ -61,8 +57,8 @@ impl Batch {
                 attributes,
                 first: start.min(end).into(),
                 last: start.max(end).into(),
-                traces: identifier::<16>(&span.trace_id).into_iter().collect(),
-                span: identifier::<8>(&span.span_id),
+                traces: hex_identifier::<16>(&span.trace_id).into_iter().collect(),
+                span: hex_identifier::<8>(&span.span_id),
                 request: RequestRow::from_span(span),
                 errors: ErrorRow::from_span(span, end),
                 ..
@@ -76,7 +72,7 @@ impl Batch {
     }
 }
 
-pub(super) async fn index(connection: &mut SqliteConnection, sequence: i64, rows: &[RecordRow<'_>]) -> sqlx::Result<()> {
+pub(super) async fn index_batch(connection: &mut SqliteConnection, sequence: i64, rows: &[RecordRow<'_>]) -> sqlx::Result<()> {
     let sources = rows.chunk_by(|left, right| left.source == right.source).filter_map(|held| Some((labels(held.first()?.attributes), held.iter().filter_map(|row| row.severity).max())));
     let keys = rows.iter().flat_map(|row| row.traces.iter().cloned().chain(row.metric.map(hex::encode))).collect::<BTreeSet<_>>();
     let keys = keys.into_iter().collect::<Vec<_>>().join(" ");
@@ -120,4 +116,4 @@ pub(super) async fn index(connection: &mut SqliteConnection, sequence: i64, rows
 
 pub(super) fn labels(attributes: &[KeyValue]) -> BTreeMap<String, serde_json::Value> { attributes.iter().map(|held| (held.key.clone(), held.value.as_ref().map_or_default(signals::json))).collect() }
 
-pub(super) fn identifier<const LENGTH: usize>(bytes: &[u8]) -> Option<String> { bytes.as_array::<LENGTH>().filter(|held| **held != [0; LENGTH]).map(hex::encode) }
+pub(super) fn hex_identifier<const LENGTH: usize>(bytes: &[u8]) -> Option<String> { bytes.as_array::<LENGTH>().filter(|held| **held != [0; LENGTH]).map(hex::encode) }

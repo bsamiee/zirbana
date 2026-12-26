@@ -31,7 +31,7 @@ use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, project};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_docker::{Docker, DockerError, Host, Label, Project};
-use zirbana_docker_tests::{Object, docker as native};
+use zirbana_docker_tests::Object;
 use zirbana_faults::{Line, wire};
 use zirbana_placement::catalog::Generated;
 use zirbana_postgres::installation::PORT;
@@ -90,15 +90,18 @@ impl Machine {
         let settings = format!("ListenAddress {address}:{SSH}\nHostKey /etc/ssh/sshd_config.d/host\nAuthorizedKeysFile /etc/ssh/sshd_config.d/authorized\nStrictModes no\nUsePAM no\n");
         fs_err::write(sshd.join("machine.conf"), settings)?;
         let mounts = [format!("--volume={}:/etc/ssh/sshd_config.d:ro", sshd.display()), format!("--volume={}:/srv/relay", relay.display())];
-        native(&["build", "--quiet", "--tag", &container, "-"], IMAGE)?;
-        native(&["run", "--detach", "--privileged", "--cgroupns=private", "--tmpfs=/run", "--network=host", "--env=container=docker", "--name", &container, &mounts[0], &mounts[1], &container], "")?;
+        zirbana_docker_tests::docker(&["build", "--quiet", "--tag", &container, "-"], IMAGE)?;
+        zirbana_docker_tests::docker(
+            &["run", "--detach", "--privileged", "--cgroupns=private", "--tmpfs=/run", "--network=host", "--env=container=docker", "--name", &container, &mounts[0], &mounts[1], &container],
+            "",
+        )?;
         timeout(WITHIN, async {
             while TcpStream::connect((address.as_str(), SSH)).await.is_err() {
                 sleep(Duration::from_millis(20)).await;
             }
         })
         .await?;
-        native(&["exec", &container, "ip", "address", "add", &private, "dev", "lo", "valid_lft", "1800", "preferred_lft", "1800", "noprefixroute"], "")?;
+        zirbana_docker_tests::docker(&["exec", &container, "ip", "address", "add", &private, "dev", "lo", "valid_lft", "1800", "preferred_lft", "1800", "noprefixroute"], "")?;
         let connection = json!({ "capacity": { "ssh": { "host": address, "port": SSH } }, "connection": { "host": { "hostKey": host.public_key().to_openssh()? } } });
         let [author, runner] = [TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?];
         let machine = Self { docker, project, private, container, author, runner, folder, backend, connection, key: login.to_openssh(LineEnding::LF)?.to_string(), relay: Mutex::default() };
@@ -227,7 +230,7 @@ impl Machine {
         json!([{ "id": "network:office", "blocks": [range], "subnets": [{ "cidr": range, "machines": [machine] }] }])
     }
 
-    pub(crate) fn exec(&self, command: &[&str]) -> io::Result<String> { native(&[&["exec", self.container.as_str()], command].concat(), "") }
+    pub(crate) fn exec(&self, command: &[&str]) -> io::Result<String> { zirbana_docker_tests::docker(&[&["exec", self.container.as_str()], command].concat(), "") }
 }
 
 pub(crate) fn with(mut stated: Value, fields: &Value) -> Value {

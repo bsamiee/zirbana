@@ -1,5 +1,4 @@
-use core::fmt;
-use core::num::NonZero;
+use core::{fmt, num::NonZero};
 use std::collections::BTreeMap;
 
 use bytesize::ByteSize;
@@ -11,8 +10,7 @@ use zirbana::errors::{InvalidValue, Refusal, Site, Subject};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};
 
-use crate::dependencies::Link;
-use crate::scheduling::Resource;
+use crate::{dependencies::Link, scheduling::Resource};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -109,7 +107,7 @@ impl PlacementConflict {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn none<T>(faults: impl IntoIterator<Item = T>) -> Result<(), NEVec<T>> { NEVec::try_from_vec(faults.into_iter().collect()).map_or(Ok(()), Err) }
+pub(crate) fn require_empty<T>(faults: impl IntoIterator<Item = T>) -> Result<(), NEVec<T>> { NEVec::try_from_vec(faults.into_iter().collect()).map_or(Ok(()), Err) }
 
 pub(crate) fn service(instance: &Name) -> Subject { Subject::from(Segment::Instance(instance.clone())) }
 
@@ -131,8 +129,10 @@ impl Resource {
             Self::Cpu => Either::Right(Either::Left(cpus(amount))),
             Self::Gpu => Either::Right(Either::Right(amount)),
         };
-        let listed = held.iter().map(move |(workload, &amount)| format!("{workload} {}", share(amount))).join(", ");
-        fmt::from_fn(move |out| if listed.is_empty() { Ok(()) } else { write!(out, " ({listed})") })
+        fmt::from_fn(move |out| {
+            let listed = held.iter().format_with(", ", |(workload, &amount), item| item(&format_args!("{workload} {}", share(amount))));
+            if held.is_empty() { Ok(()) } else { write!(out, " ({listed})") }
+        })
     }
 
     fn amount(self, amount: u128) -> impl fmt::Display {

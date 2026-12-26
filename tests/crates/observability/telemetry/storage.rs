@@ -1,30 +1,20 @@
-use core::pin::pin;
-use core::time::Duration;
+use core::{pin::pin, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::sync::nonpoison::Mutex;
+use std::{sync::Arc, sync::nonpoison::Mutex};
 
-use axum::Router;
-use axum::body::Bytes;
-use axum::extract::State;
-use axum::routing::post;
-use futures::future::join_all;
-use futures::{StreamExt, TryStreamExt, stream};
+use axum::{Router, body::Bytes, extract::State, routing::post};
+use futures::{StreamExt, TryStreamExt, future::join_all, stream};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use proptest::collection::vec;
-use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
-use proptest::{option, property_test};
+use proptest::{option, prop_oneof, property_test, strategy::Strategy};
 use sqlx::{AssertSqlSafe, Connection};
 use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
 use uuid::Uuid;
-use zirbana_faults::wire::served;
-use zirbana_faults::{abandoned, ran};
-use zirbana_telemetry::export::Destination;
-use zirbana_telemetry::storage::Query;
-use zirbana_telemetry::{Batch, OtlpExporter, Protocol, Signal, TelemetryStore};
+use zirbana_faults::{abandoned, ran, wire::served};
+use zirbana_telemetry::{Batch, OtlpExporter, Protocol, Signal, TelemetryStore, export::Destination, storage::Query};
 
-use crate::fixtures::{Failure, RECEIVERS, at, attributes, emptied, history, line, logs};
+use crate::fixtures::{Failure, RECEIVERS, at, attributes, empty_store, line, logs, temporary_store};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -40,8 +30,6 @@ async fn stored(store: &TelemetryStore) -> Result<Vec<Vec<String>>, Failure> {
     Ok(store.batches(&query, at(10 * NOW)).await?.records.iter().rev().map(|held| texts(&held.batch)).collect())
 }
 
-// --- [MODEL]
-
 #[derive(Debug, Clone)]
 enum Step {
     Record { identity: Option<u128>, text: &'static str, receivers: Vec<&'static str> },
@@ -51,7 +39,7 @@ enum Step {
 }
 
 #[derive(Debug)]
-struct Held {
+struct BatchState {
     identity: Option<u128>,
     text: &'static str,
     received: u64,
@@ -66,7 +54,11 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     vec(prop_oneof![4 => record, 2 => wait, 2 => deliver, 1 => abandon], 1..12)
 }
 
-fn expire(held: &mut Vec<Held>, now: u64) { held.retain(|batch| batch.received + AGE >= now || !batch.owed.is_empty()); }
+fn expire(held: &mut Vec<BatchState>, now: u64) { held.retain(|batch| batch.received + AGE >= now || !batch.owed.is_empty()); }
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [RETENTION]
 
 #[property_test]
 fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps()] steps: Vec<Step>) {
@@ -77,9 +69,9 @@ fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps(
         };
         let (endpoint, _serving) = served(Router::new().route("/v1/logs", post(answer)).with_state(Arc::clone(&arrived))).await?;
         let exporter = OtlpExporter::new(&Destination { endpoint: endpoint.parse()?, protocol: None }.into(), [])?;
-        let store = emptied().await?;
+        let store = empty_store().await?;
         store.retain(Signal::Logs, Duration::from_secs(AGE), at(0)).await?;
-        let (mut now, mut held) = (NOW, Vec::<Held>::new());
+        let (mut now, mut held) = (NOW, Vec::<BatchState>::new());
         for (turn, step) in steps.iter().enumerate() {
             match step {
                 Step::Wait(seconds) => {
@@ -97,7 +89,7 @@ fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps(
                     } else {
                         held.retain(|batch| identity.is_none() || batch.identity != *identity);
                         let (asked, owed) = (receivers.iter().copied().collect(), receivers.iter().map(|receiver| (*receiver, turn)).collect());
-                        held.push(Held { identity: *identity, text, received: now, asked, owed });
+                        held.push(BatchState { identity: *identity, text, received: now, asked, owed });
                     }
                 }
                 Step::Deliver(receiver) => {
@@ -118,11 +110,11 @@ fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps(
     })?;
 }
 
-// --- [TESTS] ---------------------------------------------------------------------------
+// --- [RECOVERY]
 
 #[tokio::test]
-async fn work_that_stops_at_any_await_leaves_each_batch_whole_or_absent() -> Result<(), Failure> {
-    let ((folder, store), batch) = (history()?, note("written"));
+async fn cancelling_a_write_leaves_the_batch_whole_or_absent() -> Result<(), Failure> {
+    let ((folder, store), batch) = (temporary_store()?, note("written"));
     for text in ["first", "second", "third"] {
         store.record(&note(text), at(NOW), None, &[]).await?;
     }
@@ -132,7 +124,7 @@ async fn work_that_stops_at_any_await_leaves_each_batch_whole_or_absent() -> Res
     let mut stops = pin!(
         stream::iter(0..)
             .map(async |polls| -> Result<bool, Failure> {
-                let (copied, next) = history()?;
+                let (copied, next) = temporary_store()?;
                 let path = copied.path().join("history.sqlite");
                 fs_err::copy(folder.path().join("history.sqlite"), &path)?;
                 let is_written = abandoned(polls, TelemetryStore::new(&path).record(&batch, at(NOW), Some(Uuid::nil()), &RECEIVERS)).await.is_some();
@@ -158,7 +150,7 @@ async fn work_that_stops_at_any_await_leaves_each_batch_whole_or_absent() -> Res
 
 #[tokio::test]
 async fn a_file_of_another_schema_is_read_whole_or_names_the_column_it_lacks() -> Result<(), Failure> {
-    let (folder, store) = history()?;
+    let (folder, store) = temporary_store()?;
     let path = folder.path().join("history.sqlite");
     assert_eq!(stored(&store).await?, Vec::<Vec<String>>::new());
     assert!(!fs_err::exists(&path)?, "reading a history that is absent creates none");
@@ -215,9 +207,11 @@ async fn a_file_of_another_schema_is_read_whole_or_names_the_column_it_lacks() -
     Ok(())
 }
 
+// --- [QUERIES]
+
 #[tokio::test]
-async fn searches_beyond_the_connections_of_a_reader_each_get_their_answer() -> Result<(), Failure> {
-    let (_folder, store) = history()?;
+async fn concurrent_queries_complete_with_a_smaller_connection_pool() -> Result<(), Failure> {
+    let (_folder, store) = temporary_store()?;
     store.record(&note("written"), at(NOW), None, &[]).await?;
     let query = Query { contains: Some("written".to_owned()), ..Query::default() };
     for page in join_all(core::iter::repeat_with(|| store.batches(&query, at(NOW))).take(32)).await {
@@ -226,9 +220,11 @@ async fn searches_beyond_the_connections_of_a_reader_each_get_their_answer() -> 
     Ok(())
 }
 
+// --- [VACUUM]
+
 #[tokio::test]
-async fn a_file_shrinks_with_what_it_forgets() -> Result<(), Failure> {
-    let (folder, store) = history()?;
+async fn the_database_reclaims_pages_after_expiration() -> Result<(), Failure> {
+    let (folder, store) = temporary_store()?;
     store.retain(Signal::Logs, Duration::from_secs(AGE), at(0)).await?;
     let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
     let mut pages = async || sqlx::query_scalar::<_, u32>("PRAGMA page_count").fetch_one(&mut file).await;

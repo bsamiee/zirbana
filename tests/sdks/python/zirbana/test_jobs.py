@@ -1,7 +1,7 @@
 """Hold the worker to the exchanges every language shares, and to the cancellation and signals of its own program."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from datetime import timedelta
@@ -13,7 +13,7 @@ import signal
 from typing import Any, ClassVar, Final, Literal, Never
 import pytest
 from zirbana.engine import Engine
-from zirbana.jobs import Failed, Job, PROTOCOL, Retry, subscribe, work
+from zirbana.jobs import Failed, Handler, Job, PROTOCOL, Retry, subscribe, work
 
 # --- [FIXTURES] -------------------------------------------------------------------------
 
@@ -72,10 +72,11 @@ def await_exit(folder: Path) -> None:
         os.waitid(os.P_PID, process(folder), os.WEXITED | os.WNOWAIT)
 
 
-async def working(engine: Engine, handler: Callable[[Job], Awaitable[Retry | Failed | None]], shutdown: asyncio.Event | None = None) -> None:
+async def working(engine: Engine, handler: Handler, shutdown: asyncio.Event | None = None) -> None:
     """Run a worker as the opening line of the contract states it."""
     opening = CONTRACT["opening"]
-    settings, retry = opening["worker"], opening["worker"]["retry"]
+    settings = opening["worker"]
+    retry = settings["retry"]
     await work(
         Receiver(**opening["source"]),
         handler,
@@ -86,6 +87,12 @@ async def working(engine: Engine, handler: Callable[[Job], Awaitable[Retry | Fai
         retry={**retry, "initial": span(retry["initial"]), "cap": span(retry["cap"])},
         version=settings["version"],
     )
+
+
+async def charge() -> None:
+    """Fail a payment after yielding to another step."""
+    await asyncio.sleep(0)
+    raise ConnectionRefusedError(CONTRACT["failure"])
 
 
 # --- [TESTS] ----------------------------------------------------------------------------
@@ -232,10 +239,6 @@ def test_a_handler_that_passes_over_a_failed_step_leaves_the_verdict_to_the_engi
     """Return from a handler as if the step had passed."""
     turns = [{"engine": [DELIVERED], "worker": [None]}, {"engine": [{"recorded": {"delivery": "a1", "request": 1}}], "worker": [None, None]}, {"engine": ["shutdown"], "worker": []}]
 
-    async def charge() -> None:
-        await asyncio.sleep(0)
-        raise ConnectionRefusedError(CONTRACT["failure"])
-
     async def handler(job: Job) -> Failed | None:
         with suppress(ConnectionRefusedError):
             await job.step("charge", charge)
@@ -279,14 +282,10 @@ def test_each_call_is_asked_for_as_the_handler_makes_it_and_the_end_waits_for_al
     ]
 
     async def handler(job: Job) -> None:
-        async def effect(name: str) -> str:
-            await asyncio.sleep(0)
-            return name
-
         async def order() -> list[str]:
-            return await asyncio.gather(*(job.step(name, partial(effect, name)) for name in ("mail", "charge")))
+            return await asyncio.gather(*(job.step(name, partial(asyncio.sleep, 0, result=name)) for name in ("mail", "charge")))
 
-        await asyncio.gather(job.step("order", order), job.step("audit", partial(effect, "audit")), job.sleep(timedelta(seconds=1)))
+        await asyncio.gather(job.step("order", order), job.step("audit", partial(asyncio.sleep, 0, result="audit")), job.sleep(timedelta(seconds=1)))
 
     engine = scripted(tmp_path, turns=[{"engine": lines, "worker": requests} for lines, requests in turns])
     asyncio.run(working(engine, handler, asyncio.Event()))
@@ -305,10 +304,6 @@ def test_a_failure_leaves_the_step_beside_it_time_to_be_recorded(tmp_path: Path)
     ]
 
     async def handler(job: Job) -> None:
-        async def charge() -> None:
-            await asyncio.sleep(0)
-            raise ConnectionRefusedError(CONTRACT["failure"])
-
         await asyncio.gather(job.step("charge", charge), job.step("mail", partial(asyncio.sleep, 0.01)))
 
     asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))

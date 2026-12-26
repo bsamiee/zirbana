@@ -1,55 +1,44 @@
-pub(crate) mod graph;
-mod hosts;
-mod releases;
-
-use core::fmt;
-use core::future::pending;
-use core::net::Ipv4Addr;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{fmt, future::pending, net::Ipv4Addr, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
-use std::sync::nonpoison::Mutex;
+use std::{error::Report, sync::nonpoison::Mutex};
 
 use futures::future::{OptionFuture, join_all};
 use itertools::{Either, Itertools};
 use serde_json::Value;
-use tokio::sync::OnceCell;
-use tokio::time::sleep;
+use tokio::{sync::OnceCell, time::sleep};
 use tokio_util::sync::CancellationToken;
-use zirbana::app::process::Ready;
-use zirbana::errors::grouped;
-use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::route::Target;
+use zirbana::{app::process::Ready, errors::grouped, names::Name};
 use zirbana_placement::connection::HostedEndpoint;
 use zirbana_placement::services::{Hosting, ServicePlacement};
-use zirbana_provisioning::execution::{Event, Execution, Outputs, Run as Execute, Step};
+use zirbana_provisioning::execution::{self, Event, Execution, Outputs, Step};
 use zirbana_provisioning::graph::{Action, Graph};
 use zirbana_provisioning::record::Record;
 use zirbana_service_manager::supervision::Stop;
-use zirbana_state::records::Revision;
-use zirbana_state::{Scope, StateFailure};
+use zirbana_state::{Scope, StateFailure, records::Revision};
 
 use self::graph::{Assignment, CONTAINERS, Planning};
-use self::hosts::Host;
-use self::releases::AppRelease;
+use self::{hosts::Host, releases::AppRelease};
 use crate::DeploymentError;
-use crate::changes::{Protections, change, machine, protected};
-use crate::disclosure::Kept;
-use crate::host::Run;
+use crate::changes::{Protections, change, machine_address, protected};
 use crate::ingress::{Ingress, dns};
 use crate::inventory::{Stays, ssh};
-use crate::machines::connections::Connections;
-use crate::network::Topology;
-use crate::plan::works::{owned, service_image};
+use crate::plan::resources::{service_engines, service_image};
 use crate::plan::{Deployment, Opening, Planner};
 use crate::release::{Contents, is_resumed, is_switched, without_apps};
-use crate::report::Plan;
-use crate::rollback::needed;
 use crate::rollout::{Applied, MachineApplied, Outcome, Promotion, PublishedService};
 use crate::state::{Claim, DeploymentIdentity, Progress, Snapshot, covered, covers, environment};
 use crate::suppliers::Suppliers;
+use crate::{disclosure::Kept, host::Run};
+use crate::{machines::connections::Connections, network::Topology};
+use crate::{report::Plan, rollback::needed};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub(crate) mod graph;
+mod hosts;
+mod releases;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -175,7 +164,7 @@ pub(crate) async fn execute(
             stop.cancel();
         }
     };
-    let executing = Execute { limit: run.parallel, limits, stop: stop.clone(), records: Some(claim), release: claim.begun(), events: Some(&events), settles };
+    let executing = execution::Run { limit: run.parallel, limits, stop: stop.clone(), records: Some(claim), release: claim.begun(), events: Some(&events), settles };
     let mut applying = Box::pin(graph.execute(&executing, async |step, _| {
         claim.admit().await?;
         tokio::select! {
@@ -327,7 +316,7 @@ impl Deploying<'_> {
                 state.forget(|address| self.includes_placed(address) || !self.claim.writes(address));
                 let is_left = |address: &Address| self.claim.writes(address) && self.inventory.undeclared.iter().any(|(left, stays)| *stays == Stays::Read && left.contains(address));
                 state.records.retain(|address, _| !is_left(address));
-                let departed = state.hosts.keys().filter(|name| is_left(&machine(name, None))).cloned().collect::<Vec<_>>();
+                let departed = state.hosts.keys().filter(|name| is_left(&machine_address(name, None))).cloned().collect::<Vec<_>>();
                 departed.iter().for_each(|name| state.forget_machine(name));
                 state.declared = Some(Box::new(state.declaration(self.named)));
             }
@@ -421,7 +410,7 @@ async fn begin(
         }
         state.guard(&Protections::stated(document, Some(named)), |address| claim.writes(address));
         let is_taken = |address: &Address| claim.writes(address) && !deployment.refusals.contains_key(address);
-        state.services = core::mem::take(&mut state.services).place(owned(placement).filter(|(instance, _)| is_taken(&instance.address()))).0;
+        state.services = core::mem::take(&mut state.services).place(service_engines(placement).filter(|(instance, _)| is_taken(&instance.address()))).0;
         Ok(identity)
     });
     beginning.await.inspect(|identity| claim.begin(identity.revision.id))

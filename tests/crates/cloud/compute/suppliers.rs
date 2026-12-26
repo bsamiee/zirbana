@@ -1,14 +1,12 @@
 #![cfg(target_os = "linux")]
 #![feature(default_field_values)]
 
-use core::net::IpAddr;
-use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::{net::IpAddr, num::NonZero};
 
 use async_trait::async_trait;
 use azure_core::base64;
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
 use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,7 +19,7 @@ use zirbana_accounts_tests::{Answers, Bytes, Cloud, Internet, Outcome, Reply, Re
 use zirbana_compute::addresses::{self, Address, AddressFamily, Endpoint, SubnetRange};
 use zirbana_compute::disks::{self, Attachment, Disk, Image, Placement, Snapshot};
 use zirbana_compute::hardware::Hardware;
-use zirbana_compute::inventory::{Compute, Stock};
+use zirbana_compute::inventory::{Compute, Suppliers};
 use zirbana_compute::machines::incus::{InstanceSnapshot, SnapshotRequest};
 use zirbana_compute::machines::{self, BootDisk, Change, Launch, Machine, NetworkAttachment, Power, PowerState, Size};
 
@@ -59,14 +57,14 @@ const DISK: disks::Request<'static> = disks::Request { bytes: NonZero::<u64>::MI
 const ADDRESS: addresses::Request<'static> = addresses::Request { family: AddressFamily::Ipv4, machine: None };
 
 async fn keep_the_contract(internet: &Internet, compute: &dyn Compute, server: &Server) -> Outcome {
-    let Stock { machines, disks, snapshots, images, addresses } = compute.stock();
-    let ((disks, snapshots), images) = disks.zip(snapshots).zip(images).ok_or("the account stocks machines alone")?;
+    let Suppliers { machines, disks, snapshots, images, addresses } = compute.suppliers();
+    let ((disks, snapshots), images) = disks.zip(snapshots).zip(images).ok_or("the account supplies machines alone")?;
     keeps_the_contract::<Machine, _>(internet, machines, async || Ok(server), |server| server.request()).await?;
     keeps_the_contract::<Disk, _>(internet, disks, async || Ok(()), |()| DISK).await?;
     keeps_the_contract::<Snapshot, _>(internet, snapshots, async || bought(disks, DISK, Uuid::new_v4()).await, |held| held).await?;
     keeps_the_contract::<Image, _>(internet, images, async || bought(machines, server.request(), Uuid::new_v4()).await, |held| held).await?;
     let Some(addresses) = addresses else {
-        assert_eq!(compute.provider(), Provider::Incus, "the account stocks no addresses");
+        assert_eq!(compute.provider(), Provider::Incus, "the account supplies no addresses");
         return Ok(());
     };
     keeps_the_contract::<Address, _>(internet, addresses, async || Ok(()), |()| ADDRESS).await
@@ -82,7 +80,7 @@ where
 }
 
 #[track_caller]
-fn assert_listens(settings: Option<&str>) { assert!(settings.is_some_and(|settings| settings.contains("2222")), "the first boot reads the port of the order: {settings:?}") }
+fn assert_configures_ssh_port(settings: Option<&str>) { assert!(settings.is_some_and(|settings| settings.contains("2222")), "the first boot reads the port of the order: {settings:?}") }
 
 #[derive(Debug)]
 struct Contested {
@@ -262,7 +260,7 @@ fn digitalocean_keeps_the_contract() -> Outcome {
         let team = digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()));
         let launch = machines::digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() };
         let server = Server::new("s-1vcpu-1gb", launch);
-        assert_listens(ordered(&team, &server).await?.pointer("/user_data").and_then(Value::as_str));
+        assert_configures_ssh_port(ordered(&team, &server).await?.pointer("/user_data").and_then(Value::as_str));
         keep_the_contract(internet, &team, &server).await
     })
 }
@@ -289,7 +287,7 @@ fn azure_keeps_the_contract_and_lists_a_disk_declared_in_another_case_once() -> 
         let network = NetworkAttachment { provider: Provider::Azure, network: "shop".to_owned(), subnet: "web".to_owned(), ip_forwarding: false };
         let server = Server { network: Some(network), ..Server::new("Standard_DS3_v2", launch) };
         let settings = ordered(&subscription, &server).await?.properties.and_then(|settings| Some(base64::decode(settings.pointer("/osProfile/customData")?.as_str()?))).transpose()?;
-        assert_listens(settings.as_deref().map(str::from_utf8).transpose()?);
+        assert_configures_ssh_port(settings.as_deref().map(str::from_utf8).transpose()?);
         keep_the_contract(internet, &subscription, &server).await
     })
 }
@@ -309,7 +307,7 @@ fn google_keeps_the_contract() -> Outcome {
         let server = Server::new("e2-small", launch);
         let made = ordered(&project, &server).await?;
         let script = made.metadata.iter().flat_map(|metadata| &metadata.items).find(|item| item.key.as_deref() == Some("startup-script"));
-        assert_listens(script.and_then(|script| script.value.as_deref()));
+        assert_configures_ssh_port(script.and_then(|script| script.value.as_deref()));
         keep_the_contract(internet, &project, &server).await?;
         let range = SubnetRange { subnet: "projects/shop/regions/europe-west1/subnetworks/web", endpoint: Endpoint::LoadBalancer };
         keeps_the_contract::<Address, _>(internet, &project, async || Ok(()), |()| addresses::Request { family: AddressFamily::Ipv6(Some(range)), machine: None }).await
@@ -341,7 +339,7 @@ fn incus_keeps_the_contract() -> Outcome {
         let project = incus::Project::new(client, Some("default".to_owned()));
         let launch = machines::incus::Launch { image: "debian".to_owned(), remote: None, network: None, profiles: None, user: "deploy".to_owned() };
         let server = Server { size: Size::Limits { cpus: NonZero::new(2), memory_bytes: None }, ..Server::new("", launch) };
-        assert_listens(ordered(&project, &server).await?.native.pointer("/config/cloud-init.user-data").and_then(Value::as_str));
+        assert_configures_ssh_port(ordered(&project, &server).await?.native.pointer("/config/cloud-init.user-data").and_then(Value::as_str));
         keep_the_contract(internet, &project, &server).await?;
         let machine = async || bought::<Machine>(&project, server.request(), Uuid::new_v4()).await;
         keeps_the_contract::<InstanceSnapshot, _>(internet, &project, machine, |machine| SnapshotRequest { machine, stateful: false, expires_at: None }).await

@@ -1,5 +1,4 @@
-use core::future::ready;
-use core::iter;
+use core::{future::ready, iter};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,14 +8,11 @@ use bollard_buildkit_proto::fsutil::types::{Packet, Stat};
 use bollard_buildkit_proto::moby::filesync::v1::file_sync_server::FileSync;
 use bytes::Bytes;
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
-use gix::bstr::ByteSlice;
-use gix::object::tree::EntryKind;
-use gix::traverse::tree::recorder::Entry;
-use gix::{ObjectId, Repository, ThreadSafeRepository};
+use gix::{ObjectId, Repository, ThreadSafeRepository, bstr::ByteSlice, object::tree::EntryKind, traverse::tree::recorder::Entry};
 use tokio::task;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::definition::CONTEXT;
+use crate::image::dockerfile::BUILD_CONTEXT;
 use crate::source::{Snapshot, SourceError, entries, permissions};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -28,13 +24,14 @@ pub(crate) struct FileTree {
 }
 
 impl FileTree {
-    pub(crate) async fn read(snapshot: &Snapshot) -> Result<Self, SourceError> {
-        let listing = snapshot.open(|git, tree| {
-            let mut files = entries(&git, tree)?.into_iter().map(|entry| Ok((stat(&git, &entry)?, entry.oid))).collect::<Result<Vec<_>, SourceError>>()?;
-            files.sort_unstable_by(|(left, _), (right, _)| Path::new(&left.path).cmp(Path::new(&right.path)));
-            Ok(Self { repository: git.into_sync(), files: files.into() })
-        });
-        listing.await
+    pub(crate) async fn from_snapshot(snapshot: &Snapshot) -> Result<Self, SourceError> {
+        snapshot
+            .open(|git, tree| {
+                let mut files = entries(&git, tree)?.into_iter().map(|entry| Ok((stat(&git, &entry)?, entry.oid))).collect::<Result<Vec<_>, SourceError>>()?;
+                files.sort_unstable_by(|(left, _), (right, _)| Path::new(&left.path).cmp(Path::new(&right.path)));
+                Ok(Self { repository: git.into_sync(), files: files.into() })
+            })
+            .await
     }
 
     async fn content(self, id: u32) -> Result<Bytes, Status> {
@@ -53,7 +50,7 @@ impl FileSync for FileTree {
         const CHUNK: usize = 32 * 1024;
         const READS: usize = 4;
         let name = request.metadata().get("dir-name").and_then(|name| name.to_str().ok());
-        let listing = if name == Some(CONTEXT) { Arc::clone(&self.files) } else { Arc::default() };
+        let listing = if name == Some(BUILD_CONTEXT) { Arc::clone(&self.files) } else { Arc::default() };
         let tree = self.clone();
         let stats = (0_usize..).map_while(move |index| listing.get(index).map(|(stat, _)| Packet { stat: Some(stat.clone()), ..Packet::default() })).chain([Packet::default()]);
         let requested = request.into_inner().try_take_while(|packet| ready(Ok(packet.r#type == i32::from(PacketType::PacketReq))));
@@ -75,9 +72,9 @@ impl FileSync for FileTree {
 fn stat(git: &Repository, Entry { mode, filepath, oid }: &Entry) -> Result<Stat, SourceError> {
     const DIRECTORY: u32 = 1 << 31;
     const SYMLINK: u32 = 1 << 27;
-    const APRIL_1988: i64 = 1 << 59;
+    const MTIME_EPOCH: i64 = 1 << 59;
     let content = oid.as_slice().first_chunk().map_or(0, |bytes| u64::from_be_bytes(*bytes) >> 8);
-    let stat = Stat { path: utf8(filepath)?, mod_time: content.cast_signed() | APRIL_1988, ..Stat::default() };
+    let stat = Stat { path: utf8(filepath)?, mod_time: content.cast_signed() | MTIME_EPOCH, ..Stat::default() };
     Ok(match mode.kind() {
         EntryKind::Tree | EntryKind::Commit => Stat { mode: DIRECTORY | 0o755, ..stat },
         EntryKind::Link => Stat { mode: SYMLINK | 0o777, linkname: utf8(&git.find_blob(*oid)?.data)?, ..stat },

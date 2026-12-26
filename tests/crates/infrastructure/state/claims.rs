@@ -6,9 +6,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::FutureExt;
-use object_store::path::Path;
-use object_store::{Result, UpdateVersion};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
+use object_store::{Result, UpdateVersion, path::Path};
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Just, ProptestConfig, Strategy, prop_assert, prop_assert_eq, prop_oneof};
 use proptest::property_test;
@@ -16,38 +15,38 @@ use proptest::sample::{Index, select};
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::time::sleep;
-use zirbana_faults::{Fault, Line, interleaved, order, paused};
-use zirbana_state::store::Stored;
-use zirbana_state::{Files, Scope, StateFailure, Store};
+use zirbana_faults::{Broken, Fault, Line, interleaved, order, paused, sweep};
+use zirbana_state::{Claim, Files, Scope, StateFailure, Store, store::Stored};
 use zirbana_state_tests::{Memory, Step, follows, holder, keeps, over};
 
-use crate::Claim;
+use crate::object_count;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const EXACT: u64 = 1 << f64::MANTISSA_DIGITS;
+const PRECISION_LIMIT: u64 = 1 << f64::MANTISSA_DIGITS;
+const PLAN_ADDRESSES: [&str; 3] = ["app/api", "app/web", "db"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, derive_more::Display)]
 #[display("a store without conditions")]
-struct Careless {
-    held: Memory,
+struct UnconditionalStore {
+    memory: Memory,
     ignores: fn(Option<&UpdateVersion>) -> bool,
 }
 
 #[async_trait]
-impl Store for Careless {
-    async fn read(&self, key: &Path) -> Result<Option<Stored>> { self.held.read(key).await }
+impl Store for UnconditionalStore {
+    async fn read(&self, key: &Path) -> Result<Option<Stored>> { self.memory.read(key).await }
 
     async fn write(&self, key: &Path, at: Option<&UpdateVersion>, bytes: Bytes) -> Result<Option<UpdateVersion>> {
-        let current = self.held.read(key).await?.map(|found| found.version);
-        self.held.write(key, if (self.ignores)(at) { current.as_ref() } else { at }, bytes).await
+        let current = self.memory.read(key).await?.map(|found| found.version);
+        self.memory.write(key, if (self.ignores)(at) { current.as_ref() } else { at }, bytes).await
     }
 
-    async fn list(&self, prefix: &Path) -> Result<Vec<Path>> { self.held.list(prefix).await }
+    async fn list(&self, prefix: &Path) -> Result<Vec<Path>> { self.memory.list(prefix).await }
 
-    async fn remove(&self, key: &Path) -> Result<()> { self.held.remove(key).await }
+    async fn remove(&self, key: &Path) -> Result<()> { self.memory.remove(key).await }
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -66,54 +65,58 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     vec(step, 1..30)
 }
 
-// --- [TESTS] ---------------------------------------------------------------------------
-
-#[property_test]
-fn an_environment_answers_every_sequence_as_a_map_with_one_writer_per_address(#[strategy = steps()] steps: Vec<Step>) {
-    paused(async { tokio::spawn(async move { follows(&over(Memory::default()), steps).await }).await })???;
+async fn write_pair(claim: &Claim<String, String>, step: u32) -> Result<(), StateFailure> {
+    claim.update(|draft| ["api", "web"].into_iter().try_for_each(|app| draft.set(format!("{app}/{step}"), Some("ready".to_owned())))).await
 }
 
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [EXCLUSIVITY]
+
+#[property_test]
+fn in_memory_claims_follow_the_single_writer_model(#[strategy = steps()] steps: Vec<Step>) { paused(follows(&over(Memory::default()), steps))??; }
+
 #[property_test(config = ProptestConfig::with_cases(32))]
-fn local_files_answer_alike_and_end_a_claim_with_its_process(#[strategy = steps()] steps: Vec<Step>) {
+fn file_claims_follow_the_model_and_end_with_the_process(#[strategy = steps()] steps: Vec<Step>) {
     let folder = TempDir::new()?;
     paused(follows(&over(Files::new(folder.path().to_owned())), steps))??;
 }
 
 #[property_test]
-fn programs_in_any_order_never_hold_one_address_together(#[strategy = order()] order: Vec<Index>, #[strategy = vec(select(vec!["app", "app/web", "app/api", "db"]), 2..4)] scopes: Vec<&'static str>) {
+fn concurrent_writers_never_hold_overlapping_addresses(#[strategy = order()] order: Vec<Index>, #[strategy = vec(select(vec!["app", "app/web", "app/api", "db"]), 2..4)] scopes: Vec<&'static str>) {
     let (environment, holding) = (over(Memory::default()), RefCell::new(BTreeMap::new()));
     let program = async |(id, address): (usize, &'static str)| {
-        let claim: Claim = match environment.claim(Scope::write([address]), &holder(address)).await {
+        let claim = match environment.claim::<String, String>(Scope::write([address]), &holder(address)).await {
             Err(StateFailure::Held { .. }) => return Ok(None),
             claimed => claimed?,
         };
-        let beside = holding.borrow().values().copied().collect::<Vec<&str>>();
+        let concurrent = holding.borrow().values().copied().collect::<Vec<&str>>();
         holding.borrow_mut().insert(id, address);
         claim.set(address.to_owned(), Some("x".to_owned())).await?;
         let rival = environment.claim::<String, String>(Scope::write([address]), &holder("eve")).await;
         assert_matches!(rival, Err(StateFailure::Held { .. }), "{address} is held");
         holding.borrow_mut().remove(&id);
         claim.release().await?;
-        Ok::<_, StateFailure>(Some((address, beside)))
+        Ok::<_, StateFailure>(Some((address, concurrent)))
     };
-    let ended = paused(async { interleaved(&order, scopes.iter().copied().enumerate().map(|named| program(named).boxed_local())).await.into_iter().collect::<Result<Vec<_>, _>>() })??;
-    prop_assert!(ended.iter().any(Option::is_some), "one of {:?} proceeds", scopes);
-    let met = |(address, beside): &(&str, Vec<&str>)| beside.iter().any(|held| held.starts_with(address) || address.starts_with(held));
-    prop_assert!(!ended.iter().flatten().any(met), "{:?}", ended);
+    let results = paused(async { interleaved(&order, scopes.iter().copied().enumerate().map(|named| program(named).boxed_local())).await.into_iter().collect::<Result<Vec<_>, _>>() })??;
+    prop_assert!(results.iter().any(Option::is_some), "one of {:?} proceeds", scopes);
+    let overlaps = |(address, concurrent): &(&str, Vec<&str>)| concurrent.iter().any(|held| held.starts_with(address) || address.starts_with(held));
+    prop_assert!(!results.iter().flatten().any(overlaps), "{:?}", results);
 }
 
 #[property_test]
-fn a_takeover_at_any_moment_keeps_every_acknowledged_write_and_admits_no_later_one(#[strategy = order()] order: Vec<Index>) {
-    let (told, found, kept) = paused(async {
-        let (environment, told) = (over(Memory::default()), Cell::new(0));
-        let lost = environment.claim::<String, u8>(Scope::write(["web"]), &holder("ann")).await?;
+fn takeover_preserves_acknowledged_writes_and_fences_the_previous_writer(#[strategy = order()] order: Vec<Index>) {
+    let (acknowledged, found, kept) = paused(async {
+        let (environment, acknowledged) = (over(Memory::default()), Cell::new(0));
+        let previous = environment.claim::<String, u8>(Scope::write(["web"]), &holder("ann")).await?;
         let writing = async {
             for step in 1..=3 {
-                match lost.set("web".to_owned(), Some(step)).await {
+                match previous.set("web".to_owned(), Some(step)).await {
                     Err(StateFailure::Ended { .. }) => break,
                     written => written?,
                 }
-                told.set(step);
+                acknowledged.set(step);
             }
             Ok(None)
         };
@@ -124,18 +127,17 @@ fn a_takeover_at_any_moment_keeps_every_acknowledged_write_and_admits_no_later_o
         };
         let found = interleaved(&order, [writing.boxed_local(), taking.boxed_local()]).await.into_iter().collect::<Result<Vec<_>, StateFailure>>()?;
         let kept = environment.inspect::<String, u8>().await?.state.get(&"web".to_owned()).copied();
-        Ok::<_, StateFailure>((told.get(), found.into_iter().flatten().next(), kept))
+        Ok::<_, StateFailure>((acknowledged.get(), found.into_iter().flatten().next(), kept))
     })??;
-    prop_assert_eq!(kept, found, "nothing lands after the next holder read");
-    prop_assert!((told..=told + 1).contains(&kept.unwrap_or(0)), "{} acknowledged, {:?} kept", told, kept);
+    prop_assert_eq!(kept, found, "state after the next holder read it");
+    prop_assert!((acknowledged..=acknowledged + 1).contains(&kept.unwrap_or(0)), "{} acknowledged, {:?} kept", acknowledged, kept);
 }
 
 #[property_test]
-fn a_plan_runs_while_its_addresses_hold_what_it_saw_or_what_it_wrote(
-    #[strategy = btree_map(select(vec!["app/api", "app/web", "db"]), EXACT..EXACT + 3, 0..4)] planned: BTreeMap<&'static str, u64>,
-    #[strategy = btree_map(select(vec!["app/api", "app/web", "db"]), EXACT..EXACT + 3, 0..4)] now: BTreeMap<&'static str, u64>,
+fn plan_basis_accepts_unchanged_values_and_prior_writes_within_scope(
+    #[strategy = proptest::array::uniform2(btree_map(select(&PLAN_ADDRESSES[..]), PRECISION_LIMIT..PRECISION_LIMIT + 3, 0..=PLAN_ADDRESSES.len()))] states: [BTreeMap<&'static str, u64>; 2],
 ) {
-    let within = |state: &BTreeMap<&'static str, u64>| state.iter().filter(|(address, _)| address.starts_with("app/")).map(|(address, value)| (*address, *value)).collect::<BTreeMap<_, _>>();
+    let [planned, now] = states;
     let answer = paused(async {
         let environment = over(Memory::default());
         let setup = environment.claim::<String, u64>(Scope::everything(), &holder("ann")).await?;
@@ -143,25 +145,27 @@ fn a_plan_runs_while_its_addresses_hold_what_it_saw_or_what_it_wrote(
             setup.set((*address).to_owned(), Some(*value)).await?;
         }
         let basis = setup.state().within(&Scope::write(["app"])).basis()?;
-        for address in ["app/api", "app/web", "db"] {
+        for address in PLAN_ADDRESSES {
             setup.set(address.to_owned(), now.get(address).copied()).await?;
         }
         setup.release().await?;
         let claim = environment.claim::<String, u64>(Scope::write(["app"]), &holder("bob")).await?;
-        Ok::<_, StateFailure>(claim.require_basis(&basis, |_, value| *value == EXACT + 2).await)
+        Ok::<_, StateFailure>(claim.require_basis(&basis, |_, value| *value == PRECISION_LIMIT + 2).await)
     })??;
-    let (planned, now) = (within(&planned), within(&now));
-    let changed = planned.keys().chain(now.keys()).filter(|address| planned.get(*address) != now.get(*address) && now.get(*address) != Some(&(EXACT + 2))).copied().collect::<BTreeSet<_>>();
+    let changed = PLAN_ADDRESSES.into_iter().filter(|address| address.starts_with("app/") && planned.get(address) != now.get(address) && now.get(address) != Some(&(PRECISION_LIMIT + 2)));
+    let changed = changed.collect::<Vec<_>>();
     let named = match answer {
         Err(StateFailure::Changed { address, .. }) => Some(address),
         other => other.map(|()| None)?,
     };
     prop_assert_eq!(named.is_none(), changed.is_empty(), "changed {:?}", changed);
-    prop_assert!(named.is_none_or(|address| changed.contains(address.as_str())), "named beside {:?}", changed);
+    prop_assert!(named.is_none_or(|address| changed.contains(&address.as_str())), "changed addresses {:?}", changed);
 }
 
+// --- [CONDITIONAL_WRITES]
+
 #[tokio::test]
-async fn local_files_meet_what_an_environment_asks_of_a_store() -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn local_files_support_conditional_writes_and_exclusive_claims() -> Result<(), Box<dyn Error + Send + Sync>> {
     let folder = TempDir::new()?;
     Ok(keeps(&over(Files::new(folder.path().to_owned()))).await?)
 }
@@ -170,41 +174,74 @@ async fn local_files_meet_what_an_environment_asks_of_a_store() -> Result<(), Bo
 #[case::creation(|at: Option<&UpdateVersion>| at.is_none())]
 #[case::replacement(|at: Option<&UpdateVersion>| at.is_some())]
 #[tokio::test]
-async fn a_store_that_ignores_a_condition_holds_no_claim(#[case] ignores: fn(Option<&UpdateVersion>) -> bool) {
-    let refused = over(Careless { held: Memory::default(), ignores }).claim::<String, String>(Scope::everything(), &holder("ann")).await;
+async fn claims_require_conditional_creation_and_replacement(#[case] ignores: fn(Option<&UpdateVersion>) -> bool) {
+    let refused = over(UnconditionalStore { memory: Memory::default(), ignores }).claim::<String, String>(Scope::everything(), &holder("ann")).await;
     assert_matches!(refused, Err(StateFailure::Unconditional { .. }));
 }
 
 #[tokio::test]
-async fn a_change_costs_its_own_size_and_one_read_whatever_stands() -> Result<(), StateFailure> {
+async fn each_change_appends_only_its_value_and_reads_once() -> Result<(), StateFailure> {
     let (memory, line) = (Memory::default(), Arc::new(Line::intact()));
-    let claim: Claim = over(memory.behind(&line)).claim(Scope::everything(), &holder("ann")).await?;
-    let mut calls = Vec::new();
-    for address in (0..64).chain([0]) {
+    let environment = over(memory.behind(&line));
+    let claim = environment.claim::<String, String>(Scope::everything(), &holder("ann")).await?;
+    let value = "x".repeat(256);
+    let write = async |address: usize| {
         let before = line.met();
-        claim.set(address.to_string(), Some("x".repeat(256))).await?;
-        calls.push(line.met() - before);
-    }
+        claim.set(address.to_string(), Some(value.clone())).await.map(|()| line.met() - before)
+    };
+    let calls = stream::iter((0..64).chain([0])).then(write).try_collect::<Vec<_>>().await?;
     assert_eq!(calls, [[2; 64].as_slice(), &[1]].concat(), "one write and one read each, and an equal value writes nothing");
-    let mut largest = 0;
-    for entry in memory.list(&Path::from("shop/production/claims")).await? {
-        largest = largest.max(memory.read(&entry).await?.map_or(0, |stored| stored.bytes.len()));
-    }
-    assert!((256..512).contains(&largest), "the largest entry holds {largest} bytes");
+    let sizes = stream::iter(memory.list(&environment.root.join("claims")).await?).then(async |path| memory.read(&path).await.map(|stored| stored.map_or(0, |entry| entry.bytes.len())));
+    let largest = sizes.try_fold(0_usize, async |largest, size| Ok(largest.max(size))).await?;
+    assert!((value.len()..value.len() * 2).contains(&largest), "the largest entry holds {largest} bytes");
     Ok(())
 }
 
-#[test]
-fn a_claim_whose_store_stops_answering_passes_its_fence_until_its_lease_is_over() -> Result<(), Box<dyn Error>> {
-    let answers = paused(async {
-        let opening = Arc::new(Line::intact());
-        drop(over(Memory::default().behind(&opening)).claim::<String, String>(Scope::everything(), &holder("ann")).await?);
-        let environment = over(Memory::default().behind(&Arc::new(Line::new(Fault::KilledBefore, opening.met()))));
-        let fence = environment.claim::<String, String>(Scope::everything(), &holder("ann")).await?.fence();
-        let young = fence().await;
-        sleep(environment.lease).await;
-        Ok::<_, StateFailure>((young, fence().await))
-    })??;
-    assert_matches!(answers, (Ok(()), Err(StateFailure::Ended { .. })));
+// --- [RECOVERY]
+
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_store_allows_fenced_requests_until_lease_expiry() -> Result<(), StateFailure> {
+    let opening = Arc::new(Line::intact());
+    drop(over(Memory::default().behind(&opening)).claim::<String, String>(Scope::everything(), &holder("ann")).await?);
+    let environment = over(Memory::default().behind(&Arc::new(Line::new(Fault::KilledBefore, opening.met()))));
+    let fence = environment.claim::<String, String>(Scope::everything(), &holder("ann")).await?.fence();
+    let before_expiry = fence().await;
+    sleep(environment.lease).await;
+    assert_matches!((before_expiry, fence().await), (Ok(()), Err(StateFailure::Ended { .. })));
     Ok(())
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn retrying_a_claim_recovers_every_atomic_update(#[values(Fault::Unsent, Fault::Unanswered, Fault::Dropped)] fault: Fault) -> Result<(), Broken<StateFailure>> {
+    sweep(fault, 1, async |line| {
+        let memory = Memory::default();
+        let environment = over(memory.behind(line));
+        let claiming = async || {
+            sleep(environment.lease * 2).await;
+            environment.claim::<String, String>(Scope::everything(), &holder("ann")).await
+        };
+        let claim = line.repeated(claiming).await?;
+        for step in 1..=3 {
+            drop(line.once(write_pair(&claim, step)).await);
+        }
+        match line.repeated(async || claim.release().await).await {
+            Err(StateFailure::Ended { .. }) if fault == Fault::Dropped => Ok(()),
+            released => released,
+        }?;
+        drop(claim);
+        let recovered = over(memory);
+        sleep(recovered.lease * 2).await;
+        let next = recovered.claim::<String, String>(Scope::everything(), &holder("eve")).await?;
+        let state = next.state();
+        let [api, web] = ["api/", "web/"].map(|app| state.iter().filter_map(|(address, _)| address.strip_prefix(app)?.parse::<u32>().ok()).collect::<BTreeSet<_>>());
+        assert_eq!(api, web, "{line} atomic updates");
+        write_pair(&next, 0).await?;
+        next.release().await?;
+        assert_eq!(object_count(&recovered).await?, 2, "{line} head and checkpoint after release");
+        assert_eq!(api, BTreeSet::from([1, 2, 3]), "{line} recovered steps");
+        Ok(())
+    })
+    .await
+    .map(drop)
 }

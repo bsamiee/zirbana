@@ -1,7 +1,5 @@
-use core::fmt;
-use core::time::Duration;
-use std::collections::BTreeMap;
-use std::error::Report;
+use core::{fmt, time::Duration};
+use std::{collections::BTreeMap, error::Report};
 
 use bollard::models::{
     ContainerBlkioStatEntry, ContainerCpuUsage, ContainerInspectResponse, ContainerNetworkStats, ContainerStateStatusEnum, ContainerStatsResponse, ContainerThrottlingData, HealthStatusEnum,
@@ -17,8 +15,12 @@ use tokio::time::{Instant, sleep, sleep_until};
 use zirbana_machine::facts;
 
 use crate::client::{Docker, within};
-use crate::containers::instant;
-use crate::errors::DockerError;
+use crate::{containers::instant, errors::DockerError};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+#[cfg(feature = "opentelemetry")]
+mod metrics;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -28,6 +30,19 @@ pub struct ContainerUsage {
     pub container: Result<ContainerState, DockerError>,
     #[serde(serialize_with = "facts::outcome")]
     pub sample: Result<Option<Measurements>, DockerError>,
+}
+
+impl fmt::Display for ContainerUsage {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.container {
+            Ok(container) => write!(out, "{container}"),
+            Err(error) => writeln!(out, "  Container inspection failed: {}", Report::new(error)),
+        }?;
+        match &self.sample {
+            Ok(sample) => sample.iter().try_for_each(|sample| write!(out, "{sample}")),
+            Err(error) => writeln!(out, "  Container sample failed: {}", Report::new(error)),
+        }
+    }
 }
 
 // --- [STATE]
@@ -73,6 +88,26 @@ impl ContainerState {
             task_limit: limit(host.pids_limit),
             network_mode: host.network_mode,
         })
+    }
+}
+
+impl fmt::Display for ContainerState {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let status = self.status;
+        let facts = [
+            Some(self.finished.or(self.started).map_or_else(|| status.to_string(), |since| format!("{status} since {since}"))),
+            self.exit_code.map(|code| format!("exit code {code}")),
+            self.oom_killed.filter(|killed| *killed).map(|_| "out of memory kill".to_owned()),
+            self.start_error.as_ref().map(|error| format!("start failed: {error}")),
+            self.health.map(|health| health.to_string()),
+            self.failing_streak.map(|count| format!("failed checks {count}")),
+            self.restarts.map(|count| format!("restarts {count}")),
+            self.network_mode.as_ref().map(|mode| format!("network {mode}")),
+            self.cpu_limit.map(|cpus| format!("limit {cpus} CPUs")),
+            self.memory_limit_bytes.map(|bytes| format!("limit {}", ByteSize(bytes))),
+            self.task_limit.map(|tasks| format!("limit {tasks} tasks")),
+        ];
+        line(out, "Container", facts)
     }
 }
 
@@ -132,8 +167,8 @@ impl Measurements {
                 minor_faults: count("pgfault").zip(major_faults).and_then(|(faults, major)| faults.checked_sub(major)),
                 major_faults,
                 tasks: frame.pids_stats.and_then(|counts| counts.current),
-                networks: frame.networks.filter(|_| owns_network).map(|networks| networks.into_iter().map(|(name, io)| (name, counted(io))).collect()),
-                disk_bytes: frame.blkio_stats.and_then(|disks| disks.io_service_bytes_recursive).map(|rows| rows.into_iter().filter_map(transfer).collect()),
+                networks: frame.networks.filter(|_| owns_network).map(|networks| networks.into_iter().map(|(name, io)| (name, network_byte_counts(io))).collect()),
+                disk_bytes: frame.blkio_stats.and_then(|disks| disks.io_service_bytes_recursive).map(|rows| rows.into_iter().filter_map(block_io_transfer).collect()),
             }
         }))
     }
@@ -153,6 +188,28 @@ impl Cores {
     }
 }
 
+impl fmt::Display for Measurements {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let spent = |mode: &str, nanos: Option<u64>| nanos.map(|nanos| format!("{mode} {:.1?}", Duration::from_nanos(nanos)));
+        let size = |subject: &str, bytes: Option<u64>| bytes.map(|bytes| format!("{subject} {}", ByteSize(bytes)));
+        let throttled = |data: &ContainerThrottlingData| Some(format!("throttled {} of {} periods for {:.1?}", data.throttled_periods?, data.periods?, Duration::from_nanos(data.throttled_time?)));
+        let processor = [
+            self.cores.map(|cores| format!("{:.2} cores", cores.total)),
+            spent("user", self.cpu.usage_in_usermode),
+            spent("system", self.cpu.usage_in_kernelmode),
+            self.online_cpus.map(|count| format!("online CPUs {count}")),
+            self.throttling.as_ref().and_then(throttled),
+        ];
+        let memory =
+            [size("used", self.memory_bytes), size("working set", self.working_set_bytes), size("anonymous", self.rss_bytes), self.memory_limit_hits.map(|count| format!("limit hits {count}"))];
+        line(out, "Sample", [Some(self.time.to_string()), self.tasks.map(|count| format!("tasks {count}"))])?;
+        line(out, "CPU", processor)?;
+        line(out, "Memory", memory)?;
+        self.networks.iter().flatten().try_for_each(|(name, io)| line(out, "Network", [Some(name.clone()), size("received", io.rx_bytes), size("transmitted", io.tx_bytes)]))?;
+        self.disk_bytes.iter().flatten().try_for_each(|row| line(out, "Disk", [device_number(row), size(row.op.as_deref().unwrap_or_default(), row.value)]))
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [SAMPLING]
@@ -164,7 +221,7 @@ impl Docker {
         sleep_until(due).await;
         let next = Instant::now() + every;
         let usage = self.statistics(id, previous.as_ref(), next).await;
-        let latest = usage.sample.as_ref().ok().cloned().flatten().or(previous);
+        let latest = usage.sample.as_ref().ok().and_then(Option::as_ref).cloned().or(previous);
         Some((usage, (next, latest)))
     }
 
@@ -209,75 +266,19 @@ fn cpu_limit(host: &HostConfig) -> Option<f64> {
     limits.into_iter().flatten().min_by(f64::total_cmp)
 }
 
-fn counted(io: ContainerNetworkStats) -> ContainerNetworkStats { ContainerNetworkStats { rx_errors: None, tx_errors: None, ..io } }
+fn network_byte_counts(io: ContainerNetworkStats) -> ContainerNetworkStats { ContainerNetworkStats { rx_errors: None, tx_errors: None, ..io } }
 
-fn transfer(row: ContainerBlkioStatEntry) -> Option<ContainerBlkioStatEntry> {
+fn block_io_transfer(row: ContainerBlkioStatEntry) -> Option<ContainerBlkioStatEntry> {
     let direction = row.op?.to_ascii_lowercase();
     matches!(direction.as_str(), "read" | "write").then_some(ContainerBlkioStatEntry { op: Some(direction), ..row })
 }
 
-pub(crate) fn device(row: &ContainerBlkioStatEntry) -> Option<String> { Some(format!("{}:{}", row.major?, row.minor?)) }
-
-// --- [PRESENTATION]
-
-impl fmt::Display for ContainerUsage {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.container {
-            Ok(container) => write!(out, "{container}"),
-            Err(error) => writeln!(out, "  Container inspection failed: {}", Report::new(error)),
-        }?;
-        match &self.sample {
-            Ok(sample) => sample.iter().try_for_each(|sample| write!(out, "{sample}")),
-            Err(error) => writeln!(out, "  Container sample failed: {}", Report::new(error)),
-        }
-    }
-}
-
-impl fmt::Display for ContainerState {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let status = self.status;
-        let facts = [
-            Some(self.finished.or(self.started).map_or_else(|| status.to_string(), |since| format!("{status} since {since}"))),
-            self.exit_code.map(|code| format!("exit code {code}")),
-            self.oom_killed.filter(|killed| *killed).map(|_| "out of memory kill".to_owned()),
-            self.start_error.as_ref().map(|error| format!("start failed: {error}")),
-            self.health.map(|health| health.to_string()),
-            self.failing_streak.map(|count| format!("failed checks {count}")),
-            self.restarts.map(|count| format!("restarts {count}")),
-            self.network_mode.as_ref().map(|mode| format!("network {mode}")),
-            self.cpu_limit.map(|cpus| format!("limit {cpus} CPUs")),
-            self.memory_limit_bytes.map(|bytes| format!("limit {}", ByteSize(bytes))),
-            self.task_limit.map(|tasks| format!("limit {tasks} tasks")),
-        ];
-        line(out, "Container", facts)
-    }
-}
-
-impl fmt::Display for Measurements {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let spent = |mode: &str, nanos: Option<u64>| nanos.map(|nanos| format!("{mode} {:.1?}", Duration::from_nanos(nanos)));
-        let size = |subject: &str, bytes: Option<u64>| bytes.map(|bytes| format!("{subject} {}", ByteSize(bytes)));
-        let throttled = |data: &ContainerThrottlingData| Some(format!("throttled {} of {} periods for {:.1?}", data.throttled_periods?, data.periods?, Duration::from_nanos(data.throttled_time?)));
-        let processor = [
-            self.cores.map(|cores| format!("{:.2} cores", cores.total)),
-            spent("user", self.cpu.usage_in_usermode),
-            spent("system", self.cpu.usage_in_kernelmode),
-            self.online_cpus.map(|count| format!("online CPUs {count}")),
-            self.throttling.as_ref().and_then(throttled),
-        ];
-        let memory =
-            [size("used", self.memory_bytes), size("working set", self.working_set_bytes), size("anonymous", self.rss_bytes), self.memory_limit_hits.map(|count| format!("limit hits {count}"))];
-        line(out, "Sample", [Some(self.time.to_string()), self.tasks.map(|count| format!("tasks {count}"))])?;
-        line(out, "CPU", processor)?;
-        line(out, "Memory", memory)?;
-        self.networks.iter().flatten().try_for_each(|(name, io)| line(out, "Network", [Some(name.clone()), size("received", io.rx_bytes), size("transmitted", io.tx_bytes)]))?;
-        self.disk_bytes.iter().flatten().try_for_each(|row| line(out, "Disk", [device(row), size(row.op.as_deref().unwrap_or_default(), row.value)]))
-    }
-}
+fn device_number(row: &ContainerBlkioStatEntry) -> Option<String> { Some(format!("{}:{}", row.major?, row.minor?)) }
 
 fn line(out: &mut fmt::Formatter<'_>, subject: &str, facts: impl IntoIterator<Item = Option<String>>) -> fmt::Result {
-    match facts.into_iter().flatten().collect::<Vec<_>>().as_slice() {
-        [] => Ok(()),
-        stated => writeln!(out, "  {subject} {}", stated.iter().format(" · ")),
+    let mut facts = facts.into_iter().flatten().peekable();
+    match facts.peek() {
+        None => Ok(()),
+        Some(_) => writeln!(out, "  {subject} {}", facts.format(" · ")),
     }
 }

@@ -6,8 +6,7 @@ use std::error::Report;
 
 use async_trait::async_trait;
 use itertools::Itertools;
-use jiff::Timestamp;
-use jiff::civil::Date;
+use jiff::{Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use zirbana_accounts::{Owner, Provider, ProviderError};
@@ -52,6 +51,15 @@ pub struct Statement {
     pub warnings: Vec<String>,
 }
 
+impl Statement {
+    pub fn new(provider: Provider, billing_account_id: Option<String>, billing_period: Range<Date>, charges: impl IntoIterator<Item = Result<Charge, ProviderError>>) -> Self {
+        let (charges, failures): (Vec<Charge>, Vec<_>) = charges.into_iter().filter_ok(|charge| billing_period.contains(&charge.period_start)).partition_result();
+        let charges = charges.into_iter().sorted_by_key(|charge| charge.period_start).collect();
+        let warnings = failures.into_iter().map(|failure| Report::new(failure).to_string()).collect();
+        Self { provider, billing_account_id, billing_period, charges, warnings, .. }
+    }
+}
+
 impl fmt::Display for Statement {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(out, "{}", self.provider)?;
@@ -60,26 +68,26 @@ impl fmt::Display for Statement {
         writeln!(out)?;
         self.balances.iter().try_for_each(|balance| writeln!(out, "    {balance}"))?;
         #[cfg(feature = "hostinger")]
-        self.subscriptions.iter().try_for_each(|held| {
-            let currency = held.currency_code.as_ref().map_or_default(|code| format!(" {code}"));
-            let texts = [&held.name, &held.status].map(|text| text.clone().filter(|text| !text.is_empty()));
-            let amounts = [("total", held.total_price), ("renewal", held.renewal_price)].map(|(name, amount)| amount.map(|amount| format!("{name} {amount}{currency}")));
-            let dates = [("next charge", held.next_billing_at), ("ends", held.expires_at)].map(|(name, at)| at.map(|at| format!("{name} {at}")));
-            let renewal = held.is_auto_renewed.map(|renews| if renews { "auto-renew" } else { "no auto-renew" }.to_owned());
-            writeln!(out, "    subscription · {}", iter::once(Some(held.id.clone())).chain(texts).chain(amounts).chain(dates).chain([renewal]).flatten().format(" · "))
+        self.subscriptions.iter().try_for_each(|subscription| {
+            let currency = subscription.currency_code.as_ref().map_or_default(|code| format!(" {code}"));
+            let texts = [&subscription.name, &subscription.status].map(|text| text.clone().filter(|text| !text.is_empty()));
+            let amounts = [("total", subscription.total_price), ("renewal", subscription.renewal_price)].map(|(name, amount)| amount.map(|amount| format!("{name} {amount}{currency}")));
+            let dates = [("next charge", subscription.next_billing_at), ("ends", subscription.expires_at)].map(|(name, at)| at.map(|at| format!("{name} {at}")));
+            let renewal = subscription.is_auto_renewed.map(|renews| if renews { "auto-renew" } else { "no auto-renew" }.to_owned());
+            writeln!(out, "    subscription · {}", iter::once(Some(subscription.id.clone())).chain(texts).chain(amounts).chain(dates).chain([renewal]).flatten().format(" · "))
         })?;
         self.charges.iter().try_for_each(|charge| writeln!(out, "    {charge}"))?;
         self.warnings.iter().try_for_each(|warning| writeln!(out, "    Unknown · {warning}"))
     }
 }
 
-impl Statement {
-    pub fn new(provider: Provider, billing_account_id: Option<String>, billing_period: Range<Date>, charges: impl IntoIterator<Item = Result<Charge, ProviderError>>) -> Self {
-        let (charges, failures): (Vec<Charge>, Vec<_>) = charges.into_iter().filter_ok(|charge| billing_period.contains(&charge.period_start)).partition_result();
-        let charges = charges.into_iter().sorted_by_key(|charge| charge.period_start).collect();
-        let warnings = failures.into_iter().map(|failure| Report::new(failure).to_string()).collect();
-        Self { provider, billing_account_id, billing_period, charges, warnings, .. }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+pub enum ChargeCategory {
+    Usage,
+    Purchase,
+    Tax,
+    Credit,
+    Adjustment,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,15 +126,6 @@ impl fmt::Display for Charge {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-pub enum ChargeCategory {
-    Usage,
-    Purchase,
-    Tax,
-    Credit,
-    Adjustment,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 #[display("balance · {name} {amount} {billing_currency} · reported {reported}")]
@@ -151,7 +150,7 @@ pub struct ProjectBilling {
 #[async_trait]
 impl Billing for Client {
     async fn statement(&self, period: Range<Date>, _: Timestamp) -> Result<Statement, ProviderError> {
-        let unlisted = Provider::Hostinger.refuse("the charges of the period", Refusal::Unsupported("Hostinger reports what each subscription costs, not what was charged"));
-        Ok(Statement { subscriptions: self.subscriptions().await?, ..Statement::new(Provider::Hostinger, None, period, [Err(unlisted)]) })
+        let unavailable = Provider::Hostinger.refuse("the charges of the period", Refusal::Unsupported("Hostinger reports what each subscription costs, not what was charged"));
+        Ok(Statement { subscriptions: self.subscriptions().await?, ..Statement::new(Provider::Hostinger, None, period, [Err(unavailable)]) })
     }
 }

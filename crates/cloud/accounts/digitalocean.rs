@@ -3,9 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use derive_more::Deref;
-use futures::future::OptionFuture;
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream, stream::BoxStream};
 use itertools::Itertools;
 use reqwest::{Method, StatusCode};
 use serde::de::{DeserializeOwned, Error};
@@ -78,10 +76,12 @@ impl Client {
     }
 }
 
+// --- [ACCOUNTS]
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Account {
     pub status: String,
-    team: Option<TeamAnswer>,
+    team: Option<TeamReference>,
 }
 
 impl Account {
@@ -90,17 +90,17 @@ impl Account {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct TeamAnswer {
+struct TeamReference {
     uuid: Option<String>,
 }
 
-// --- [ANSWERS]
+// --- [RESPONSES]
 
 #[derive(Debug, Deserialize)]
 pub struct Answer<T> {
     #[serde(default)]
     links: Links,
-    #[serde(flatten, deserialize_with = "sole", bound(deserialize = "T: DeserializeOwned"))]
+    #[serde(flatten, deserialize_with = "decode_item", bound(deserialize = "T: DeserializeOwned"))]
     pub item: T,
 }
 
@@ -223,14 +223,14 @@ pub fn marked<'tag>(tags: impl IntoIterator<Item = &'tag String>) -> Option<Owne
     marks.min_by_key(Owner::is_nobody)
 }
 
-fn sole<'wire, D, T>(answer: D) -> Result<T, D::Error>
+fn decode_item<'wire, D, T>(response: D) -> Result<T, D::Error>
 where
     D: Deserializer<'wire>,
     T: DeserializeOwned,
 {
-    let fields = Map::<String, Value>::deserialize(answer)?;
+    let fields = Map::<String, Value>::deserialize(response)?;
     let is_listing = fields.values().any(Value::is_array);
-    let stated = fields.into_iter().filter(|(name, field)| name != "meta" && field.is_array() == is_listing).exactly_one();
-    let (name, field) = stated.map_err(|rest| Error::custom(format_args!("it holds {} values", rest.count())))?;
+    let (name, field) =
+        fields.into_iter().filter(|(name, field)| name != "meta" && field.is_array() == is_listing).exactly_one().map_err(|rest| Error::custom(format_args!("it holds {} values", rest.count())))?;
     serde_path_to_error::deserialize(field).map_err(|error| Error::custom(format_args!("{name}.{error}")))
 }

@@ -9,15 +9,15 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::Team;
-use zirbana_accounts::{CONCURRENT_READS, Discovery, Observation, Operation, Owner, ProviderError, Refusal, Resource, Standing, Submission, Supplier, Writes, present};
+use zirbana_accounts::{CONCURRENT_READS, Discovery, MutationBatch, Observation, Operation, Owner, ProviderError, Refusal, Resource, Standing, Submission, Supplier, present};
 
-use super::{PROVIDER, next_hop};
-use crate::resources::{Forwarder, IpForwarding, NextHop, Route, RouteTable, Routing, Subnet};
+use super::{PROVIDER, next_hop_from_urn};
+use crate::resources::{IpForwarding, IpForwardingRequest, NextHop, Route, RouteTable, RouteTableRequest, Subnet};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct Native {
+struct RouteResponse {
     id: String,
     destination_cidr: IpNet,
     target_urns: Vec<String>,
@@ -36,19 +36,19 @@ impl Supplier<RouteTable> for Team {
         tables.try_buffered(CONCURRENT_READS).boxed()
     }
 
-    async fn recover(&self, wanted: &Routing<'_>, owner: Uuid) -> Result<Option<Observation<RouteTable>>, ProviderError> {
+    async fn recover(&self, wanted: &RouteTableRequest<'_>, owner: Uuid) -> Result<Option<Observation<RouteTable>>, ProviderError> {
         let found = table(self, wanted.network, wanted.subnet, Some((owner, wanted))).await?;
         Ok(Some(found).filter(|found| found.owner.is_some() || RouteTable::compare(found, wanted, PROVIDER) == Standing::Settled))
     }
 
-    async fn create(&self, wanted: Routing<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(&self, wanted: RouteTableRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let found = table(self, wanted.network, wanted.subnet, Some((owner, &wanted))).await?;
         Supplier::<RouteTable>::apply(self, &found, &wanted, owner).await.map(|operation| Submission::new(wanted.subnet, operation))
     }
 
     fn marks(&self) -> bool { false }
 
-    async fn apply(&self, found: &Observation<RouteTable>, wanted: &Routing<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(&self, found: &Observation<RouteTable>, wanted: &RouteTableRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let table = &found.observed;
         let path = ["vpcs", wanted.network, "subnets", wanted.subnet, "routes"];
         let writes = wanted.routes.iter().map(async |(destination, hop)| {
@@ -68,21 +68,21 @@ impl Supplier<RouteTable> for Team {
             }
             .map(|()| None)
         });
-        Writes::default().then(writes).await.map(|sent| sent.operation)
+        MutationBatch::default().then(writes).await.map(|sent| sent.operation)
     }
 
     async fn delete(&self, found: &Observation<RouteTable>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let owned = found.observed.routes.iter().filter(|route| route.owned);
         let withdrawn = owned.map(async |route| self.client.delete(["vpcs", &found.observed.network, "subnets", &found.identity.id, "routes", &route.id]).await.map(|()| None));
-        Writes::default().then(withdrawn).await.map(|sent| sent.operation)
+        MutationBatch::default().then(withdrawn).await.map(|sent| sent.operation)
     }
 }
 
-async fn table(team: &Team, network: &str, subnet: &str, asked: Option<(Uuid, &Routing<'_>)>) -> Result<Observation<RouteTable>, ProviderError> {
-    let read = |Native { id, destination_cidr: destination, target_urns, modifiable }: Native| {
+async fn table(team: &Team, network: &str, subnet: &str, asked: Option<(Uuid, &RouteTableRequest<'_>)>) -> Result<Observation<RouteTable>, ProviderError> {
+    let read = |RouteResponse { id, destination_cidr: destination, target_urns, modifiable }: RouteResponse| {
         let is_own = modifiable == Some(true);
         let owned = is_own && asked.is_some_and(|(_, wanted)| wanted.routes.contains_key(&destination));
-        let route = Route { destination, id, next_hop: target_urns.iter().exactly_one().ok().and_then(|urn| next_hop(urn)), owned, ready: true };
+        let route = Route { destination, id, next_hop: target_urns.iter().exactly_one().ok().and_then(|urn| next_hop_from_urn(urn)), owned, ready: true };
         if is_own { Either::Left(route) } else { Either::Right(route) }
     };
     let natives = present(team.client.list(["vpcs", network, "subnets", subnet, "routes"], []).await)?.unwrap_or_default();
@@ -95,7 +95,7 @@ async fn table(team: &Team, network: &str, subnet: &str, asked: Option<(Uuid, &R
 impl Supplier<IpForwarding> for Team {
     fn list(&self) -> Discovery<'_, IpForwarding> { stream::empty().boxed() }
 
-    async fn recover(&self, Forwarder { network, machine, .. }: &Forwarder<'_>, _: Uuid) -> Result<Option<Observation<IpForwarding>>, ProviderError> {
+    async fn recover(&self, IpForwardingRequest { network, machine, .. }: &IpForwardingRequest<'_>, _: Uuid) -> Result<Option<Observation<IpForwarding>>, ProviderError> {
         let id = &machine.identity.id;
         let forwarding = IpForwarding { network: (*network).to_owned(), enabled: true, next_hops: BTreeSet::from([NextHop::Machine(id.clone())]) };
         Ok(Some(Observation::new(id, &machine.identity.immutable, None, true, forwarding)))

@@ -1,14 +1,16 @@
 #![feature(default_field_values)]
 
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod ecosystems;
+mod image;
+mod source;
+
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
 
 use tokio::process::Command;
-
-mod definition;
-mod ecosystems;
-mod source;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

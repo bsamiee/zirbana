@@ -8,8 +8,7 @@ use uuid::Uuid;
 #[cfg(feature = "postgres")]
 use zirbana_postgres::errors::Cause;
 
-use crate::job::Lease;
-use crate::workflow::OperationKind;
+use crate::{job::Lease, workflow::OperationKind};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -91,12 +90,19 @@ impl JobsError {
             Self::Store { code, .. } => Some(*code),
             #[cfg(feature = "postgres")]
             Self::Schema { source, .. } => Some(source.query().map_or(ErrorCode::Refused, ErrorCode::from)),
-            _ => None,
+            #[cfg(feature = "postgres")]
+            Self::CommitUnknown { .. } => None,
+            Self::WorkerStopped { .. } | Self::IncompleteShutdown { .. } => None,
         }
     }
 
     #[must_use]
     pub fn is_transient(&self) -> bool { self.code() == Some(ErrorCode::Unavailable) }
+}
+
+#[cfg(feature = "postgres")]
+impl From<sqlx::Error> for JobsError {
+    fn from(cause: sqlx::Error) -> Self { Self::Store { code: ErrorCode::from(&cause), cause: Arc::new(cause) } }
 }
 
 impl From<serde_json::Error> for JobsError {

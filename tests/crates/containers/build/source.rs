@@ -1,6 +1,5 @@
 use core::error::Error;
-use std::io;
-use std::path::PathBuf;
+use std::{io, path::PathBuf};
 
 use rstest::rstest;
 use tempfile::TempDir;
@@ -44,9 +43,9 @@ git checkout -q main; echo main > apps/web/index.js; git commit -qam main";
 
 const JUJUTSU: &str = "rm -r .git; jj git init --no-colocate";
 
-const HELD: &str = "find . -path ./.jj -prune -o -type f -exec cksum {} + | sort";
+const CHECKSUMS: &str = "find . -path ./.jj -prune -o -type f -exec cksum {} + | sort";
 
-const ADDED: &str = r#"project=$1 paths=$2
+const GIT_TREE: &str = r#"project=$1 paths=$2
 cp -a . ../added; cd ../added; [ -d .git ] || git init -q
 export GIT_ALTERNATE_OBJECT_DIRECTORIES=$(find "$PWD/.git" -name objects | paste -sd: -)
 git -c filter.lfs.clean=cat add -A
@@ -64,7 +63,7 @@ async fn checkout(changes: &[&str]) -> io::Result<(TempDir, PathBuf)> {
     Ok((home, folder))
 }
 
-async fn taken(working: &WorkingTree, paths: &[&str]) -> Result<String, SourceError> {
+async fn captured_paths(working: &WorkingTree, paths: &[&str]) -> Result<String, SourceError> {
     let snapshot = working.scope(paths.iter().map(PathBuf::from).collect()).await?;
     Ok(shell(snapshot.repository(), r#"git ls-tree -r "$1""#, &[&snapshot.tree().to_string()]).await?)
 }
@@ -86,11 +85,11 @@ async fn taken(working: &WorkingTree, paths: &[&str]) -> Result<String, SourceEr
 #[tokio::test]
 async fn a_snapshot_is_what_git_adds_in_a_copy_and_the_checkout_stays_as_it_was(#[case] changes: &[&str], #[case] project: &str, #[case] paths: &[&str]) -> Result<(), Box<dyn Error>> {
     let (_home, folder) = checkout(changes).await?;
-    let (held, added) = (shell(&folder, HELD, &[]).await?, shell(&folder, ADDED, &[project, &paths.join(" ")]).await?);
+    let (held, added) = (shell(&folder, CHECKSUMS, &[]).await?, shell(&folder, GIT_TREE, &[project, &paths.join(" ")]).await?);
     let working = WorkingTree::read(&folder.join(project)).await?;
-    assert_eq!(shell(&folder, HELD, &[]).await?, held, "the files of the checkout and of its repository");
+    assert_eq!(shell(&folder, CHECKSUMS, &[]).await?, held, "the files of the checkout and of its repository");
     shell(&folder, "rm -r apps", &[]).await?;
-    assert_eq!(taken(&working, paths).await?, added, "{paths:?} of `{project}`, whatever changes after the reading");
+    assert_eq!(captured_paths(&working, paths).await?, added, "{paths:?} of `{project}`, whatever changes after the reading");
     Ok(())
 }
 
@@ -119,11 +118,11 @@ async fn paths_no_builder_can_take_are_refused_by_name_and_those_beside_them_are
 ) -> Result<(), Box<dyn Error>> {
     let (_home, folder) = checkout(changes).await?;
     let working = WorkingTree::read(&folder.join("apps")).await?;
-    let refused = match taken(&working, asked).await {
+    let refused = match captured_paths(&working, asked).await {
         Err(SourceError::Refused { paths }) => paths.into_iter().map(|(path, reason)| (path.to_string(), reason)).collect::<Vec<_>>(),
         other => return Err(format!("{other:?}").into()),
     };
     assert_eq!(refused, refusals.iter().map(|&(path, reason)| (path.to_owned(), reason)).collect::<Vec<_>>());
-    assert_eq!(taken(&working, &["api"]).await?.lines().count(), 1, "the file of `api`, beside {refusals:?}");
+    assert_eq!(captured_paths(&working, &["api"]).await?.lines().count(), 1, "the file of `api`, beside {refusals:?}");
     Ok(())
 }

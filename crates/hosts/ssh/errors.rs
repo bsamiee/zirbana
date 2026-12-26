@@ -1,12 +1,8 @@
-use core::net::SocketAddr;
-use core::num::NonZero;
-use std::io;
-use std::path::PathBuf;
-use std::sync::Arc;
+use core::{net::SocketAddr, num::NonZero};
+use std::io::{self, ErrorKind};
+use std::{path::PathBuf, sync::Arc};
 
-use russh::client::RemoteDisconnectInfo;
-use russh::keys::ssh_key::Fingerprint;
-use russh::{ChannelOpenFailure, Disconnect};
+use russh::{ChannelOpenFailure, Disconnect, client::RemoteDisconnectInfo, keys::ssh_key::Fingerprint};
 use zirbana_terminal::TerminalError;
 use zirbana_terminal::process::{CommandError, is_closed};
 
@@ -121,7 +117,6 @@ impl SshError {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn transport_loss(source: &russh::Error) -> bool {
-    use io::ErrorKind;
     match source {
         russh::Error::Disconnect | russh::Error::SendError | russh::Error::KeepaliveTimeout | russh::Error::Elapsed(_) => true,
         russh::Error::IO(source) =>

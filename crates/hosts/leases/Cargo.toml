@@ -42,7 +42,6 @@ zirbana-filesystem = { workspace = true, features = ["async-locks"] }
 
 [dev-dependencies]
 proptest.workspace = true
-rstest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 zirbana-faults.workspace = true

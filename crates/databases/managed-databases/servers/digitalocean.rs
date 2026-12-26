@@ -2,31 +2,28 @@ use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::prelude::BASE64_STANDARD;
 use bytesize::{GB, MIB};
 use futures::future::OptionFuture;
 use jiff::Timestamp;
 use reqwest::Method;
-use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{self, Answer, Team, marked, owner_tag};
-use zirbana_accounts::http::stated;
-use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Scope, Submission, Supplier};
+use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Scope, Submission, Supplier, http::stated};
 
-use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Software, Source, State, admitted};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Software, Source, State, access_rules};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 pub(crate) struct Cluster {
-    pub id: String,
+    pub(crate) id: String,
     name: String,
-    pub engine: String,
+    pub(crate) engine: String,
     version: Option<String>,
     size: Option<String>,
     num_nodes: Option<NonZero<u32>>,
@@ -35,7 +32,7 @@ pub(crate) struct Cluster {
     status: Option<String>,
     private_network_uuid: Option<String>,
     tags: Option<Vec<String>>,
-    rules: Option<Vec<Rule>>,
+    rules: Option<Vec<FirewallRule>>,
     connection: Option<Credentials>,
     private_connection: Option<Credentials>,
     standby_connection: Option<Credentials>,
@@ -43,10 +40,21 @@ pub(crate) struct Cluster {
 }
 
 #[derive(Deserialize)]
-struct Rule {
+struct FirewallRule {
     #[serde(rename = "type")]
     kind: String,
     value: String,
+}
+
+impl From<FirewallRule> for Source {
+    fn from(FirewallRule { kind, value }: FirewallRule) -> Self {
+        match kind.as_str() {
+            "ip_addr" => Self::parse_network(value),
+            "droplet" => Self::Machine(value),
+            "tag" => Self::Tag(value),
+            _ => Self::Other(format!("{kind}:{value}")),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -56,30 +64,19 @@ pub(crate) struct Credentials {
     ssl: Option<bool>,
     user: Option<String>,
     password: Option<SecretString>,
-    pub database: Option<String>,
-}
-
-impl From<Rule> for Source {
-    fn from(Rule { kind, value }: Rule) -> Self {
-        match kind.as_str() {
-            "ip_addr" => Self::network(value),
-            "droplet" => Self::Machine(value),
-            "tag" => Self::Tag(value),
-            _ => Self::Other(format!("{kind}:{value}")),
-        }
-    }
+    pub(crate) database: Option<String>,
 }
 
 impl Credentials {
     pub(crate) fn endpoint(&self, role: Role, private: bool) -> Option<Endpoint> {
-        let host = self.host.clone().filter(|host| !host.is_empty())?;
+        let host = self.host.as_ref().filter(|host| !host.is_empty())?.clone();
         let port = self.port.filter(|&port| port != 0)?;
         Some(Endpoint { host, port, role, private: Some(private), tls: self.ssl })
     }
 }
 
 #[derive(Deserialize)]
-struct Taken {
+struct BackupRecord {
     created_at: Timestamp,
     size_gigabytes: Option<Decimal>,
 }
@@ -99,11 +96,11 @@ impl Kind<Team> for Server {
 
     async fn observe(team: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let cluster = Provider::Digitalocean.decode::<Cluster>(native)?;
-        let trusted = match cluster.rules {
-            None => team.client.find::<Answer<Option<Vec<Rule>>>>(["databases", &cluster.id, "firewall"]).await?.map(|answer| answer.item.unwrap_or_default()),
+        let firewall = match cluster.rules {
+            None => team.client.find::<Answer<Option<Vec<FirewallRule>>>>(["databases", &cluster.id, "firewall"]).await?.map(|answer| answer.item.unwrap_or_default()),
             stated => stated,
         };
-        let sources = trusted.map(|rules| if rules.is_empty() { [Source::EVERYONE].into() } else { rules.into_iter().map(Source::from).collect() });
+        let sources = firewall.map(|rules| if rules.is_empty() { [Source::EVERYONE].into() } else { rules.into_iter().map(Source::from).collect() });
         let connections = [
             (&cluster.connection, Role::Primary, false),
             (&cluster.private_connection, Role::Primary, true),
@@ -112,11 +109,12 @@ impl Kind<Team> for Server {
         ];
         let endpoints = connections.into_iter().filter_map(|(access, role, private)| access.as_ref()?.endpoint(role, private)).collect();
         let storage_bytes = cluster.storage_size_mib.and_then(|mib| mib.checked_mul(MIB)).and_then(NonZero::new);
+        let ready = cluster.status.as_deref() == Some("online");
         let observed = Self {
             engine: [Engine::Postgres, Engine::Valkey].into_iter().find(|&known| slug(known) == cluster.engine).map_or(Software::Other(cluster.engine), Software::Known),
             version: cluster.version,
             capacity: cluster.size.map(|size| Capacity { size, nodes: cluster.num_nodes, storage_bytes }),
-            state: cluster.status.clone().map(State::Native),
+            state: cluster.status.map(State::Native),
             role: Role::Primary,
             network: cluster.private_network_uuid.filter(|network| !network.is_empty()),
             sources,
@@ -124,20 +122,20 @@ impl Kind<Team> for Server {
             ..
         };
         let (owner, location) = (marked(cluster.tags.iter().flatten()), Location { region: Some(cluster.region), zone: None });
-        Ok(Observation { name: Some(cluster.name), location, ..Observation::new(&cluster.id, &cluster.id, owner, cluster.status.as_deref() == Some("online"), observed) })
+        Ok(Observation { name: Some(cluster.name), location, ..Observation::new(&cluster.id, &cluster.id, owner, ready, observed) })
     }
 
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let Capacity { size, nodes, storage_bytes } = request.capacity;
-        let (version, copied) = match request.origin {
+        let (version, restore) = match request.origin {
             Origin::Empty { administrator: Some(login), .. } => Err(Provider::Digitalocean.refuse(&login.user, Refusal::Unsupported("DigitalOcean issues the administrator"))),
             Origin::Empty { version, .. } => Ok((version.map(str::to_owned), None)),
             Origin::Restored { server, point } => {
                 let source = Supplier::<Self>::find(team, Lookup::Id(server)).await?.ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::Absent));
-                source.map(|held| (held.observed.version.clone(), Some((held, point.timestamp()))))
+                source.map(|held| (held.observed.version.clone(), Some((held, point.timestamp_text()))))
             }
         }?;
-        let sources = request.sources.or_else(|| copied.as_ref()?.0.observed.sources.as_ref());
+        let sources = request.sources.or_else(|| restore.as_ref()?.0.observed.sources.as_ref());
         let body = json!({
             "name": request.name,
             "engine": slug(request.engine),
@@ -149,7 +147,7 @@ impl Kind<Team> for Server {
             "private_network_uuid": request.network.map(|network| &network.id),
             "rules": sources.map(rules).transpose()?,
             "tags": [owner_tag(owner)],
-            "backup_restore": copied.as_ref().map(|(held, at)| json!({ "database_name": held.name, "backup_created_at": at })),
+            "backup_restore": restore.as_ref().map(|(held, at)| json!({ "database_name": held.name, "backup_created_at": at })),
         });
         team.post(&["databases"], body).await
     }
@@ -158,7 +156,7 @@ impl Kind<Team> for Server {
         let (setting, body) = match change {
             Change::Resize(capacity) => {
                 let nodes = capacity.nodes.or_else(|| found.observed.capacity.as_ref()?.nodes);
-                let grown = capacity.growth(found.observed.capacity.as_ref()).map(|bytes| bytes.get().div_ceil(MIB));
+                let grown = capacity.increased_storage(found.observed.capacity.as_ref()).map(|bytes| bytes.get().div_ceil(MIB));
                 ("resize", json!({ "size": capacity.size, "num_nodes": nodes, "storage_size_mib": grown }))
             }
             Change::Admit(sources) => ("firewall", json!({ "rules": rules(sources)? })),
@@ -176,15 +174,18 @@ impl Access for Team {
         let cluster = found?.ok_or_else(|| Provider::Digitalocean.refuse(id, Refusal::Absent))?.item;
         let selected = if connection.endpoint.private == Some(true) { cluster.private_connection } else { cluster.connection };
         let Credentials { user, password, database, .. } = selected.ok_or_else(|| Provider::Digitalocean.refuse(id, Refusal::State("the selected connection is not available")))?;
-        let certificate =
-            issuer.transpose()?.map(|answer| STANDARD.decode(answer.item.certificate)).transpose().map_err(ProviderError::sdk(Provider::Digitalocean, "decode the cluster's authority"))?;
+        let certificate = issuer
+            .transpose()?
+            .map(|answer| base64::Engine::decode(&BASE64_STANDARD, answer.item.certificate))
+            .transpose()
+            .map_err(ProviderError::sdk(Provider::Digitalocean, "decode the cluster's authority"))?;
         let authority = certificate.map(String::from_utf8).transpose().map_err(ProviderError::sdk(Provider::Digitalocean, "decode the cluster's authority"))?;
         Ok(Connection { login: user.zip(password).map(|(user, password)| Login { user, password }), database, authority, ..connection })
     }
 
     async fn backups(&self, server: &str) -> Result<Vec<Backup>, ProviderError> {
-        let taken = self.client.list::<Taken>(["databases", server, "backups"], []).await?;
-        let backups = taken.into_iter().map(|Taken { created_at, size_gigabytes }| Backup {
+        let listed = self.client.list::<BackupRecord>(["databases", server, "backups"], []).await?;
+        let backups = listed.into_iter().map(|BackupRecord { created_at, size_gigabytes }| Backup {
             id: created_at.to_string(),
             created_at: Some(created_at),
             bytes: size_gigabytes.and_then(|size| (size * Decimal::from(GB)).to_u64()),
@@ -207,7 +208,11 @@ fn rules(sources: &BTreeSet<Source>) -> Result<Value, ProviderError> {
         Some(json!({ "type": kind, "value": value }))
     };
     (!sources.is_empty()).ok_or_else(|| Provider::Digitalocean.refuse("an empty set of sources", Refusal::Unsupported("a cluster without rules is open to every address")))?;
-    if sources.iter().eq([&Source::EVERYONE]) { Ok(json!([])) } else { admitted(sources, Provider::Digitalocean, "DigitalOcean admits networks, Droplets, tags, Kubernetes clusters and apps", rule) }
+    if sources.iter().eq([&Source::EVERYONE]) {
+        Ok(json!([]))
+    } else {
+        access_rules(sources, Provider::Digitalocean, "DigitalOcean admits networks, Droplets, tags, Kubernetes clusters and apps", rule)
+    }
 }
 
 pub(crate) const fn slug(engine: Engine) -> &'static str {

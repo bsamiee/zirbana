@@ -1,9 +1,4 @@
-mod saved;
-pub(crate) mod works;
-
-use core::iter;
-use core::num::NonZero;
-use core::str::FromStr;
+use core::{iter, num::NonZero, str::FromStr};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 
@@ -11,30 +6,22 @@ use itertools::{Either, Itertools};
 use nonempty_collections::{NEBTreeSet, NEVec};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Os, Platform};
-pub use saved::Executable;
 use schemars::JsonSchema;
 use secrecy::SecretString;
 use serde_with::DeserializeFromStr;
-use zirbana::app::App;
-use zirbana::app::source::Source;
-use zirbana::environment::Environment;
 use zirbana::errors::{InvalidValue, Refusal, Site, Subject};
-use zirbana::machine::Reach;
-use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::reference::{Address, Id, Kind, LOCAL, Origin, Segment};
 use zirbana::route::Ingress;
+use zirbana::{app::App, app::source::Source, environment::Environment};
+use zirbana::{machine::Reach, names::Name};
 use zirbana_placement::placement::{Intent, Placement, placed};
 use zirbana_placement::resources::{Resources, resolved};
-use zirbana_placement::scheduling::Evidence;
-use zirbana_placement::selection::Change;
 use zirbana_placement::services::{Instance, NativeNames, ServicePlacement};
-use zirbana_registry::platforms::linux_architectures;
-use zirbana_registry::{PinnedImage, platforms};
+use zirbana_placement::{scheduling::Evidence, selection::Change};
+use zirbana_registry::{PinnedImage, platforms, platforms::linux_architectures};
 use zirbana_state::records::{Fingerprint, Revision};
 
-use crate::accounts::requirements::Scope;
-use crate::application::image::Builds;
 use crate::apply::graph::{Assignment, Planning, Proposed};
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::disclosure::Kept;
@@ -45,9 +32,13 @@ use crate::operator::Operator;
 use crate::release::{Contents, Running};
 use crate::report::Plan;
 use crate::rollout::{Applied, Promotion};
-use crate::services::postgres::schemas::SchemaInputs;
-use crate::state::Snapshot;
-use crate::{DeploymentError, hosted};
+use crate::{DeploymentError, hosted, services::postgres::schemas::SchemaInputs, state::Snapshot};
+use crate::{accounts::requirements::Scope, application::image::Builds};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod executable;
+pub(crate) mod resources;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -234,7 +225,7 @@ async fn observe<'project>(
     let mut candidates = placement(document, named, &stored.as_ref().ok().map_or_default(Snapshot::native))?;
     let planner = Planner { operator, named, apps: chosen.clone(), restored, bound: run.parallel, review };
     let selected = candidates.dependencies.select(&planner.selecting(), &Evidence::default())?;
-    let concerns = |subject: &Subject| planner.is_whole() || works::concerns(&selected, false, named, subject);
+    let concerns = |subject: &Subject| planner.is_whole() || resources::includes_subject(&selected, false, named, subject);
     let (mut inventory, mut artifacts, Observed { machines, state, majors }) =
         planner.survey(&candidates, stored, missing.into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect()).await?;
     iter::zip(&mut candidates.resources.instances, majors).for_each(|(instance, major)| instance.placed.major = major);
@@ -376,9 +367,9 @@ impl<'project> Planner<'project> {
         let review = self.review;
         let evidence = plan.inventory().ok_or_else(|| DeploymentError::Unplanned { name: self.named.id.name().clone() })?;
         let key = state.key().or_else(|| review.saved()?.key.clone()).unwrap_or_else(Snapshot::fresh_key);
-        let works = works::read(&self, &placement, evidence, &artifacts, state, &key).await?;
+        let specifications = resources::specifications(&self, &placement, evidence, &artifacts, state, &key).await?;
         let (contents, selection) = (self.contents(&placement, &artifacts, state, &key)?, placement.selection.clone());
-        let assignment = Assignment { planner: self, placement, machines, works, contents };
+        let assignment = Assignment { planner: self, placement, machines, specifications, contents };
         let Proposed { graph, scope, refusals } = Planning::new(&assignment, evidence, state)?.proposed()?;
         let scope = if assignment.is_whole() && assignment.restored.is_some() { crate::rollback::scope(&graph) } else { scope };
         let basis = state.parts(&scope)?;
@@ -402,3 +393,7 @@ pub async fn inspect(run: &Run, document: &Document, environment: &Target, apps:
         }
     }
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use executable::Executable;

@@ -1,10 +1,9 @@
-"""What the generated builders return, and the calls that make it."""
+"""Declarations and source locations from generated builders."""
 
 from collections.abc import Mapping, Sequence
 import sys
-from types import SimpleNamespace
+from typing import Any, NamedTuple
 lazy import re
-lazy from typing import Any
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
@@ -15,10 +14,7 @@ class Declaration:
     __slots__ = ("_call", "_children", "_record", "_reference", "_tag")
 
     def __init__(self, record: Any, reference: str | None = None, tag: str | None = None, call: Any = None, children: Mapping[str, Any] = frozendict(), /) -> None:
-        """Hold a record, the address others refer to it by, and the parts that have an address of their own.
-
-        `call` is the code and instruction that called a builder, the builder's code, and the field of each of its parameters.
-        """
+        """Store the record, its address, tag, builder call and addressable children."""
         self._record = record
         self._reference = reference
         self._tag = tag
@@ -36,8 +32,13 @@ class Owned(Declaration):
     __slots__ = ()
 
 
-class Children(SimpleNamespace):
-    """The `field` whose rows get an address of their own, their `kind` and class, and the key of the `implied` one."""
+class Children(NamedTuple):
+    """Addressable rows of a declaration and their implicit key."""
+
+    field: str
+    kind: str
+    implied: str
+    made: type[Declaration]
 
 
 # --- [OPERATIONS] -----------------------------------------------------------------------
@@ -68,16 +69,14 @@ def _builder(made: type[Declaration], /) -> str:
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", made.__name__).lower()
 
 
-def _composed(builder: str, declarations: Sequence[object], one: Mapping[type[Declaration], str], many: Mapping[type[Declaration], str], /) -> dict[str, Any]:
-    held = {kind: [item for item in declarations if type(item) is kind] for kind in (*one, *many)}
-    match [item for item in declarations if type(item) not in held], [kind for kind in one if len(held[kind]) > 1]:
-        case [stranger, *_], _:
-            kinds = ", or ".join(", ".join(sorted(map(_builder, held))).rsplit(", ", 1))
-            raise TypeError(f"{builder}() takes {kinds} as its builder returns it, and was given {stranger!r}")
-        case _, [repeated, *_]:
-            raise TypeError(f"{builder}() takes one {_builder(repeated)}")
-        case _:
-            return {field: Owned(held[kind]) for kind, field in many.items() if held[kind]} | {field: item for kind, field in one.items() for item in held[kind]}
+def _composed(builder: str, declarations: Sequence[Declaration], one: Mapping[type[Declaration], str], many: Mapping[type[Declaration], str], /) -> dict[str, Declaration]:
+    groups = {kind: [item for item in declarations if type(item) is kind] for kind in (*one, *many)}
+    if (unknown := next((repr(item) for item in declarations if type(item) not in groups), None)) is not None:
+        kinds = ", or ".join(", ".join(sorted(map(_builder, groups))).rsplit(", ", 1))
+        raise TypeError(f"{builder}() takes {kinds} as its builder returns it, and was given {unknown}")
+    if repeated := next((kind for kind in one if len(groups[kind]) > 1), None):
+        raise TypeError(f"{builder}() takes one {_builder(repeated)}")
+    return {field: Owned(groups[kind]) for kind, field in many.items() if groups[kind]} | {field: item for kind, field in one.items() for item in groups[kind]}
 
 
 def build[Made: Declaration](
@@ -92,14 +91,12 @@ def build[Made: Declaration](
     reference: str | None = None,
     children: Children | None = None,
 ) -> Made:
-    """Return the declaration a builder states, without the options it was called without.
-
-    `one` and `many` hold the field for each kind of declaration it takes once or any number of. An `id` without a tag is its address.
-    """
+    """Omit absent options and group declarations by field. An untagged record uses its ID as its address."""
     builder, caller = sys._getframe(1).f_code, sys._getframe(2)
-    record = {field: value for field, value in stated.items() if value is not None} | _composed(builder.co_name, declarations, one, many)
-    address = reference or (record.get("id") if tag is None else None)
-    parts = {key: children.made(None, f"{address}/{children.kind}:{key}") for key in record.get(children.field) or (children.implied,)} if children else {}
+    fields = {field: value for field, value in stated.items() if value is not None}
+    record = fields | _composed(builder.co_name, declarations, one, many) if declarations else fields
+    address = reference or (fields.get("id") if tag is None else None)
+    parts = {key: children.made(None, f"{address}/{children.kind}:{key}") for key in fields.get(children.field) or (children.implied,)} if children else {}
     return made(record, address, tag, (caller.f_code, caller.f_lasti, builder, tuple(stated)), parts)
 
 

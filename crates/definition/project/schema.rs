@@ -1,5 +1,4 @@
-use schemars::Schema;
-use schemars::transform::Transform;
+use schemars::{Schema, transform::Transform};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -76,17 +75,20 @@ pub(crate) fn omit_null(schema: &mut Schema) {
         let is_null = |form: &Value| form.is_null() || form == "null" || form.get("type").is_some_and(|word| word == "null");
         property.retain(|keyword, value| keyword != "default" || !value.is_null());
         for keyword in ["type", "enum", "anyOf"] {
-            let Some(forms) = property.get_mut(keyword).and_then(Value::as_array_mut) else { continue };
-            forms.retain(|form| !is_null(form));
-            match (keyword, <[_; 1]>::try_from(core::mem::take(forms))) {
-                ("type", Ok([word])) => drop(property.insert(keyword.to_owned(), word)),
-                ("anyOf", Ok([Value::Object(only)])) => {
-                    property.remove(keyword);
-                    let stated = core::mem::replace(property, only);
-                    property.extend(stated);
+            let Some(Value::Array(forms)) = property.get_mut(keyword) else { continue };
+            forms.retain(|value| !is_null(value));
+            match (keyword, forms.as_mut_slice()) {
+                ("type", [word]) => {
+                    let word = core::mem::take(word);
+                    drop(property.insert(keyword.to_owned(), word));
                 }
-                (_, Ok(only)) => *forms = only.into(),
-                (_, Err(kept)) => *forms = kept,
+                ("anyOf", [Value::Object(subschema)]) => {
+                    let subschema = core::mem::take(subschema);
+                    property.remove(keyword);
+                    let outer = core::mem::replace(property, subschema);
+                    property.extend(outer);
+                }
+                _ => (),
             }
         }
     });

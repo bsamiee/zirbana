@@ -11,16 +11,16 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, write_error};
-use zirbana_accounts::ec2::{self, Native as _, filter, owner_tags};
-use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Refusal, Supplier, Writes, present};
+use zirbana_accounts::ec2::{self, Native, filter, owner_tags};
+use zirbana_accounts::{Discovery, MutationBatch, Observation, Operation, Owner, ProviderError, Refusal, Supplier, present};
 
 use super::routes::{destination, is_associated, is_exit, is_internet, is_main, route_at, write};
 use super::{PROVIDER, held_ranges, missing};
-use crate::resources::{Firewall, INTERNET, IngressRule, NativeRule, NextHop, Perimeter, Ports, Protocol};
+use crate::resources::{Firewall, FirewallRequest, INTERNET, IngressRule, NativeRule, NextHop, Ports, Protocol};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Boundary {
+struct VpcFirewall {
     id: String,
     tables: Vec<RouteTable>,
     subnets: Vec<Subnet>,
@@ -30,23 +30,23 @@ struct Boundary {
     group: SecurityGroup,
 }
 
-impl Boundary {
+impl VpcFirewall {
     fn attached(&self) -> Option<&InternetGateway> { self.gateways.iter().find(|gateway| !gateway.attachments().is_empty()) }
 
     fn acl(&self, subnet: &Subnet) -> Option<&NetworkAcl> { self.acls.iter().find(|acl| acl.associations().iter().any(|held| held.subnet_id() == subnet.subnet_id())) }
 
-    fn exit(&self, subnet: &str, internet: IpNet) -> Option<&RouteTable> {
+    fn internet_route_table(&self, subnet: &str, internet: IpNet) -> Option<&RouteTable> {
         let own = self.tables.iter().find(|table| is_associated(table, subnet));
         let is_diverted = |table: &&RouteTable| ec2::owner(table.tags()).is_some() && route_at(table, internet).is_some_and(|route| !is_internet(route));
         own.filter(|table| !is_diverted(table)).or_else(|| self.tables.iter().find(|table| is_main(table)))
     }
 
     fn covers(&self, subnet: &Subnet, prefix: IpNet, private: &BTreeSet<IpNet>) -> bool {
-        let route = || route_at(self.exit(subnet.subnet_id()?, internet(prefix))?, internet(prefix));
-        readdressed(subnet, private).is_none() && (private.contains(&prefix) || route().is_some_and(is_exit))
+        let route = || route_at(self.internet_route_table(subnet.subnet_id()?, internet(prefix))?, internet(prefix));
+        public_ip_assignment_change(subnet, private).is_none() && (private.contains(&prefix) || route().is_some_and(is_exit))
     }
 
-    fn observe(&self, asked: Option<(Uuid, &Perimeter<'_>)>) -> Observation<Firewall> {
+    fn observe(&self, asked: Option<(Uuid, &FirewallRequest<'_>)>) -> Observation<Firewall> {
         let (asked, wanted) = asked.unzip();
         let (private, stated) = wanted.map_or(const { (&BTreeSet::new(), &BTreeSet::new()) }, |wanted| (&wanted.private, &wanted.ingress));
         let rules = self.group.ip_permissions().iter().flat_map(|permission| rules(permission, &self.id)).collect_vec();
@@ -58,15 +58,15 @@ impl Boundary {
         let guards = ranges.iter().filter(|(_, range)| is_public(range)).filter_map(|(subnet, range)| Some((self.acl(subnet)?, range.addr().is_ipv4())));
         let denied = guards.unique_by(|(acl, is_ipv4)| (acl.network_acl_id(), *is_ipv4)).flat_map(|(acl, is_ipv4)| denials(acl, is_ipv4));
         let firewall = Firewall::new(owner, Some(subnets), rules.into_iter().chain(denied), stated.iter().map(|rule| (*rule, 0)));
-        let refused = wanted.and_then(|wanted| self.missing_exits(wanted).err()).map(|refused| refused.to_string());
+        let refused = wanted.and_then(|wanted| self.missing_internet_routes(wanted).err()).map(|refused| refused.to_string());
         Observation { failure: refused.or_else(|| firewall.obstacle(stated)), ..Observation::new(&self.network, &self.id, owner.map(Owner::Request), true, firewall) }
     }
 
-    fn missing_exits(&self, wanted: &Perimeter<'_>) -> Result<BTreeMap<(IpNet, Option<&str>), &RouteTable>, ProviderError> {
+    fn missing_internet_routes(&self, wanted: &FirewallRequest<'_>) -> Result<BTreeMap<(IpNet, Option<&str>), &RouteTable>, ProviderError> {
         let public = wanted.subnets.iter().filter(|(prefix, _)| !wanted.private.contains(*prefix));
         let exits = public.map(|(prefix, subnet)| {
             let internet = internet(*prefix);
-            let table = self.exit(subnet, internet).ok_or_else(|| missing(&self.network))?;
+            let table = self.internet_route_table(subnet, internet).ok_or_else(|| missing(&self.network))?;
             let route = route_at(table, internet);
             let is_led = route.is_some_and(is_exit);
             let is_open = is_led || is_managed(table) && route.is_none_or(|route| is_internet(route) || is_main(table) && route.state() == Some(&RouteState::Blackhole));
@@ -83,47 +83,47 @@ impl Boundary {
 impl Supplier<Firewall> for Account {
     fn list(&self) -> Discovery<'_, Firewall> {
         self.discover(|config| {
-            let read = stream::once(async move { boundaries(&Client::new(&config), None).await });
+            let read = stream::once(async move { vpc_firewalls(&Client::new(&config), None).await });
             read.map_ok(|held| stream::iter(held).map(|boundary| Ok::<_, ProviderError>(boundary.observe(None)))).try_flatten().boxed()
         })
     }
 
-    async fn recover(&self, wanted: &Perimeter<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
-        Ok(boundaries(&Client::new(self.config()), Some(wanted.network)).await?.first().map(|boundary| boundary.observe(Some((owner, wanted)))))
+    async fn recover(&self, wanted: &FirewallRequest<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
+        Ok(vpc_firewalls(&Client::new(self.config()), Some(wanted.network)).await?.first().map(|boundary| boundary.observe(Some((owner, wanted)))))
     }
 
     fn marks(&self) -> bool { false }
 
-    async fn apply(&self, found: &Observation<Firewall>, wanted: &Perimeter<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(&self, found: &Observation<Firewall>, wanted: &FirewallRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (owner, client) = (PROVIDER.owner(found)?, &self.writer(&found.location));
-        let boundary = boundaries(&Client::new(&self.at(&found.location)), Some(wanted.network)).await?.pop().ok_or_else(|| missing(wanted.network))?;
-        let (held, exits) = (boundary.observe(Some((owner, wanted))).observed, boundary.missing_exits(wanted)?);
+        let boundary = vpc_firewalls(&Client::new(&self.at(&found.location)), Some(wanted.network)).await?.pop().ok_or_else(|| missing(wanted.network))?;
+        let (held, exits) = (boundary.observe(Some((owner, wanted))).observed, boundary.missing_internet_routes(wanted)?);
         let opened = permissions(&held.opens(wanted), Some(owner)).map(async |rules| {
             let request = client.authorize_security_group_ingress().group_id(&boundary.id).set_ip_permissions(Some(rules));
             request.send().await.map(|_| None).map_err(write_error("authorize the ingress rules"))
         });
         let declared = boundary.subnets.iter().filter(|subnet| wanted.subnets.values().any(|id| subnet.subnet_id() == Some(*id)));
         let changed = declared.filter_map(|subnet| {
-            let assigned = AttributeBooleanValue::builder().value(readdressed(subnet, &wanted.private)?).build();
+            let assigned = AttributeBooleanValue::builder().value(public_ip_assignment_change(subnet, &wanted.private)?).build();
             let request = client.modify_subnet_attribute().set_subnet_id(subnet.subnet_id.clone()).map_public_ip_on_launch(assigned);
             Some(async { request.send().await.map(|_| None).map_err(write_error("assign public addresses in the subnet")) }.boxed())
         });
-        let led = (!exits.is_empty()).then(|| lead(client, &boundary, &exits, owner).boxed());
-        let sent = Writes::default().then(opened).await?.then(changed.chain(led)).await?;
+        let added_routes = (!exits.is_empty()).then(|| configure_internet_routes(client, &boundary, &exits, owner).boxed());
+        let sent = MutationBatch::default().then(opened).await?.then(changed.chain(added_routes)).await?;
         sent.then([revoke(client, &boundary.id, &held.closes(wanted))]).await.map(|sent| sent.operation)
     }
 
     async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let client = &self.writer(&found.location);
-        let boundaries = boundaries(&Client::new(&self.at(&found.location)), Some(&found.identity.id)).await?;
-        let gateways = boundaries.iter().flat_map(|boundary| boundary.gateways.iter().map(move |gateway| (boundary, gateway)));
+        let vpc_firewalls = vpc_firewalls(&Client::new(&self.at(&found.location)), Some(&found.identity.id)).await?;
+        let gateways = vpc_firewalls.iter().flat_map(|boundary| boundary.gateways.iter().map(move |gateway| (boundary, gateway)));
         let owned = gateways.filter(|(_, gateway)| marked(gateway).is_some_and(|mark| found.is_owned_by(mark)));
-        let sent = Writes::default().then(owned.map(|(boundary, gateway)| detach(client, boundary, gateway)).collect_vec()).await?;
+        let sent = MutationBatch::default().then(owned.map(|(boundary, gateway)| detach(client, boundary, gateway)).collect_vec()).await?;
         sent.then([revoke(client, &found.identity.immutable, &found.observed.ingress)]).await.map(|sent| sent.operation)
     }
 }
 
-async fn boundaries(client: &Client, network: Option<&str>) -> Result<Vec<Boundary>, ProviderError> {
+async fn vpc_firewalls(client: &Client, network: Option<&str>) -> Result<Vec<VpcFirewall>, ProviderError> {
     let within = || network.map(|network| vec![filter("vpc-id", network)]);
     let named = within().into_iter().flatten().chain([filter("group-name", "default")]).collect();
     let (groups, tables) = (SecurityGroup::list(client, Some(named)).try_collect::<Vec<_>>(), RouteTable::list(client, within()).try_collect::<Vec<_>>());
@@ -134,7 +134,7 @@ async fn boundaries(client: &Client, network: Option<&str>) -> Result<Vec<Bounda
     let boundary = |group: SecurityGroup| {
         let (inside, id) = (group.vpc_id()?.to_owned(), group.group_id()?.to_owned());
         let is_inside = |vpc: Option<&str>| vpc == Some(&inside);
-        Some(Boundary {
+        Some(VpcFirewall {
             id,
             tables: tables.iter().filter(|table| is_inside(table.vpc_id())).cloned().collect(),
             subnets: subnets.iter().filter(|subnet| is_inside(subnet.vpc_id())).cloned().collect(),
@@ -149,7 +149,7 @@ async fn boundaries(client: &Client, network: Option<&str>) -> Result<Vec<Bounda
 
 // --- [INTERNET_GATEWAYS]
 
-async fn lead(client: &Client, boundary: &Boundary, exits: &BTreeMap<(IpNet, Option<&str>), &RouteTable>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+async fn configure_internet_routes(client: &Client, boundary: &VpcFirewall, exits: &BTreeMap<(IpNet, Option<&str>), &RouteTable>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
     let held = boundary.attached().or_else(|| boundary.gateways.iter().find(|gateway| marked(gateway) == Some(owner)));
     let gateway = match held {
         Some(gateway) => Some(gateway.clone()),
@@ -160,15 +160,15 @@ async fn lead(client: &Client, boundary: &Boundary, exits: &BTreeMap<(IpNet, Opt
     };
     let id = gateway.and_then(|gateway| gateway.internet_gateway_id).ok_or_else(|| missing(&boundary.network).unconfirmed())?;
     let attachment = async { client.attach_internet_gateway().internet_gateway_id(&id).vpc_id(&boundary.network).send().await.map(|_| None).map_err(write_error("attach the internet gateway")) };
-    let sent = Writes { is_begun: held.is_none(), operation: None }.then(boundary.attached().is_none().then_some(attachment)).await?;
+    let sent = MutationBatch { is_begun: held.is_none(), operation: None }.then(boundary.attached().is_none().then_some(attachment)).await?;
     let hop = &NextHop::InternetGateway(id);
     sent.then(exits.iter().map(|((internet, _), table)| write(client, table, *internet, Some(hop)))).await.map(|sent| sent.operation)
 }
 
-async fn detach(client: &Client, boundary: &Boundary, gateway: &InternetGateway) -> Result<Option<Operation>, ProviderError> {
+async fn detach(client: &Client, boundary: &VpcFirewall, gateway: &InternetGateway) -> Result<Option<Operation>, ProviderError> {
     let id = gateway.internet_gateway_id().ok_or_else(|| missing(&boundary.network))?;
     let detachment = async { client.detach_internet_gateway().internet_gateway_id(id).vpc_id(&boundary.network).send().await.map(|_| None).map_err(write_error("detach the internet gateway")) };
-    let sent = Writes::default().then((!gateway.attachments().is_empty()).then_some(detachment)).await?;
+    let sent = MutationBatch::default().then((!gateway.attachments().is_empty()).then_some(detachment)).await?;
     let routes = boundary.tables.iter().filter(|table| is_managed(table)).flat_map(|table| table.routes().iter().map(move |route| (table, route)));
     let ended = routes.filter(|(_, route)| route.gateway_id() == Some(id)).filter_map(|(table, route)| Some(write(client, table, destination(route)?, None)));
     let sent = sent.then(ended).await?;
@@ -180,7 +180,7 @@ fn marked(gateway: &InternetGateway) -> Option<Uuid> { ec2::owner(gateway.tags()
 
 fn is_managed(table: &RouteTable) -> bool { is_main(table) || ec2::owner(table.tags()).is_some() }
 
-fn readdressed(subnet: &Subnet, private: &BTreeSet<IpNet>) -> Option<bool> {
+fn public_ip_assignment_change(subnet: &Subnet, private: &BTreeSet<IpNet>) -> Option<bool> {
     let is_addressed = subnet.cidr_block().and_then(|range| range.parse::<IpNet>().ok()).is_some_and(|range| !private.contains(&range));
     (subnet.map_public_ip_on_launch().unwrap_or_default() != is_addressed).then_some(is_addressed)
 }

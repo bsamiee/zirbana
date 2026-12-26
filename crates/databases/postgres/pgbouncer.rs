@@ -1,12 +1,10 @@
-use core::fmt;
-use core::time::Duration;
+use core::{fmt, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
-use sqlx::postgres::PgRow;
-use sqlx::{PgConnection, Row};
+use sqlx::{PgConnection, Row, postgres::PgRow};
 use tokio::time::{sleep, timeout};
 
 use crate::connection::{Endpoints, execute, identifier};
@@ -165,11 +163,11 @@ impl Endpoints<'_> {
             let disconnecting = async {
                 loop {
                     let clients = listed(connection, "SHOW CLIENTS", |row| Ok((row.try_get::<String, _>("user")?, row.try_get::<i32, _>("id")?))).await?;
-                    let held = clients.into_iter().filter(|(user, _)| user == role).collect_vec();
-                    if held.is_empty() {
+                    let mut sessions = clients.into_iter().filter_map(|(user, client)| (user == role).then_some(client)).peekable();
+                    if sessions.peek().is_none() {
                         break Ok(());
                     }
-                    for (_, client) in held {
+                    for client in sessions {
                         unless_absent(connection, format!("KILL_CLIENT {client}"), "client not found").await?;
                     }
                 }

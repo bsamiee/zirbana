@@ -1,52 +1,42 @@
-use core::iter;
-use core::num::NonZero;
-use core::time::Duration;
-use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use core::{iter, num::NonZero, time::Duration};
+use std::{collections::BTreeMap, sync::LazyLock};
 
-use axum::Router;
-use axum::body::Body;
 use axum::http::header::{ACCEPT, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
+use axum::{Router, body::Body};
 use itertools::Itertools;
-use opentelemetry_proto::tonic::common::v1::KeyValue;
-use opentelemetry_proto::tonic::metrics::v1::metric::Data;
-use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_proto::tonic::metrics::v1::{ExponentialHistogramDataPoint, Metric};
 use opentelemetry_proto::tonic::resource::v1::Resource;
-use proptest::array::uniform2;
-use proptest::collection::btree_map;
-use proptest::prelude::*;
-use proptest::property_test;
-use proptest::sample::select;
+use opentelemetry_proto::{tonic::common::v1::KeyValue, tonic::metrics::v1::metric::Data, tonic::metrics::v1::number_data_point::Value};
+use proptest::strategy::{Just, Strategy};
+use proptest::{array::uniform2, collection::btree_map, sample::select};
+use proptest::{prop_assert_eq, prop_oneof, property_test, test_runner::TestCaseError};
 use prost::Message;
 use reqwest::Client;
 use rstest::rstest;
-use zirbana_faults::ran;
-use zirbana_faults::wire::served;
-use zirbana_telemetry::Batch;
-use zirbana_telemetry::metrics::points;
+use zirbana_faults::{ran, wire::served};
 use zirbana_telemetry::prometheus::{FamilyError, Scrape, ScrapeError, SeriesFault, scrape};
 use zirbana_telemetry::signals::text;
+use zirbana_telemetry::{Batch, metrics::points};
 
 use crate::fixtures::{Failure, attributes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Clone, PartialEq, Message)]
-struct Family(#[prost(string, tag = "1")] String, #[prost(int32, tag = "3")] i32, #[prost(message, repeated, tag = "4")] Vec<Sample>);
+struct MetricFamily(#[prost(string, tag = "1")] String, #[prost(int32, tag = "3")] i32, #[prost(message, repeated, tag = "4")] Vec<MetricSample>);
 
 #[derive(Clone, PartialEq, Message)]
-struct Sample(#[prost(message, optional, tag = "7")] Option<Native>);
+struct MetricSample(#[prost(message, optional, tag = "7")] Option<NativeHistogram>);
 
 #[derive(Clone, PartialEq, Message)]
-struct Native {
+struct NativeHistogram {
     #[prost(uint64, tag = "1")]
     count: u64,
     #[prost(double, optional, tag = "2")]
     sum: Option<f64>,
     #[prost(message, repeated, tag = "3")]
-    bucket: Vec<Bucket>,
+    bucket: Vec<ClassicBucket>,
     #[prost(double, tag = "4")]
     count_float: f64,
     #[prost(sint32, optional, tag = "5")]
@@ -56,20 +46,20 @@ struct Native {
     #[prost(uint64, tag = "7")]
     zero_count: u64,
     #[prost(message, repeated, tag = "9")]
-    negative_span: Vec<Span>,
+    negative_span: Vec<BucketSpan>,
     #[prost(sint64, repeated, tag = "10")]
     negative_delta: Vec<i64>,
     #[prost(message, repeated, tag = "12")]
-    positive_span: Vec<Span>,
+    positive_span: Vec<BucketSpan>,
     #[prost(sint64, repeated, tag = "13")]
     positive_delta: Vec<i64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
-struct Bucket(#[prost(uint64, tag = "1")] u64, #[prost(double, tag = "2")] f64);
+struct ClassicBucket(#[prost(uint64, tag = "1")] u64, #[prost(double, tag = "2")] f64);
 
 #[derive(Clone, PartialEq, Message)]
-struct Span(#[prost(sint32, tag = "1")] i32, #[prost(uint32, tag = "2")] u32);
+struct BucketSpan(#[prost(sint32, tag = "1")] i32, #[prost(uint32, tag = "2")] u32);
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -101,7 +91,7 @@ async fn scraped(media: Option<&'static str>, exposition: impl Into<Vec<u8>>) ->
     Ok(read?)
 }
 
-fn family(native: Native) -> Vec<u8> { Family("wait_seconds".to_owned(), 4, vec![Sample(Some(native))]).encode_length_delimited_to_vec() }
+fn family(native: NativeHistogram) -> Vec<u8> { MetricFamily("wait_seconds".to_owned(), 4, vec![MetricSample(Some(native))]).encode_length_delimited_to_vec() }
 
 fn exponential(read: &Scrape) -> Option<ExponentialHistogramDataPoint> {
     read.batch.metrics().find_map(|(_, metric)| if let Data::ExponentialHistogram(held) = metric.data.as_ref()? { held.data_points.first().cloned() } else { None })
@@ -128,23 +118,29 @@ fn layouts() -> impl Strategy<Value = (i32, i32, [BTreeMap<i32, u64>; 2])> {
     })
 }
 
-fn sparse(held: &BTreeMap<i32, u64>, filled: i32, is_split: bool) -> (Vec<Span>, Vec<i64>) {
-    let mut spans = Vec::from_iter(held.is_empty().then_some(Span(0, 0)));
+fn sparse(held: &BTreeMap<i32, u64>, filled: i32, is_split: bool) -> (Vec<BucketSpan>, Vec<i64>) {
+    let mut spans = Vec::from_iter(held.is_empty().then_some(BucketSpan(0, 0)));
     let (mut counts, mut end) = (vec![0], 0);
     for (index, count) in held {
         let gap = index - end;
         match spans.last_mut() {
-            Some(Span(_, length)) if gap <= filled => {
+            Some(BucketSpan(_, length)) if gap <= filled => {
                 *length += gap.unsigned_abs() + 1;
                 counts.extend(iter::repeat_n(0, gap.unsigned_abs() as usize));
             }
-            _ if is_split => spans.extend([Span(gap - gap.clamp(0, 1), 0), Span(gap.clamp(0, 1), 1)]),
-            _ => spans.push(Span(gap, 1)),
+            _ if is_split => spans.extend([BucketSpan(gap - gap.clamp(0, 1), 0), BucketSpan(gap.clamp(0, 1), 1)]),
+            _ => spans.push(BucketSpan(gap, 1)),
         }
         counts.push(count.cast_signed());
         end = index + 1;
     }
     (spans, counts.iter().tuple_windows().map(|(before, count)| count - before).collect())
+}
+
+fn classic_histogram() -> NativeHistogram { NativeHistogram { count: 2, sum: Some(3.5), bucket: vec![ClassicBucket(2, 4.0)], ..NativeHistogram::default() } }
+
+fn native_histogram(count: u64, schema: i32, positive_span: Vec<BucketSpan>, positive_delta: Vec<i64>) -> NativeHistogram {
+    NativeHistogram { count, schema: Some(schema), positive_span, positive_delta, ..NativeHistogram::default() }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -160,7 +156,7 @@ fn a_native_histogram_keeps_each_bucket_a_double_reaches(
 ) {
     let sum = if not_numbers == 0 { 2.5 } else { f64::NAN };
     let [(positive_span, positive_delta), (negative_span, negative_delta)] = sides.each_ref().map(|side| sparse(side, filled, is_split));
-    let native = Native {
+    let native = NativeHistogram {
         count: sides.iter().flat_map(BTreeMap::values).sum::<u64>() + zeros + not_numbers,
         sum: Some(sum),
         schema: Some(schema),
@@ -170,7 +166,7 @@ fn a_native_histogram_keeps_each_bucket_a_double_reaches(
         negative_delta,
         positive_span,
         positive_delta,
-        ..Native::default()
+        ..NativeHistogram::default()
     };
     let read = ran(scraped(PROTOBUF, family(native)))?;
     let point = exponential(&read).ok_or_else(|| TestCaseError::fail(format!("no exponential histogram in {read:?}")))?;
@@ -181,24 +177,20 @@ fn a_native_histogram_keeps_each_bucket_a_double_reaches(
     prop_assert_eq!((point.count, point.scale, point.zero_count, point.zero_threshold, point.sum.map(f64::to_bits)), (count, schema, zeros, zero_threshold, Some(sum.to_bits())));
 }
 
-fn both() -> Native { Native { count: 2, sum: Some(3.5), bucket: vec![Bucket(2, 4.0)], ..Native::default() } }
-
-fn counted(count: u64, schema: i32, positive_span: Vec<Span>, positive_delta: Vec<i64>) -> Native { Native { count, schema: Some(schema), positive_span, positive_delta, ..Native::default() } }
-
 #[rstest]
-#[case::native_buckets(Native { sum: Some(3.5), bucket: both().bucket, ..counted(2, 0, vec![Span(0, 1)], vec![2]) }, Ok(true))]
-#[case::schema_without_native_buckets(Native { schema: Some(0), ..both() }, Ok(false))]
-#[case::schema_otlp_lacks(Native { sum: Some(3.5), bucket: both().bucket, ..counted(2, 9, vec![Span(0, 1)], vec![2]) }, Ok(false))]
-#[case::float_counts(Native { count_float: 2.5, ..counted(0, 0, vec![], vec![]) }, Err(SeriesFault::Fraction))]
-#[case::custom_buckets(counted(2, -53, vec![Span(0, 1)], vec![2]), Err(SeriesFault::Schema(-53)))]
-#[case::buckets_over_the_count(counted(1, 0, vec![Span(0, 1)], vec![2]), Err(SeriesFault::Distribution))]
-#[case::buckets_under_the_count(counted(3, 0, vec![Span(0, 1)], vec![2]), Err(SeriesFault::Distribution))]
-#[case::bucket_below_zero(counted(1, 0, vec![Span(0, 2)], vec![1, -2]), Err(SeriesFault::Distribution))]
-#[case::spans_that_overlap(counted(2, 0, vec![Span(0, 1), Span(-1, 1)], vec![1, 0]), Err(SeriesFault::Distribution))]
-#[case::span_without_its_buckets(counted(1, 0, vec![Span(0, 2)], vec![1]), Err(SeriesFault::Distribution))]
-#[case::bucket_no_double_reaches(counted(2, 0, vec![Span(0, 1), Span(i32::MAX, 1)], vec![1, 0]), Err(SeriesFault::Distribution))]
+#[case::native_buckets(NativeHistogram { sum: Some(3.5), bucket: classic_histogram().bucket, ..native_histogram(2, 0, vec![BucketSpan(0, 1)], vec![2]) }, Ok(true))]
+#[case::schema_without_native_buckets(NativeHistogram { schema: Some(0), ..classic_histogram() }, Ok(false))]
+#[case::schema_otlp_lacks(NativeHistogram { sum: Some(3.5), bucket: classic_histogram().bucket, ..native_histogram(2, 9, vec![BucketSpan(0, 1)], vec![2]) }, Ok(false))]
+#[case::float_counts(NativeHistogram { count_float: 2.5, ..native_histogram(0, 0, vec![], vec![]) }, Err(SeriesFault::Fraction))]
+#[case::custom_buckets(native_histogram(2, -53, vec![BucketSpan(0, 1)], vec![2]), Err(SeriesFault::Schema(-53)))]
+#[case::buckets_over_the_count(native_histogram(1, 0, vec![BucketSpan(0, 1)], vec![2]), Err(SeriesFault::Distribution))]
+#[case::buckets_under_the_count(native_histogram(3, 0, vec![BucketSpan(0, 1)], vec![2]), Err(SeriesFault::Distribution))]
+#[case::bucket_below_zero(native_histogram(1, 0, vec![BucketSpan(0, 2)], vec![1, -2]), Err(SeriesFault::Distribution))]
+#[case::spans_that_overlap(native_histogram(2, 0, vec![BucketSpan(0, 1), BucketSpan(-1, 1)], vec![1, 0]), Err(SeriesFault::Distribution))]
+#[case::span_without_its_buckets(native_histogram(1, 0, vec![BucketSpan(0, 2)], vec![1]), Err(SeriesFault::Distribution))]
+#[case::bucket_no_double_reaches(native_histogram(2, 0, vec![BucketSpan(0, 1), BucketSpan(i32::MAX, 1)], vec![1, 0]), Err(SeriesFault::Distribution))]
 #[tokio::test]
-async fn a_histogram_reads_in_the_finest_form_otlp_can_hold_or_is_named(#[case] native: Native, #[case] expected: Result<bool, SeriesFault>) -> Result<(), Failure> {
+async fn a_histogram_reads_in_the_finest_form_otlp_can_hold_or_is_named(#[case] native: NativeHistogram, #[case] expected: Result<bool, SeriesFault>) -> Result<(), Failure> {
     let read = scraped(PROTOBUF, family(native)).await?;
     let held = match &*read.refused {
         [] => Ok(exponential(&read).is_some()),
@@ -215,7 +207,7 @@ async fn an_endpoint_that_knows_every_format_answers_in_the_one_with_native_hist
     let answer = async |headers: HeaderMap| {
         let weight = |offer: &&str| offer.split(";q=").nth(1).and_then(|weight| weight.parse::<f64>().ok()).unwrap_or(1.0);
         let preferred = offers(&headers).max_by(|one, other| weight(one).total_cmp(&weight(other))).unwrap_or_default();
-        ([(CONTENT_TYPE, preferred.to_owned())], family(counted(2, 0, vec![Span(0, 1)], vec![2])))
+        ([(CONTENT_TYPE, preferred.to_owned())], family(native_histogram(2, 0, vec![BucketSpan(0, 1)], vec![2])))
     };
     let (_, read) = asked(Router::new().fallback(answer), &[], u64::MAX).await?;
     assert_eq!(exponential(&read?).map(|point| point.count), Some(2));
@@ -229,9 +221,9 @@ async fn an_endpoint_that_knows_every_format_answers_in_the_one_with_native_hist
 #[tokio::test]
 async fn a_protobuf_answer_that_lacks_its_zero_gives_way_to_the_text_of_the_endpoint(#[case] text: Option<&'static str>, #[case] want: &[&str], #[case] refused: usize) -> Result<(), Failure> {
     let answer = async move |headers: HeaderMap| {
-        let without_its_zero = Family("jobs_total".to_owned(), 0, vec![Sample(None)]).encode_length_delimited_to_vec();
+        let without_its_zero = MetricFamily("jobs_total".to_owned(), 0, vec![MetricSample(None)]).encode_length_delimited_to_vec();
         let is_first = offers(&headers).any(|offer| offer.contains("protobuf"));
-        let (media, exposition) = if is_first { (PROTOBUF, Some([without_its_zero, family(both())].concat())) } else { (OPENMETRICS, text.map(Into::into)) };
+        let (media, exposition) = if is_first { (PROTOBUF, Some([without_its_zero, family(classic_histogram())].concat())) } else { (OPENMETRICS, text.map(Into::into)) };
         media.zip(exposition).map(|(media, exposition)| ([(CONTENT_TYPE, media)], exposition)).ok_or(StatusCode::NOT_ACCEPTABLE)
     };
     let (_, read) = asked(Router::new().fallback(answer), &[], u64::MAX).await?;
@@ -361,7 +353,7 @@ up{job="shop"} 2
 #[tokio::test]
 async fn a_series_that_went_stale_has_no_value() -> Result<(), Failure> {
     let stale = f64::from_bits(0x7FF0_0000_0000_0002);
-    let read = scraped(PROTOBUF, family(Native { sum: Some(stale), schema: Some(0), ..Native::default() })).await?;
+    let read = scraped(PROTOBUF, family(NativeHistogram { sum: Some(stale), schema: Some(0), ..NativeHistogram::default() })).await?;
     assert_eq!(read_as(&read), ["wait_seconds_count{} Counter absent", "wait_seconds_sum{} Counter absent"]);
     Ok(())
 }

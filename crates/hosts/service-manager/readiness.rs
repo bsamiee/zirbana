@@ -1,18 +1,14 @@
 use core::future::pending;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use core::num::NonZero;
-use core::time::Duration;
+use core::{num::NonZero, time::Duration};
 use std::io;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use futures::TryFutureExt;
 use futures::future::{self, OptionFuture};
-use http::header::HOST;
-use http::uri::PathAndQuery;
-use http::{Request, StatusCode};
+use http::{Request, StatusCode, header::HOST, uri::PathAndQuery};
 use http_body_util::{BodyExt, Empty};
-use hyper::body::Bytes;
-use hyper::client::conn::http1;
+use hyper::{body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use nonempty_collections::NEVec;
 #[cfg(target_os = "linux")]
@@ -29,9 +25,8 @@ use tokio_util::either::Either;
 use zirbana_machine::{Machine, MachineError};
 use zirbana_terminal::capture::Capture;
 
-use crate::errors::ServiceError;
-use crate::service::Readiness;
 use crate::supervision::{Check, Scope};
+use crate::{errors::ServiceError, service::Readiness};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -76,21 +71,21 @@ impl CheckError {
 pub async fn wait(machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<(), ServiceError> {
     let ended = async {
         match machine {
-            Machine::Local => process_end().await,
+            Machine::Local => wait_for_main_process_exit().await,
             Machine::Ssh(_) => pending().await,
         }
     };
-    wait_unless(ended, machine, scope, name, readiness).await
+    wait_until_ready_or_exit(ended, machine, scope, name, readiness).await
 }
 
-pub(crate) async fn wait_unless(ended: impl Future<Output = ()>, machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<(), ServiceError> {
+pub(crate) async fn wait_until_ready_or_exit(ended: impl Future<Output = ()>, machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<(), ServiceError> {
     let Readiness::Check { check, within, .. } = readiness else { return Ok(()) };
     let within = *within;
     let answered = async {
         match check {
-            Check::Tcp(port) => listening(machine, *port, None, within).await,
-            Check::Http { port, path } => listening(machine, *port, Some(PathAndQuery::try_from(path.as_str()).map_err(http::Error::from)?), within).await,
-            Check::Command(words) => repeated(machine, within, async |left| Ok(run(machine, scope, words, left).await?)).await,
+            Check::Tcp(port) => probe_loopback(machine, *port, None, within).await,
+            Check::Http { port, path } => probe_loopback(machine, *port, Some(PathAndQuery::try_from(path.as_str()).map_err(http::Error::from)?), within).await,
+            Check::Command(words) => retry(machine, within, async |left| probe_command(machine, scope, words, left).await.map_err(CheckError::from)).await,
         }
     };
     let settled = tokio::select! {
@@ -101,10 +96,10 @@ pub(crate) async fn wait_unless(ended: impl Future<Output = ()>, machine: &Machi
     settled.map_err(|source| ServiceError::NotReady { service: name.to_owned(), check: check.clone(), within, source: Box::new(source) })
 }
 
-pub(crate) async fn answers(machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<bool, ServiceError> {
+pub(crate) async fn is_ready(machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<bool, ServiceError> {
     let asked = match readiness {
-        Readiness::Check { check: Check::Command(words), within, .. } => time::timeout(*within, run(machine, scope, words, *within).map_err(ServiceError::from)).await,
-        Readiness::Notify { within } | Readiness::Check { within, .. } => time::timeout(look(*within), wait_unless(pending(), machine, scope, name, readiness)).await,
+        Readiness::Check { check: Check::Command(words), within, .. } => time::timeout(*within, probe_command(machine, scope, words, *within).map_err(ServiceError::from)).await,
+        Readiness::Notify { within } | Readiness::Check { within, .. } => time::timeout(probe_timeout(*within), wait_until_ready_or_exit(pending(), machine, scope, name, readiness)).await,
     };
     match asked {
         Ok(Err(lost)) if lost.is_connection_lost() => Err(lost),
@@ -112,9 +107,9 @@ pub(crate) async fn answers(machine: &Machine, scope: Scope, name: &str, readine
     }
 }
 
-fn look(within: Duration) -> Duration { (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5)) }
+fn probe_timeout(within: Duration) -> Duration { (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5)) }
 
-async fn repeated(machine: &Machine, within: Duration, attempt: impl AsyncFn(Duration) -> Result<(), CheckError>) -> Result<(), CheckError> {
+async fn retry(machine: &Machine, within: Duration, attempt: impl AsyncFn(Duration) -> Result<(), CheckError>) -> Result<(), CheckError> {
     const SHORTEST: Duration = Duration::from_millis(10);
     let started = Instant::now();
     let left = || within.saturating_sub(started.elapsed());
@@ -133,7 +128,7 @@ async fn repeated(machine: &Machine, within: Duration, attempt: impl AsyncFn(Dur
     time::timeout(within, repeating).await.unwrap_or(Err(last))
 }
 
-async fn process_end() {
+async fn wait_for_main_process_exit() {
     cfg_select! {
         target_os = "linux" => {
             let main = std::env::var("MAINPID").ok().and_then(|pid| Pid::from_raw(pid.parse().ok()?));
@@ -150,7 +145,7 @@ async fn process_end() {
 
 // --- [COMMANDS]
 
-async fn run(machine: &Machine, scope: Scope, words: &NEVec<String>, left: Duration) -> Result<(), MachineError> {
+async fn probe_command(machine: &Machine, scope: Scope, words: &NEVec<String>, left: Duration) -> Result<(), MachineError> {
     let reaper = match machine {
         Machine::Local => None,
         Machine::Ssh(_) => Some(["timeout".to_owned(), "-s".to_owned(), "KILL".to_owned(), left.as_secs().saturating_add(1).to_string()]),
@@ -161,16 +156,16 @@ async fn run(machine: &Machine, scope: Scope, words: &NEVec<String>, left: Durat
 
 // --- [PORTS]
 
-async fn listening(machine: &Machine, port: NonZero<u16>, path: Option<PathAndQuery>, within: Duration) -> Result<(), CheckError> {
-    let longest = look(within);
+async fn probe_loopback(machine: &Machine, port: NonZero<u16>, path: Option<PathAndQuery>, within: Duration) -> Result<(), CheckError> {
+    let longest = probe_timeout(within);
     let ask = async |address: SocketAddr| {
         let until = Instant::now() + longest;
         let stream = time::timeout_at(until, connect(machine, address)).await??;
-        OptionFuture::from(path.clone().map(|path| request(stream, address, path, until))).await.unwrap_or(Ok(()))
+        OptionFuture::from(path.clone().map(|path| probe_http(stream, address, path, until))).await.unwrap_or(Ok(()))
     };
     let looking = |address: IpAddr| {
         let (ask, address) = (&ask, SocketAddr::new(address, port.get()));
-        Box::pin(repeated(machine, within, async move |_| ask(address).await))
+        Box::pin(retry(machine, within, async move |_| ask(address).await))
     };
     match future::select(looking(Ipv6Addr::LOCALHOST.into()), looking(Ipv4Addr::LOCALHOST.into())).await {
         future::Either::Left((Err(first), other)) | future::Either::Right((Err(first), other)) =>
@@ -189,7 +184,7 @@ async fn connect(machine: &Machine, address: SocketAddr) -> Result<impl AsyncRea
     }
 }
 
-async fn request(stream: impl AsyncRead + AsyncWrite + Unpin, address: SocketAddr, path: PathAndQuery, until: Instant) -> Result<(), CheckError> {
+async fn probe_http(stream: impl AsyncRead + AsyncWrite + Unpin, address: SocketAddr, path: PathAndQuery, until: Instant) -> Result<(), CheckError> {
     let request = Request::get(path).header(HOST, address.to_string()).body(Empty::<Bytes>::new())?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
     let exchange = async {

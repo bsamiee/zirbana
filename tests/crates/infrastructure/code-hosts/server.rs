@@ -1,0 +1,142 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::nonpoison::{Mutex, MutexGuard};
+
+use async_trait::async_trait;
+use http::header::{AUTHORIZATION, HOST, LOCATION, WWW_AUTHENTICATE};
+use http::{Response, StatusCode};
+use percent_encoding::percent_decode_str;
+use serde_json::{Value, json};
+use zirbana_accounts_tests::{Bytes, Cloud, Reply, Request, reply};
+
+use crate::repositories::{git, http_backend};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub const TOKEN: &str = "ghs_16C7e42F292c6912E7710c838347Ae178B4a";
+
+pub const LOGIN: &str = "Basic eC1hY2Nlc3MtdG9rZW46Z2hzXzE2QzdlNDJGMjkyYzY5MTJFNzcxMGM4MzgzNDdBZTE3OEI0YQ==";
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub struct State {
+    pub repositories: Vec<(&'static str, u64)>,
+    pub pulls: BTreeMap<u64, VecDeque<Value>>,
+    pub spent: Option<u64>,
+    pub redirects: BTreeMap<&'static str, &'static str>,
+    pub logins: BTreeSet<(String, Option<String>)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CodeHosts {
+    folder: PathBuf,
+    state: Arc<Mutex<State>>,
+}
+
+impl CodeHosts {
+    #[must_use]
+    pub fn new(folder: &Path, state: State) -> Self { Self { folder: folder.to_owned(), state: Arc::new(Mutex::new(state)) } }
+
+    pub fn state(&self) -> MutexGuard<'_, State> { self.state.lock() }
+
+    #[must_use]
+    pub fn repository(&self, name: &str) -> PathBuf { self.folder.join(format!("github.com/{name}.git")) }
+
+    fn github(&self, path: &str) -> Option<Reply> {
+        let segments = path.split('/').skip(1).map(|part| percent_decode_str(part).decode_utf8_lossy()).collect::<Vec<_>>();
+        let current_name = |id: u64| self.state().repositories.iter().find_map(|&(name, candidate)| (candidate == id).then_some(name));
+        match segments.iter().map(AsRef::as_ref).collect::<Vec<&str>>().as_slice() {
+            ["repos", owner, name] => {
+                let &(requested, id) = self.state().repositories.iter().find(|(full, _)| full.split_once('/') == Some((owner, name)))?;
+                match current_name(id)? {
+                    current if current == requested => repository(id, current),
+                    _ => {
+                        let url = format!("https://api.github.com/repositories/{id}");
+                        let body = json!({ "message": "Moved Permanently", "url": url, "documentation_url": "https://docs.github.com/rest" });
+                        Response::builder().status(StatusCode::MOVED_PERMANENTLY).header(LOCATION, url).body(body.to_string().into()).ok()
+                    }
+                }
+            }
+            ["repositories", id] => {
+                let id = id.parse().ok()?;
+                repository(id, current_name(id)?)
+            }
+            ["repositories", id, "git", "ref", "heads", branch @ ..] => {
+                let repository = self.repository(current_name(id.parse().ok()?)?);
+                let reference = format!("refs/heads/{}", branch.join("/"));
+                let sha = fs_err::read_to_string(repository.join(".git").join(&reference)).ok()?;
+                let kind = git(&repository, &["cat-file", "-t", sha.trim()]).ok()?;
+                Some(reply(StatusCode::OK, json!({ "ref": reference, "object": { "type": kind, "sha": sha.trim() } }).to_string()))
+            }
+            ["repositories", _, "pulls", number] => {
+                let number = number.parse::<u64>().ok()?;
+                let mut state = self.state();
+                match state.spent {
+                    Some(spent) if spent == number => {
+                        let body = json!({ "message": "API rate limit exceeded for installation ID 1." });
+                        Response::builder().status(StatusCode::FORBIDDEN).header("x-ratelimit-remaining", "0").header("x-ratelimit-reset", "1798172769").body(body.to_string().into()).ok()
+                    }
+                    _ => {
+                        let revisions = state.pulls.get_mut(&number)?;
+                        let body = match revisions.len() {
+                            0 | 1 => revisions.front()?.to_string(),
+                            _ => revisions.pop_front()?.to_string(),
+                        };
+                        Some(reply(StatusCode::OK, body))
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+#[async_trait]
+impl Cloud for CodeHosts {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let header = |name| request.headers().get(name)?.to_str().ok();
+        let git_response = |host: &str| {
+            let login = header(AUTHORIZATION);
+            self.state().logins.insert((host.to_owned(), login.map(str::to_owned)));
+            match host {
+                "github.com" if login != Some(LOGIN) => Response::builder().status(StatusCode::UNAUTHORIZED).header(WWW_AUTHENTICATE, "Basic realm=\"GitHub\""),
+                _ => {
+                    let url = format!("https://{host}{}", request.uri());
+                    let location = self.state().redirects.iter().find_map(|(from, to)| Some(format!("{to}{}", url.strip_prefix(from)?)))?;
+                    Response::builder().status(StatusCode::MOVED_PERMANENTLY).header(LOCATION, location)
+                }
+            }
+            .body(Bytes::new())
+            .ok()
+        };
+        match header(HOST).unwrap_or_default() {
+            "api.github.com" => self.github(request.uri().path()).unwrap_or_else(|| reply(StatusCode::NOT_FOUND, json!({ "message": "Not Found", "status": "404" }).to_string())),
+            host if let Some(response) = git_response(host) => response,
+            host => http_backend(&self.folder, host, &request).await.unwrap_or_else(|error| reply(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
+        }
+    }
+
+    fn is_near(&self) -> bool { false }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn repository(id: u64, name: &str) -> Option<Reply> {
+    let (owner, short) = name.split_once('/')?;
+    let metadata = json!({ "id": id, "name": short, "owner": { "login": owner }, "default_branch": "main", "clone_url": format!("https://github.com/{name}.git") });
+    Some(reply(StatusCode::OK, metadata.to_string()))
+}
+
+#[must_use]
+pub fn pull(head: &str, repository: Option<u64>) -> Value {
+    json!({
+        "merged": false,
+        "state": "open",
+        "merge_commit_sha": "e5bd3914e2e596debea16f433f57875b5b90bcd6",
+        "created_at": "2011-01-26T19:01:12Z",
+        "base": { "ref": "main", "sha": "6dcb09b5b57875f334f61aebed695e2e4193db5e", "repo": { "id": 1_296_269 } },
+        "head": { "ref": "new-topic", "sha": head, "repo": repository.map(|id| json!({ "id": id })) }
+    })
+}

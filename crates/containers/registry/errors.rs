@@ -6,8 +6,7 @@ use oci_client::errors::OciDistributionError;
 use oci_spec::image::{Digest, Platform, Sha256Digest};
 
 use crate::credentials::{AuthConfig, CredentialError, Host};
-use crate::index::Variant;
-use crate::platforms;
+use crate::{manifest::Variant, platforms};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

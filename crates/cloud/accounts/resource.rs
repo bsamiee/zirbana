@@ -1,7 +1,6 @@
 use core::future::ready;
 
-use futures::TryStreamExt;
-use futures::stream::BoxStream;
+use futures::{TryStreamExt, stream::BoxStream};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -50,7 +49,7 @@ impl Owner {
 
     #[must_use]
     pub fn inscribe(text: Option<&str>, request: Uuid) -> String {
-        let words = text.unwrap_or_default().split_whitespace().filter(|word| Self::inscribed(word).is_none());
+        let words = text.unwrap_or_default().split_whitespace().filter(|word| word.split_once('=').is_none_or(|(key, _)| key != Self::KEY));
         words.chain([format!("{}={request}", Self::KEY).as_str()]).join(" ")
     }
 
@@ -64,12 +63,19 @@ impl Owner {
     pub fn is_nobody(&self) -> bool { *self == Self::Request(Self::NOBODY) }
 
     #[must_use]
-    pub const fn request(&self) -> Option<Uuid> { if let Self::Request(owner) = self { Some(*owner) } else { None } }
+    pub const fn request(&self) -> Option<Uuid> {
+        match self {
+            Self::Request(request) => Some(*request),
+            Self::Other(_) => None,
+        }
+    }
 }
 
 impl From<String> for Owner {
     fn from(mark: String) -> Self { mark.parse().map_or(Self::Other(mark), Self::Request) }
 }
+
+// --- [LOOKUPS]
 
 #[derive(Debug, Clone, Copy, derive_more::Display)]
 pub enum Lookup<'resource> {
@@ -101,8 +107,7 @@ pub struct Location {
 impl Location {
     #[must_use]
     pub fn region(&self, provider: Provider) -> Option<&str> {
-        let of_zone = || self.zone.as_deref().filter(|_| provider == Provider::Google)?.rsplit_once('-').map(|(region, _)| region);
-        self.region.as_deref().or_else(of_zone)
+        self.region.as_deref().or_else(|| self.zone.as_deref().filter(|_| provider == Provider::Google)?.rsplit_once('-').map(|(region, _)| region))
     }
 
     #[must_use]

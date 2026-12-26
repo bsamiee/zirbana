@@ -1,5 +1,4 @@
 use core::fmt;
-use std::error::Report;
 
 use bytesize::ByteSize;
 use itertools::Itertools;
@@ -32,7 +31,7 @@ impl Hardware {
     }
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-    pub(crate) fn unknown(error: &zirbana_accounts::ProviderError) -> Self { Self { warning: Some(Report::new(error).to_string()), ..Self::default() } }
+    pub(crate) fn unknown(error: &zirbana_accounts::ProviderError) -> Self { Self { warning: Some(std::error::Report::new(error).to_string()), ..Self::default() } }
 }
 
 impl fmt::Display for Hardware {

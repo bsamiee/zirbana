@@ -1,16 +1,9 @@
-use core::error::Error;
-use core::future::ready;
-use core::num::NonZero;
-use core::ops::ControlFlow;
-use core::pin::pin;
-use core::time::Duration;
-use std::collections::BTreeMap;
-use std::error::Report;
+use core::{error::Error, future::ready, num::NonZero, ops::ControlFlow, pin::pin, time::Duration};
 use std::io::{self, Write};
 use std::sync::nonpoison::Mutex;
+use std::{collections::BTreeMap, error::Report};
 
-use futures::future::OptionFuture;
-use futures::{Stream, StreamExt, stream};
+use futures::{Stream, StreamExt, future::OptionFuture, stream};
 use jsonrpsee_types::Id;
 use serde::de::IgnoredAny;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -18,14 +11,15 @@ use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 use tokio_util::codec::FramedRead;
 
-mod connections;
-mod exclusive;
-mod shared;
-
-pub use self::exclusive::Exclusive;
 use self::shared::SharedLeases;
 use crate::protocol::{self, Frame};
 use crate::{LeaseError, LeaseKey, LeaseState};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod connection;
+mod exclusive;
+mod shared;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,9 +28,9 @@ pub struct Policy {
     pub grace: Duration,
     pub idle: Option<Duration> = None,
     pub cleanup_concurrency: NonZero<usize> = NonZero::<usize>::MIN,
-    pub frame_limit: NonZero<usize> = protocol::FRAME_LIMIT,
+    pub frame_limit: NonZero<usize> = protocol::DEFAULT_FRAME_LIMIT,
     pub max_connections: Option<NonZero<usize>> = None,
-    pub max_pending: NonZero<usize> = protocol::PENDING,
+    pub max_pending: NonZero<usize> = protocol::DEFAULT_MAX_PENDING,
     pub connection_timeout: Option<Duration> = None,
     pub write_timeout: Option<Duration> = None,
     pub shutdown_drain: Option<Duration> = None,
@@ -61,12 +55,12 @@ pub struct Outcome<C> {
 
 pub fn report_ready(mut output: impl Write, started: Result<(), &dyn Error>) -> Result<(), LeaseError> {
     let answer = started.map(|()| "listening").map_err(|error| protocol::internal(Report::new(error)));
-    writeln!(output, "{}", protocol::response(&Id::Null, answer, protocol::FRAME_LIMIT)?)?;
+    writeln!(output, "{}", protocol::response(&Id::Null, answer, protocol::DEFAULT_FRAME_LIMIT)?)?;
     Ok(output.flush()?)
 }
 
 pub async fn wait_ready(input: impl AsyncRead + Unpin) -> Result<(), LeaseError> {
-    let (_, started) = protocol::answer::<IgnoredAny>(&mut FramedRead::new(input, Frame::new(protocol::FRAME_LIMIT))).await?;
+    let (_, started) = protocol::answer::<IgnoredAny>(&mut FramedRead::new(input, Frame::new(protocol::DEFAULT_FRAME_LIMIT))).await?;
     started.map(drop)
 }
 
@@ -80,7 +74,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite, C: Error>(
     let (leases, changed) = (&Mutex::new(SharedLeases::new(policy.grace)), &Notify::new());
     let due = stream::unfold((), async |()| {
         loop {
-            let next = leases.lock().start();
+            let next = leases.lock().start_cleanup();
             match next {
                 ControlFlow::Break(key) => break key.map(|key| (key, ())),
                 ControlFlow::Continue(wait) => timeout(wait, changed.notified()).await.unwrap_or_default(),
@@ -89,7 +83,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite, C: Error>(
     });
     let cleanups = due.map(async |key: LeaseKey| {
         let cleaned = clean(&key).await.inspect_err(|error| tracing::warn!(%key, error = %Report::new(error), "lease cleanup failed"));
-        leases.lock().cleaned(key, cleaned);
+        leases.lock().finish_cleanup(key, cleaned);
         changed.notify_one();
     });
     let mut cleanups = pin!(cleanups.buffer_unordered(policy.cleanup_concurrency.get()));
@@ -107,7 +101,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite, C: Error>(
             .map(|(connection, stream)| {
                 leases.lock().connections += 1;
                 async move {
-                    let served = connections::serve(connection, stream, leases, changed, policy).await;
+                    let served = connection::serve(connection, stream, leases, changed, policy).await;
                     served.unwrap_or_else(|error| tracing::warn!(connection, error = %Report::new(error), "lease connection failed"));
                     leases.lock().disconnect(connection);
                     changed.notify_one();
@@ -121,10 +115,10 @@ pub async fn serve<S: AsyncRead + AsyncWrite, C: Error>(
             tokio::select! {
                 biased;
                 () = &mut shutdown => break Stop::Shutdown,
-                () = ready(()), if connections.is_done() && leases.lock().is_unused() => break Stop::Closed,
+                () = ready(()), if connections.is_done() && leases.lock().is_idle() => break Stop::Closed,
                 Some(()) = cleanups.next() => (),
                 _ = connections.next(), if !connections.is_done() => (),
-                Some(()) = OptionFuture::from(policy.idle.map(sleep)) => if leases.lock().is_unused() && !is_awaited() { break Stop::Idle },
+                Some(()) = OptionFuture::from(policy.idle.map(sleep)) => if leases.lock().is_idle() && !is_awaited() { break Stop::Idle },
             }
         }
     };
@@ -135,3 +129,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite, C: Error>(
     let (failed_cleanups, remaining) = leases.lock().finish();
     Outcome { stop: drained.map(|()| stop), failed_cleanups, remaining }
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use exclusive::Exclusive;

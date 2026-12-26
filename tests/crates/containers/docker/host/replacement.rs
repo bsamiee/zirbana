@@ -1,10 +1,5 @@
-use core::assert_matches;
-use core::net::Ipv4Addr;
-use core::pin::pin;
-use core::slice::from_ref;
-use core::time::Duration;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use core::{assert_matches, net::Ipv4Addr, pin::pin, slice::from_ref, time::Duration};
+use std::{collections::BTreeSet, sync::Arc};
 
 use bollard::models::{ContainerInspectResponse, Mount, MountType};
 use futures::{Stream, TryStreamExt};
@@ -13,65 +8,56 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
-use tokio::time::timeout;
-use zirbana_docker::containers::exec::Limits;
-use zirbana_docker::containers::files::Upload;
-use zirbana_docker::containers::health::Probe;
+use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
 use zirbana_docker::containers::{id_of, is_running, name_of};
-use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::projects::replacement::{Handover, Retention};
 use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Project};
+use zirbana_docker::{containers::exec::Limits, containers::files::Upload, containers::health::Probe};
+use zirbana_docker::{projects::Observation, projects::plan::Plan};
 use zirbana_faults::{Fault, Line};
 
-use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shell, shown, stated, until_killed};
+use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shell, shown, until_killed, with_settings};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const BESIDE: &[&str] = &["web"];
-const IN_TURN: &[&str] = &["web", "store"];
-const ALONE: &[&str] = &["store"];
+const WEB: &[&str] = &["web"];
+const WEB_AND_STORE: &[&str] = &["web", "store"];
+const STORE: &[&str] = &["store"];
 const REVISION: &str = "/settings/revision";
 const SCRATCH: &str = "/scratch/orders";
 
-type Held = Vec<(Option<&'static str>, String, bool)>;
-
-struct Trial {
+struct Deployment {
     engine: Docker,
     project: Project,
     home: TempDir,
     names: &'static [&'static str],
     drain: Duration = Duration::ZERO,
     retention: Retention = Retention::Remove,
-    removes_itself: bool = false,
+    auto_remove: bool = false,
 }
 
-impl Trial {
+impl Deployment {
     fn new(names: &'static [&'static str]) -> Outcome<Self> { Ok(Self { engine: engine()?, project: project("replacement")?, home: TempDir::new_in("/tmp")?, names, .. }) }
 
-    fn specs(&self, revision: &str) -> Outcome<Vec<ContainerSpec>> {
-        let (network, volume) = (self.project.network().name, self.project.container_name("data"));
-        let spec = |name: &str| {
-            let stored = (name == "store").then(|| json!({ "Type": "volume", "Source": volume, "Target": "/data" }));
-            let mounts = stored.into_iter().chain(self.removes_itself.then(|| json!({ "Type": "volume", "Target": "/scratch/" }))).collect::<Vec<_>>();
-            let body = json!({
-                "Env": [format!("REVISION={revision}")],
-                "NetworkingConfig": { "EndpointsConfig": { (network.as_str()): { "Aliases": [name] } } },
-                "HostConfig": {
-                    "Mounts": mounts,
-                    "PortBindings": { "80/tcp": [{ "HostIp": "127.0.0.1" }] },
-                    "AutoRemove": self.removes_itself,
-                    "RestartPolicy": { "Name": if self.removes_itself { "no" } else { "unless-stopped" } }
-                }
-            });
-            let probe = Probe { check: Some(check(&format!("nc -z 127.0.0.1 {PORT}"))), within: ENDING, .. };
-            let uploads = self.removes_itself.then(|| Upload { path: REVISION.to_owned(), bytes: revision.as_bytes().to_vec().into(), .. }).into_iter().collect();
-            Outcome::Ok(ContainerSpec { probe, uploads, drain: self.drain, retention: self.retention, ..stated(echoing(&self.project, name), &body)? })
-        };
-        self.names.iter().map(|name| spec(name)).collect()
+    fn spec(&self, name: &str, revision: &str) -> Outcome<ContainerSpec> {
+        let data = (name == "store").then(|| json!({ "Type": "volume", "Source": self.project.container_name("data"), "Target": "/data" }));
+        let scratch = self.auto_remove.then(|| json!({ "Type": "volume", "Target": "/scratch/" }));
+        let body = json!({
+            "Env": [format!("REVISION={revision}")],
+            "NetworkingConfig": { "EndpointsConfig": { (self.project.network().name): { "Aliases": [name] } } },
+            "HostConfig": {
+                "Mounts": data.into_iter().chain(scratch).collect::<Vec<_>>(),
+                "PortBindings": { "80/tcp": [{ "HostIp": "127.0.0.1" }] },
+                "AutoRemove": self.auto_remove,
+                "RestartPolicy": { "Name": if self.auto_remove { "no" } else { "unless-stopped" } }
+            }
+        });
+        let probe = Probe { check: Some(check(&format!("nc -z 127.0.0.1 {PORT}"))), within: ENDING, .. };
+        let uploads = self.auto_remove.then(|| Upload { path: REVISION.to_owned(), bytes: revision.as_bytes().to_vec().into(), .. }).into_iter().collect();
+        Ok(ContainerSpec { probe, uploads, drain: self.drain, retention: self.retention, ..with_settings(echoing(&self.project, name), body)? })
     }
+
+    fn specs(&self, revision: &str) -> Outcome<Vec<ContainerSpec>> { self.names.iter().map(|name| self.spec(name, revision)).collect() }
 
     async fn apply(&self, docker: &Docker, specs: &[ContainerSpec], serving: BTreeSet<String>) -> Result<(), NEVec<DockerError>> {
         let observed = Observation { serving, ..docker.observe_project(&self.project, BOUND).await? };
@@ -84,16 +70,17 @@ impl Trial {
 
     async fn containers(&self) -> Outcome<Vec<ContainerInspectResponse>> { Ok(self.engine.observe_project(&self.project, BOUND).await.map_err(shown)?.containers) }
 
-    async fn held(&self) -> Outcome<Held> {
+    async fn held(&self) -> Outcome<Vec<(Option<&'static str>, String, bool)>> {
+        let network = self.project.network().name;
         let service = |held: &ContainerInspectResponse| self.names.iter().copied().find(|name| name_of(held) == Some(self.project.container_name(name).as_str()));
         let answers = |held: &ContainerInspectResponse| {
-            let joined = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()?.get(&self.project.network().name));
-            is_running(held) && joined.and_then(|endpoint| endpoint.aliases.as_deref()).unwrap_or_default().iter().any(|alias| self.names.contains(&alias.as_str()))
+            let aliases = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()?.get(&network)?.aliases.as_deref());
+            is_running(held) && aliases.into_iter().flatten().any(|alias| self.names.contains(&alias.as_str()))
         };
         Ok(self.containers().await?.iter().map(|held| (service(held), revision(held).to_owned(), answers(held))).sorted().collect())
     }
 
-    fn serving(&self, revision: &str, aside: &[(&str, bool)]) -> Held {
+    fn serving(&self, revision: &str, aside: &[(&str, bool)]) -> Vec<(Option<&'static str>, String, bool)> {
         let aside = aside.iter().map(|&(earlier, running)| (None, earlier.to_owned(), running));
         aside.chain(self.names.iter().map(|&name| (Some(name), revision.to_owned(), true))).sorted().collect()
     }
@@ -107,9 +94,9 @@ impl Trial {
         }
     }
 
-    async fn interrupted(&self, line: &Arc<Line>) -> Outcome<Held> {
+    async fn interrupted(&self, line: &Arc<Line>) -> Outcome<Vec<(Option<&'static str>, String, bool)>> {
         self.converge(&self.engine, "first").await?;
-        if self.names == IN_TURN {
+        if self.names == WEB_AND_STORE {
             self.engine.upload(&self.project.container_name("store"), &[orders()]).await?;
         }
         let (docker, _wire) = cut(self.home.path(), line)?;
@@ -120,21 +107,21 @@ impl Trial {
         self.held().await
     }
 
-    async fn settles(&self, line: &Line) -> Outcome<()> {
+    async fn retry(&self, line: &Line) -> Outcome<()> {
         self.converge(&self.engine, "second").await.map_err(|failure| format!("the next run: {failure}"))?;
         assert_eq!(self.held().await?, self.serving("second", &[]), "the next run after {line}");
-        if self.names == IN_TURN {
+        if self.names == WEB_AND_STORE {
             assert_eq!(self.engine.read_file(&self.project.namespace, &self.project.container_name("store"), STORED, Limits { .. }).await?.as_deref(), Some(ORDERS), "the volume after {line}");
         }
         Ok(())
     }
 
-    async fn stays(&self, line: &Line) -> Outcome<()> {
+    async fn converge_without_writes(&self, revision: &str) -> Outcome<()> {
         let (refusing, _wire) = cut(self.home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
-        self.converge(&refusing, "second").await.map_err(|failure| format!("a run that has nothing to do writes after {line}: {failure}").into())
+        self.converge(&refusing, revision).await
     }
 
-    async fn kept(&self) -> Outcome<[String; 2]> {
+    async fn install_pair(&self) -> Outcome<[String; 2]> {
         let web = async || Outcome::Ok(self.engine.container(&self.project.container_name("web")).await?.and_then(|held| held.id).ok_or("nothing is named web")?);
         self.converge(&self.engine, "first").await?;
         let first = web().await?;
@@ -150,17 +137,19 @@ fn revision(held: &ContainerInspectResponse) -> &str {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [RECOVERY]
+
 #[rstest]
-#[case::unanswered(IN_TURN, Fault::Unanswered, false, false)]
-#[case::dropped_and_recovered(IN_TURN, Fault::Dropped, true, false)]
-#[case::killed_and_no_longer_ready(BESIDE, Fault::KilledAfter, false, true)]
-#[case::killed_and_recovered_though_no_longer_ready(IN_TURN, Fault::KilledAfter, true, true)]
+#[case::unanswered(WEB_AND_STORE, Fault::Unanswered, false, false)]
+#[case::dropped_and_recovered(WEB_AND_STORE, Fault::Dropped, true, false)]
+#[case::killed_and_no_longer_ready(WEB, Fault::KilledAfter, false, true)]
+#[case::killed_and_recovered_though_no_longer_ready(WEB_AND_STORE, Fault::KilledAfter, true, true)]
 #[tokio::test]
-async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] names: &'static [&'static str], #[case] fault: Fault, #[case] recovers: bool, #[case] stops: bool) -> Outcome<()> {
+async fn retry_completes_a_replacement_interrupted_at_any_write(#[case] names: &'static [&'static str], #[case] fault: Fault, #[case] recovers: bool, #[case] stops: bool) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
-        let trial = Trial::new(names)?;
+        let trial = Deployment::new(names)?;
         let left = trial.interrupted(line).await?;
-        assert!(names == IN_TURN || left.iter().any(|(.., running)| *running), "nothing serves after {line}: {left:?}");
+        assert!(names == WEB_AND_STORE || left.iter().any(|(.., running)| *running), "nothing serves after {line}: {left:?}");
         for held in trial.containers().await?.iter().filter(|held| stops && revision(held) == "second") {
             trial.engine.stop(id_of(held)?).await?;
         }
@@ -172,66 +161,58 @@ async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] name
             let is_whole = ["first", "second"].map(|version| trial.serving(version, &[])).contains(&recovered) || only_goes_forward && has_each_name;
             assert!(is_whole, "recovery after {line} turned {left:?} into {recovered:?}");
         }
-        trial.settles(line).await?;
-        if stops { Ok(()) } else { trial.stays(line).await }
+        trial.retry(line).await?;
+        if stops { Ok(()) } else { trial.converge_without_writes("second").await.map_err(|failure| format!("unexpected write after {line}: {failure}").into()) }
     };
     at_each_write(fault, trial).await
 }
 
 #[rstest]
 #[tokio::test]
-async fn a_container_that_removes_itself_never_goes_without_a_successor(
-    #[values(BESIDE, ALONE)] names: &'static [&'static str],
-    #[values(Fault::KilledAfter, Fault::Unanswered)] fault: Fault,
-) -> Outcome<()> {
+async fn recovery_keeps_one_revision_serving_after_auto_removal(#[values(WEB, STORE)] names: &'static [&'static str], #[values(Fault::KilledAfter, Fault::Unanswered)] fault: Fault) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
-        let trial = Trial { removes_itself: true, ..Trial::new(names)? };
+        let trial = Deployment { auto_remove: true, ..Deployment::new(names)? };
         let left = trial.interrupted(line).await?;
         trial.recover().await?;
         let recovered = trial.held().await?;
         assert!(["first", "second"].map(|version| trial.serving(version, &[])).contains(&recovered), "recovery after {line} turned {left:?} into {recovered:?}");
-        trial.settles(line).await
+        trial.retry(line).await
     };
     at_each_write(fault, trial).await
 }
 
 #[tokio::test]
-async fn a_container_that_removes_itself_comes_back_with_the_file_it_mounts_where_its_successor_uploads_one() -> Outcome<()> {
-    let trial = Trial { removes_itself: true, ..Trial::new(ALONE)? };
-    let (mut first, mut second) = (trial.specs("first")?, trial.specs("second")?);
-    let stated = trial.home.path().join("revision");
-    fs_err::write(&stated, "stated")?;
-    for spec in &mut first {
-        spec.uploads.clear();
-        let mount = Mount { typ: Some(MountType::BIND), source: stated.to_str().map(str::to_owned), target: Some(REVISION.to_owned()), ..Mount::default() };
-        spec.body.host_config.get_or_insert_default().mounts.get_or_insert_default().push(mount);
-    }
-    for spec in &mut second {
-        spec.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2), .. };
-    }
-    trial.apply(&trial.engine, &first, BTreeSet::new()).await.map_err(shown)?;
-    assert_matches!(refusal(trial.apply(&trial.engine, &second, BTreeSet::new()).await)?, DockerError::NotReady { .. });
+async fn rollback_restores_the_bind_mount_at_the_failed_upload_path() -> Outcome<()> {
+    let trial = Deployment { auto_remove: true, ..Deployment::new(STORE)? };
+    let source = trial.home.path().join("revision");
+    fs_err::write(&source, "stated")?;
+    let mount = Mount { typ: Some(MountType::BIND), source: source.to_str().map(str::to_owned), target: Some(REVISION.to_owned()), ..Mount::default() };
+    let mut first = ContainerSpec { uploads: Vec::new(), ..trial.spec("store", "first")? };
+    first.body.host_config.get_or_insert_default().mounts.get_or_insert_default().push(mount);
+    let second = ContainerSpec { probe: Probe { check: Some(check("false")), within: Duration::from_secs(2), .. }, ..trial.spec("store", "second")? };
+    trial.apply(&trial.engine, &[first], BTreeSet::new()).await.map_err(shown)?;
+    assert_matches!(refusal(trial.apply(&trial.engine, &[second], BTreeSet::new()).await)?, DockerError::NotReady { .. });
     assert_eq!(trial.held().await?, trial.serving("first", &[]));
-    assert_eq!(fs_err::read_to_string(&stated)?, "stated");
+    assert_eq!(fs_err::read_to_string(&source)?, "stated");
     Ok(())
 }
 
+// --- [STARTUP]
+
 #[tokio::test]
-async fn a_successor_stays_though_its_predecessor_ends_while_it_starts() -> Outcome<()> {
-    let trial = Trial { removes_itself: true, ..Trial::new(BESIDE)? };
+async fn a_successor_survives_its_predecessor_exiting_during_startup() -> Outcome<()> {
+    let trial = Deployment { auto_remove: true, ..Deployment::new(WEB)? };
     trial.converge(&trial.engine, "first").await?;
     let web = trial.project.container_name("web");
-    let mut specs = trial.specs("second")?;
-    for spec in &mut specs {
-        spec.probe.check = Some(check("test -e /tmp/ready"));
-    }
+    let mut candidate = trial.spec("web", "second")?;
+    candidate.probe.check = Some(check("test -e /tmp/ready"));
     let mut starts = pin!(changes(&trial.engine, &trial.project, &["start"]));
     let ending = async {
         let successor = trial.successor(&mut starts).await?;
         trial.engine.stop(&web).await?;
         Outcome::Ok(trial.engine.output(id_of(&successor)?, shell("touch /tmp/ready")).await?)
     };
-    let (replaced, ended) = tokio::join!(trial.apply(&trial.engine, &specs, BTreeSet::new()), ending);
+    let (replaced, ended) = tokio::join!(trial.apply(&trial.engine, from_ref(&candidate), BTreeSet::new()), ending);
     ended?;
     replaced.map_err(shown)?;
     assert_eq!(trial.held().await?, trial.serving("second", &[]));
@@ -239,13 +220,14 @@ async fn a_successor_stays_though_its_predecessor_ends_while_it_starts() -> Outc
 }
 
 #[tokio::test]
-async fn a_successor_whose_address_changes_runs_its_start_command_once() -> Outcome<()> {
-    let trial = Trial::new(BESIDE)?;
-    let (gate, opened) = (trial.home.path().join("gate"), trial.home.path().join("gate/open"));
+async fn a_successor_starts_once_even_when_its_address_changes() -> Outcome<()> {
+    let trial = Deployment::new(WEB)?;
+    let gate = trial.home.path().join("gate");
+    let opened = gate.join("open");
     fs_err::create_dir(&gate)?;
     fs_err::write(&opened, "")?;
     let once = |revision: &str| {
-        let mut spec = trial.specs(revision)?.pop().ok_or("a trial has a container")?;
+        let mut spec = trial.spec("web", revision)?;
         spec.body.entrypoint = Some(["sh", "-c", &format!("mkdir /tmp/once && exec nc -lk -p {PORT} -e cat")].map(str::to_owned).into());
         spec.probe.check = Some(check("test -e /gate/open"));
         let mount = Mount { typ: Some(MountType::BIND), source: gate.to_str().map(str::to_owned), target: Some("/gate".to_owned()), read_only: Some(true), ..Mount::default() };
@@ -255,7 +237,7 @@ async fn a_successor_whose_address_changes_runs_its_start_command_once() -> Outc
     let network = trial.project.network().name;
     let address = |held: &ContainerInspectResponse| held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()?.get(&network)?.ip_address.clone());
     let joining = json!({ "NetworkingConfig": { "EndpointsConfig": { (network.as_str()): {} } } });
-    let neighbor = trial.engine.converge(&stated(echoing(&trial.project, "neighbor"), &joining)?).await.map_err(shown)?;
+    let neighbor = trial.engine.converge(&with_settings(echoing(&trial.project, "neighbor"), joining)?).await.map_err(shown)?;
     trial.engine.converge(&once("first")?).await.map_err(shown)?;
     fs_err::remove_file(&opened)?;
     let second = once("second")?;
@@ -277,10 +259,12 @@ async fn a_successor_whose_address_changes_runs_its_start_command_once() -> Outc
     Ok(())
 }
 
+// --- [HANDOVER]
+
 #[tokio::test]
-async fn a_run_waits_for_the_replacement_an_earlier_one_was_dropped_from() -> Outcome<()> {
+async fn a_new_deployment_waits_for_a_cancelled_replacement() -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
-        let trial = Trial::new(IN_TURN)?;
+        let trial = Deployment::new(WEB_AND_STORE)?;
         trial.converge(&trial.engine, "first").await?;
         let (docker, _wire) = cut(trial.home.path(), line)?;
         drop(until_killed(line, trial.converge(&docker, "second")).await?);
@@ -300,10 +284,10 @@ async fn a_run_waits_for_the_replacement_an_earlier_one_was_dropped_from() -> Ou
 #[case::completed(Handover::Complete, "second", &[])]
 #[case::archived(Handover::Archive, "second", &[("first", true)])]
 #[tokio::test]
-async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_cut_at_any_write(#[case] handover: Handover, #[case] serving: &str, #[case] aside: &[(&str, bool)]) -> Outcome<()> {
+async fn retry_finishes_the_requested_handover_after_any_interrupted_write(#[case] handover: Handover, #[case] serving: &str, #[case] aside: &[(&str, bool)]) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
-        let trial = Trial { retention: Retention::Keep, ..Trial::new(BESIDE)? };
-        let [first, second] = trial.kept().await?;
+        let trial = Deployment { retention: Retention::Keep, ..Deployment::new(WEB)? };
+        let [first, second] = trial.install_pair().await?;
         trial.recover().await?;
         assert_eq!(trial.engine.predecessors(&trial.project, &second).await?, from_ref(&first), "recovery leaves a kept predecessor");
         let listed = trial.engine.project_containers(&trial.project).await?;
@@ -321,44 +305,45 @@ async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_
 }
 
 #[rstest]
-#[case::beside(BESIDE, false)]
-#[case::in_turn(IN_TURN, false)]
-#[case::beside_one_that_removes_itself(BESIDE, true)]
-#[case::after_one_that_removes_itself(ALONE, true)]
+#[case::stateless(WEB, false)]
+#[case::ordered_set(WEB_AND_STORE, false)]
+#[case::auto_remove_stateless(WEB, true)]
+#[case::auto_remove_with_volume(STORE, true)]
 #[tokio::test]
-async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[case] names: &'static [&'static str], #[case] removes_itself: bool) -> Outcome<()> {
-    let trial = Trial { removes_itself, ..Trial::new(names)? };
+async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[case] names: &'static [&'static str], #[case] auto_remove: bool) -> Outcome<()> {
+    let trial = Deployment { auto_remove, ..Deployment::new(names)? };
     trial.converge(&trial.engine, "first").await?;
     let mut specs = trial.specs("second")?;
     let last = specs.last_mut().ok_or("a trial has a container")?;
     last.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2), .. };
     let unready = last.name.clone();
-    if removes_itself {
+    if auto_remove {
         trial.engine.upload(&unready, &[Upload { path: SCRATCH.to_owned(), ..orders() }]).await?;
     }
     let refused = refusal(trial.apply(&trial.engine, &specs, BTreeSet::new()).await)?;
     assert_matches!(refused, DockerError::NotReady { name, .. } if name == unready);
     assert_eq!(trial.held().await?, trial.serving("first", &[]));
-    if removes_itself {
+    if auto_remove {
         for (path, content) in [(REVISION, b"first".as_slice()), (SCRATCH, ORDERS)] {
             assert_eq!(trial.engine.read_file(&trial.project.namespace, &unready, path, Limits { .. }).await?.as_deref(), Some(content), "{path} of the earlier version");
         }
     }
-    let (refusing, _wire) = cut(trial.home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
-    trial.converge(&refusing, "first").await.map_err(|failure| format!("a run that has nothing to do writes: {failure}"))?;
+    trial.converge_without_writes("first").await?;
     trial.converge(&trial.engine, "second").await?;
     assert_eq!(trial.held().await?, trial.serving("second", &[]));
     Ok(())
 }
 
+// --- [RETENTION]
+
 #[rstest]
-#[case::the_current_one(&[1], "third", &[("first", false), ("second", true)])]
-#[case::the_previous_one(&[0], "third", &[("first", true)])]
+#[case::current(&[1], "third", &[("first", false), ("second", true)])]
+#[case::previous(&[0], "third", &[("first", true)])]
 #[case::both(&[0, 1], "second", &[("first", true)])]
 #[tokio::test]
-async fn a_version_that_clients_use_outlives_the_next_replacement(#[case] used: &[usize], #[case] serving: &str, #[case] aside: &[(&str, bool)]) -> Outcome<()> {
-    let trial = Trial { retention: Retention::Keep, ..Trial::new(BESIDE)? };
-    let ids = trial.kept().await?;
+async fn replacement_preserves_revisions_in_use_by_clients(#[case] used: &[usize], #[case] serving: &str, #[case] aside: &[(&str, bool)]) -> Outcome<()> {
+    let trial = Deployment { retention: Retention::Keep, ..Deployment::new(WEB)? };
+    let ids = trial.install_pair().await?;
     let replaced = trial.apply(&trial.engine, &trial.specs("third")?, used.iter().filter_map(|&index| ids.get(index).cloned()).collect()).await;
     let is_serving = |failure: &DockerError| matches!(failure, DockerError::Conflict(conflicts) if conflicts.first().owner == ConflictOwner::Serving);
     assert_eq!(replaced.as_ref().err().map(|failures| failures.iter().all(is_serving)), (serving == "second").then_some(true), "{replaced:?}");
@@ -367,11 +352,11 @@ async fn a_version_that_clients_use_outlives_the_next_replacement(#[case] used: 
 }
 
 #[tokio::test]
-async fn a_change_of_the_first_member_replaces_the_kept_versions_of_the_whole_set() -> Outcome<()> {
-    let trial = Trial { retention: Retention::Keep, ..Trial::new(IN_TURN)? };
-    trial.kept().await?;
-    let changed = trial.specs("third")?.into_iter().take(1).chain(trial.specs("second")?.into_iter().skip(1)).map(|spec| ContainerSpec { retention: Retention::Remove, ..spec });
-    trial.apply(&trial.engine, &changed.collect::<Vec<_>>(), BTreeSet::new()).await.map_err(shown)?;
+async fn changing_the_first_member_replaces_all_retained_versions_in_the_set() -> Outcome<()> {
+    let trial = Deployment { retention: Retention::Keep, ..Deployment::new(WEB_AND_STORE)? };
+    trial.install_pair().await?;
+    let changed = [trial.spec("web", "third")?, trial.spec("store", "second")?].map(|spec| ContainerSpec { retention: Retention::Remove, ..spec });
+    trial.apply(&trial.engine, &changed, BTreeSet::new()).await.map_err(shown)?;
     assert_eq!(trial.held().await?, [(Some("store"), "second".to_owned(), true), (Some("web"), "third".to_owned(), true)]);
     Ok(())
 }
@@ -380,8 +365,8 @@ async fn a_change_of_the_first_member_replaces_the_kept_versions_of_the_whole_se
 #[case::until_they_close(ENDING * 20, true)]
 #[case::until_the_drain_ends(Duration::from_secs(1), false)]
 #[tokio::test]
-async fn a_predecessor_serves_the_connections_it_accepted(#[case] drain: Duration, #[case] closes: bool) -> Outcome<()> {
-    let trial = Trial { drain, ..Trial::new(BESIDE)? };
+async fn a_predecessor_drains_existing_connections(#[case] drain: Duration, #[case] closes: bool) -> Outcome<()> {
+    let trial = Deployment { drain, ..Deployment::new(WEB)? };
     trial.converge(&trial.engine, "first").await?;
     let web = trial.project.container_name("web");
     let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port(&trial.engine, &web).await?)).await?;
@@ -403,12 +388,12 @@ async fn a_predecessor_serves_the_connections_it_accepted(#[case] drain: Duratio
 }
 
 #[rstest]
-#[case::keeping(BESIDE, Retention::Keep)]
-#[case::in_turn(IN_TURN, Retention::Remove)]
+#[case::keeping(WEB, Retention::Keep)]
+#[case::in_turn(WEB_AND_STORE, Retention::Remove)]
 #[tokio::test]
-async fn a_replacement_held_at_any_write_touches_nothing_another_one_installed_meanwhile(#[case] names: &'static [&'static str], #[case] retention: Retention) -> Outcome<()> {
+async fn a_delayed_replacement_preserves_newer_deployments(#[case] names: &'static [&'static str], #[case] retention: Retention) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
-        let trial = Trial { retention, ..Trial::new(names)? };
+        let trial = Deployment { retention, ..Deployment::new(names)? };
         trial.converge(&trial.engine, "first").await?;
         let (docker, _wire) = cut(trial.home.path(), line)?;
         let mut replacing = pin!(trial.converge(&docker, "second"));

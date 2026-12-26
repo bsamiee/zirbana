@@ -1,6 +1,4 @@
-use core::assert_matches;
-use core::error::Error;
-use core::time::Duration;
+use core::{assert_matches, error::Error, time::Duration};
 use std::path::Path;
 
 use croner::{Cron, Direction};
@@ -9,9 +7,9 @@ use jiff::civil::{Date, DateTime, date};
 use jiff::tz::{Offset, TimeZone};
 use jiff::{SignedDuration, ToSpan};
 use nonempty_collections::{NEVec, nev};
-use proptest::collection::vec;
-use proptest::prelude::*;
-use proptest::property_test;
+use proptest::test_runner::{Config, TestCaseError};
+use proptest::{collection::vec, strategy::Strategy};
+use proptest::{prop_assert_eq, prop_oneof, property_test};
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_service_manager::supervision::{Period, Restart, Scope, Stop};
@@ -86,7 +84,7 @@ fn patterns() -> impl Strategy<Value = Vec<String>> {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[property_test(config = ProptestConfig::with_cases(48))]
+#[property_test(config = Config::with_cases(48))]
 fn launchd_starts_a_job_at_the_times_its_patterns_state(#[strategy = patterns()] patterns: Vec<String>, #[strategy = 0..1_461 * 1_440_i64] minute: i64) {
     let from = date(2023, 1, 1).at(0, 0, 0, 0).checked_add(SignedDuration::from_mins(minute))?;
     let [started, stated] = compared(&patterns, from).map_err(|failure| match failure.to_string() {

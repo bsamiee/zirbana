@@ -6,8 +6,7 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use http::StatusCode;
 use jiff::Timestamp;
-use object_store::path::Path;
-use object_store::{Error, ObjectStore, ObjectStoreExt, PutMode, Result, RetryError, UpdateVersion};
+use object_store::{Error, ObjectStore, ObjectStoreExt, PutMode, Result, RetryError, UpdateVersion, path::Path};
 use serde::de::DeserializeOwned;
 
 use crate::errors::StateFailure;
@@ -17,10 +16,6 @@ use crate::errors::StateFailure;
 mod files;
 #[cfg(feature = "postgres")]
 mod postgres;
-
-pub use files::Files;
-#[cfg(feature = "postgres")]
-pub use postgres::Postgres;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -46,6 +41,8 @@ pub trait Store: Debug + Display + Send + Sync {
     async fn is_held(&self, _key: &Path) -> Result<Option<bool>> { Ok(None) }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 #[async_trait]
 impl<T: ObjectStore> Store for T {
     async fn read(&self, key: &Path) -> Result<Option<Stored>> {
@@ -55,7 +52,7 @@ impl<T: ObjectStore> Store for T {
                 let modified = Timestamp::from_millisecond(found.meta.last_modified.timestamp_millis()).map_err(|source| failed("object", source))?;
                 Ok(Some(Stored { version, modified, bytes: found.bytes().await? }))
             }
-            Err(Error::NotFound { source, .. }) if !source.downcast_ref().is_some_and(lacks_container) => Ok(None),
+            Err(Error::NotFound { source, .. }) if !source.downcast_ref().is_some_and(missing_container) => Ok(None),
             Err(source) => Err(source),
         }
     }
@@ -81,9 +78,7 @@ impl<T: ObjectStore> Store for T {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) async fn put(store: &dyn Store, key: &Path, at: Option<&UpdateVersion>, bytes: &Bytes) -> Result<Option<UpdateVersion>> {
+pub(crate) async fn write_confirmed(store: &dyn Store, key: &Path, at: Option<&UpdateVersion>, bytes: &Bytes) -> Result<Option<UpdateVersion>> {
     let refused = match store.write(key, at, bytes.clone()).await {
         Ok(Some(version)) => return Ok(Some(version)),
         Ok(None) => None,
@@ -104,7 +99,13 @@ pub(crate) fn decode<T: DeserializeOwned>(store: &dyn Store, key: &Path, bytes: 
 
 fn failed(store: &'static str, source: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> Error { Error::Generic { store, source: source.into() } }
 
-fn lacks_container(answer: &RetryError) -> bool {
+fn missing_container(answer: &RetryError) -> bool {
     let body = answer.body().unwrap_or_default();
     ["<Code>NoSuchBucket</Code>", "<Code>ContainerNotFound</Code>"].iter().any(|code| body.contains(code))
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use files::Files;
+#[cfg(feature = "postgres")]
+pub use postgres::Postgres;

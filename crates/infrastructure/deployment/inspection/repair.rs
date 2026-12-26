@@ -1,40 +1,34 @@
-use core::fmt;
-use core::future::pending;
+use core::{fmt, future::pending};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 
-use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future::OptionFuture, stream};
 use itertools::{Either, Itertools};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::{Capacity, Machine, Reach};
-use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
+use zirbana::{names::Name, project::Document};
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_postgres::installation::POOLER;
 use zirbana_provisioning::execution::{ChangeError, Execution, Fault, Outputs};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::{Record, Request};
 
-use crate::DeploymentError;
-use crate::accounts::requirements::Scope;
 use crate::application::task::{self, Attempt, TaskRun};
 use crate::apply::{completed, execute};
-use crate::changes::{self, acquisition, change, made, taken};
+use crate::changes::{self, acquisition_action, change, object_input, object_outputs};
 use crate::host::{Host, Run};
 use crate::ingress::{Publication, publications};
-use crate::machines::connections::Connections;
-use crate::machines::servers;
-use crate::operator::Operator;
 use crate::ownership::{WorkloadLabel, labelled, unit_name};
 use crate::release::Running;
 use crate::state::{Claim, DeploymentIdentity, Snapshot, claimed, is_released};
 use crate::storage::refused;
 use crate::suppliers::{Identities, Suppliers};
+use crate::{DeploymentError, accounts::requirements::Scope};
+use crate::{machines::connections::Connections, machines::servers, operator::Operator};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -134,7 +128,7 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
             Ok::<_, DeploymentError>((state, unrecorded, observed))
         })
         .await?;
-    let runtime = |machine: &Id<{ Kind::Machine }>| changes::machine(machine.name(), Some(Segment::Runtime));
+    let runtime = |machine: &Id<{ Kind::Machine }>| changes::machine_address(machine.name(), Some(Segment::Runtime));
     let (engines, unreached): (BTreeMap<_, _>, BTreeMap<_, _>) = observed.into_iter().partition_map(|(machine, found)| match found {
         Ok(engine) => Either::Left((machine.clone(), engine)),
         Err(failure) => Either::Right((runtime(machine), Err(failure))),
@@ -162,7 +156,7 @@ async fn observe(connections: &Connections<'_>, machine: &Machine, project: &Pro
     let units = docker.replacements(project).await?;
     let listed = OptionFuture::from((!units.is_empty()).then(|| docker.project_containers(project))).await.transpose()?.unwrap_or_default();
     let owners = listed.iter().filter_map(|held| holder(state, project, &machine.id, held.labels.as_ref())).collect::<BTreeMap<_, _>>();
-    let unknown = changes::machine(machine.id.name(), Some(Segment::Runtime));
+    let unknown = changes::machine_address(machine.id.name(), Some(Segment::Runtime));
     let interrupted = units.into_iter().map(|unit| {
         let owner = owners.get(&unit).unwrap_or(&unknown).clone();
         (unit, owner)
@@ -179,7 +173,7 @@ fn holder(state: &Snapshot, project: &Project, machine: &Id<{ Kind::Machine }>, 
             let instance = state.services.instances.keys().find(runs);
             Some((project.container_name(slot.name()), instance.map_or_else(|| Address::from(&slot), |instance| state.services.address(instance))))
         }
-        (None, Err(_)) => Some((name.to_owned(), changes::machine(machine.name(), Some(Segment::Ingress)))),
+        (None, Err(_)) => Some((name.to_owned(), changes::machine_address(machine.name(), Some(Segment::Ingress)))),
     }
 }
 
@@ -240,7 +234,7 @@ async fn settle(
         Ok(()) => Either::Right(request.resumed(address.clone())),
         Err(refusal) => Either::Left((address.clone(), Err(refusal))),
     });
-    let interrupted = engines.iter().filter(|(_, engine)| !engine.interrupted.is_empty()).map(|(machine, _)| changes::machine(machine.name(), Some(Segment::Runtime))).collect::<BTreeSet<_>>();
+    let interrupted = engines.iter().filter(|(_, engine)| !engine.interrupted.is_empty()).map(|(machine, _)| changes::machine_address(machine.name(), Some(Segment::Runtime))).collect::<BTreeSet<_>>();
     let recovering = interrupted.iter().map(|runtime| Change { recorded: false, basis: None, ..change(&state, runtime.clone(), Action::Run, Value::Null) });
     let graph = Graph::new(resumed.into_iter().map(|order| Change { after: interrupted.clone(), ..order }).chain(recovering), [])?;
     let connections = operator.connections(&recorded);
@@ -312,14 +306,14 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
     let scope = zirbana_state::Scope::write([&address]).reading([crate::state::environment()]);
     let adopting = operator.claimed(run, scope, format!("state adopt {environment} {name}"), async |claim| {
         let (connections, state) = (&operator.connections(named), &*claim.state());
-        let (runtime, is_held) = (changes::machine(name, Some(Segment::Runtime)), is_direct || state.acquired(&address, &machine.origin)?.is_some());
+        let (runtime, is_held) = (changes::machine_address(name, Some(Segment::Runtime)), is_direct || state.acquired(&address, &machine.origin)?.is_some());
         let order = Change {
             protected: changes::protected(document, Some(named)).contains(&address),
-            outputs: made(),
-            ..change(state, address.clone(), acquisition(&machine.origin), servers::work(machine)?)
+            outputs: object_outputs(),
+            ..change(state, address.clone(), acquisition_action(&machine.origin), servers::work(machine)?)
         };
         let login = Change { recorded: false, basis: None, ..change(state, runtime.clone(), Action::Run, Value::Null) };
-        let changes = if is_held { vec![login] } else { vec![order, Change { dependencies: [address.clone()].into(), inputs: [taken(&address)].into(), ..login }] };
+        let changes = if is_held { vec![login] } else { vec![order, Change { dependencies: [address.clone()].into(), inputs: [object_input(&address)].into(), ..login }] };
         let suppliers = operator.suppliers(connections, claim, state);
         let adopted = execute(run, Graph::new(changes, [])?, BTreeMap::new(), claim, false, pending(), async |step| match step.change.address.segments() {
             [Segment::Machine(_)] => Box::pin(suppliers.perform(step, None)).await,

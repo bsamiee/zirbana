@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -10,6 +9,8 @@ use crate::execution::{ChangeError, Fault, Outputs};
 use crate::graph::{Action, Change, Reason};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [REQUESTS]
 
 #[expect(unevaluated_default_field_value, reason = "the defaults are the same for every address")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -30,6 +31,30 @@ pub struct Request<Address> {
     pub ended: Option<Timestamp> = None,
 }
 
+impl<Address> Request<Address> {
+    #[must_use]
+    pub fn resumed(&self, address: Address) -> Change<Address, Value> {
+        let Self { action, work, scope, protected, basis, .. } = self;
+        Change { address, action: *action, reason: Reason::Unfinished, work: work.clone(), basis: *basis, scope: scope.clone(), protected: *protected, .. }
+    }
+
+    pub fn receipt<T: DeserializeOwned>(&self) -> Result<Option<T>, Fault> { Fault::decoded("receipt", self.receipt.as_ref()) }
+
+    #[must_use]
+    pub fn redacted(self) -> Self {
+        let without_secrets = |outputs: Outputs| Outputs { secrets: BTreeMap::new(), ..outputs };
+        Self { inputs: without_secrets(self.inputs), outcome: self.outcome.map(|outcome| outcome.map(without_secrets)), ..self }
+    }
+
+    pub(crate) fn submit(&mut self, receipt: &impl Serialize) -> Result<(), Fault> {
+        serde_json::to_value(receipt).map(|value| self.receipt = Some(value)).map_err(|source| Fault::unusable("receipt", source))
+    }
+
+    pub(crate) fn settle(&mut self, outcome: Result<Outputs, String>) { (self.outcome, self.ended) = (Some(outcome), Some(Timestamp::now())); }
+}
+
+// --- [RECORDS]
+
 #[expect(unevaluated_default_field_value, reason = "the default is the same for every address")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, bound(deserialize = "Address: Ord + Deserialize<'de>"))]
@@ -42,8 +67,6 @@ pub struct Record<Address> {
 impl<Address> Default for Record<Address> {
     fn default() -> Self { Self { standing: None, latest: None, .. } }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<Address> Record<Address> {
     #[must_use]
@@ -80,8 +103,7 @@ impl<Address> Record<Address> {
 
     pub fn intend(&mut self, action: Action, work: Value, receipt: Value, release: Option<Uuid>) -> Uuid {
         let open = self.latest.take_if(|open| open.outcome.is_none() && (open.action, &open.work) == (action, &work));
-        let (inputs, protected, basis) = (Outputs::default(), self.is_protected(), self.basis());
-        let request = open.unwrap_or_else(|| Request { id: Uuid::new_v4(), at: Timestamp::now(), action, work, inputs, protected, basis, .. });
+        let request = open.unwrap_or_else(|| Request { id: Uuid::new_v4(), at: Timestamp::now(), action, work, inputs: Outputs::default(), protected: self.is_protected(), basis: self.basis(), .. });
         self.latest.insert(Request { release: request.release.or(release), receipt: Some(receipt), ..request }).id
     }
 
@@ -106,45 +128,20 @@ impl<Address> Record<Address> {
 
     pub fn protect(&mut self, protected: bool) { self.standing.iter_mut().chain(&mut self.latest).for_each(|request| request.protected = protected); }
 
-    pub(crate) fn answer<Work>(&self, change: &Change<Address, Work>, work: &Value, inputs: Option<&Outputs>) -> Result<Option<&Request<Address>>, ChangeError<Address>>
+    pub(crate) fn matching_request<Work>(&self, change: &Change<Address, Work>, work: &Value, inputs: Option<&Outputs>) -> Result<Option<&Request<Address>>, ChangeError<Address>>
     where Address: Clone {
-        let is_answer = |request: &&Request<Address>| {
+        let matches_change = |request: &&Request<Address>| {
             (request.action, request.basis, &request.scope, &request.work) == (change.action, change.basis, &change.scope, work)
                 && inputs.is_none_or(|inputs| request.inputs == *inputs)
                 && request.outcome.as_ref().is_none_or(|outcome| outcome.is_ok() && request.protected == change.protected)
         };
         match self.open() {
-            Some(sent) if is_answer(&sent) => Ok(Some(sent)),
+            Some(sent) if matches_change(&sent) => Ok(Some(sent)),
             Some(sent) => Err(change.refused(Some(sent.id), Fault::Open)),
-            None => match self.requests().find(is_answer) {
+            None => match self.requests().find(matches_change) {
                 None if self.basis() != change.basis => Err(change.refused(None, Fault::Stale)),
                 answer => Ok(answer),
             },
         }
-    }
-}
-
-impl<Address> Request<Address> {
-    pub fn receipt<T: DeserializeOwned>(&self) -> Result<Option<T>, Fault> { Fault::decoded("receipt", self.receipt.as_ref()) }
-
-    pub(crate) fn submit(&mut self, receipt: &impl Serialize) -> Result<(), Fault> {
-        self.receipt = Some(serde_json::to_value(receipt).map_err(|source| Fault::unusable("receipt", source))?);
-        Ok(())
-    }
-
-    #[must_use]
-    pub fn redacted(self) -> Self {
-        let public = |held: Outputs| Outputs { secrets: BTreeMap::new(), ..held };
-        Self { inputs: public(self.inputs), outcome: self.outcome.map(|outcome| outcome.map(public)), ..self }
-    }
-
-    pub(crate) fn settle(&mut self, outcome: Result<Outputs, String>) { (self.outcome, self.ended) = (Some(outcome), Some(Timestamp::now())); }
-}
-
-impl<Address: Clone + Ord> Request<Address> {
-    #[must_use]
-    pub fn resumed(&self, address: Address) -> Change<Address, Value> {
-        let Self { action, work, scope, protected, basis, .. } = self.clone();
-        Change { address, action, reason: Reason::Unfinished, work, basis, scope, protected, .. }
     }
 }

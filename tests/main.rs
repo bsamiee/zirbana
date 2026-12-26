@@ -1,6 +1,6 @@
 #![feature(default_field_values, deref_patterns, type_changing_struct_update)]
 
-// --- [COMPOSITION] ---------------------------------------------------------------------
+// --- [MODULES] -------------------------------------------------------------------------
 
 mod accounts;
 mod commands;

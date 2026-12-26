@@ -3,27 +3,27 @@ use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, Timestamp};
 use proptest::collection::{btree_map, vec};
-use proptest::prelude::*;
-use proptest::property_test;
 use proptest::sample::select;
+use proptest::strategy::{Just, Strategy};
+use proptest::{prop_assert_eq, prop_assume, prop_oneof, property_test};
 use rstest::rstest;
 use rust_decimal::Decimal;
 use zirbana_monitoring::ServiceLevelObjective;
 use zirbana_monitoring::alerts::{Bound, ThresholdRule};
-use zirbana_monitoring::objectives::BurnRateRule;
-use zirbana_monitoring::probes::CheckResult;
+use zirbana_monitoring::{objectives::BurnRateRule, probes::CheckResult};
 
-use crate::Failure;
-use crate::objectives::PROBE;
+use crate::{Failure, PROBE};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const MINUTE: Duration = Duration::from_mins(1);
 
-fn latest_checks(through: Timestamp, failed: impl IntoIterator<Item = Option<bool>>) -> Vec<CheckResult> {
-    let times = (1..).map(|back: i64| through - SignedDuration::from_mins(back));
-    let check = |(started, outcome): (Timestamp, Option<bool>)| Some(CheckResult { started, elapsed: Duration::ZERO, failure: outcome?.then(|| "503".to_owned()), certificate_expires: None });
-    times.zip(failed).filter_map(check).collect()
+fn checks_before(through: Timestamp, failed: impl IntoIterator<Item = Option<bool>>) -> Vec<CheckResult> {
+    (1..)
+        .map(|minutes| through - SignedDuration::from_mins(minutes))
+        .zip(failed)
+        .filter_map(|(started, outcome)| Some(CheckResult { started, elapsed: Duration::ZERO, failure: outcome?.then(|| "503".to_owned()), certificate_expires: None }))
+        .collect()
 }
 
 fn bounds(fresh: u64) -> impl Strategy<Value = Bound> {
@@ -88,7 +88,7 @@ fn a_threshold_outside_its_grammar_is_refused(#[case] text: &str) {
 fn a_burn_rate_fires_once_failures_exceed_their_share() -> Result<(), Failure> {
     let objective = ServiceLevelObjective::new("pages".to_owned(), "0.9".parse()?, 2_000 * MINUTE, MINUTE, ["page=0.02:10m:10m".parse()?])?;
     let through = Timestamp::from_second(600_000)?;
-    let firing = |failures| objective.evaluate(PROBE, latest_checks(through, (0..10).map(|back| Some(back < failures))), through).alerts().map(|alert| alert.firing).collect::<Vec<_>>();
+    let firing = |failures| objective.evaluate(PROBE, checks_before(through, (0..10).map(|back| Some(back < failures))), through).alerts().map(|alert| alert.firing).collect::<Vec<_>>();
     assert_eq!([4, 5].map(firing), [[Some(false)], [Some(true)]], "2% of a budget of 200 failures is 4");
     Ok(())
 }
@@ -107,7 +107,7 @@ fn a_burn_rate_is_decided_once_no_missing_check_can_change_it(
     let rule = BurnRateRule { name: "page".to_owned(), budget: Decimal::new(budget.cast_signed(), 3), short: MINUTE * short, long: MINUTE * long };
     let objective = ServiceLevelObjective::new("pages".to_owned(), Decimal::new(target.cast_signed(), 3), MINUTE * (long * multiple), MINUTE, [rule])?;
     let through = Timestamp::UNIX_EPOCH + SignedDuration::from_secs(600_000);
-    let report = objective.evaluate(PROBE, latest_checks(through, checks.iter().copied()), through);
+    let report = objective.evaluate(PROBE, checks_before(through, checks.iter().copied()), through);
 
     let fires = |missing: bool| {
         let failed = |window: u32| checks.iter().take(window as usize).filter(|failed| failed.unwrap_or(missing)).count() as u64;

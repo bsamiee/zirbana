@@ -1,6 +1,4 @@
-use core::net::IpAddr;
-use core::num::NonZero;
-use core::{fmt, iter};
+use core::{fmt, iter, net::IpAddr, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -11,14 +9,11 @@ use itertools::{Either, Itertools};
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana::environment::Environment;
-use zirbana::errors::grouped;
-use zirbana::machine::Retirement;
-use zirbana::names::Name;
 use zirbana::network::{INTERNET, Provider, Subnet, Vpc, overlap};
 use zirbana::provider::ProviderName;
 use zirbana::reference::{Address, Adoption, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
+use zirbana::{environment::Environment, errors::grouped, machine::Retirement, names::Name};
 use zirbana_accounts::{Lookup, Recorded, Supplier, is_same};
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_machine::sysctl::{self, forwarding_key};
@@ -30,15 +25,11 @@ use zirbana_virtual_networks::group::{Goal, Group, Members};
 use zirbana_virtual_networks::resources::{Firewall, IngressRule, Machine, Occupant, Protocol};
 use zirbana_virtual_networks::topology::{self, NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 
-use crate::accounts::Accounts;
-use crate::accounts::compute::provider;
-use crate::accounts::providers::Place;
-use crate::changes::machine;
-use crate::retirement::resources::consumer;
 use crate::state::{DEFAULT, Snapshot, object};
 use crate::storage::refused;
 use crate::suppliers::{Identities, unsupported_by};
 use crate::{DeploymentError, ownership};
+use crate::{accounts::Accounts, accounts::compute::provider, accounts::providers::Place, changes::machine_address, retirement::resources::consumer};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -157,7 +148,7 @@ impl<'deployment> Topology<'deployment> {
         let memberships = grouped::<_, _, Vec<_>>(self.members().map(|(network, member)| (member, [network])));
         memberships.into_iter().filter(|(_, networks)| networks.len() > 1).map(|(member, networks)| {
             let reason = format!("subnets of {} require multiple network interfaces", networks.into_iter().format(" and "));
-            (machine(member, None), unsupported_by(member, reason))
+            (machine_address(member, None), unsupported_by(member, reason))
         })
     }
 
@@ -178,7 +169,7 @@ impl<'deployment> Topology<'deployment> {
             let [local, peer] = ends.map(|network| network.id.name());
             Address::from(Segment::Network(local.min(peer).clone())).child(Segment::Peering(local.max(peer).clone()))
         });
-        let forwarding = self.gateways().map(|(gateway, _)| gateway).unique().map(|gateway| machine(gateway, Some(Segment::Forwarding)));
+        let forwarding = self.gateways().map(|(gateway, _)| gateway).unique().map(|gateway| machine_address(gateway, Some(Segment::Forwarding)));
         let parts = networks.chain(peerings.chain(forwarding).map(|address| (address, None, Ok(Value::Null))));
         parts.map(|(address, origin, work)| Ok(Declared { address, origin, work: work? })).collect()
     }
@@ -264,10 +255,10 @@ impl<'deployment> Topology<'deployment> {
         Ok(topology::Topology::new(networks.collect::<Result<Vec<_>, DeploymentError>>()?, machines)?)
     }
 
-    fn group<'topology>(&self, native: &'topology topology::Topology, address: &Address, goal: Goal) -> Result<Option<Group<'topology>>, DeploymentError> {
+    fn group<'topology>(&self, native: &'topology topology::Topology, address: &Address, intent: Goal) -> Result<Option<Group<'topology>>, DeploymentError> {
         let stated = native.keys();
         let is_held = |key: &ResourceKey| native.supplier(&key.network).is_some() && (matches!(key.part, Part::Peering(_) | Part::IpForwarding(_)) || stated.contains(key));
-        match Group::new(native, self.keys(address).into_iter().filter(is_held), goal) {
+        match Group::new(native, self.keys(address).into_iter().filter(is_held), intent) {
             None if !matches!(address.kind(), Kind::RouteTable | Kind::Ingress | Kind::Release) => Err(refused(address, "is no part of a declared provider network")),
             group => Ok(group),
         }
@@ -377,7 +368,7 @@ impl<'deployment> Topology<'deployment> {
     }
 
     async fn forward(&self, host: &Name, login: Option<&zirbana_ssh::Client>, supplier: &dyn Supplier<Members>, identities: Identities<'_>) -> Result<(), DeploymentError> {
-        let [server, forwarding] = [None, Some(Segment::Forwarding)].map(|part| machine(host, part));
+        let [server, forwarding] = [None, Some(Segment::Forwarding)].map(|part| machine_address(host, part));
         if let Some((client, (network, _))) = login.zip(self.members().find(|(_, member)| *member == host)) {
             let led = self.gateways().filter(|(gateway, _)| *gateway == host).map(|(_, to)| Ok(to));
             let left = self.left_behind(identities.state, &forwarding).map(destinations_of).flatten_ok();

@@ -42,8 +42,8 @@ Change a decision in the package that owns it. Paths start at [`crates/`](../cra
 | [INDEX] | [DECISION]                                          | [OWNER]                       | [START_READING]                                    |
 | :-----: | :-------------------------------------------------- | :---------------------------- | :------------------------------------------------- |
 |  [01]   | Fields, names, addresses and rules of a definition  | `definition/project`          | `project.rs`, `reference.rs`                       |
-|  [02]   | Builder functions of the TypeScript and Python SDKs | `definition/bindings`         | `builders.rs`                                      |
-|  [03]   | Place and content of the file an app imports        | `definition/configuration`    | `location.rs`, then the file of the language       |
+|  [02]   | Builder functions of the TypeScript and Python SDKs | `definition/bindings`         | `bindings.rs`                                      |
+|  [03]   | Place and content of the file an app imports        | `definition/configuration`    | `discovery.rs`, then the file of the language      |
 |  [04]   | Service of a request, machine of a workload         | `infrastructure/placement`    | `placement.rs`, `scheduling.rs`                    |
 |  [05]   | What a change to chosen apps includes and affects   | `infrastructure/placement`    | `selection.rs`                                     |
 |  [06]   | Whether an address changes and what it interrupts   | `infrastructure/deployment`   | `changes.rs`                                       |

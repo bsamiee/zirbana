@@ -4,16 +4,16 @@ import type { Engine } from '#engine';
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const exact = (_key: string, value: unknown, { source = '' }): unknown =>
+const decodeInteger = (_key: string, value: unknown, { source = '' }): unknown =>
     typeof value === 'number' && !Number.isSafeInteger(value) && /^-?\d+$/u.test(source) ? BigInt(source) : value;
 
-async function* received(output: Readable): AsyncGenerator<unknown, void> {
+async function* readMessages(output: Readable): AsyncGenerator<unknown, void> {
     let partial = '';
     for await (const chunk of output.setEncoding('utf8')) {
         const lines = String(chunk).split('\n');
         lines[0] = partial + lines[0];
         partial = lines.pop() ?? '';
-        yield* lines.values().map((line): unknown => JSON.parse(line, exact));
+        yield* lines.values().map((line): unknown => JSON.parse(line, decodeInteger));
     }
 }
 
@@ -26,7 +26,7 @@ export const exchange = async (engine: Engine, command: 'hold' | 'work') => {
     return {
         child,
         closed,
-        messages: received(child.stdout),
-        send: (message: unknown): void => { child.stdin.write(`${JSON.stringify(message)}\n`); },
+        messages: readMessages(child.stdout),
+        write: (message: unknown): void => { child.stdin.write(`${JSON.stringify(message)}\n`); },
     };
 };

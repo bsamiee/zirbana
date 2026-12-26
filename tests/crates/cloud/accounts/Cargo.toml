@@ -2,7 +2,7 @@
 name = "zirbana-accounts-tests"
 version.workspace = true
 edition.workspace = true
-description = "Suppliers on loopback that lose, refuse and garble answers, and the laws every supplier keeps"
+description = "Loopback cloud providers and supplier contracts for request failures and recovery"
 publish = false
 
 [lib]

@@ -5,8 +5,7 @@ use async_trait::async_trait;
 use bytesize::MIB;
 use futures::future::join;
 use google_cloud_sql_v1::client::{SqlFlagsService, SqlTiersService};
-use zirbana_accounts::google::Project;
-use zirbana_accounts::{Provider, ProviderError, Scope};
+use zirbana_accounts::{Provider, ProviderError, Scope, google::Project};
 
 use super::{Catalog, Offer, Terms};
 
@@ -14,7 +13,7 @@ use super::{Catalog, Offer, Terms};
 
 #[async_trait]
 impl Catalog for Project {
-    async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
+    async fn lookup(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
         let (size, region) = (terms.size, self.region()?);
         let tiers = async {
             let listed = self.client.open(SqlTiersService::builder()).await?.list().set_project(&self.id).send().await;
@@ -27,20 +26,20 @@ impl Catalog for Project {
         };
         let (tiers, flags) = join(tiers, flags).await;
         let tier = tiers?.items.into_iter().find(|tier| tier.tier == size).unwrap_or_default();
-        let (vcpus, stated) = match size.split('-').collect::<Vec<_>>().as_slice() {
+        let (vcpus, inferred_memory) = match size.split('-').collect::<Vec<_>>().as_slice() {
             ["db", "custom", .., cpus, memory] => (cpus.parse().ok(), memory.parse::<u64>().ok().map(|mebibytes| mebibytes.saturating_mul(MIB))),
             parts => (parts.last().and_then(|cpus| cpus.parse().ok()), None),
         };
-        let memory_bytes = u64::try_from(tier.ram).ok().filter(|bytes| *bytes > 0).or(stated);
-        let is_placed = tier.region.iter().any(|listed| listed == region);
-        let is_unplaced = memory_bytes.is_some() && tier.region.is_empty();
+        let memory_bytes = u64::try_from(tier.ram).ok().filter(|bytes| *bytes > 0).or(inferred_memory);
+        let is_regional = tier.region.iter().any(|listed| listed == region);
+        let region_unknown = memory_bytes.is_some() && tier.region.is_empty();
         let missing = "Cloud SQL lists no release compatibility, zones, storage types, price or extensions for a tier".to_owned();
-        let unplaced = is_unplaced.then(|| format!("Cloud SQL does not state whether {region} offers {size}"));
-        let notes = iter::once(missing).chain(unplaced).chain(flags.as_ref().err().map(|error| Report::new(error).to_string())).collect();
+        let missing_region = region_unknown.then(|| format!("Cloud SQL does not state whether {region} offers {size}"));
+        let notes = iter::once(missing).chain(missing_region).chain(flags.as_ref().err().map(|error| Report::new(error).to_string())).collect();
         let versions = flags.ok().map(|flags| {
             let releases = flags.items.into_iter().flat_map(|flag| flag.applies_to);
             releases.filter_map(|release| release.name()?.strip_prefix("POSTGRES_").map(str::to_owned)).collect()
         });
-        Ok((is_placed || is_unplaced).then_some(Offer { engine: terms.engine, versions, high_availability: Some(true), replicas: Some(true), memory_bytes, vcpus, notes, .. }))
+        Ok((is_regional || region_unknown).then_some(Offer { engine: terms.engine, versions, high_availability: Some(true), replicas: Some(true), memory_bytes, vcpus, notes, .. }))
     }
 }

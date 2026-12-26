@@ -1,5 +1,7 @@
 #![feature(adt_const_params, default_field_values, macro_attr, macro_metavar_expr, type_changing_struct_update)]
 
+// --- [MODULES] -------------------------------------------------------------------------
+
 pub mod app;
 pub mod container;
 pub mod daemon;
@@ -20,6 +22,8 @@ pub mod resource;
 pub mod route;
 pub mod schema;
 pub mod telemetry;
+
+// --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use app::App;
 pub use environment::Environment;

@@ -1,17 +1,11 @@
-use core::error::Error;
-use core::num::NonZero;
-use core::time::Duration;
-use core::{assert_matches, iter};
+use core::{assert_matches, error::Error, iter, num::NonZero, time::Duration};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use futures::StreamExt;
-use futures::future::join_all;
-use proptest::collection::vec;
-use proptest::prelude::*;
-use proptest::sample::select;
-use proptest::strategy::ValueTree;
+use futures::{StreamExt, future::join_all};
+use proptest::strategy::{Just, Strategy, ValueTree};
 use proptest::test_runner::TestRunner;
+use proptest::{arbitrary::any, collection::vec, prop_oneof, sample::select};
 use tempfile::{NamedTempFile, TempDir};
 use tokio::time::sleep;
 use zirbana_faults::abandoned;

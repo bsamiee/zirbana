@@ -1,19 +1,13 @@
-use core::assert_matches;
-use core::error::Error;
-use core::net::SocketAddr;
+use core::{assert_matches, error::Error, net::SocketAddr};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::nonpoison::Mutex;
+use std::{path::PathBuf, sync::Arc, sync::nonpoison::Mutex};
 
 use axum::extract::{Path, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::serve::Listener;
-use axum::{Json, Router};
+use axum::{Json, Router, routing::get, serve::Listener};
 use futures::TryStreamExt;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, ConfigBuilder, Digest, MediaType, Os, Platform};
@@ -22,11 +16,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::ServerConfig;
-use tokio_rustls::rustls::crypto::aws_lc_rs;
-use tokio_rustls::rustls::pki_types::PrivateKeyDer;
-use tokio_rustls::server::TlsStream;
+use tokio_rustls::{TlsAcceptor, rustls::ServerConfig, rustls::crypto::aws_lc_rs, rustls::pki_types::PrivateKeyDer, server::TlsStream};
 use tokio_util::task::AbortOnDropHandle;
 use zirbana_registry::layout::{Kind, Layer};
 use zirbana_registry::{AuthConfig, Client, Connection, Layout, PinnedImage, RegistryError, platforms, sha256};
@@ -83,8 +73,12 @@ async fn answer(State(peer): State<Arc<Peer>>, Path((_, _, id)): Path<(String, S
     let Some(reader) = headers.get(AUTHORIZATION).and_then(|value| value.to_str().ok()?.strip_prefix("Bearer ")) else {
         return (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, format!("Bearer realm=\"http://{}/token\",service=\"apps\"", peer.host))]).into_response();
     };
-    let earlier = peer.readers.lock().len();
-    peer.readers.lock().push(reader.to_owned());
+    let earlier = {
+        let mut readers = peer.readers.lock();
+        let count = readers.len();
+        readers.push(reader.to_owned());
+        count
+    };
     let refuses = *peer.refusal.lock();
     match (refuses(reader, earlier), peer.held.get(&address(&id))) {
         (Some(status), _) => status.into_response(),
@@ -146,7 +140,7 @@ async fn pulled(client: &Client, image: &PinnedImage) -> Result<Vec<PathBuf>, Re
 #[case::refused(|reader: &str, _: usize| (reader == "anonymous").then_some(StatusCode::UNAUTHORIZED), &["anonymous", ANN])]
 #[case::limited(|reader: &str, _: usize| (reader == "anonymous").then_some(StatusCode::TOO_MANY_REQUESTS), &["anonymous", ANN])]
 #[tokio::test]
-async fn a_pull_outlasts_an_interruption_and_is_signed_only_where_an_anonymous_one_is_turned_away(#[case] refusal: Refusal, #[case] answered: &[&str]) -> Outcome<()> {
+async fn pull_retries_interruptions_and_authenticates_after_anonymous_refusal(#[case] refusal: Refusal, #[case] answered: &[&str]) -> Outcome<()> {
     let (digest, held) = image(&["linux/arm64"]).await?;
     let (peer, _serving) = serving(held, refusal).await?;
     let client = Client::new(AuthConfig { document: Some(login(&peer.host, ANN).into()), ..AuthConfig::default() });
@@ -158,7 +152,7 @@ async fn a_pull_outlasts_an_interruption_and_is_signed_only_where_an_anonymous_o
 }
 
 #[tokio::test]
-async fn a_password_that_changed_is_read_again_by_the_client_that_used_the_old_one() -> Outcome<()> {
+async fn pull_reloads_a_changed_password_after_refusal() -> Outcome<()> {
     let ((digest, held), folder) = (image(&["linux/arm64"]).await?, TempDir::new()?);
     let (peer, _serving) = serving(held, |reader, _| (reader != ANN).then_some(StatusCode::UNAUTHORIZED)).await?;
     let file = folder.path().join("config.json");
@@ -227,7 +221,7 @@ async fn a_registry_off_loopback_answers_over_the_connection_stated_for_it_alone
 // --- [CONTENT]
 
 #[tokio::test]
-async fn content_that_is_not_what_its_digest_names_is_refused_wherever_it_is_read() -> Outcome<()> {
+async fn reads_reject_content_with_an_incorrect_digest() -> Outcome<()> {
     const GZIP_SYSTEM: usize = 9;
     let (digest, whole) = image(&["linux/arm64"]).await?;
     for (path, bytes) in &whole {
@@ -248,7 +242,7 @@ async fn content_that_is_not_what_its_digest_names_is_refused_wherever_it_is_rea
 }
 
 #[tokio::test]
-async fn equal_images_have_one_digest_in_any_order_and_two_of_one_platform_and_system_version_are_refused() -> Outcome<()> {
+async fn image_indexes_sort_platforms_and_reject_duplicate_variants() -> Outcome<()> {
     assert_eq!(image(&["linux/amd64", "linux/arm64"]).await?.0, image(&["linux/arm64", "linux/amd64"]).await?.0);
     let repeated = image(&["linux/arm64", "linux/arm64/v8"]).await.map_err(<dyn Error>::downcast::<RegistryError>);
     assert!(matches!(&repeated, Err(Ok(refused)) if matches!(**refused, RegistryError::Platform { .. })), "{repeated:?}");

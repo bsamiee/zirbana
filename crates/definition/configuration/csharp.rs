@@ -1,6 +1,5 @@
 use genco::lang::{Csharp, csharp};
-use genco::quote;
-use genco::tokens::quoted;
+use genco::{quote, tokens::quoted};
 use heck::AsUpperCamelCase;
 use itertools::Itertools;
 use serde_json::Value;
@@ -8,9 +7,9 @@ use zirbana::app;
 use zirbana::resource::connection::{Encoding, Interface, Property};
 use zirbana::resource::postgres::Setting;
 
-use crate::location::Library;
-use crate::messages::{Body, Messages, Syntax, distinct};
-use crate::variables::{LIBRARY, Record, Typed, Variables, WHOLE, formatted, passage};
+use crate::discovery::Library;
+use crate::messages::{Body, Messages, Syntax, unique_name};
+use crate::variables::{LIBRARY, Record, VariableType, Variables, WHOLE, format_source, template};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -48,7 +47,7 @@ impl Syntax for Csharp {
         let properties = fields.into_iter().map(|field| {
             let property = AsUpperCamelCase(field.key).to_string();
             let property = if property.starts_with(char::is_alphabetic) { property } else { format!("_{property}") };
-            (distinct(&mut taken, &property), field)
+            (unique_name(&mut taken, &property), field)
         });
         Some(quote! {
             $(summary(description))
@@ -57,7 +56,7 @@ impl Syntax for Csharp {
                 $(for (property, field) in properties join ($['\n']) =>
                     $(summary(field.description))
                     [JsonPropertyName($(Value::from(field.key).to_string()))$(if !field.is_required { , JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull) })]
-                    public $(if field.is_required { required $(field.typed) } else { $(optional(field.typed)) }) $property { get; init; }
+                    public $(if field.is_required { required $(field.annotation) } else { $(optional(field.annotation)) }) $property { get; init; }
                 )
             }
         })
@@ -81,7 +80,7 @@ fn declaration(record: Record) -> csharp::Tokens {
     let urls = fields.iter().filter(|_| is_postgres).filter_map(|(property, field)| Some((property, property.strip_suffix("Url")?, field.property == Property::PoolUrl)));
     quote! {
         $(format!("/// <summary>{}</summary>", interface.description()))
-        $(for (property, field) in fields => $(field.doc.map(|doc| format!(r#"/// <param name="{property}">{doc}</param>"#)))$['\r'])
+        $(for (property, field) in fields => $(field.description.map(|doc| format!(r#"/// <param name="{property}">{doc}</param>"#)))$['\r'])
         public sealed record $name(
             $(for (property, field) in fields join (,$['\r']) => $(Csharp::scalar(field.encoding)) $property))$roles
         {
@@ -104,7 +103,7 @@ fn file(heading: &str, body: csharp::Tokens) -> String {
         $['\n']
         $body
     };
-    formatted(&tokens)
+    format_source(&tokens)
 }
 
 #[must_use]
@@ -119,7 +118,7 @@ pub fn library() -> String {
 
 pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
     let app = &quote!($(quoted(variables.app.as_ref())));
-    let (_, records) = variables.shared_and_own(library);
+    let (_, records) = variables.referenced_and_embedded(library);
     let (imports, reading): (Vec<_>, Vec<_>) = match library {
         Library::Referenced if variables.entries.iter().all(|entry| entry.message.is_none()) => (vec!["using System;"], Vec::new()),
         Library::Referenced => (vec!["using System;", "using System.Collections.Generic;", "using System.Text.Json;", "using System.Text.Json.Serialization;"], Vec::new()),
@@ -127,11 +126,11 @@ pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
     };
     let mut messages = Messages::default();
     let entries = variables.entries.iter().map(|entry| {
-        let (typed, read): (csharp::Tokens, csharp::Tokens) = match (entry.typed, entry.message.as_ref().filter(|_| library == Library::Referenced)) {
-            (Typed::Value(encoding), _) => (quote!($(Csharp::scalar(encoding))), quote!(static (variables, name) => variables.$(encoding.to_string())(name))),
-            (Typed::Record(Record { interface, .. }), None) => (quote!($(interface.to_string())Connection), quote!($(interface.to_string())Connection.Read)),
-            (Typed::Record(Record { interface, .. }), Some(message)) => (
-                quote!(MessageConnection<$(interface.to_string())Connection, $(messages.annotate(message))>),
+        let (typed, read): (csharp::Tokens, csharp::Tokens) = match (entry.value_type, entry.message.as_ref().filter(|_| library == Library::Referenced)) {
+            (VariableType::Value(encoding), _) => (quote!($(Csharp::scalar(encoding))), quote!(static (variables, name) => variables.$(encoding.to_string())(name))),
+            (VariableType::Record(Record { interface, .. }), None) => (quote!($(interface.to_string())Connection), quote!($(interface.to_string())Connection.Read)),
+            (VariableType::Record(Record { interface, .. }), Some(message)) => (
+                quote!(MessageConnection<$(interface.to_string())Connection, $(messages.reference(message))>),
                 quote!(static (variables, name) => new($(interface.to_string())Connection.Read(variables, name))),
             ),
         };
@@ -142,7 +141,7 @@ pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
     let body: csharp::Tokens = quote! {
         namespace Zirbana.$(AsUpperCamelCase(variables.app.as_ref()).to_string())App;
         $['\n']
-        $(passage(imports))
+        $(template(imports))
         $['\n']
         $(for record in records => $(declaration(record))$['\n'])
         $(for definition in messages.definitions => $definition$['\n'])
@@ -167,7 +166,7 @@ pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
             }
         }
         $['\n']
-        $(passage(reading))
+        $(template(reading))
     };
     file(&variables.heading(), body)
 }

@@ -1,5 +1,4 @@
-use core::fmt;
-use core::future::ready;
+use core::{fmt, future::ready, time::Duration};
 
 use async_trait::async_trait;
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
@@ -12,12 +11,10 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::cloudflare::{Account, Client};
-use zirbana_accounts::http::pages;
-use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier, present};
+use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier, http::pages, present};
 
-use super::access::Access;
-use super::{Bucket, BucketChange, CONCURRENT_READS, ObjectLock, Retained, in_turn, replaced};
-use crate::client::ObjectStorage;
+use super::{Bucket, BucketChange, CONCURRENT_READS, ObjectLock, RetentionState, access::Access, apply_in_order, replace_managed};
+use crate::s3::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -27,7 +24,7 @@ const HOST: &str = ".r2.cloudflarestorage.com";
 
 const RULE: &str = "retention";
 
-const DAY: u64 = 86_400;
+const SECONDS_PER_DAY: u64 = Duration::from_hours(24).as_secs();
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -79,7 +76,7 @@ impl Buckets {
 }
 
 #[derive(Deserialize)]
-struct Native {
+struct BucketRecord {
     name: String,
     creation_date: String,
     location: Option<String>,
@@ -110,7 +107,7 @@ struct LockRule {
 }
 
 impl LockRule {
-    fn days(&self) -> Option<u32> { self.condition.get("maxAgeSeconds").and_then(Value::as_u64).and_then(|seconds| u32::try_from(seconds / DAY).ok()) }
+    fn days(&self) -> Option<u32> { self.condition.get("maxAgeSeconds").and_then(Value::as_u64).and_then(|seconds| u32::try_from(seconds / SECONDS_PER_DAY).ok()) }
 
     fn is_owned(&self) -> bool { self.id == RULE && self.prefix.is_empty() && self.days().is_some() }
 }
@@ -121,9 +118,9 @@ impl Locks {
             let end = rule.condition.get("date").and_then(Value::as_str).and_then(|date| DateTime::from_str(date, DateTimeFormat::DateTimeWithOffset).ok());
             rule.enabled && rule.prefix.is_empty() && end.is_none_or(|end| Some(end) > now)
         });
-        let held = holding.max_by_key(|rule| (rule.is_owned(), rule.days().is_none(), rule.days()))?;
-        let mode = held.is_owned().then_some(ObjectLockRetentionMode::Governance);
-        let days = held.days().and_then(|days| i32::try_from(days).ok());
+        let (owned, days) = holding.map(|rule| (rule.is_owned(), rule.days())).max_by_key(|(owned, days)| (*owned, days.is_none(), *days))?;
+        let mode = owned.then_some(ObjectLockRetentionMode::Governance);
+        let days = days.and_then(|days| i32::try_from(days).ok());
         Some(ObjectLock { default_retention: days.map(|days| DefaultRetention::builder().set_mode(mode).days(days).build()) })
     }
 
@@ -131,17 +128,17 @@ impl Locks {
         let is_taken = days.is_some() && self.rules.iter().any(|rule| rule.id == RULE && !rule.is_owned());
         (!is_taken).ok_or(Refusal::State("its lock rule `retention` holds a part of it, until a date or without end. Rename that rule first"))?;
         let stated = days.map(|days| {
-            let condition = json!({ "type": "Age", "maxAgeSeconds": u64::from(days) * DAY });
+            let condition = json!({ "type": "Age", "maxAgeSeconds": u64::from(days) * SECONDS_PER_DAY });
             LockRule { id: RULE.to_owned(), enabled: true, prefix: String::new(), condition, others: Map::new() }
         });
-        Ok(replaced(&self.rules, LockRule::is_owned, stated, PartialEq::eq).map(|rules| Self { rules }))
+        Ok(replace_managed(&self.rules, LockRule::is_owned, stated, PartialEq::eq).map(|rules| Self { rules }))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Buckets {
-    async fn observe(&self, name: &str, native: impl Future<Output = Result<Native, ProviderError>>) -> Result<Option<Observation<Bucket>>, ProviderError> {
+    async fn observe(&self, name: &str, native: impl Future<Output = Result<BucketRecord, ProviderError>>) -> Result<Option<Observation<Bucket>>, ProviderError> {
         #[derive(Deserialize)]
         struct Custom {
             domains: Vec<Domain>,
@@ -149,7 +146,7 @@ impl Buckets {
         let (managed, custom) = (self.read::<Domain>([name, "domains", "managed"]), self.read::<Custom>([name, "domains", "custom"]));
         let locks = self.read::<Locks>([name, "lock"]);
         let (native, managed, custom, locks, lifecycle, cors) = futures::join!(native, managed, custom, locks, self.storage.lifecycle(name), self.storage.cors(name));
-        let Some(Native { creation_date, location, .. }) = present(native)? else { return Ok(None) };
+        let Some(BucketRecord { creation_date, location, .. }) = present(native)? else { return Ok(None) };
         let days = locks.as_ref().ok().and_then(|locks| locks.rules.iter().find(|rule| rule.enabled && rule.is_owned())?.days());
         let served = custom.map(|custom| custom.domains.into_iter().find(|custom| custom.enabled));
         let observed = Bucket {
@@ -158,7 +155,7 @@ impl Buckets {
             lifecycle: lifecycle.map(|(rules, _)| rules),
             cors,
             object_lock: locks.map(|locks| locks.read(self.storage.now())),
-            retained: Ok(Retained { default_days: days, days, .. }),
+            retention: Ok(RetentionState { default_days: days, version_days: days, .. }),
             encryption: Ok([ServerSideEncryption::Aes256.as_str().to_owned()].into()),
             ..
         };
@@ -171,7 +168,7 @@ impl Buckets {
             BucketChange::SetPublic(is_public) => self.put([name, "domains", "managed"], &json!({ "enabled": is_public })).await,
             BucketChange::PutObjectLock { retention_days } => {
                 let write = async |stated: Locks| self.put([name, "lock"], &stated).await;
-                self.storage.settled(name, || self.read([name, "lock"]), |held: &Locks| held.merged(*retention_days), write).await.map(drop)
+                self.storage.reconcile(name, || self.read([name, "lock"]), |held: &Locks| held.merged(*retention_days), write).await.map(drop)
             }
             BucketChange::RetainVersions { .. } => Ok(()),
             BucketChange::Expire { .. } | BucketChange::AllowOrigins(_) | BucketChange::PutVersioning(_) => self.storage.change_bucket(name, change).await,
@@ -209,7 +206,7 @@ impl Supplier<Bucket> for Buckets {
         }
         #[derive(Deserialize)]
         struct Listing {
-            buckets: Vec<Native>,
+            buckets: Vec<BucketRecord>,
         }
         #[derive(Deserialize)]
         struct Next {
@@ -220,7 +217,7 @@ impl Supplier<Bucket> for Buckets {
             let Page { result, result_info } = self.api.send(request).await?.decode()?;
             Ok((result.buckets, Ok(result_info.cursor.filter(|next| !next.is_empty()).map(Some))))
         });
-        let observed = listed.map_ok(async |native: Native| self.observe(&native.name.clone(), ready(Ok(native))).await).try_buffered(CONCURRENT_READS);
+        let observed = listed.map_ok(async |native: BucketRecord| self.observe(&native.name.clone(), ready(Ok(native))).await).try_buffered(CONCURRENT_READS);
         observed.try_filter_map(async |found| Ok(found)).boxed()
     }
 
@@ -241,7 +238,7 @@ impl Supplier<Bucket> for Buckets {
 
     async fn apply(&self, found: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let name = &found.identity.id;
-        in_turn(&found.observed.required(name, spec, PROVIDER)?, |change| self.change_bucket(name, change)).await.map(|()| None)
+        apply_in_order(&found.observed.required(name, spec, PROVIDER)?, |change| self.change_bucket(name, change)).await.map(|()| None)
     }
 
     async fn delete(&self, found: &Observation<Bucket>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

@@ -1,16 +1,22 @@
 use core::str::FromStr;
+use std::sync::LazyLock;
 
+use croner::parser::CronParser;
+use itertools::Itertools;
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
+use regex::Regex;
 use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::app::process::CronExpression;
 use crate::errors::InvalidValue;
-use crate::names::text;
+use crate::names::{pattern, text};
 use crate::quantities::Duration;
 use crate::reference::{Id, Kind};
 use crate::schema::{builder, record};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [DELIVERY]
 
 #[record(derive_more::From)]
 pub enum Delivery {
@@ -80,4 +86,32 @@ text! {
     Branch(named "a Git branch name such as `main` or `release/1.2`, without `refs/heads/`")
         where |branch: &str| !branch.starts_with('-') && !branch.starts_with("refs/heads/") && gix_validate::reference::branch_name(format!("refs/heads/{branch}").as_str().into()).is_ok();
     Runner(named "the label of a GitHub Actions runner such as `ubuntu-latest`") where |label: &str| !label.is_empty() && label.trim() == label;
+}
+
+// --- [SCHEDULES]
+
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display)]
+#[schemars(with = "String", rename = "github.Cron", description = "Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`.")]
+#[as_ref(str)]
+pub struct CronExpression(String);
+
+impl FromStr for CronExpression {
+    type Err = InvalidValue;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        static GRAMMAR: LazyLock<Regex> = LazyLock::new(|| {
+            let fields = ["[0-5]?[0-9]", "[01]?[0-9]|2[0-3]", "[0-2]?[0-9]|3[01]", "0?[1-9]|1[0-2]|[A-Za-z]{3}", "0?[0-6]|[A-Za-z]{3}"].map(|value| {
+                let entry = format!(r"(?:\*|(?:{value})(?:-(?:{value}))?)(?:/(?:{value}))?");
+                format!("{entry}(?:,{entry})*")
+            });
+            pattern(&fields.join(" "))
+        });
+        let written = text.split_ascii_whitespace().join(" ");
+        let schedule = GRAMMAR.is_match(&written).then(|| written.to_ascii_uppercase().replace("SUN", "0"));
+        let parsed = schedule.and_then(|stated| CronParser::builder().sloppy_ranges(true).build().parse(&stated).ok());
+        let occurs = parsed.is_some_and(|cron| cron.find_next_occurrence(&ZonedDateTime::new(Timestamp::UNIX_EPOCH, TimeZone::UTC), false).is_ok());
+        occurs
+            .then_some(Self(written))
+            .ok_or_else(|| InvalidValue::new("a cron expression such as `30 5 * * MON-FRI`: minute, hour, day, month and weekday from `0` or `SUN` to `6` or `SAT`, on a date that exists", text))
+    }
 }

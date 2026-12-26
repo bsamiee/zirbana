@@ -1,8 +1,5 @@
-use core::fmt;
-use core::num::NonZero;
-use std::collections::BTreeMap;
-use std::error::Report;
-use std::sync::Arc;
+use core::{fmt, num::NonZero};
+use std::{collections::BTreeMap, error::Report, sync::Arc};
 
 use oci_spec::image::{Arch, Os};
 use procfs_core::PressureRecord;
@@ -10,14 +7,16 @@ use serde::{Serialize, Serializer};
 use serde_with::SerializeDisplay;
 use uuid::Uuid;
 
-use crate::errors::MachineError;
-use crate::facts::storage::Filesystem;
-use crate::machine::Machine;
+use crate::{errors::MachineError, facts::storage::Filesystem, machine::Machine};
+
+// --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(any(target_os = "linux", feature = "ssh"))]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(feature = "opentelemetry")]
+mod metrics;
 pub mod network;
 pub mod storage;
 
@@ -65,11 +64,15 @@ impl fmt::Display for Host {
         }?;
         match &self.activity.filesystems.0 {
             Ok(filesystems) => {
-                let used = |held: &&Filesystem| {
-                    let used = held.capacity_bytes.saturating_sub(held.free_bytes);
-                    used.saturating_mul(100) / used.saturating_add(held.available_bytes).max(1)
+                let usage_percent = |filesystem: &&Filesystem| {
+                    let used = filesystem.capacity_bytes.saturating_sub(filesystem.free_bytes);
+                    used.saturating_mul(100) / used.saturating_add(filesystem.available_bytes).max(1)
                 };
-                filesystems.iter().filter(|held| !held.read_only).max_by_key(used).map_or(Ok(()), |fullest| write!(out, " · {} {}% full", fullest.mount.display(), used(&fullest)))
+                filesystems
+                    .iter()
+                    .filter(|filesystem| !filesystem.read_only)
+                    .max_by_key(usage_percent)
+                    .map_or(Ok(()), |fullest| write!(out, " · {} {}% full", fullest.mount.display(), usage_percent(&fullest)))
             }
             Err(error) => write!(out, " · filesystems unknown ({})", Report::new(error)),
         }

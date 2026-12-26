@@ -1,12 +1,12 @@
 use core::any::type_name;
 use core::fmt::{self, Debug, Display};
+use core::iter::once;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use jiff::SignedDuration;
-use petgraph::algo::tarjan_scc;
-use petgraph::stable_graph::StableDiGraph;
+use petgraph::{algo::tarjan_scc, stable_graph::StableDiGraph};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,7 +16,7 @@ use crate::record::Record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [EFFECTS]
+// --- [ACTIONS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
@@ -65,6 +65,8 @@ pub enum Reason {
     Standing,
 }
 
+// --- [IMPACTS]
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
@@ -96,7 +98,14 @@ pub struct Charge {
     pub per: Option<String>,
 }
 
-// --- [VALUES]
+impl Display for Charge {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{} {}", self.amount, self.currency)?;
+        self.per.iter().try_for_each(|unit| write!(out, " per {unit}"))
+    }
+}
+
+// --- [INPUTS_AND_OUTPUTS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(deny_unknown_fields)]
@@ -158,6 +167,25 @@ impl<Address: Ord, Work> Change<Address, Work> {
     pub fn needs(&self) -> BTreeSet<&Address> { self.dependencies.iter().chain(&self.part_of).chain(self.inputs.values().map(|input| &input.producer)).collect() }
 }
 
+impl<Address: Display, Work: Serialize> Display for Change<Address, Work> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { address, action, reason, work, inputs, observed, scope, interruption, data, cost, .. } = self;
+        write!(out, "{action} {address}")?;
+        scope.iter().try_for_each(|scope| write!(out, " in {scope}"))?;
+        writeln!(out, ", as {reason}")?;
+        let has_observation = |name: &str| observed.as_ref().is_some_and(|observed| observed.get(name).is_some());
+        match serde_json::to_value(work) {
+            Ok(Value::Null) => Ok(()),
+            Ok(Value::Object(fields)) => fields.iter().filter(|(name, value)| has_content(value) && !has_observation(name)).try_for_each(|(name, value)| writeln!(out, "  {name}: {value}")),
+            Ok(value) => writeln!(out, "  {value}"),
+            Err(error) => writeln!(out, "  its work cannot be recorded: {error}"),
+        }?;
+        observed.iter().try_for_each(|observed| write_observation(out, observed, 2))?;
+        inputs.iter().try_for_each(|(name, input)| writeln!(out, "  {name}: {input}"))?;
+        writeln!(out, "  interruption: {interruption}, data: {data}, cost: {}", display_charges(cost.as_deref()))
+    }
+}
+
 // --- [GRAPHS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Deref, derive_more::IntoIterator)]
@@ -183,41 +211,42 @@ pub enum Invalid<Address> {
     Cycles(Vec<BTreeSet<Address>>),
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
     pub fn new<'record>(changes: impl IntoIterator<Item = Change<Address, Work>>, records: impl IntoIterator<Item = (&'record Address, &'record Record<Address>)>) -> Result<Self, Invalid<Address>>
     where Address: 'record {
         let mut changes = changes.into_iter().map(|change| Change { basis: change.basis.filter(|_| change.recorded), ..change });
-        let mut known = changes.try_fold(BTreeMap::new(), |mut known, change| match known.try_insert(change.address.clone(), change) {
-            Ok(_) => Ok(known),
+        let mut by_address = changes.try_fold(BTreeMap::new(), |mut by_address, change| match by_address.try_insert(change.address.clone(), change) {
+            Ok(_) => Ok(by_address),
             Err(repeated) => Err(Invalid::Repeated(repeated.value.address)),
         })?;
         let records = records.into_iter().collect::<BTreeMap<_, _>>();
-        let disposed = known.values().find(|change| matches!(change.action, Action::Replace | Action::Remove) && records.get(&change.address).is_some_and(|record| record.is_protected()));
+        let disposed = by_address.values().find(|change| matches!(change.action, Action::Replace | Action::Remove) && records.get(&change.address).is_some_and(|record| record.is_protected()));
         disposed.map_or(Ok(()), |change| Err(Invalid::Protected(change.address.clone())))?;
         let consumers = records.into_iter().flat_map(|(consumer, record)| record.live().flat_map(|request| &request.dependencies).map(move |needed| (needed, consumer)));
-        let released = consumers.filter(|&(needed, _)| known.get(needed).is_some_and(|change| change.action == Action::Remove)).map(|(removed, consumer)| match known.get(consumer) {
+        let released = consumers.filter(|&(needed, _)| by_address.get(needed).is_some_and(|change| change.action == Action::Remove)).map(|(removed, consumer)| match by_address.get(consumer) {
             Some(change) if change.action == Action::Remove || change.action != Action::Keep && !change.needs().contains(removed) => Ok((removed, consumer)),
             _ => Err(Invalid::Stranded { removed: removed.clone(), consumer: consumer.clone() }),
         });
         let released = released.collect::<Result<Vec<_>, _>>()?;
-        released.into_iter().for_each(|(removed, consumer)| known.get_mut(removed).into_iter().for_each(|change| _ = change.dependencies.insert(consumer.clone())));
+        released.into_iter().for_each(|(removed, consumer)| by_address.get_mut(removed).into_iter().for_each(|change| _ = change.dependencies.insert(consumer.clone())));
 
-        let missing = known.iter().find_map(|(address, change)| Some((address, change.needs().into_iter().find(|needed| !known.contains_key(*needed))?)));
+        let missing = by_address.iter().find_map(|(address, change)| Some((address, change.needs().into_iter().find(|needed| !by_address.contains_key(*needed))?)));
         missing.map_or(Ok(()), |(address, needs)| Err(Invalid::Missing { change: address.clone(), needs: needs.clone() }))?;
         let is_undeclared =
-            |(_, Input { producer, name, r#type }): &(&String, &Input<Address>)| known.get(producer).and_then(|made| made.outputs.get(name)).is_none_or(|output| output.r#type != *r#type);
-        let undeclared = known.iter().find_map(|(address, change)| Some((address, change.inputs.iter().find(is_undeclared)?.0)));
+            |(_, Input { producer, name, r#type }): &(&String, &Input<Address>)| by_address.get(producer).and_then(|made| made.outputs.get(name)).is_none_or(|output| output.r#type != *r#type);
+        let undeclared = by_address.iter().find_map(|(address, change)| Some((address, change.inputs.iter().find(is_undeclared)?.0)));
         undeclared.map_or(Ok(()), |(address, input)| Err(Invalid::Undeclared { change: address.clone(), input: input.clone() }))?;
 
-        let mut graph = StableDiGraph::<_, ()>::with_capacity(known.len(), 0);
-        let nodes = known.into_iter().map(|(address, change)| (address, graph.add_node(change))).collect::<BTreeMap<_, _>>();
+        let mut graph = StableDiGraph::<_, ()>::with_capacity(by_address.len(), 0);
+        let nodes = by_address.into_iter().map(|(address, change)| (address, graph.add_node(change))).collect::<BTreeMap<_, _>>();
         let edges = nodes.values().flat_map(|&node| graph[node].needs().into_iter().chain(&graph[node].after).filter_map(|earlier| nodes.get(earlier)).map(move |&earlier| (node, earlier)));
         edges.collect::<Vec<_>>().into_iter().for_each(|(node, earlier)| _ = graph.add_edge(node, earlier, ()));
         let components = tarjan_scc(&graph);
-        let cycles = components.iter().filter(|members| members.iter().any(|&node| members.len() > 1 || graph.contains_edge(node, node)));
-        let cycles = cycles.map(|members| members.iter().map(|&node| graph[node].address.clone()).collect()).collect::<Vec<_>>();
+        let cycles = components
+            .iter()
+            .filter(|members| members.len() > 1 || members.first().is_some_and(|&node| graph.contains_edge(node, node)))
+            .map(|members| members.iter().map(|&node| graph[node].address.clone()).collect())
+            .collect::<Vec<_>>();
         cycles.is_empty().ok_or(Invalid::Cycles(cycles))?;
         Ok(Self(components.into_iter().flatten().filter_map(|node| graph.remove_node(node)).collect()))
     }
@@ -241,10 +270,16 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
 impl<Address: Ord, Work> Graph<Address, Work> {
     #[must_use]
     pub fn waits(&self) -> BTreeMap<&Address, BTreeSet<&Address>> {
-        let known = self.iter().map(|change| (&change.address, change)).collect::<BTreeMap<_, _>>();
+        let by_address = self.iter().map(|change| (&change.address, change)).collect::<BTreeMap<_, _>>();
         self.iter().fold(BTreeMap::new(), |mut waits, change| {
-            let earlier = change.needs().into_iter().chain(&change.after).filter_map(|earlier| known.get(earlier));
-            let nearest = earlier.flat_map(|held| if held.action.is_change() { BTreeSet::from([&held.address]) } else { waits.get(&held.address).cloned().unwrap_or_default() }).collect();
+            let earlier = change.needs().into_iter().chain(&change.after).filter_map(|earlier| by_address.get(earlier));
+            let nearest =
+                earlier.flat_map(
+                    |dependency| {
+                        if dependency.action.is_change() { Either::Left(once(&dependency.address)) } else { Either::Right(waits.get(&dependency.address).into_iter().flatten().copied()) }
+                    },
+                );
+            let nearest = nearest.collect::<BTreeSet<_>>();
             waits.insert(&change.address, nearest);
             waits
         })
@@ -254,7 +289,7 @@ impl<Address: Ord, Work> Graph<Address, Work> {
 impl<Address: Clone + PartialEq, Work: Serialize> Graph<Address, Work> {
     #[must_use]
     pub fn carries(&self, address: &Address, record: &Record<Address>) -> bool {
-        self.iter().find(|change| change.address == *address).is_some_and(|change| serde_json::to_value(&change.work).is_ok_and(|work| record.answer(change, &work, None).is_ok()))
+        self.iter().find(|change| change.address == *address).is_some_and(|change| serde_json::to_value(&change.work).is_ok_and(|work| record.matching_request(change, &work, None).is_ok()))
     }
 }
 
@@ -277,67 +312,51 @@ impl<Address: Clone + Debug + Display + Ord, Work> TryFrom<Vec<Change<Address, W
     fn try_from(changes: Vec<Change<Address, Work>>) -> Result<Self, Self::Error> { Self::new(changes, []) }
 }
 
-impl Display for Charge {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{} {}", self.amount, self.currency)?;
-        self.per.iter().try_for_each(|unit| write!(out, " per {unit}"))
-    }
-}
-
-impl<Address: Display, Work: Serialize> Display for Change<Address, Work> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { address, action, reason, work, inputs, observed, scope, interruption, data, cost, .. } = self;
-        write!(out, "{action} {address}")?;
-        scope.iter().try_for_each(|scope| write!(out, " in {scope}"))?;
-        writeln!(out, ", as {reason}")?;
-        let seen = |name: &str| observed.as_ref().is_some_and(|observed| observed.get(name).is_some());
-        match serde_json::to_value(work) {
-            Ok(Value::Null) => Ok(()),
-            Ok(Value::Object(fields)) => fields.iter().filter(|(name, value)| is_stated(value) && !seen(name)).try_for_each(|(name, value)| writeln!(out, "  {name}: {value}")),
-            Ok(value) => writeln!(out, "  {value}"),
-            Err(error) => writeln!(out, "  its work cannot be recorded: {error}"),
-        }?;
-        observed.iter().try_for_each(|observed| nested(out, observed, 2))?;
-        inputs.iter().try_for_each(|(name, input)| writeln!(out, "  {name}: {input}"))?;
-        writeln!(out, "  interruption: {interruption}, data: {data}, cost: {}", priced(cost.as_deref()))
-    }
-}
-
 impl<Address: Display + Ord, Work: Serialize> Display for Graph<Address, Work> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut changes = self.changes().peekable();
+        if changes.peek().is_none() {
+            return writeln!(out, "nothing to change");
+        }
         let waits = self.waits();
-        self.changes().try_for_each(|change| {
+        changes.try_for_each(|change| {
             write!(out, "{change}")?;
             let earlier = waits.get(&change.address).filter(|earlier| !earlier.is_empty());
             earlier.map_or(Ok(()), |earlier| writeln!(out, "  after: {}", earlier.iter().format(", ")))
         })?;
-        match self.changes().next() {
-            None => writeln!(out, "nothing to change"),
-            Some(_) => writeln!(out, "total cost: {}", priced(self.cost().as_deref())),
-        }
+        writeln!(out, "total cost: {}", display_charges(self.cost().as_deref()))
     }
 }
 
-fn is_stated(value: &Value) -> bool { !(value.is_null() || value.as_array().is_some_and(Vec::is_empty) || value.as_object().is_some_and(serde_json::Map::is_empty)) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn nested(out: &mut fmt::Formatter<'_>, value: &Value, depth: usize) -> fmt::Result {
+fn has_content(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Array(values) => !values.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => true,
+    }
+}
+
+fn write_observation(out: &mut fmt::Formatter<'_>, value: &Value, depth: usize) -> fmt::Result {
     let within = |text: &str| text.trim_end().replace('\n', &format!("\n{:1$}", "", depth + 2));
     match value {
-        Value::Object(fields) => fields.iter().filter(|(_, held)| is_stated(held)).try_for_each(|(name, held)| match held {
+        Value::Object(fields) => fields.iter().filter(|(_, held)| has_content(held)).try_for_each(|(name, held)| match held {
             Value::Object(_) | Value::Array(_) => {
                 writeln!(out, "{:depth$}{name}:", "")?;
-                nested(out, held, depth + 2)
+                write_observation(out, held, depth + 2)
             }
             Value::String(text) => writeln!(out, "{:depth$}{name}: {}", "", within(text)),
             plain => writeln!(out, "{:depth$}{name}: {plain}", ""),
         }),
-        Value::Array(items) => items.iter().try_for_each(|item| nested(out, item, depth)),
+        Value::Array(items) => items.iter().try_for_each(|item| write_observation(out, item, depth)),
         Value::String(text) => writeln!(out, "{:depth$}{}", "", within(text)),
         plain => writeln!(out, "{:depth$}{plain}", ""),
     }
 }
 
-fn priced(charges: Option<&[Charge]>) -> impl Display {
+fn display_charges(charges: Option<&[Charge]>) -> impl Display {
     fmt::from_fn(move |out| match charges {
         None => out.write_str("unknown"),
         Some([]) => out.write_str("none"),

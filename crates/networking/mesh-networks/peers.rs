@@ -1,6 +1,4 @@
-use core::net::IpAddr;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{net::IpAddr, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
@@ -25,9 +23,9 @@ pub struct Routes {
 impl Routes {
     #[must_use]
     pub fn after(&self, change: &BTreeMap<IpNet, bool>) -> BTreeSet<IpNet> {
-        let stated = change.iter().map(|(range, enabled)| (range.trunc(), *enabled));
-        let ranges = self.enabled.iter().map(|range| (*range, true)).chain(stated).collect::<BTreeMap<_, _>>();
-        ranges.into_iter().filter_map(|(range, enabled)| enabled.then_some(range)).collect()
+        let changes = change.iter().map(|(range, enabled)| (range.trunc(), *enabled)).collect::<BTreeMap<_, _>>();
+        let unchanged = self.enabled.iter().copied().filter(|range| !changes.contains_key(range));
+        unchanged.chain(changes.iter().filter_map(|(&range, &enabled)| enabled.then_some(range))).collect()
     }
 }
 
@@ -101,12 +99,12 @@ pub trait Peers: Supplier<Peer> {
     }
 
     async fn delete_enrollment_keys(&self, request: Uuid) -> Result<Vec<EnrollmentKey>, ProviderError> {
-        let mark = request.simple().to_string();
-        let held = self.enrollment_keys().await?.into_iter().filter(|key| key.name.ends_with(&mark)).collect::<Vec<_>>();
-        let revoked = join_all(held.iter().map(|key| self.revoke_key(&key.id))).await.into_iter().collect::<Result<(), _>>();
-        match revoked {
-            Err(error) if held.len() > 1 => Err(error.unconfirmed()),
-            revoked => revoked.map(|()| held),
+        let suffix = request.simple().to_string();
+        let keys = self.enrollment_keys().await?.into_iter().filter(|key| key.name.ends_with(&suffix)).collect::<Vec<_>>();
+        match join_all(keys.iter().map(|key| self.revoke_key(&key.id))).await.into_iter().collect::<Result<(), _>>() {
+            Ok(()) => Ok(keys),
+            Err(error) if keys.len() > 1 => Err(error.unconfirmed()),
+            Err(error) => Err(error),
         }
     }
 }

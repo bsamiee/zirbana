@@ -2,26 +2,19 @@
 use core::future::{Ready, ready};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
-use std::ffi::OsStr;
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{error::Report, ffi::OsStr, io};
 
 use futures::future::OptionFuture;
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
-use sqlx::types::Json;
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, types::Json};
 use walkdir::WalkDir;
 
 use self::changes::{Catalog, Changes, Lock, Step};
 use crate::connection::{Server, execute, milliseconds};
 use crate::databases::{Database, DeclaredSchema};
-use crate::errors::PostgresError;
-use crate::extensions::ExtensionChange;
-use crate::hazards::HazardKind;
-use crate::installation::LOCK_TIMEOUT;
-use crate::maintenance::change;
+use crate::{errors::PostgresError, extensions::ExtensionChange, hazards::HazardKind, installation::LOCK_TIMEOUT, maintenance::change};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -100,8 +93,6 @@ pub(crate) fn digest(pieces: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Stri
     hex::encode(digest.finalize())
 }
 
-// --- [RECONCILIATION]
-
 impl Catalog {
     pub(crate) const QUERY: &str = include_str!("schema/catalog.sql");
 
@@ -119,23 +110,23 @@ impl Catalog {
 
 #[cfg(not(feature = "docker"))]
 impl Server<'_> {
-    fn compare(&self, database: &str, _: &DeclaredSchema, _: Option<(Pending<'_>, Option<&str>)>) -> Ready<Result<Option<Comparison>, PostgresError>> { self.incomparable(database) }
+    fn compare_schema(&self, database: &str, _: &DeclaredSchema, _: Option<(Pending<'_>, Option<&str>)>) -> Ready<Result<Option<Comparison>, PostgresError>> { self.requires_docker(database) }
 
-    fn remaining(&self, database: &str, _: &Catalog, _: &BTreeSet<HazardKind>) -> Ready<Result<(Changes, String), PostgresError>> { self.incomparable(database) }
+    fn remaining_schema_changes(&self, database: &str, _: &Catalog, _: &BTreeSet<HazardKind>) -> Ready<Result<(Changes, String), PostgresError>> { self.requires_docker(database) }
 
-    fn formats(&self, database: &str, _: &str) -> Ready<Result<String, PostgresError>> { self.incomparable(database) }
+    fn session_format_settings(&self, database: &str, _: &str) -> Ready<Result<String, PostgresError>> { self.requires_docker(database) }
 
     #[expect(clippy::unused_self, reason = "The server's container supplies it with `docker`")]
-    fn incomparable<T>(&self, database: &str) -> Ready<Result<T, PostgresError>> {
+    fn requires_docker<T>(&self, database: &str) -> Ready<Result<T, PostgresError>> {
         ready(Err(PostgresError::refused(format_args!("database `{database}`"), "can compare its declared schema with the `docker` feature alone")))
     }
 }
 
 impl Server<'_> {
-    pub(crate) async fn compared(&self, database: &str, mut change: DeclaredSchema, held: Option<&Database>, pending: Pending<'_>, is_early: bool) -> Result<Option<DeclaredSchema>, PostgresError> {
+    pub(crate) async fn plan_schema(&self, database: &str, mut change: DeclaredSchema, held: Option<&Database>, pending: Pending<'_>, is_early: bool) -> Result<Option<DeclaredSchema>, PostgresError> {
         if let Some(held) = held {
             let known = held.schema_basis.as_deref().filter(|_| held.schema.digest() == Some(change.digest.as_str()));
-            change.compared = match self.compare(database, &change, Some((pending, known))).await {
+            change.compared = match self.compare_schema(database, &change, Some((pending, known))).await {
                 Ok(None) => return Ok(None),
                 Ok(Some(found)) => Some(Ok(Box::new(found))),
                 Err(failure) if is_early && !matches!(failure, PostgresError::Hazards { .. } | PostgresError::Database(_) | PostgresError::Independent(_)) =>
@@ -152,18 +143,18 @@ impl Server<'_> {
         let planned = compared.as_ref().and_then(|planned| planned.as_deref().ok());
         let evaluated = match planned {
             Some(_) => None,
-            None => Box::pin(self.compare(database, change, None)).await?,
+            None => Box::pin(self.compare_schema(database, change, None)).await?,
         };
         let comparison = planned.or(evaluated.as_ref());
         let Comparison { desired, .. } = comparison.ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), "was not compared with its declared schema"))?;
-        let (changes, basis) = self.remaining(database, desired, allowed_hazards).await?;
+        let (changes, basis) = self.remaining_schema_changes(database, desired, allowed_hazards).await?;
         let changing = (!changes.is_empty()).then(|| self.change_schema((owner, password), database, &changes, *lock_timeout));
         let applied = OptionFuture::from(changing).await.transpose();
         let reconnected = self.endpoints.reconnect_pooler(Some(database), Duration::ZERO).await;
         let recorded = match applied? {
             None => basis,
             Some(()) => {
-                let (remaining, settled) = self.remaining(database, desired, allowed_hazards).await?;
+                let (remaining, settled) = self.remaining_schema_changes(database, desired, allowed_hazards).await?;
                 remaining.is_empty().ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), format_args!("still differs from its declared schema: {remaining}")))?;
                 settled
             }
@@ -173,7 +164,7 @@ impl Server<'_> {
     }
 
     async fn change_schema(&self, (owner, password): (&str, &SecretString), database: &str, changes: &Changes, lock_timeout: Duration) -> Result<(), PostgresError> {
-        let formats = self.formats(database, owner).await?;
+        let formats = self.session_format_settings(database, owner).await?;
         let options = self.endpoints.maintaining(owner, password, (database, Duration::ZERO))?.options([("check_function_bodies", "off")]).extra_float_digits(None);
         let changing = self.endpoints.opened(options, async |connection| {
             execute(connection, formats).await?;

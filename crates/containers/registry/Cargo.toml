@@ -22,10 +22,11 @@ path = "../../../tests/crates/containers/registry/main.rs"
 name = "host"
 path = "../../../tests/crates/containers/registry/host/main.rs"
 test = false
+required-features = ["layout"]
 
 [features]
 default = ["layout", "server"]
-layout = ["dep:digest-io", "dep:flate2", "dep:tar", "dep:tempfile", "dep:tokio-util", "tokio/fs", "tokio/io-util"]
+layout = ["dep:digest-io", "dep:flate2", "dep:tar", "dep:tempfile", "dep:tokio-util", "fs-err/tokio", "tokio/fs", "tokio/io-util"]
 server = ["layout", "dep:axum", "tokio/net"]
 
 [dependencies]

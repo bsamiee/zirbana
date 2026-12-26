@@ -1,22 +1,19 @@
-use core::future::ready;
-use core::net::IpAddr;
+use core::{future::ready, net::IpAddr};
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use azure_core::http::poller::PollerStatus;
-use futures::future::join_all;
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, future::join_all, stream::BoxStream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{NETWORK_INTERFACES, NetworkInterface, NetworkProfile, Reference, Resource as Native, ResourceType, Subscription, VIRTUAL_MACHINES};
-use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Resource, Standing, Submission, Supplier, is_same};
+use zirbana_accounts::azure::{NETWORK_INTERFACES, NetworkInterface, NetworkProfile, Reference, ResourceType, Subscription, VIRTUAL_MACHINES};
+use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Resource, Standing, Submission, Supplier, azure, is_same};
 
 use super::nat_gateway::NAT_GATEWAYS;
-use super::{NETWORKS, NativeSubnet, PROVIDER, SUBNETS, attached, observed, owner_of, parent, refer, rewrite, sibling};
+use super::{NETWORKS, NativeSubnet, PROVIDER, SUBNETS, attached, observed, owner_of, parent_resource_id, rewrite, sibling_resource_id, update_subnet_attachment};
 use crate::networks::part_name;
-use crate::resources::{Forwarder, IpForwarding, NextHop, Route, RouteTable, Routing};
+use crate::resources::{IpForwarding, IpForwardingRequest, NextHop, Route, RouteTable, RouteTableRequest};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -29,7 +26,7 @@ const FORWARDING: &str = "ip-forwarding";
 #[derive(Deserialize)]
 struct Table {
     #[serde(default)]
-    routes: Vec<Native<Value>>,
+    routes: Vec<azure::Resource<Value>>,
     #[serde(default)]
     subnets: Vec<Reference>,
 }
@@ -48,16 +45,16 @@ struct TableRoute {
 
 #[async_trait]
 impl Kind<Subscription> for RouteTable {
-    type Native = Native<Value>;
+    type Native = azure::Resource<Value>;
 
     const ENDPOINT: ResourceType = TABLES;
 
-    fn id(account: &Subscription, _: &Routing<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling(account, TABLES, owner).map(Some) }
+    fn id(account: &Subscription, _: &RouteTableRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling_resource_id(account, TABLES, owner).map(Some) }
 
-    async fn observe(account: &Subscription, native: Native<Value>) -> Result<Observation<Self>, ProviderError> {
+    async fn observe(account: &Subscription, native: azure::Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let Table { routes, subnets } = native.decode()?;
         let subnets = subnets.iter().filter_map(|subnet| attached(Some(subnet))).collect::<BTreeSet<_>>();
-        let network = subnets.first().map_or_default(|subnet| parent(subnet));
+        let network = subnets.first().map_or_default(|subnet| parent_resource_id(subnet));
         let routes = routes.iter().map(route).filter_map(Result::transpose).collect::<Result<BTreeSet<_>, _>>()?;
         let is_translated = routes.iter().any(|route| route.owned && route.next_hop.is_none());
         let found = observed(native, Self { network, subnets, routes, inherited: BTreeSet::new() })?;
@@ -65,30 +62,34 @@ impl Kind<Subscription> for RouteTable {
         let served = join_all(found.observed.subnets.iter().map(|subnet| account.fetch(SUBNETS, subnet))).await;
         let gateways = served.into_iter().filter_map(Result::transpose).map(|subnet| Ok(attached(subnet?.decode::<NativeSubnet>()?.nat_gateway.as_ref())));
         let gateways = gateways.filter_map(Result::transpose).collect::<Result<Vec<_>, ProviderError>>()?;
-        Ok(found.map(|table| Self { routes: table.routes.into_iter().map(|route| led(route, owner, &gateways)).collect(), ..table }))
+        Ok(found.map(|table| Self { routes: table.routes.into_iter().map(|route| resolve_nat_gateway(route, owner, &gateways)).collect(), ..table }))
     }
 
-    async fn create(account: &Subscription, wanted: Routing<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        account.put::<Self>(&wanted, owner, json!({ "properties": { "routes": routed(&wanted, owner, Vec::new())? } })).await
+    async fn create(account: &Subscription, wanted: RouteTableRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        account.put::<Self>(&wanted, owner, json!({ "properties": { "routes": route_properties(&wanted, owner, Vec::new())? } })).await
     }
 
-    async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &Routing<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &RouteTableRequest<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         let owner = PROVIDER.owner(found)?;
         let (held, next) = (nat_gateway(&found.observed), wanted.routes.values().flatten().find_map(NextHop::try_as_nat_gateway_ref).map(String::as_str));
-        let joined = found.clone().map(|table| Self { subnets: BTreeSet::from([wanted.subnet.to_owned()]), routes: table.routes.into_iter().map(|route| led(route, owner, next)).collect(), ..table });
+        let joined = found.clone().map(|table| Self {
+            subnets: BTreeSet::from([wanted.subnet.to_owned()]),
+            routes: table.routes.into_iter().map(|route| resolve_nat_gateway(route, owner, next)).collect(),
+            ..table
+        });
         let (is_replaced, is_joined) = (held.is_some() && held != next, found.observed.subnets.contains(wanted.subnet));
         match Self::compare(&joined, wanted, PROVIDER) {
-            standing if is_replaced || is_joined && standing == Standing::Settled => refer(account, NAT_GATEWAYS, wanted.subnet, (held, next), attempt).await,
-            Standing::Settled => refer(account, TABLES, wanted.subnet, (None, Some(id)), attempt).await,
-            _ => account.edit(TABLES, id, attempt, |native| rewrite(native, "routes", |rows| routed(wanted, owner, rows))).await,
+            standing if is_replaced || is_joined && standing == Standing::Settled => update_subnet_attachment(account, NAT_GATEWAYS, wanted.subnet, (held, next), attempt).await,
+            Standing::Settled => update_subnet_attachment(account, TABLES, wanted.subnet, (None, Some(id)), attempt).await,
+            _ => account.edit(TABLES, id, attempt, |native| rewrite(native, "routes", |rows| route_properties(wanted, owner, rows))).await,
         }
     }
 
     async fn delete(account: &Subscription, found: &Observation<Self>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
         match (found.observed.subnets.first(), nat_gateway(&found.observed)) {
-            (Some(subnet), Some(gateway)) => refer(account, NAT_GATEWAYS, subnet, (Some(gateway), None), attempt).await,
-            (Some(subnet), None) => refer(account, TABLES, subnet, (Some(&found.identity.id), None), attempt).await,
+            (Some(subnet), Some(gateway)) => update_subnet_attachment(account, NAT_GATEWAYS, subnet, (Some(gateway), None), attempt).await,
+            (Some(subnet), None) => update_subnet_attachment(account, TABLES, subnet, (Some(&found.identity.id), None), attempt).await,
             (None, _) => account.erase(TABLES, found, attempt).await,
         }
     }
@@ -96,12 +97,12 @@ impl Kind<Subscription> for RouteTable {
 
 fn nat_gateway(table: &RouteTable) -> Option<&str> { table.routes.iter().filter(|route| route.owned).find_map(|route| route.next_hop.as_ref()?.try_as_nat_gateway_ref()).map(String::as_str) }
 
-fn led(route: Route, owner: Uuid, gateways: impl IntoIterator<Item: AsRef<str>>) -> Route {
+fn resolve_nat_gateway(route: Route, owner: Uuid, gateways: impl IntoIterator<Item: AsRef<str>>) -> Route {
     let gateway = gateways.into_iter().find(|gateway| route.id.ends_with(&part_name(owner, gateway.as_ref())));
     Route { next_hop: gateway.map(|gateway| NextHop::NatGateway(gateway.as_ref().to_owned())).or(route.next_hop), ..route }
 }
 
-fn route(native: &Native<Value>) -> Result<Option<Route>, ProviderError> {
+fn route(native: &azure::Resource<Value>) -> Result<Option<Route>, ProviderError> {
     let (held, id) = (native.decode::<TableRoute>()?, native.path()?.to_owned());
     let next_hop = held.next_hop_ip_address.and_then(|address| address.parse().ok()).map(NextHop::Address);
     let (owned, ready) = (owner_of(&id).is_some(), held.provisioning_state == Some(PollerStatus::Succeeded));
@@ -109,7 +110,7 @@ fn route(native: &Native<Value>) -> Result<Option<Route>, ProviderError> {
     Ok(destination.map(|destination| Route { destination, id, next_hop, owned, ready }))
 }
 
-fn routed(wanted: &Routing<'_>, owner: Uuid, held: Vec<Native<Value>>) -> Result<Vec<Value>, ProviderError> {
+fn route_properties(wanted: &RouteTableRequest<'_>, owner: Uuid, held: Vec<azure::Resource<Value>>) -> Result<Vec<Value>, ProviderError> {
     let is_foreign = |route: Route| !route.owned && !wanted.routes.contains_key(&route.destination);
     let kept = held.into_iter().map(|native| Ok::<_, ProviderError>(route(&native)?.is_none_or(is_foreign).then(|| json!(native))));
     let stated = wanted.routes.iter().filter_map(|(destination, hop)| Some((destination, hop.as_ref()?))).map(|(destination, hop)| {
@@ -126,18 +127,18 @@ fn routed(wanted: &Routing<'_>, owner: Uuid, held: Vec<Native<Value>>) -> Result
 
 #[async_trait]
 impl Kind<Subscription> for IpForwarding {
-    type Native = Native<Value>;
+    type Native = azure::Resource<Value>;
 
     const ENDPOINT: ResourceType = NETWORK_INTERFACES;
     const MARKS: bool = false;
 
-    fn rows<'scope>(account: &'scope Subscription, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Native<Value>, ProviderError>> {
-        account.resources(NETWORK_INTERFACES).try_filter(|native: &Native<Value>| ready(native.properties.as_ref().is_some_and(|held| held["enableIPForwarding"] == true))).boxed()
+    fn rows<'scope>(account: &'scope Subscription, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<azure::Resource<Value>, ProviderError>> {
+        account.resources(NETWORK_INTERFACES).try_filter(|native: &azure::Resource<Value>| ready(native.properties.as_ref().is_some_and(|held| held["enableIPForwarding"] == true))).boxed()
     }
 
-    async fn observe(_: &Subscription, native: Native<Value>) -> Result<Observation<Self>, ProviderError> { forwarding(native).map(|(_, found)| found) }
+    async fn observe(_: &Subscription, native: azure::Resource<Value>) -> Result<Observation<Self>, ProviderError> { forwarding(native).map(|(_, found)| found) }
 
-    async fn recover(account: &Subscription, Forwarder { subnet, machine, .. }: &Forwarder<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn recover(account: &Subscription, IpForwardingRequest { subnet, machine, .. }: &IpForwardingRequest<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let Some(native) = account.fetch(VIRTUAL_MACHINES, &machine.identity.id).await? else { return Ok(None) };
         let (immutable, profile) = native.properties.as_ref().and_then(|settings| Some((settings["vmId"].as_str()?, settings.get("networkProfile")?))).ok_or_else(|| native.incomplete())?;
         let is_recorded = is_same(PROVIDER, immutable, &machine.identity.immutable);
@@ -149,11 +150,13 @@ impl Kind<Subscription> for IpForwarding {
         Ok(found.map(|found| Observation { owner: if found.observed.enabled { found.owner } else { Some(Owner::Request(owner)) }, ..found }))
     }
 
-    async fn create(_: &Subscription, Forwarder { machine, .. }: Forwarder<'_>, _: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(_: &Subscription, IpForwardingRequest { machine, .. }: IpForwardingRequest<'_>, _: Uuid) -> Result<Submission, ProviderError> {
         Err(PROVIDER.refuse(&machine.identity.id, Refusal::State("the recorded machine has no network interface in the subnet")))
     }
 
-    async fn apply(account: &Subscription, found: &Observation<Self>, _: &Forwarder<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> { forward(account, found, true, attempt).await }
+    async fn apply(account: &Subscription, found: &Observation<Self>, _: &IpForwardingRequest<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+        forward(account, found, true, attempt).await
+    }
 
     async fn check_removal(account: &Subscription, found: &Observation<Self>) -> Result<(), ProviderError> {
         let Self { network, next_hops, .. } = &found.observed;
@@ -165,19 +168,19 @@ impl Kind<Subscription> for IpForwarding {
     async fn delete(account: &Subscription, found: &Observation<Self>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> { forward(account, found, false, attempt).await }
 }
 
-fn forwarding(native: Native<Value>) -> Result<(String, Observation<IpForwarding>), ProviderError> {
+fn forwarding(native: azure::Resource<Value>) -> Result<(String, Observation<IpForwarding>), ProviderError> {
     let settings = native.decode::<NetworkInterface>()?;
     let addresses = settings.ip_configurations.iter().filter_map(|held| held.properties.as_ref());
     let subnet = addresses.clone().find_map(|held| attached(held.subnet.as_ref())).ok_or_else(|| native.incomplete())?;
     let next_hops = addresses.filter_map(|held| held.private_ip_address.as_deref()?.parse::<IpAddr>().ok().filter(|address| address.is_ipv6() || held.primary != Some(false)));
-    let forwarding = IpForwarding { network: parent(&subnet), enabled: settings.enable_ip_forwarding == Some(true), next_hops: next_hops.map(NextHop::Address).collect() };
+    let forwarding = IpForwarding { network: parent_resource_id(&subnet), enabled: settings.enable_ip_forwarding == Some(true), next_hops: next_hops.map(NextHop::Address).collect() };
     let owner = native.tag(FORWARDING).map(|mark| mark.to_owned().into());
     Ok((subnet, Observation { owner, ..observed(native, forwarding)? }))
 }
 
 async fn forward(account: &Subscription, found: &Observation<IpForwarding>, enabled: bool, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
     let owner = found.owning_request().filter(|_| enabled);
-    let change = |native: &mut Native<Value>| {
+    let change = |native: &mut azure::Resource<Value>| {
         native.properties.get_or_insert_default()["enableIPForwarding"] = enabled.into();
         let tags = native.tags.take().unwrap_or_default().into_iter().filter(|(key, _)| !key.eq_ignore_ascii_case(FORWARDING));
         native.tags = Some(tags.chain(owner.map(|owner| (FORWARDING.to_owned(), owner.to_string()))).collect());

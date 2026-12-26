@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use bytesize::MIB;
@@ -14,10 +13,9 @@ use zirbana_accounts::{ProviderError, Scope};
 use zirbana_costs::prices::{Charge, Listing, Period, Price, Product};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage, notes};
-use crate::hardware::Hardware;
-use crate::machines::Size;
 use crate::machines::hostinger::{Account, PROVIDER};
 use crate::quotas::Allowance;
+use crate::{hardware::Hardware, machines::Size};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -87,9 +85,9 @@ impl Catalog for Account {
         let selected = self.location().region.as_ref();
         let place = |id: String, country: Option<String>, availability| Location { kind: LocationKind::DataCenter { country }, id, availability };
         let listed = centers.as_deref().unwrap_or_default().iter().map(|center| place(center.id.to_string(), center.location.clone(), Availability::Unknown));
-        let listed = listed.filter(|center| selected.is_none_or(|id| center.id == *id)).collect::<BTreeSet<_>>();
-        let unlisted = selected.filter(|_| listed.is_empty()).map(|id| place(id.clone(), None, if centers.is_ok() { Availability::Unavailable } else { Availability::Unknown }));
-        let locations = listed.into_iter().chain(unlisted).collect::<BTreeSet<_>>();
+        let mut listed = listed.filter(|center| selected.is_none_or(|id| center.id == *id)).peekable();
+        let unlisted = selected.filter(|_| listed.peek().is_none()).map(|id| place(id.clone(), None, if centers.is_ok() { Availability::Unavailable } else { Availability::Unknown }));
+        let locations = listed.chain(unlisted).collect::<std::collections::BTreeSet<_>>();
         let offers = plans?.into_iter().filter_map(|plan| {
             let id = plan.id.filter(|id| name.is_none_or(|name| id == name))?;
             let incomplete = || ProviderError::sdk(PROVIDER, "read a price")(format!("the billing catalog holds an incomplete price for {id}. hPanel shows it before an order"));

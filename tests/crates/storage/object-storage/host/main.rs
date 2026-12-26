@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, SharedCredentialsProvider};
-use aws_types::SdkConfig;
-use aws_types::sdk_config::Builder;
+use aws_types::{SdkConfig, sdk_config::Builder};
 use zirbana_faults::{Fault, Line, sweep, wire};
 
+// --- [MODULES] -------------------------------------------------------------------------
+
 mod buckets;
+mod retention;
 mod tenants;
-mod versions;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

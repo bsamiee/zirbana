@@ -17,7 +17,7 @@ use zirbana::project::Document;
 use zirbana_deployment::development::Session;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Engine, Run};
-use zirbana_deployment::ownership::{NAMESPACE, session as owner};
+use zirbana_deployment::ownership::{self, NAMESPACE};
 use zirbana_deployment::{DeploymentError, FailureClass};
 use zirbana_docker::{Docker, Label, Owner, Project};
 use zirbana_docker_tests::Object;
@@ -84,9 +84,12 @@ async fn a_session_whose_process_is_killed_takes_its_objects_along_and_nobody_el
     let other = LeaseKey::try_new(format!("{held}-peer"))?;
     peer.hold(&other, None).await?;
 
-    let foreign =
-        [("peer", owner(user, &version, other.as_ref())?), ("version", owner(user, "0.0.1-other", held.as_ref())?), ("home", owner(EngineHome::User(elsewhere.path()), &version, held.as_ref())?)];
-    let own = owner(user, &version, held.as_ref())?;
+    let foreign = [
+        ("peer", ownership::session(user, &version, other.as_ref())?),
+        ("version", ownership::session(user, "0.0.1-other", held.as_ref())?),
+        ("home", ownership::session(EngineHome::User(elsewhere.path()), &version, held.as_ref())?),
+    ];
+    let own = ownership::session(user, &version, held.as_ref())?;
     for owner in foreign.iter().map(|(_, owner)| owner).chain([&own]) {
         allocated(&docker, &project, owner.clone()).await?;
     }
@@ -112,8 +115,8 @@ async fn pruning_ends_the_sessions_of_engines_that_are_gone_and_no_others() -> R
     own(&docker, &[Object::Labelled(&NAMESPACE.key(Label::Project), &project)])?;
     docker.acquire(&PinnedImage::parse(BUSYBOX)?, None).await?;
     let [here, there] = [&home, &elsewhere].map(|folder| EngineHome::User(folder.path()));
-    let kept = [owner(here, "1.5.0", "serving")?, owner(there, "1.4.2", "foreign")?, owner(here, "../../other", "broken")?];
-    for owner in kept.iter().cloned().chain([owner(here, "1.4.2", "gone")?, owner(here, "1.5.1-rc.1", "gone")?]) {
+    let kept = [ownership::session(here, "1.5.0", "serving")?, ownership::session(there, "1.4.2", "foreign")?, ownership::session(here, "../../other", "broken")?];
+    for owner in kept.iter().cloned().chain([ownership::session(here, "1.4.2", "gone")?, ownership::session(here, "1.5.1-rc.1", "gone")?]) {
         allocated(&docker, &project, owner).await?;
     }
     let _serving = Lock::acquire(&here.path(Location::SessionLock { version: "1.5.0" }), Access::Exclusive)?;

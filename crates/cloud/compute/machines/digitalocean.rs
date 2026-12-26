@@ -1,6 +1,4 @@
-use core::iter;
-use core::net::IpAddr;
-use core::num::NonZero;
+use core::{iter, net::IpAddr, num::NonZero};
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
@@ -113,8 +111,8 @@ impl Kind<Team> for Machine {
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let launch = request.launch::<Launch>(PROVIDER)?;
         (request.boot.bytes.is_none() && request.boot.kind.is_none()).ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the Droplet size fixes its boot disk")))?;
-        let vpc = request.joins(PROVIDER, launch.vpc.as_deref(), |network| &network.network)?;
-        let subnet = request.joins(PROVIDER, launch.subnet.as_deref(), |network| &network.subnet)?;
+        let vpc = request.resolve_network_reference(PROVIDER, launch.vpc.as_deref(), |network| &network.network)?;
+        let subnet = request.resolve_network_reference(PROVIDER, launch.subnet.as_deref(), |network| &network.subnet)?;
         (subnet.is_none() || vpc.is_some()).ok_or_else(|| PROVIDER.refuse(request.name, "a subnet needs its VPC"))?;
         let body = json!({
             "name": request.name,

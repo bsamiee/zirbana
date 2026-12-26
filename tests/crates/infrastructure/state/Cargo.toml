@@ -27,7 +27,7 @@ zirbana-state.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
-proptest.workspace = true
+proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
 secrecy.workspace = true
 tempfile.workspace = true

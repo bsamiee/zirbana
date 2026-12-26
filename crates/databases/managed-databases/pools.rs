@@ -1,5 +1,4 @@
-use core::future::ready;
-use core::num::NonZero;
+use core::{future::ready, num::NonZero};
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -43,7 +42,7 @@ impl Resource for Pool {
 }
 
 #[derive(Deserialize)]
-struct Native {
+struct ConnectionPool {
     name: String,
     mode: String,
     db: String,
@@ -53,7 +52,7 @@ struct Native {
     private_connection: Option<Credentials>,
 }
 
-impl Native {
+impl ConnectionPool {
     fn observe(self, server: &str) -> Observation<Pool> {
         let connections = [(&self.connection, false), (&self.private_connection, true)];
         let endpoints = connections.into_iter().filter_map(|(access, private)| access.as_ref()?.endpoint(Role::Primary, private)).collect();
@@ -70,14 +69,14 @@ impl Native {
 impl Supplier<Pool> for Team {
     fn list(&self) -> Discovery<'_, Pool> {
         let clusters = self.client.rows::<Cluster>(["databases"], []).try_filter(|cluster| ready(cluster.engine == slug(Engine::Postgres)));
-        let pools = clusters.map_ok(async |cluster| held(self, &cluster.id).await).try_buffered(CONCURRENT_READS);
+        let pools = clusters.map_ok(async |cluster| list_for_server(self, &cluster.id).await).try_buffered(CONCURRENT_READS);
         pools.map_ok(|observed| stream::iter(observed).map(Ok)).try_flatten().boxed()
     }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Pool>>, ProviderError> {
         let Lookup::Id(id) = lookup else { return lookup.select(Provider::Digitalocean, self.list()).await };
-        let path @ [_, server, ..] = path(id)?;
-        Ok(self.client.find::<Answer<Native>>(path).await?.map(|answer| answer.item.observe(server)))
+        let path @ [_, server, ..] = pool_path(id)?;
+        Ok(self.client.find::<Answer<ConnectionPool>>(path).await?.map(|answer| answer.item.observe(server)))
     }
 
     fn marks(&self) -> bool { false }
@@ -91,18 +90,18 @@ impl Supplier<Pool> for Team {
 
     async fn apply(&self, found: &Observation<Pool>, size: &<Pool as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let body = json!({ "mode": "transaction", "db": found.observed.database, "user": found.observed.user, "size": size });
-        self.client.submit(Method::PUT, path(&found.identity.id)?, Some(&stated(body))).await.map(|()| None)
+        self.client.submit(Method::PUT, pool_path(&found.identity.id)?, Some(&stated(body))).await.map(|()| None)
     }
 
-    async fn delete(&self, found: &Observation<Pool>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(path(&found.identity.id)?).await.map(|()| None) }
+    async fn delete(&self, found: &Observation<Pool>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(pool_path(&found.identity.id)?).await.map(|()| None) }
 }
 
-pub async fn held(team: &Team, server: &str) -> Result<Vec<Observation<Pool>>, ProviderError> {
-    let pools = team.client.find::<Answer<Option<Vec<Native>>>>(["databases", server, "pools"]).await?.and_then(|answer| answer.item);
+pub async fn list_for_server(team: &Team, server: &str) -> Result<Vec<Observation<Pool>>, ProviderError> {
+    let pools = team.client.find::<Answer<Option<Vec<ConnectionPool>>>>(["databases", server, "pools"]).await?.and_then(|answer| answer.item);
     Ok(pools.into_iter().flatten().map(|pool| pool.observe(server)).collect())
 }
 
-fn path(id: &str) -> Result<[&str; 4], ProviderError> {
+fn pool_path(id: &str) -> Result<[&str; 4], ProviderError> {
     let (server, name) = id.split_once('/').ok_or_else(|| Provider::Digitalocean.refuse(id, "its ID names its cluster, then the pool"))?;
     Ok(["databases", server, "pools", name])
 }

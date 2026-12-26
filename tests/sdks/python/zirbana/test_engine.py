@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from functools import cache
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -116,7 +117,7 @@ PROGRAMS = {
     "dotnet": (("dotnet", "bin/Debug/net11.0/Client.dll"), {"Client.csproj": PROJECT, "Program.cs": DOTNET, "bin/Debug/net11.0/zirbana": ENGINE}),
 }
 
-# --- [OPERATIONS] -----------------------------------------------------------------------
+# --- [FIXTURES] -------------------------------------------------------------------------
 
 
 def reply(request: int, **answer: object) -> str:
@@ -130,9 +131,6 @@ def scripted(folder: Path, *lines: str) -> Engine:
     program.write_text("\n".join(("#!/bin/sh", *lines)), encoding="utf-8")
     program.chmod(0o755)
     return Engine(directory=folder, executable=program)
-
-
-# --- [FIXTURES] -------------------------------------------------------------------------
 
 
 SETTINGS = {"HOST": "127.0.0.1", "PORT": "5432", "USER": "owner", "PASSWORD": "hush", "DATABASE": "studio", "URL": "hush", "POOL_URL": "hush", "READ_URL": "hush", "TLS": "false"}
@@ -185,22 +183,12 @@ def call(tmp_path_factory: pytest.TempPathFactory) -> Callable[..., tuple[int, s
 # --- [TESTS] ----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("language", "operation", "received"),
-    [
-        ("python", "run", ""),
-        ("python", "start", "typed"),
-        ("python", "start_async", "typed"),
-        ("typescript", "run", ""),
-        ("typescript", "start", "typed"),
-        ("dotnet", "run", ""),
-        ("dotnet", "start", "typed"),
-    ],
-)
-def test_an_engine_runs_a_command_as_the_program_states_it(call: Callable[..., tuple[int, str, str]], tmp_path: Path, language: str, operation: str, received: str) -> None:
+@pytest.mark.parametrize(("language", "operation"), [*product(PROGRAMS, ("run", "start")), ("python", "start_async")])
+def test_an_engine_runs_a_command_as_the_program_states_it(call: Callable[..., tuple[int, str, str]], tmp_path: Path, language: str, operation: str) -> None:
     """Find the packaged engine, keep what the program states, and give its own input to a started command alone."""
     report = """printf '<%s>\\n' "$(pwd -P)" "$REGION" "$MODE" "$@"; cat; echo reported >&2; exit 37"""
     answer = call(language, operation, tmp_path, "-c", report, "engine", "zwei Wörter", "", REGION="west", MODE="development")
+    received = "" if operation == "run" else "typed"
 
     assert answer == (37, f"<{tmp_path.resolve()}>\n<west>\n<production>\n<zwei Wörter>\n<>\n{received}", "reported\n")
 

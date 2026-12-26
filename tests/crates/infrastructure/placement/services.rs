@@ -5,56 +5,54 @@ use itertools::Itertools;
 use proptest::prelude::{ProptestConfig, prop_assert_eq};
 use proptest::property_test;
 use rstest::rstest;
-use zirbana::app::App;
-use zirbana::environment::Environment;
 use zirbana::hosting::{HostedService, Replicas, ResourceKind, ServiceKind, Workload};
 use zirbana::project::Document;
 use zirbana::provider::{aws, digitalocean};
-use zirbana::reference::{Address, Kind};
-use zirbana::resource::Request;
-use zirbana::resource::queue::Role;
-use zirbana_placement::PlanError;
-use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::errors::PlacementConflict;
+use zirbana::reference::{Address, Kind, Segment};
+use zirbana::{app::App, environment::Environment};
+use zirbana::{resource::Request, resource::queue::Role};
 use zirbana_placement::services::{DeliveryMode, Hosting, Instance};
+use zirbana_placement::{PlanError, catalog::ServiceEngine, errors::PlacementConflict};
 use zirbana_placement_tests::{Backend, backends, deployed, observed, solved};
 use zirbana_project_tests::{assert_refused, decode};
 
-use crate::{Failure, app, backend, planned, production, realized, sending_database};
+use crate::{DB, Failure, app, backend, planned, production, realized, sending_database, target, web_app};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const R2: &str = r#","hosted":[{"cloudflare.objectStorage":{}}]"#;
 
-const DB: &str = r#""db":{"postgres":{}}"#;
-
 const FILES: &str = r#""files":{"bucket":{}}"#;
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn copies(environment: &Environment, app: &App) -> usize {
     let continuous = app.processes().filter(|(_, process)| !process.run.is_task()).map(|(name, _)| {
-        let workload = Workload::Declared(format!("{}/process:{name}", app.id).parse::<Address>().ok()?);
+        let workload = Workload::Declared(Address::from(&app.id).child(Segment::Process(name.clone())));
         let stated = environment.place.iter().find(|row| row.workload == workload).map(|row| row.replicas);
-        Some(if let Some(Replicas::Count(count)) = stated { NonZero::<usize>::from(count).get() } else { 1 })
+        match stated {
+            Some(Replicas::Count(count)) => NonZero::<usize>::from(count).get(),
+            Some(Replicas::Each) | None => 1,
+        }
     });
-    continuous.flatten().sum::<usize>() + usize::from(app.processes().any(|(_, process)| process.run.is_task()))
+    continuous.sum::<usize>() + usize::from(app.processes().any(|(_, process)| process.run.is_task()))
 }
 
-fn outbox(app: &App) -> Option<String> { sending_database(app).map(|key| format!("{}/database:{key}", app.id)) }
-
-fn deliveries(Backend { document, environment }: &Backend) -> BTreeSet<(String, String, Option<BTreeMap<String, usize>>)> {
-    let sends = |app: &&App| app.resources.values().any(|request| request.queue_role() == Some(Role::Sender));
-    let senders = document.apps.iter().filter(sends).filter(|app| outbox(app).is_none()).map(|app| (format!("{}/queue:mail", app.id), copies(environment, app))).collect::<BTreeMap<_, _>>();
+fn deliveries(Backend { document, environment }: &Backend) -> BTreeSet<(Address, Address, Option<BTreeMap<Address, usize>>)> {
+    let senders = document.apps.iter().filter(|app| sending_database(app).is_none()).flat_map(|app| {
+        let queues = app.resources.iter().filter(|(_, request)| request.queue_role() == Some(Role::Sender));
+        queues.map(move |(key, _)| (Address::from(&app.id).child(Segment::Queue(key.into())), copies(environment, app)))
+    });
+    let senders = senders.collect::<BTreeMap<_, _>>();
     let delivered = document.apps.iter().flat_map(|app| app.resources.iter().map(move |(key, request)| (app, key, request))).flat_map(|(app, key, request)| {
-        let (message, database) = (request.address(&app.id, key).to_string(), outbox(app));
+        let (message, database) = (request.address(&app.id, key), sending_database(app));
         let forwarded = database.clone().map(|database| (database, message.clone(), None));
-        let stored = |home: String, posting| Some((home, message.clone(), Some(posting)));
+        let stored = |home, posting| Some((home, message.clone(), Some(posting)));
         match request {
             Request::Stream(_) => [stored(message.clone(), BTreeMap::new()), forwarded],
             Request::Queue(queue) if queue.name.is_some() => [None, forwarded],
             Request::Queue(_) => [stored(database.unwrap_or_else(|| message.clone()), BTreeMap::new()), None],
-            Request::Receive(_) => [stored(database.unwrap_or_else(|| format!("{}/queue:{key}", app.id)), senders.clone()), None],
+            Request::Receive(_) => [stored(database.unwrap_or_else(|| Address::from(&app.id).child(Segment::Queue(key.into()))), senders.clone()), None],
             _ => [None, None],
         }
     });
@@ -72,8 +70,10 @@ fn reversed(Backend { document, environment }: &Backend) -> Backend {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [RESOLUTION]
+
 #[property_test(config = ProptestConfig::with_cases(64))]
-fn the_order_of_declarations_changes_nothing(#[strategy = backends()] stated: Backend) {
+fn declaration_order_preserves_placement(#[strategy = backends()] stated: Backend) {
     let sorted = |Backend { document, environment }: &Backend| {
         solved(document, environment, observed(&stated.environment)).map(|mut placement| {
             placement.processes.sort_by_cached_key(|run| run.process.clone());
@@ -86,21 +86,21 @@ fn the_order_of_declarations_changes_nothing(#[strategy = backends()] stated: Ba
 }
 
 #[property_test]
-fn a_message_is_stored_with_its_receiver_and_forwarded_from_the_database_of_its_sender(#[strategy = backends()] backend: Backend) {
+fn receivers_store_messages_and_sender_databases_forward_them(#[strategy = backends()] backend: Backend) {
     let instances = solved(&backend.document, &backend.environment, observed(&backend.environment))?.resources.instances;
     let messages = instances.iter().flat_map(|instance| &instance.shares).flat_map(|share| share.kind.messages().map(move |message| (&share.owner, message)));
     let got = messages.map(|(database, message)| {
         let senders = match &message.delivery {
-            DeliveryMode::Stored { senders, .. } => Some(senders.iter().map(|(sender, copies)| (sender.to_string(), *copies)).collect::<BTreeMap<_, _>>()),
+            DeliveryMode::Stored { senders, .. } => Some(senders.clone()),
             DeliveryMode::Forwarded(_) => None,
         };
-        (database.to_string(), message.name.to_string(), senders)
+        (database.clone(), message.name.clone(), senders)
     });
     prop_assert_eq!(got.collect::<BTreeSet<_>>(), deliveries(&backend), "messages at each database, with their senders where they are stored");
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
-fn a_resource_counts_each_copy_of_the_apps_that_connect_to_it(#[strategy = backends()] backend: Backend) {
+fn resource_demand_counts_every_app_replica(#[strategy = backends()] backend: Backend) {
     let Backend { document, environment } = &backend;
     for share in solved(document, environment, observed(environment))?.resources.instances.iter().flat_map(|instance| &instance.shares) {
         let requests = |app: &App| app.resources.iter().any(|(key, request)| request.address(&app.id, key) == share.owner);
@@ -110,12 +110,14 @@ fn a_resource_counts_each_copy_of_the_apps_that_connect_to_it(#[strategy = backe
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
-fn each_machine_that_stores_buckets_runs_one_proxy_and_no_other_does(#[strategy = backends()] backend: Backend) {
+fn bucket_hosts_run_one_proxy_each(#[strategy = backends()] backend: Backend) {
     let instances = solved(&backend.document, &backend.environment, observed(&backend.environment))?.resources.instances;
     let on = |category| instances.iter().filter(move |instance| instance.category == category).filter_map(|instance| instance.placed.machine());
     let storing = on(ServiceKind::Resource(ResourceKind::Bucket)).collect::<BTreeSet<_>>();
     prop_assert_eq!(on(ServiceKind::ReverseProxy).sorted().collect::<Vec<_>>(), storing.into_iter().collect::<Vec<_>>());
 }
+
+// --- [HOSTING]
 
 #[rstest]
 #[case::supplier_of_the_backend(backend(R2, &["web"], &[app("shop", FILES)], ""), || Ok((Hosting::Provider(HostedService::CloudflareR2 {}), None)))]
@@ -140,7 +142,7 @@ fn each_machine_that_stores_buckets_runs_one_proxy_and_no_other_does(#[strategy 
 )]
 #[case::selected_object_storage(production(&[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), || Ok((Hosting::Machine { engine: ServiceEngine::Rustfs, on: "machine:web".parse()? }, None)))]
 #[case::selected_engine(production(&[app("shop", r#""login":{"kv":{}}"#)], r#","selfHosted":["redis"]"#), || Ok((Hosting::Machine { engine: ServiceEngine::Redis, on: "machine:web".parse()? }, None)))]
-fn the_nearest_statement_chooses_who_serves_a_request(#[case] text: String, #[case] want: fn() -> Result<(Hosting, Option<u16>), Failure>) -> Result<(), Failure> {
+fn most_specific_hosting_rule_selects_provider_and_version(#[case] text: String, #[case] want: fn() -> Result<(Hosting, Option<u16>), Failure>) -> Result<(), Failure> {
     let instances = realized(&text)?.resources.instances;
     let serving = instances.into_iter().filter(|instance| !instance.shares.is_empty()).map(|Instance { placed, .. }| (placed.hosting, placed.major.map(NonZero::get)));
     assert_eq!(serving.collect::<Vec<_>>(), [want()?], "{text}");
@@ -155,18 +157,18 @@ fn the_nearest_statement_chooses_who_serves_a_request(#[case] text: String, #[ca
     production(&[], r#","instances":[{"service":"postgres","id":"instance:main","major":20}],"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":1}}]"#),
     &["`daemon:sync` logs", "`instance:main` major"]
 )]
-fn a_choice_nothing_can_honor_is_refused_where_it_is_stated(#[case] text: String, #[case] want: &[&str]) -> Result<(), Failure> {
+fn unsupported_settings_identify_their_declarations(#[case] text: String, #[case] want: &[&str]) -> Result<(), Failure> {
     assert_refused(planned(&text)?, want, &text);
     Ok(())
 }
 
-#[rstest]
-#[case::identity_provider(production(&[app("desk", r#""login":{"identity":{}}"#)], ""), ServiceEngine::Zitadel)]
-fn a_server_no_machine_can_run_gets_neither_a_machine_nor_a_proxy(#[case] text: String, #[case] engine: ServiceEngine) -> Result<(), Failure> {
+#[test]
+fn unserved_identity_provider_has_no_machine_or_proxy() -> Result<(), Failure> {
+    let text = production(&[app("desk", r#""login":{"identity":{}}"#)], "");
     let placement = realized(&text)?;
     let servers = placement.resources.instances.iter().map(|instance| &instance.placed.hosting).collect::<Vec<_>>();
     let placed = placement.choices.keys().map(Address::kind).collect::<Vec<_>>();
-    assert_eq!((servers, placed), (vec![&Hosting::Unserved(engine)], vec![Kind::Process]), "{text}");
+    assert_eq!((servers, placed), (vec![&Hosting::Unserved(ServiceEngine::Zitadel)], vec![Kind::Process]), "{text}");
     Ok(())
 }
 
@@ -181,7 +183,7 @@ fn a_server_no_machine_can_run_gets_neither_a_machine_nor_a_proxy(#[case] text: 
 )]
 #[case::replaced_by_a_route_at_its_host(r#"{"web":{"port":3000}}"#, r#","routes":[{"target":"container:search","path":"/api"}]"#, &[("example.com", "container:search")])]
 #[case::under_the_label_of_its_environment(r#"{"web":{"port":3000}}"#, r#","label":"live""#, &[("live.example.com", "app:shop/process:web")])]
-fn an_app_answers_at_its_zone_until_a_route_takes_the_host(#[case] processes: &str, #[case] fields: &str, #[case] want: &[(&str, &str)]) -> Result<(), Failure> {
+fn explicit_routes_override_default_app_hosts(#[case] processes: &str, #[case] fields: &str, #[case] want: &[(&str, &str)]) -> Result<(), Failure> {
     let shop = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"processes":{processes}}}"#);
     let surroundings = r#","zone":{"cloudflare.zone":{"id":"zone:example.com"}},"containers":[{"id":"container:search","image":"busybox:1.37.0","port":8080}],"ingress":{"machine":"machine:web",
         "addresses":["203.0.113.7"]}"#;
@@ -191,6 +193,8 @@ fn an_app_answers_at_its_zone_until_a_route_takes_the_host(#[case] processes: &s
     Ok(())
 }
 
+// --- [MEMORY]
+
 #[rstest]
 #[case::alone(DB, "", None, &[32])]
 #[case::beside_a_large_app(DB, r#""memory":"28GiB""#, None, &[4])]
@@ -198,15 +202,10 @@ fn an_app_answers_at_its_zone_until_a_route_takes_the_host(#[case] processes: &s
 #[case::beside_a_store_whose_app_left_the_definition(DB, r#""memory":"28GiB""#, Some((ResourceKind::Kv, ServiceEngine::Valkey, true)), &[3])]
 #[case::beside_a_database_whose_app_left_the_definition(DB, r#""memory":"28GiB""#, Some((ResourceKind::Postgres, ServiceEngine::Postgres, true)), &[3])]
 #[case::beside_a_volume_whose_server_was_removed(DB, r#""memory":"28GiB""#, Some((ResourceKind::Postgres, ServiceEngine::Postgres, false)), &[4])]
-fn a_database_server_takes_what_its_machine_has_left(
-    #[case] resources: &str,
-    #[case] process: &str,
-    #[case] left: Option<(ResourceKind, ServiceEngine, bool)>,
-    #[case] want: &[u64],
-) -> Result<(), Failure> {
-    let stated = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"resources":{{{resources}}},"processes":{{"web":{{{process}}}}}}}"#);
+fn database_servers_share_remaining_memory(#[case] resources: &str, #[case] process: &str, #[case] left: Option<(ResourceKind, ServiceEngine, bool)>, #[case] want: &[u64]) -> Result<(), Failure> {
+    let stated = web_app("shop", resources, &format!("{{{process}}}"));
     let document = decode(&production(&[stated], ""))?;
-    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
+    let environment = target(&document)?;
     let mut evidence = observed(environment);
     evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(32 << 30));
     if let Some((kind, engine, runs)) = left {
@@ -226,10 +225,10 @@ fn a_database_server_takes_what_its_machine_has_left(
 #[case::new_beside_a_new_app(false, 900, false)]
 #[case::new_beside_a_new_app_that_leaves_enough(false, 512, true)]
 #[case::running_beside_a_running_app(true, 900, true)]
-fn a_database_server_is_refused_only_where_it_is_new(#[case] runs: bool, #[case] mebibytes: u64, #[case] fits: bool) -> Result<(), Failure> {
-    let stated = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"resources":{{{DB}}},"processes":{{"web":{{"memory":"{mebibytes}MiB"}}}}}}"#);
+fn minimum_database_memory_applies_to_new_servers(#[case] runs: bool, #[case] mebibytes: u64, #[case] fits: bool) -> Result<(), Failure> {
+    let stated = web_app("shop", DB, &format!(r#"{{"memory":"{mebibytes}MiB"}}"#));
     let document = decode(&production(&[stated], ""))?;
-    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
+    let environment = target(&document)?;
     let mut evidence = observed(environment);
     let earlier = solved(&document, environment, evidence.clone())?;
     evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(1 << 30));

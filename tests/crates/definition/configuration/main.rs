@@ -1,10 +1,5 @@
 #![feature(default_field_values)]
 
-mod placement;
-#[cfg(feature = "postgres")]
-mod queries;
-mod reading;
-
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -14,6 +9,13 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::app::App;
 use zirbana_configuration::{Library, ProjectError, Target};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod discovery;
+#[cfg(feature = "postgres")]
+mod queries;
+mod reading;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -48,9 +50,9 @@ enum Failure {
     Unplaced { project: PathBuf },
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
-fn passed(command: &mut Command) -> Result<String, Failure> {
+fn run_command(command: &mut Command) -> Result<String, Failure> {
     let output = command.output()?;
     let printed = [output.stdout, output.stderr].map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).concat();
     if output.status.success() { Ok(printed) } else { Err(Failure::Ended { program: command.get_program().into(), status: output.status, printed }) }
@@ -80,12 +82,12 @@ fn write_csproj(project: &Path, output: &str, configuration: &str) -> io::Result
     )
 }
 
-fn dotnet(project: &Path) -> Result<Command, Failure> {
+fn build_dotnet(project: &Path) -> Result<Command, Failure> {
     let folder = project.with_file_name("");
     let mut build = Command::new("dotnet");
     build.args(["build", "--disable-build-servers", "--nologo", "-warnaserror"]).arg(project);
     let environment = [("DOTNET_CLI_HOME", folder.clone()), ("NUGET_PACKAGES", folder.join(".nuget/packages")), ("NUGET_HTTP_CACHE_PATH", folder.join(".nuget/http"))];
-    passed(build.envs(environment).env("DOTNET_NOLOGO", "1").env("DOTNET_CLI_TELEMETRY_OPTOUT", "1"))?;
+    run_command(build.envs(environment).env("DOTNET_NOLOGO", "1").env("DOTNET_CLI_TELEMETRY_OPTOUT", "1"))?;
     let mut program = Command::new("dotnet");
     program.arg(folder.join("bin/Debug").join(DOTNET_FRAMEWORK).join(project.with_extension("dll").file_name().unwrap_or_default()));
     Ok(program)
@@ -140,17 +142,17 @@ guide.resources({}).db.password  # ty: ignore[missing-attribute]
 )]
 fn app_code_is_checked_against_the_types_of_what_it_reads(#[case] target: Target, #[case] consumer: &str) -> Result<(), Failure> {
     let project = TempDir::new()?;
-    let apps = reading::apps()?.into_iter().filter(|app| ["server", "guide"].contains(&app.id.name().as_ref())).collect::<Vec<_>>();
+    let apps = reading::app_definitions()?.into_iter().filter(|app| ["server", "guide"].contains(&app.id.name().as_ref())).collect::<Vec<_>>();
     write_apps(project.path(), &target, &apps)?;
     fs_err::write(project.path().join("consumer").with_extension(extension(&target)), consumer)?;
     let root = Path::new(ROOT);
     if target == Target::Python {
-        return passed(Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path"]).arg(project.path()).arg(project.path())).map(drop);
+        return run_command(Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path"]).arg(project.path()).arg(project.path())).map(drop);
     }
     let config = json!({ "extends": root.join("tests/fixtures/tsconfig.json"), "compilerOptions": { "isolatedDeclarations": true, "declaration": true } });
     fs_err::write(project.path().join("tsconfig.json"), config.to_string())?;
     fs_err::write(project.path().join("package.json"), r#"{ "type": "module" }"#)?;
-    passed(Command::new(root.join("node_modules/.bin/tsc")).arg("-p").arg(project.path())).map(drop)
+    run_command(Command::new(root.join("node_modules/.bin/tsc")).arg("-p").arg(project.path())).map(drop)
 }
 
 #[rstest]
@@ -236,19 +238,19 @@ fn a_message_type_reaches_the_code_that_sends_and_the_code_that_receives(#[case]
     let printed = match target {
         Target::Python => {
             let packages = root.join("sdks/python/zirbana/python");
-            passed(Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path"]).arg(&packages).arg("--extra-search-path").arg(project.path()).arg(project.path()))?;
-            passed(Command::new("python3").arg("-B").arg(program).env("PYTHONPATH", packages))?
+            run_command(Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path"]).arg(&packages).arg("--extra-search-path").arg(project.path()).arg(project.path()))?;
+            run_command(Command::new("python3").arg("-B").arg(program).env("PYTHONPATH", packages))?
         }
         Target::CSharp { .. } => {
             let file = project.path().join("Orders.csproj");
             write_csproj(&file, "Exe", SHARED_CSHARP)?;
-            passed(&mut dotnet(&file)?)?
+            run_command(&mut build_dotnet(&file)?)?
         }
         _ => {
             let options = json!({ "types": ["node"], "typeRoots": [root.join("node_modules/@types")], "paths": { "zirbana/jobs": [root.join("sdks/typescript/zirbana/jobs.ts")] } });
             fs_err::write(project.path().join("tsconfig.json"), json!({ "extends": root.join("tests/fixtures/tsconfig.json"), "compilerOptions": options }).to_string())?;
             fs_err::write(project.path().join("package.json"), r#"{ "type": "module" }"#)?;
-            passed(Command::new(root.join("node_modules/.bin/tsc")).arg("-p").arg(project.path())).map(|_| "INBOX RECEIPTS".to_owned())?
+            run_command(Command::new(root.join("node_modules/.bin/tsc")).arg("-p").arg(project.path())).map(|_| "INBOX RECEIPTS".to_owned())?
         }
     };
     assert_eq!(printed.trim(), "INBOX RECEIPTS");
@@ -277,7 +279,7 @@ Console.Write(JsonSerializer.Serialize(stated.Select(text =>
     let project = folder.path().join("Strings.csproj");
     write_csproj(&project, "Exe", SHARED_CSHARP)?;
     fs_err::write(folder.path().join("Program.cs"), PROGRAM)?;
-    let printed = passed(&mut dotnet(&project)?)?;
+    let printed = run_command(&mut build_dotnet(&project)?)?;
     let want = json!([
         { "host": "primary.example.test", "port": "5544", "username": "portfolio@owner", "password": "hush:db;part", "database": "portfolio-db", "ssl mode": "VerifyFull",
           "options": "-c search_path=billing" },

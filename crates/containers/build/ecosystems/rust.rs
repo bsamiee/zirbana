@@ -7,9 +7,9 @@ use cargo_metadata::{DependencyKind, Metadata};
 use itertools::Itertools;
 use url::Url;
 
-use crate::definition::{Steps, copy, exec_form, packaged};
 use crate::ecosystems::evaluation::Evaluation;
 use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Workspace, decode, from_repository, in_repository, join, reachable_from};
+use crate::image::dockerfile::{Steps, copy, exec_form, packaged};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -17,7 +17,7 @@ const CONFIGURATION: [&str; 4] = [".cargo/config.toml", ".cargo/config", "rust-t
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn is_source(path: &Path) -> bool { path.extension().is_some_and(|extension| extension == "rs") }
+pub(super) fn is_source(path: &Path) -> bool { path.extension().is_some_and(|extension| extension == "rs") }
 
 pub(super) fn is_input(path: &Path) -> bool { is_source(path) || iter::chain(["Cargo.toml", "Cargo.lock"], CONFIGURATION).any(|name| path.ends_with(name)) }
 

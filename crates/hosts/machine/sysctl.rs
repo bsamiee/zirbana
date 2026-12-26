@@ -1,5 +1,4 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use ipnet::IpNet;
 use itertools::Itertools;
@@ -35,8 +34,10 @@ pub async fn reconcile(machine: &Machine, owner: &str, settings: &BTreeMap<&str,
     let path = PathBuf::from(format!("/etc/sysctl.d/{owner}.conf"));
     let profile = settings.iter().format_with("", |(key, value), line| line(&format_args!("{key} = {value}\n"))).to_string().into_bytes();
     let reply = machine.exec(shell(READ, live.iter().map(|[setting, _]| setting)), &[], Privilege::User).await?;
-    let is_active =
-        machine.records("kernel settings", &reply)?.iter().eq_by(settings.values(), |[held], stated| String::from_utf8_lossy(held).split_ascii_whitespace().eq(stated.split_ascii_whitespace()));
+    let is_active = machine
+        .nul_records("kernel settings", &reply)?
+        .iter()
+        .eq_by(settings.values(), |[current], desired| String::from_utf8_lossy(current).split_ascii_whitespace().eq(desired.split_ascii_whitespace()));
     let is_kept = machine.read(&path, Privilege::Root).await?.unwrap_or_default() == profile;
     if !is_active {
         machine.exec(shell(WRITE, live.iter().flatten()), &[], Privilege::Root).await?;

@@ -1,6 +1,4 @@
-use core::future::ready;
-use core::net::Ipv4Addr;
-use core::num::NonZero;
+use core::{future::ready, net::Ipv4Addr, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
@@ -12,12 +10,12 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{PUBLIC_ADDRESSES, Reference, Resource as Native, ResourceType, Subscription};
-use zirbana_accounts::{Kind, Natives, Observation, Operation, ProviderError, Refusal, Submission};
+use zirbana_accounts::azure::{PUBLIC_ADDRESSES, Reference, ResourceType, Subscription};
+use zirbana_accounts::{Kind, Natives, Observation, Operation, ProviderError, Refusal, Submission, azure};
 
-use super::{NETWORKS, PROVIDER, observed, parent, rewrite, sibling, unsettled};
+use super::{NETWORKS, PROVIDER, observed, parent_resource_id, rewrite, sibling_resource_id, unsettled};
 use crate::networks::named;
-use crate::resources::{NatGateway, State, TimeoutSeconds, Translation};
+use crate::resources::{NatGateway, NatGatewayRequest, State, TimeoutSeconds};
 use crate::topology::NatSpec;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -47,13 +45,13 @@ pub(super) fn is_supported(prefix: IpNet, nat: &NatSpec) -> bool {
 
 #[async_trait]
 impl Kind<Subscription> for NatGateway {
-    type Native = Native<Value>;
+    type Native = azure::Resource<Value>;
 
     const ENDPOINT: ResourceType = NAT_GATEWAYS;
 
-    fn id(account: &Subscription, _: &Translation<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling(account, NAT_GATEWAYS, owner).map(Some) }
+    fn id(account: &Subscription, _: &NatGatewayRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling_resource_id(account, NAT_GATEWAYS, owner).map(Some) }
 
-    async fn observe(account: &Subscription, native: Native<Value>) -> Result<Observation<Self>, ProviderError> {
+    async fn observe(account: &Subscription, native: azure::Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let Gateway { provisioning_state, idle_timeout_in_minutes, public_ip_addresses, public_ip_prefixes } = native.decode()?;
         let state = unsettled(provisioning_state.as_ref()).unwrap_or(if public_ip_addresses.is_empty() && public_ip_prefixes.is_empty() { State::Stale } else { State::Active });
         let tcp = idle_timeout_in_minutes.and_then(|minutes| minutes.checked_mul(NonZero::new(60)?));
@@ -65,12 +63,12 @@ impl Kind<Subscription> for NatGateway {
         Ok(Observation { ready: found.ready && state == State::Active, ..found.map(|gateway| Self { addresses, ..gateway }) })
     }
 
-    async fn create(account: &Subscription, wanted: Translation<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(account: &Subscription, wanted: NatGatewayRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let properties = json!({ "idleTimeoutInMinutes": minutes(wanted.timeouts), "publicIpAddresses": references(account, wanted.addresses).await? });
         account.put::<Self>(&wanted, owner, json!({ "sku": { "name": "Standard" }, "zones": account.zones(), "properties": properties })).await
     }
 
-    async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &Translation<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &NatGatewayRequest<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         let added = match (found.observed.state, wanted.addresses.is_empty()) {
             (State::Stale, true) => {
@@ -86,7 +84,7 @@ impl Kind<Subscription> for NatGateway {
             (State::Stale, false) => references(account, wanted.addresses).await?,
             _ => Vec::new(),
         };
-        let change = |native: &mut Native<Value>| {
+        let change = |native: &mut azure::Resource<Value>| {
             let settings = native.properties.get_or_insert_default();
             minutes(wanted.timeouts).into_iter().for_each(|minutes| settings["idleTimeoutInMinutes"] = minutes.into());
             rewrite(native, "publicIpAddresses", |held| Ok(held.iter().map(|held| json!(held)).chain(added.iter().cloned()).collect()))
@@ -101,18 +99,18 @@ impl Kind<Subscription> for NatGateway {
             None => account.erase(NAT_GATEWAYS, found, attempt).await,
             Some(bought) if found.observed.state == State::Stale => account.discard(PUBLIC_ADDRESSES, bought.path()?, bought.etag.as_deref(), attempt).await,
             Some(_) => {
-                let change = |native: &mut Native<Value>| ["publicIpAddresses", "publicIpPrefixes"].into_iter().try_for_each(|field| rewrite(native, field, |_| Ok(Vec::new())));
+                let change = |native: &mut azure::Resource<Value>| ["publicIpAddresses", "publicIpPrefixes"].into_iter().try_for_each(|field| rewrite(native, field, |_| Ok(Vec::new())));
                 account.edit(NAT_GATEWAYS, &found.identity.id, attempt, change).await
             }
         }
     }
 }
 
-fn own_address(gateway: &str, owner: Uuid) -> String { format!("{}/{}/{}", parent(gateway), PUBLIC_ADDRESSES.name.to_ascii_lowercase(), named(owner)) }
+fn own_address(gateway: &str, owner: Uuid) -> String { format!("{}/{}/{}", parent_resource_id(gateway), PUBLIC_ADDRESSES.name.to_ascii_lowercase(), named(owner)) }
 
 fn minutes(timeouts: TimeoutSeconds) -> Option<u32> { timeouts.tcp.map(|tcp| tcp.get() / 60) }
 
-fn address(native: &Native<Value>) -> Option<Ipv4Addr> { native.properties.as_ref()?["ipAddress"].as_str()?.parse().ok() }
+fn address(native: &azure::Resource<Value>) -> Option<Ipv4Addr> { native.properties.as_ref()?["ipAddress"].as_str()?.parse().ok() }
 
 async fn references(account: &Subscription, addresses: &BTreeSet<Ipv4Addr>) -> Result<Vec<Value>, ProviderError> {
     let listed = stream::iter((!addresses.is_empty()).then(|| account.resources::<Value>(PUBLIC_ADDRESSES))).flatten();

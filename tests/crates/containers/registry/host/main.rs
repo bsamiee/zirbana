@@ -1,5 +1,4 @@
-use core::error::Error;
-use core::net::SocketAddr;
+use core::{error::Error, net::SocketAddr};
 use std::collections::HashSet;
 use std::io::{self, Read};
 use std::sync::Arc;
@@ -58,7 +57,7 @@ async fn program(client: &Client, image: &PinnedImage) -> Result<String, Registr
 
 #[rstest]
 #[tokio::test]
-async fn a_publish_outlasts_a_lost_answer_and_one_killed_at_any_write_leaves_a_whole_image_the_next_replaces(#[values(Fault::KilledAfter, Fault::Unanswered)] fault: Fault) -> Outcome<()> {
+async fn interrupted_publishes_preserve_complete_images_and_resume(#[values(Fault::KilledAfter, Fault::Unanswered)] fault: Fault) -> Outcome<()> {
     let host = registry(None)?;
     let server = host.parse::<SocketAddr>()?;
     let (old, new) = (packed(images(&BOTH), "old").await?, packed(images(&BOTH), "new").await?);
@@ -86,7 +85,7 @@ async fn a_publish_outlasts_a_lost_answer_and_one_killed_at_any_write_leaves_a_w
 }
 
 #[tokio::test]
-async fn a_copy_keeps_the_digest_the_content_and_what_refers_to_each_part_of_the_image() -> Outcome<()> {
+async fn copy_preserves_image_digests_and_referrers() -> Outcome<()> {
     const KIND: &str = "application/x.capture+json";
     let (client, [from, to]) = (client(), [registry(None)?, registry(None)?]);
     let layout = packed(images(&BOTH), "relay").await?;
@@ -112,7 +111,7 @@ async fn a_copy_keeps_the_digest_the_content_and_what_refers_to_each_part_of_the
 }
 
 #[tokio::test]
-async fn writers_that_claim_one_tag_together_agree_on_the_image_it_names() -> Outcome<()> {
+async fn concurrent_tag_claims_agree_on_the_published_image() -> Outcome<()> {
     let (host, writers) = (registry(None)?, (0..8).map(|writer| writer.to_string()).collect::<Vec<_>>());
     let (shared, together) = (named(&host, "apps", "shared"), Barrier::new(writers.len()));
     let written = join_all(writers.iter().map(async |writer| client().publish(&packed(images(&["linux/arm64"]), writer).await?, &named(&host, "apps", writer)).await))

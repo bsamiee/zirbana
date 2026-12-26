@@ -1,7 +1,4 @@
-use core::fmt;
-use core::net::IpAddr;
-use core::str::FromStr;
-use core::time::Duration;
+use core::{fmt, iter::from_fn, net::IpAddr, str::FromStr, time::Duration};
 use std::collections::BTreeSet;
 
 use hickory_resolver::proto::rr::rdata::HTTPS;
@@ -12,7 +9,7 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use self::presentation::{TextForm, from_wire};
+use self::presentation::{PresentationFormat, from_wire};
 use crate::errors::DnsError;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -20,6 +17,8 @@ use crate::errors::DnsError;
 pub(crate) mod presentation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [TTL]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ttl {
@@ -37,6 +36,8 @@ impl Ttl {
     }
 }
 
+// --- [RECORD_KEYS]
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, SerializeDisplay, DeserializeFromStr)]
 pub struct RecordKey {
     pub name: Name,
@@ -45,7 +46,7 @@ pub struct RecordKey {
 
 impl RecordKey {
     #[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn within(apex: &Name, name: &str, kind: &str, form: TextForm) -> Result<Self, DnsError> {
+    pub(crate) fn from_provider(apex: &Name, name: &str, kind: &str, form: PresentationFormat) -> Result<Self, DnsError> {
         let name = if name == "@" { apex.clone() } else { form.parse_name(name, apex)? };
         Ok(Self { name, kind: record_type(kind).unwrap_or(RecordType::ZERO) })
     }
@@ -53,7 +54,7 @@ impl RecordKey {
 
 impl fmt::Display for RecordKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = TextForm::ZONE.name(&self.name);
+        let name = PresentationFormat::ZONE.name(&self.name);
         if let RecordType::Unknown(number) = self.kind { write!(f, "{name} TYPE{number}") } else { write!(f, "{name} {}", self.kind) }
     }
 }
@@ -63,12 +64,14 @@ impl FromStr for RecordKey {
 
     fn from_str(text: &str) -> Result<Self, DnsError> {
         let (name, kind) = text.rsplit_once(' ').ok_or_else(|| DnsError::refused(text, "a record key has a name and a type"))?;
-        Ok(Self { name: absolute(name)?, kind: record_type(kind)? })
+        Ok(Self { name: PresentationFormat::ZONE.absolute(name)?, kind: record_type(kind)? })
     }
 }
 
+// --- [RECORD_SETS]
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "Stored", into = "Stored")]
+#[serde(try_from = "RecordSetFields", into = "RecordSetFields")]
 pub struct RecordSet {
     key: RecordKey,
     ttl: Ttl,
@@ -76,56 +79,23 @@ pub struct RecordSet {
     values: BTreeSet<RData>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Stored {
-    name: String,
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ttl: Option<u32>,
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
-    proxied: bool,
-    values: Vec<String>,
-}
-
-impl From<RecordSet> for Stored {
-    fn from(RecordSet { key, ttl, proxied, values }: RecordSet) -> Self {
-        let ttl = match ttl {
-            Ttl::Automatic => None,
-            Ttl::Seconds(seconds) => Some(seconds),
-        };
-        let values = values.iter().map(|value| TextForm::ZONE.write(value)).collect();
-        Self { name: TextForm::ZONE.name(&key.name), kind: key.kind.to_string(), ttl, proxied, values }
-    }
-}
-
-impl TryFrom<Stored> for RecordSet {
-    type Error = DnsError;
-
-    fn try_from(Stored { name, kind, ttl, proxied, values }: Stored) -> Result<Self, DnsError> {
-        let ttl = ttl.map_or(Ttl::Automatic, Ttl::Seconds);
-        let set = Self::parse(&name, &kind, ttl, values.iter().map(String::as_str))?;
-        if proxied { set.proxied()?.with_ttl(ttl) } else { Ok(set) }
-    }
-}
-
 impl RecordSet {
     pub fn addresses(name: &str, ttl: Ttl, addresses: impl IntoIterator<Item = IpAddr>) -> Result<Vec<Self>, DnsError> {
-        let host = absolute(name)?;
+        let host = PresentationFormat::ZONE.absolute(name)?;
         let by_family = addresses.into_iter().map(RData::from).into_group_map_by(RData::record_type);
         by_family.into_iter().sorted_unstable_by_key(|(kind, _)| *kind).map(|(_, records)| Self::new(host.clone(), ttl, records)).collect()
     }
 
     pub fn parse<'text>(name: &str, kind: &str, ttl: Ttl, values: impl IntoIterator<Item = &'text str>) -> Result<Self, DnsError> {
         let key = format!("{name} {kind}").parse::<RecordKey>()?;
-        let values = values.into_iter().map(|value| TextForm::ZONE.parse(&key, value)).collect::<Result<Vec<_>, _>>()?;
+        let values = values.into_iter().map(|value| PresentationFormat::ZONE.parse(&key, value)).collect::<Result<Vec<_>, _>>()?;
         Self::new(key.name, ttl, values)
     }
 
     pub fn new(name: Name, ttl: Ttl, values: impl IntoIterator<Item = RData>) -> Result<Self, DnsError> {
         let name = name.append_domain(&Name::root()).map_err(DnsError::protocol("make a DNS name absolute"))?.to_lowercase();
         let mut values = values.into_iter().peekable();
-        let kind = values.peek().ok_or_else(|| DnsError::refused(TextForm::ZONE.name(&name), "a record set needs a value"))?.record_type();
+        let kind = values.peek().ok_or_else(|| DnsError::refused(PresentationFormat::ZONE.name(&name), "a record set needs a value"))?.record_type();
         let key = RecordKey { name, kind };
         let conflict = || DnsError::refused(&key, "its values conflict");
         let values = values.map(|value| if value.record_type() == kind { canonical(&key, value) } else { Err(conflict()) }).collect::<Result<BTreeSet<_>, _>>()?;
@@ -134,7 +104,7 @@ impl RecordSet {
     }
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn held(key: &RecordKey, ttl: Option<impl TryInto<u32>>, values: impl IntoIterator<Item = Result<RData, DnsError>>) -> Result<Self, DnsError> {
+    pub(crate) fn from_provider(key: &RecordKey, ttl: Option<impl TryInto<u32>>, values: impl IntoIterator<Item = Result<RData, DnsError>>) -> Result<Self, DnsError> {
         let ttl = ttl.and_then(|ttl| ttl.try_into().ok()).ok_or_else(|| DnsError::refused(key, "the provider states no TTL for it"))?;
         Self::new(key.name.clone(), Ttl::Seconds(ttl), values.into_iter().collect::<Result<Vec<_>, _>>()?)
     }
@@ -157,11 +127,11 @@ impl RecordSet {
         }
     }
 
-    pub(crate) fn with_values(&self, values: BTreeSet<RData>) -> Self { Self { values, ..self.clone() } }
+    pub(crate) fn with_values(&self, values: BTreeSet<RData>) -> Self { Self { key: self.key.clone(), ttl: self.ttl, proxied: self.proxied, values } }
 
-    pub(crate) fn is_part_of<'set>(&self, sets: impl IntoIterator<Item = &'set Self>) -> bool {
-        sets.into_iter().any(|set| (&self.key, self.ttl, self.proxied) == (&set.key, set.ttl, set.proxied) && self.values.is_subset(&set.values))
-    }
+    pub(crate) fn is_part_of<'set>(&self, sets: impl IntoIterator<Item = &'set Self>) -> bool { sets.into_iter().any(|set| self.matches_properties(set) && self.values.is_subset(&set.values)) }
+
+    fn matches_properties(&self, other: &Self) -> bool { (&self.key, self.ttl, self.proxied) == (&other.key, other.ttl, other.proxied) }
 
     #[must_use]
     pub const fn key(&self) -> &RecordKey { &self.key }
@@ -173,20 +143,63 @@ impl RecordSet {
     pub const fn values(&self) -> &BTreeSet<RData> { &self.values }
 }
 
+#[derive(Serialize, Deserialize)]
+struct RecordSetFields {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ttl: Option<u32>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    proxied: bool,
+    values: Vec<String>,
+}
+
+impl From<RecordSet> for RecordSetFields {
+    fn from(RecordSet { key, ttl, proxied, values }: RecordSet) -> Self {
+        let ttl = match ttl {
+            Ttl::Automatic => None,
+            Ttl::Seconds(seconds) => Some(seconds),
+        };
+        let values = values.iter().map(|value| PresentationFormat::ZONE.write(value)).collect();
+        Self { name: PresentationFormat::ZONE.name(&key.name), kind: key.kind.to_string(), ttl, proxied, values }
+    }
+}
+
+impl TryFrom<RecordSetFields> for RecordSet {
+    type Error = DnsError;
+
+    fn try_from(RecordSetFields { name, kind, ttl, proxied, values }: RecordSetFields) -> Result<Self, DnsError> {
+        let ttl = ttl.map_or(Ttl::Automatic, Ttl::Seconds);
+        let set = Self::parse(&name, &kind, ttl, values.iter().map(String::as_str))?;
+        if proxied { set.proxied()?.with_ttl(ttl) } else { Ok(set) }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn absolute(name: &str) -> Result<Name, DnsError> { TextForm::ZONE.absolute(name) }
+pub(crate) fn merge_record_sets<'set>(parts: impl IntoIterator<Item = &'set RecordSet>) -> Vec<RecordSet> {
+    let mut parts = parts.into_iter().sorted().peekable();
+    from_fn(|| {
+        let mut merged = parts.next()?.clone();
+        while let Some(next) = parts.next_if(|next| merged.matches_properties(next) && merged.values.is_disjoint(&next.values)) {
+            merged.values.extend(next.values.iter().cloned());
+        }
+        Some(merged)
+    })
+    .collect()
+}
 
 fn record_type(text: &str) -> Result<RecordType, DnsError> {
-    const LATER_TYPES: [(&str, u16); 4] = [("IPSECKEY", 45), ("LOC", 29), ("SPF", 99), ("URI", 256)];
+    const ADDITIONAL_TYPES: [(&str, u16); 4] = [("IPSECKEY", 45), ("LOC", 29), ("SPF", 99), ("URI", 256)];
     let text = text.to_ascii_uppercase();
-    let number = LATER_TYPES.iter().find(|(name, _)| *name == text).map(|(_, number)| *number).or_else(|| text.strip_prefix("TYPE")?.parse().ok());
+    let number = ADDITIONAL_TYPES.iter().find(|(name, _)| *name == text).map(|(_, number)| *number).or_else(|| text.strip_prefix("TYPE")?.parse().ok());
     number.map_or_else(|| text.parse().map_err(DnsError::protocol("read the record type")), |number| Ok(RecordType::from(number)))
 }
 
 #[cfg(any(feature = "azure", feature = "digitalocean"))]
-pub(crate) fn relative(name: &Name, apex: &Name) -> String {
-    let [name, apex] = [name, apex].map(|name| TextForm::ZONE.name(name));
+pub(crate) fn relative_name(name: &Name, apex: &Name) -> String {
+    let [name, apex] = [name, apex].map(|name| PresentationFormat::ZONE.name(name));
     name.strip_suffix(&apex).and_then(|prefix| prefix.strip_suffix('.')).unwrap_or("@").to_owned()
 }
 

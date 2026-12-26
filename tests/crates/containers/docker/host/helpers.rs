@@ -1,6 +1,4 @@
-use core::assert_matches;
-use core::pin::pin;
-use core::time::Duration;
+use core::{assert_matches, pin::pin, time::Duration};
 use std::sync::Arc;
 
 use bollard::models::{ContainerCreateBody, HostConfig};
@@ -13,11 +11,11 @@ use zirbana_docker::containers::helpers::{HelperContainer, IMAGES};
 use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Namespace, Project};
 use zirbana_faults::{Fault, Line};
 
-use crate::{ENDING, Outcome, PORT, at_each_write, cut, echoing, engine, planned, printing, project, refusal, remove_expired, removed, shown, stated};
+use crate::{ENDING, Outcome, PORT, at_each_write, cut, echoing, engine, planned, printing, project, refusal, remove_expired, removed, shown, with_settings};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn helping(engine: &Docker, namespace: &Namespace, network_mode: Option<String>) -> Outcome<HelperContainer> {
+async fn start_helper(engine: &Docker, namespace: &Namespace, network_mode: Option<String>) -> Outcome<HelperContainer> {
     let image = Some(engine.acquire(&IMAGES.curl, None).await?.id.to_string());
     let body = ContainerCreateBody { image, host_config: Some(HostConfig { network_mode, ..HostConfig::default() }), ..ContainerCreateBody::default() };
     Ok(HelperContainer::start(engine, namespace, body, None).await?)
@@ -27,7 +25,7 @@ async fn helping(engine: &Docker, namespace: &Namespace, network_mode: Option<St
 
 #[rstest]
 #[tokio::test]
-async fn a_wait_for_readiness_cut_at_any_write_leaves_no_helper(#[values(Fault::KilledAfter, Fault::Dropped, Fault::Unanswered)] fault: Fault) -> Outcome<()> {
+async fn interrupted_readiness_probes_leave_no_helper_containers(#[values(Fault::KilledAfter, Fault::Dropped, Fault::Unanswered)] fault: Fault) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
         let (engine, home, project) = (engine()?, TempDir::new_in("/tmp")?, project("helpers")?);
         let plain = echoing(&project, "web");
@@ -49,7 +47,7 @@ async fn a_wait_for_readiness_cut_at_any_write_leaves_no_helper(#[values(Fault::
 }
 
 #[tokio::test]
-async fn a_wait_past_its_deadline_leaves_no_helper_even_one_that_was_still_being_made() -> Outcome<()> {
+async fn readiness_timeouts_remove_helpers_even_during_creation() -> Outcome<()> {
     let (engine, project) = (engine()?, project("helpers")?);
     let spec = echoing(&project, "web");
     let id = engine.converge(&spec).await.map_err(shown)?;
@@ -66,9 +64,9 @@ async fn a_wait_past_its_deadline_leaves_no_helper_even_one_that_was_still_being
 }
 
 #[tokio::test]
-async fn a_helper_ends_with_its_owner_whatever_its_command_does() -> Outcome<()> {
+async fn dropping_a_helper_removes_it_even_when_its_command_ignores_signals() -> Outcome<()> {
     let (engine, project) = (engine()?, project("helpers")?);
-    let helper = helping(&engine, &project.namespace, None).await?;
+    let helper = start_helper(&engine, &project.namespace, None).await?;
     let id = helper.id().to_owned();
     let _command = printing(&engine, &id, "trap '' TERM INT HUP; echo; sleep 600").await?;
     drop(helper);
@@ -76,14 +74,14 @@ async fn a_helper_ends_with_its_owner_whatever_its_command_does() -> Outcome<()>
 }
 
 #[tokio::test]
-async fn a_project_is_planned_at_every_moment_of_a_helper_in_its_network_and_refused_beside_a_stranger() -> Outcome<()> {
+async fn planning_allows_transient_project_helpers_and_refuses_foreign_endpoints() -> Outcome<()> {
     let (engine, project, stranger) = (engine()?, project("helped")?, project("stranger")?);
     let network = project.network().name;
-    let spec = stated(echoing(&project, "web"), &json!({ "NetworkingConfig": { "EndpointsConfig": { (network.as_str()): {} } } }))?;
+    let spec = with_settings(echoing(&project, "web"), json!({ "NetworkingConfig": { "EndpointsConfig": { (network.as_str()): {} } } }))?;
     engine.ensure_network(&project.namespace, project.network()).await?;
     let mut working = pin!(async {
         for _ in 0..10 {
-            helping(&engine, &project.namespace, Some(network.clone())).await?.close().await?;
+            start_helper(&engine, &project.namespace, Some(network.clone())).await?.close().await?;
         }
         Outcome::Ok(())
     });
@@ -93,7 +91,7 @@ async fn a_project_is_planned_at_every_moment_of_a_helper_in_its_network_and_ref
             change = planned(&engine, &spec) => drop(change?),
         }
     }
-    let beside = helping(&engine, &stranger.namespace, Some(network.clone())).await?;
+    let beside = start_helper(&engine, &stranger.namespace, Some(network.clone())).await?;
     let refused = refusal(engine.converge(&spec).await)?;
     assert_matches!(refused, DockerError::Conflict(conflicts) if conflicts.first().owner == ConflictOwner::ForeignEndpoint(beside.id().to_owned()));
     Ok(beside.close().await?)

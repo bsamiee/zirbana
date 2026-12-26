@@ -8,35 +8,29 @@ use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use strum::VariantArray;
-use zirbana::errors::Site;
-use zirbana::names::Name;
-use zirbana::quantities::Size;
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana::resource::postgres::{Extension, Limits, Percent, Setting};
+use zirbana::{errors::Site, names::Name, quantities::Size};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role, image};
-use zirbana_placement::services::{self as placed, Share, ShareKind};
+use zirbana_placement::services::{self, Share, ShareKind};
 use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, DeclaredSchema, Effect, LiveState, Refusal, SchemaState, ServerPlan, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::hazards::HazardKind;
 use zirbana_postgres::installation::{Installation, InvalidSettings, POOLER_PORT, PORT, RoleNames};
-use zirbana_postgres::roles::RoleChange;
-use zirbana_postgres::roles::connection_limits::ConnectionLimits;
-use zirbana_postgres::schema::Comparison;
 use zirbana_postgres::schema::changes::{Lock, Work};
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server};
+use zirbana_postgres::{roles::RoleChange, roles::connection_limits::ConnectionLimits, schema::Comparison};
 use zirbana_provisioning::graph::{DataEffect, Interruption};
 
 use self::indexes::OutdatedIndexes;
 use self::queues::{QueueRequest, SCHEMA};
 use self::schemas::{SchemaInput, SchemaInputs};
 use super::ServiceTarget;
-use crate::changes::{Live, Standing};
+use crate::changes::{ObservedState, ResourceObservation};
 use crate::containers::pinned;
 use crate::record::{Instance, InstanceRecord};
-use crate::state::Snapshot;
-use crate::worker::Transfers;
-use crate::{DeploymentError, RecordError};
+use crate::{DeploymentError, RecordError, state::Snapshot, worker::Transfers};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -170,7 +164,7 @@ fn refused(failure: PostgresError, instance: &Name, owner: Option<&Address>) -> 
 #[derive(Default)]
 pub(crate) struct Review {
     pub(crate) observed: LiveState,
-    pub(crate) live: BTreeMap<Address, Live>,
+    pub(crate) live: BTreeMap<Address, ResourceObservation>,
     pub(crate) outdated_indexes: BTreeMap<String, OutdatedIndexes>,
     pub(crate) failures: Vec<(Address, DeploymentError)>,
 }
@@ -183,7 +177,7 @@ pub(crate) enum Reached<'target> {
 
 impl Review {
     pub(crate) async fn of<P>(
-        instance: &placed::Instance<P>,
+        instance: &services::Instance<P>,
         (inputs, state): (&SchemaInputs, &Snapshot),
         is_compatible: bool,
         includes: impl Fn(&Address) -> bool,
@@ -203,7 +197,7 @@ impl Review {
             Reached::Silent(reason) => Some(reason),
             Reached::New => None,
         };
-        let live = requests.iter().map(|request| (request.share.owner.clone(), silent.map_or_else(|| request.absent(), Live::unread)));
+        let live = requests.iter().map(|request| (request.share.owner.clone(), silent.map_or_else(|| request.absent(), ResourceObservation::unread)));
         Ok(Self { live: live.collect(), ..Self::default() })
     }
 }
@@ -237,21 +231,21 @@ async fn review(target: ServiceTarget<'_>, requests: &[DatabaseRequest<'_>]) -> 
 }
 
 impl DatabaseRequest<'_> {
-    fn absent(&self) -> Live { Live::ordered(self.schema.map_or(Value::Null, SchemaInput::first)) }
+    fn absent(&self) -> ResourceObservation { ResourceObservation::absent(self.schema.map_or(Value::Null, SchemaInput::first)) }
 
-    fn live(&self, plan: &ServerPlan, observed: &LiveState, (unserved, enough): (&BTreeMap<&str, u64>, Option<u32>)) -> Live {
+    fn live(&self, plan: &ServerPlan, observed: &LiveState, (unserved, enough): (&BTreeMap<&str, u64>, Option<u32>)) -> ResourceObservation {
         let name = self.share.object();
         let concerns = |change: &DatabaseChange| match change {
             DatabaseChange::GrantAccess { roles } => *roles == self.roles,
             _ => !self.share.is_read(),
         };
-        let changes = plan.databases.get(name).into_iter().flatten().filter(|change| concerns(change)).collect::<Vec<_>>();
-        if changes.iter().any(|change| matches!(change, DatabaseChange::Create { .. })) {
+        let changes = plan.databases.get(name).into_iter().flatten().filter(|change| concerns(change));
+        if changes.clone().any(|change| matches!(change, DatabaseChange::Create { .. })) {
             return self.absent();
         }
-        let compared = changes.iter().find_map(|change| if let DatabaseChange::ApplySchema(DeclaredSchema { compared: Some(compared), .. }) = change { Some(compared.as_deref()) } else { None });
+        let compared = changes.clone().find_map(|change| if let DatabaseChange::ApplySchema(DeclaredSchema { compared: Some(compared), .. }) = change { Some(compared.as_deref()) } else { None });
         let compared = compared.filter(|compared| !compared.is_ok_and(|compared| compared.changes.is_empty()));
-        let differs = changes.iter().filter_map(|change| match change {
+        let differs = changes.filter_map(|change| match change {
             DatabaseChange::AlterOwner { .. } => Some("owner"),
             DatabaseChange::Configure { .. } => Some("settings"),
             DatabaseChange::GrantAccess { .. } | DatabaseChange::GrantPrivileges { .. } => Some("privileges"),
@@ -297,7 +291,7 @@ impl DatabaseRequest<'_> {
             (Value::Object(schema), crowded) => schema.into_iter().chain(crowded).collect(),
             (_, crowded) => crowded.into_iter().collect(),
         };
-        Live { standing: Standing::Differs(differs.map(str::to_owned).collect()), effects: (if is_upgraded { Interruption::Unknown } else { interruption }, data), shown }
+        ResourceObservation { status: ObservedState::Differs(differs.map(str::to_owned).collect()), effects: (if is_upgraded { Interruption::Unknown } else { interruption }, data), shown }
     }
 }
 

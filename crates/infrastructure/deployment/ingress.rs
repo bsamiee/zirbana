@@ -1,11 +1,9 @@
 use core::iter;
 use core::net::{IpAddr, SocketAddr};
-use core::num::NonZero;
-use core::time::Duration;
+use core::{num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::future::OptionFuture;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream};
 use nonempty_collections::NEBTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_with::{TryFromInto, serde_as};
@@ -18,8 +16,7 @@ use zirbana::names::{Domain, Name};
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::{Edge, Hostname, Visibility};
 use zirbana_dns::records::{RecordSet, Ttl};
-use zirbana_docker::projects::Observation;
-use zirbana_docker::{Docker, Project};
+use zirbana_docker::{Docker, Project, projects::Observation};
 use zirbana_placement::catalog::instance;
 use zirbana_placement::placement::{Addressed, Intent, Placement};
 use zirbana_provisioning::execution::{Outputs, Step};
@@ -30,23 +27,16 @@ use zirbana_reverse_proxy::traefik::{Proxy, Routes};
 use zirbana_service_manager::supervision::Stop;
 
 use self::gateway::{Entry, RESOLVER, running_proxy};
-use crate::accounts::Accounts;
-use crate::application::process::Launch;
-use crate::errors::both;
-use crate::host::processors;
-use crate::network::connectivity::Paths;
 use crate::release::{Running, evidence};
 use crate::state::{Claim, Snapshot, claimed};
 use crate::{DeploymentError, ownership};
+use crate::{accounts::Accounts, application::process::Launch, errors::both, host::processors, network::connectivity::Paths};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub(crate) mod dns;
 pub(crate) mod edge;
 mod gateway;
-
-pub use gateway::Exposure;
-pub(crate) use gateway::{Gateway, ProxyContainer, account, close, restore};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -205,7 +195,7 @@ impl<'deployment> Ingress<'deployment> {
             return DeploymentError::cleaned(Err(error), restored.map(drop));
         }
         let change = prepared?;
-        let change = Switch { previous: change.previous.entered_as(&configured), ..change };
+        let change = Switch { previous: change.previous.with_additional_entry_points(&configured), ..change };
         let publication = Publication { gateway: gateway.owner.clone(), proxy: proxy.host.container.clone(), change, routes: configured, backends };
         record(&publication).await?;
         let drain_for = targets.iter().filter_map(|address| served(placement, address)).map(|(_, stops_within)| stops_within).max().unwrap_or(<Stop>::GRACE);
@@ -324,3 +314,8 @@ pub(crate) async fn live_backends(docker: &Docker, project: &Project) -> Result<
 }
 
 fn refused(target: &Name, reason: impl Into<String>) -> DeploymentError { DeploymentError::Unsupported { target: target.clone(), reason: reason.into() } }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use gateway::Exposure;
+pub(crate) use gateway::{Gateway, ProxyContainer, account, close, restore};

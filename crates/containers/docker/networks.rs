@@ -9,11 +9,10 @@ use bollard::query_parameters::ListNetworksOptions;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 
-use crate::client::Docker;
-use crate::containers::comparison::agrees;
 use crate::containers::{ContainerSpec, auto_removes, id_of, is_running};
-use crate::errors::{Conflict, ConflictOwner, DockerError, found, unclaimed};
+use crate::errors::{Conflict, ConflictOwner, DockerError, allow_missing, reject_conflicts};
 use crate::projects::{Namespace, Project, filters, warn};
+use crate::{client::Docker, containers::comparison::agrees};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -61,8 +60,10 @@ pub(crate) fn connected<'id>(spec: &ContainerSpec, held: &ContainerInspectRespon
             && (joined_id.is_some() || !is_running(held))
             && [stated, current].map(|endpoint| endpoint.aliases.iter().flatten().collect::<BTreeSet<_>>()).iter().all_equal()
     };
-    let attached = endpoints(held).collect::<HashMap<_, _>>();
-    spec.body.networking_config.is_none() || (spec.networks().count() == attached.len() && spec.networks().all(|(name, stated)| attached.get(name).is_some_and(|current| joins(name, stated, current))))
+    let attached = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
+    spec.body.networking_config.is_none()
+        || (spec.networks().count() == attached.map_or_default(HashMap::len)
+            && spec.networks().all(|(name, stated)| attached.and_then(|attached| attached.get(name)).is_some_and(|current| joins(name, stated, current))))
 }
 
 pub(crate) fn members(listed: &[ContainerSummary], id: &str, name: &str) -> impl Iterator<Item = String> {
@@ -76,7 +77,7 @@ pub(crate) fn members(listed: &[ContainerSummary], id: &str, name: &str) -> impl
 // --- [LIFECYCLE]
 
 impl Docker {
-    pub async fn network(&self, name: &str) -> Result<Option<NetworkInspect>, DockerError> { found(self.api().inspect_network(name, None).await) }
+    pub async fn network(&self, name: &str) -> Result<Option<NetworkInspect>, DockerError> { allow_missing(self.api().inspect_network(name, None).await) }
 
     pub async fn ensure_network(&self, namespace: &Namespace, request: NetworkCreateRequest) -> Result<String, DockerError> {
         let name = &request.name;
@@ -98,8 +99,8 @@ impl Docker {
     pub(crate) async fn remove_network(&self, name: &str, id: &str) -> Result<(), DockerError> {
         let listed = self.containers(filters("network", [name, id].map(str::to_owned).into())).await?;
         let attached = members(&listed, id, name).map(|member| Conflict { name: name.to_owned(), owner: ConflictOwner::ForeignEndpoint(member) });
-        unclaimed(attached.collect())?;
-        found(self.api().remove_network(id).await).map(drop)
+        reject_conflicts(attached.collect())?;
+        allow_missing(self.api().remove_network(id).await).map(drop)
     }
 }
 
@@ -118,7 +119,7 @@ pub(crate) fn aliased(held: &ContainerInspectResponse) -> BTreeMap<String, Endpo
     joined(held).filter(|(_, endpoint)| endpoint.aliases.as_ref().is_some_and(|aliases| !aliases.is_empty())).collect()
 }
 
-fn pinned(joined: &EndpointSettings) -> EndpointIpamConfig {
+fn assigned_ipam(joined: &EndpointSettings) -> EndpointIpamConfig {
     let (ipv4_address, ipv6_address) = (joined.ip_address.clone(), joined.global_ipv6_address.clone());
     EndpointIpamConfig { ipv4_address, ipv6_address, ..joined.ipam_config.clone().unwrap_or_default() }
 }
@@ -131,7 +132,7 @@ impl Docker {
         let removes_itself = auto_removes(held.host_config.as_ref());
         for (network, stated) in networks.iter().filter(|(network, stated)| current.get(network).is_none_or(|joined| names(joined) != names(stated))) {
             let joined = current.get(network);
-            let in_use = joined.filter(|_| is_running(held)).and_then(|joined| if removes_itself { Some(pinned(joined)) } else { joined.ipam_config.clone() });
+            let in_use = joined.filter(|_| is_running(held)).and_then(|joined| if removes_itself { Some(assigned_ipam(joined)) } else { joined.ipam_config.clone() });
             let endpoint = EndpointSettings { ipam_config: in_use.or_else(|| stated.ipam_config.clone()), ..stated.clone() };
             Box::pin(self.rejoin(container, network, joined.is_some(), endpoint)).await?;
         }
@@ -141,7 +142,7 @@ impl Docker {
     pub(crate) async fn withdraw_aliases(&self, held: &ContainerInspectResponse) -> Result<(), DockerError> {
         let current = endpoints(held).collect::<BTreeMap<_, _>>();
         for (network, stated) in aliased(held) {
-            let addresses = current.get(&network).map(|joined| pinned(joined));
+            let addresses = current.get(&network).map(|joined| assigned_ipam(joined));
             Box::pin(self.rejoin(id_of(held)?, &network, true, EndpointSettings { aliases: None, ipam_config: addresses, ..stated })).await?;
         }
         Ok(())

@@ -2,14 +2,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use russh::client::{AuthResult, Handle};
-use russh::keys::agent::AgentIdentity;
-use russh::keys::agent::client::AgentClient;
 use russh::keys::{Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, decode_secret_key};
+use russh::{keys::agent::AgentIdentity, keys::agent::client::AgentClient};
 use secrecy::{ExposeSecret, SecretString};
-use tokio::net::UnixStream;
-use tokio::time::Instant;
+use tokio::{net::UnixStream, time::Instant};
 
-use crate::client::{Handler, SessionState, within};
+use crate::client::{ConnectionState, Handler, within};
 use crate::errors::SshError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -25,13 +23,13 @@ pub enum Auth {
 }
 
 impl Auth {
-    pub(crate) async fn login(&self, handle: &mut Handle<Handler>, user: &str, state: &SessionState, deadline: Option<Instant>) -> Result<(), SshError> {
+    pub(crate) async fn login(&self, handle: &mut Handle<Handler>, user: &str, state: &ConnectionState, deadline: Option<Instant>) -> Result<(), SshError> {
         let (algorithm, operation) = match self {
             Self::Key(key) | Self::Certificate { key, .. } => (key.algorithm(), "authenticate"),
             Self::Agent { identity, .. } => (identity.public_key().algorithm(), "authenticate through the SSH agent"),
         };
         let protocol = |source| state.context(operation, source);
-        let answering = async {
+        let authentication = async {
             let hash = if algorithm.is_rsa() { handle.best_supported_rsa_hash().await.map_err(protocol)?.unwrap_or(Some(HashAlg::Sha512)) } else { None };
             let answer = match self {
                 Self::Key(key) => handle.authenticate_publickey_direct(user, PrivateKeyWithHashAlg::new(key.clone(), hash)).await.map_err(protocol)?,
@@ -39,7 +37,7 @@ impl Auth {
                     handle.authenticate_openssh_cert(user, PrivateKeyWithHashAlg::new(key.clone(), hash), certificate.as_ref().clone()).await.map_err(protocol)?,
                 Self::Agent { socket, identity } => {
                     let failure = |source| SshError::Agent { host: state.host.to_string(), user: user.to_owned(), source: Box::new(source) };
-                    let mut agent = connected(socket.as_deref()).await.map_err(|source| failure(source.into()))?;
+                    let mut agent = connect_agent(socket.as_deref()).await.map_err(|source| failure(source.into()))?;
                     if let Some(binding) = handle.agent_session_binding() {
                         match agent.bind_session(binding, false).await {
                             Ok(()) | Err(russh::keys::Error::AgentFailure) => (),
@@ -64,7 +62,7 @@ impl Auth {
                 }),
             }
         };
-        within(deadline, answering).await.map_err(|elapsed| protocol(elapsed.into())).flatten()
+        within(deadline, authentication).await.map_err(|elapsed| protocol(elapsed.into())).flatten()
     }
 }
 
@@ -74,9 +72,9 @@ pub fn private_key(key: &SecretString, passphrase: Option<&SecretString>) -> Res
     decode_secret_key(key.expose_secret(), passphrase.map(ExposeSecret::expose_secret)).map_err(|source| SshError::PrivateKey { source: Box::new(source) })
 }
 
-pub async fn agent_identities(socket: Option<&Path>) -> Result<Vec<AgentIdentity>, russh::keys::Error> { connected(socket).await?.request_identities().await }
+pub async fn agent_identities(socket: Option<&Path>) -> Result<Vec<AgentIdentity>, russh::keys::Error> { connect_agent(socket).await?.request_identities().await }
 
-async fn connected(socket: Option<&Path>) -> Result<AgentClient<UnixStream>, russh::keys::Error> {
+async fn connect_agent(socket: Option<&Path>) -> Result<AgentClient<UnixStream>, russh::keys::Error> {
     match socket {
         Some(path) => AgentClient::connect_uds(path).await,
         None => AgentClient::connect_env().await,

@@ -1,16 +1,12 @@
 use core::assert_matches;
 use core::cell::{Cell, RefCell};
-use core::error::Error;
-use core::future::pending;
-use core::time::Duration;
+use core::{error::Error, future::pending, time::Duration};
 use std::env;
 use std::io::{self, ErrorKind};
-use std::os::fd::OwnedFd;
-use std::path::Path;
 use std::process::{Stdio, id};
+use std::{os::fd::OwnedFd, path::Path};
 
-use futures::FutureExt;
-use futures::future::join_all;
+use futures::{FutureExt, future::join_all};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, getpid, kill_process, test_kill_process};
 use tempfile::TempDir;
@@ -26,8 +22,8 @@ use zirbana_leases::{LeaseError, LeaseKey};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 const POLICY: Policy = Policy { grace: Duration::ZERO, idle: Some(Duration::from_millis(1)), connection_timeout: Some(DEADLINE), .. };
-const PROCESSES: &str = "endpoint::callers_share_one_server_that_cleans_up_after_a_killed_one_and_is_replaced_once_killed";
-const ROLE: &str = "LEASE_ROLE";
+const PROCESS_TEST: &str = "endpoint::callers_share_one_server_that_cleans_up_after_a_killed_one_and_is_replaced_once_killed";
+const PEER_ROLE_ENV: &str = "LEASE_ROLE";
 const EVENTS: &str = "events";
 
 fn endpoint(folder: &Path) -> Endpoint {
@@ -37,13 +33,13 @@ fn endpoint(folder: &Path) -> Endpoint {
 
 fn pid(child: &Child) -> Option<Pid> { child.id().and_then(|id| Pid::from_raw(id.cast_signed())) }
 
-fn acting(mut command: Command, role: &str, folder: &Path) -> Command {
-    command.args(["--exact", PROCESSES]).env(ROLE, role).current_dir(folder);
+fn peer_command(mut command: Command, role: &str, folder: &Path) -> Command {
+    command.args(["--exact", PROCESS_TEST]).env(PEER_ROLE_ENV, role).current_dir(folder);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     command
 }
 
-async fn act(role: &str) -> Result<(), Box<dyn Error>> {
+async fn run_peer(role: &str) -> Result<(), Box<dyn Error>> {
     let endpoint = endpoint(Path::new("."));
     if role == "holder" {
         let _held = endpoint.hold_or_start(&LeaseKey::of_caller()?, DEADLINE, async |_| Err(ErrorKind::AlreadyExists.into())).await?;
@@ -61,14 +57,14 @@ async fn act(role: &str) -> Result<(), Box<dyn Error>> {
 
 #[tokio::test]
 async fn callers_share_one_server_that_cleans_up_after_a_killed_one_and_is_replaced_once_killed() -> Result<(), Box<dyn Error>> {
-    if let Ok(role) = env::var(ROLE) {
-        return act(&role).await;
+    if let Ok(role) = env::var(PEER_ROLE_ENV) {
+        return run_peer(&role).await;
     }
     let (folder, servers) = (TempDir::new()?, RefCell::new(Vec::new()));
     let (endpoint, events) = (endpoint(folder.path()), UnixDatagram::bind(folder.path().join(EVENTS))?);
     let hold = async |key: &str| {
         let start = async |report: OwnedFd| {
-            let server = acting(Command::new(env::current_exe()?), "server", folder.path()).stderr(report).spawn()?;
+            let server = peer_command(Command::new(env::current_exe()?), "server", folder.path()).stderr(report).spawn()?;
             servers.borrow_mut().extend(pid(&server));
             Ok(server)
         };
@@ -80,7 +76,7 @@ async fn callers_share_one_server_that_cleans_up_after_a_killed_one_and_is_repla
 
         let mut shell = Command::new("sh");
         shell.args(["-c", r#""$@"; exit $?"#, "sh"]).arg(env::current_exe()?);
-        acting(shell, "holder", folder.path()).status().await?;
+        peer_command(shell, "holder", folder.path()).status().await?;
         let mut cleaned = Vec::with_capacity(256);
         events.recv_buf(&mut cleaned).await?;
         let (cleaned, caller) = (String::from_utf8(cleaned)?, LeaseKey::of_this_process()?);

@@ -5,18 +5,16 @@ use itertools::{Either, Itertools};
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
 use opentelemetry_proto::tonic::metrics::v1::{DataPointFlags, Metric, NumberDataPoint, Summary, SummaryDataPoint, metric, summary_data_point};
-use opentelemetry_proto::tonic::trace::v1::Span;
-use opentelemetry_proto::tonic::trace::v1::span::Event;
+use opentelemetry_proto::{tonic::trace::v1::Span, tonic::trace::v1::span::Event};
+use proptest::arbitrary::any;
 use proptest::collection::{btree_map, vec};
-use proptest::prelude::*;
-use proptest::sample::select;
-use proptest::{option, property_test};
+use proptest::{option, prop_assert_eq, property_test, sample::select, strategy::Strategy};
 use rstest::rstest;
 use zirbana_faults::ran;
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::storage::{Latency, LatencyChange, Query, Severity, StoreError};
 
-use crate::fixtures::{Failure, INSTRUMENTS, SECOND, at, attributes, emptied, history, line, logs, metrics, request, traces};
+use crate::fixtures::{Failure, INSTRUMENTS, SECOND, at, attributes, empty_store, line, logs, metrics, request, temporary_store, traces};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -40,6 +38,23 @@ fn latency(requests: &[(u64, bool)]) -> Option<Latency> {
     Some(Latency { requests: sorted.len() as u64, failed, p50_ns: percentile(50)?, p95_ns: percentile(95)?, p99_ns: percentile(99)? })
 }
 
+#[derive(Debug, Clone)]
+struct LogFixture {
+    second: u64,
+    severity: Severity,
+    text: &'static str,
+    trace: Option<u8>,
+}
+
+fn lines() -> impl Strategy<Value = Vec<(&'static str, Vec<LogFixture>)>> {
+    let severity = select(vec![Severity::Info, Severity::Warn, Severity::Error]);
+    let text = select(vec!["card declined", "card expired", "the card declined twice", "declined"]);
+    let line = (1..END, severity, text, option::of(1..3_u8)).prop_map(|(second, severity, text, trace)| LogFixture { second, severity, text, trace });
+    vec((select(SERVICES.to_vec()), vec(line, 1..5)), 1..8)
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
 // --- [SERIES]
 
 #[property_test]
@@ -52,7 +67,7 @@ fn a_series_reads_as_its_samples_do_by_hand(
 ) {
     let ((since, until), (size, limit)) = ((period.0.min(period.1), period.0.max(period.1)), sizes);
     let page = ran(async {
-        let store = emptied().await?;
+        let store = empty_store().await?;
         for held in samples.iter().collect::<Vec<_>>().chunks(size) {
             let points = held.iter().map(|((series, second), (value, start))| {
                 let (whole, point) = Series { time: at((*second).into()), start: start.map(|start| at(start.into())), name: "jobs", unit: "", instrument }
@@ -93,7 +108,7 @@ fn a_series_reads_as_its_samples_do_by_hand(
 
 #[tokio::test]
 async fn a_distribution_reads_as_its_population_and_quantiles() -> Result<(), Failure> {
-    let (_folder, store) = history()?;
+    let (_folder, store) = temporary_store()?;
     let quantile_values = vec![summary_data_point::ValueAtQuantile { quantile: 0.5, value: 7.0 }];
     let point = SummaryDataPoint { time_unix_nano: SECOND, count: 3, sum: 21.0, quantile_values, ..SummaryDataPoint::default() };
     let data = Some(metric::Data::Summary(Summary { data_points: vec![point] }));
@@ -116,7 +131,7 @@ fn latencies_are_the_percentiles_of_the_requests_last_reported(
 ) {
     let [before, after] = RELEASES;
     let (each, compared) = ran(async {
-        let store = emptied().await?;
+        let store = empty_store().await?;
         for (release, spans) in &sent {
             let requests = spans.iter().map(|&(id, millis, is_failed, route)| request(id, route, millis, is_failed)).collect();
             store.record(&traces(&[("deployment.id", release)], requests), at(END), None, &[]).await?;
@@ -145,7 +160,7 @@ fn latencies_are_the_percentiles_of_the_requests_last_reported(
 #[property_test]
 fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1..END, (select(KINDS.to_vec()), 0..5_usize), 1..10)] failures: BTreeMap<u64, (&'static str, usize)>) {
     let read = ran(async {
-        let store = emptied().await?;
+        let store = empty_store().await?;
         for sent in &failures.iter().chunks(5) {
             let (spans, records) = sent.partition_map::<Vec<_>, Vec<_>, _, _, _>(|(&second, &(kind, form))| {
                 let message = second.to_string();
@@ -187,24 +202,9 @@ fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1.
 
 // --- [RECORDS]
 
-#[derive(Debug, Clone)]
-struct Line {
-    second: u64,
-    severity: Severity,
-    text: &'static str,
-    trace: Option<u8>,
-}
-
-fn lines() -> impl Strategy<Value = Vec<(&'static str, Vec<Line>)>> {
-    let severity = select(vec![Severity::Info, Severity::Warn, Severity::Error]);
-    let text = select(vec!["card declined", "card expired", "the card declined twice", "declined"]);
-    let line = (1..END, severity, text, option::of(1..3_u8)).prop_map(|(second, severity, text, trace)| Line { second, severity, text, trace });
-    vec((select(SERVICES.to_vec()), vec(line, 1..5)), 1..8)
-}
-
 #[property_test]
-fn pages_hold_every_record_a_filter_matches_once(
-    #[strategy = lines()] sent: Vec<(&'static str, Vec<Line>)>,
+fn pagination_returns_each_matching_record_once(
+    #[strategy = lines()] sent: Vec<(&'static str, Vec<LogFixture>)>,
     #[strategy = (option::of(select(SERVICES.to_vec())), option::of(select(vec![Severity::Info, Severity::Warn, Severity::Error])))] owned: (Option<&'static str>, Option<Severity>),
     #[strategy = option::of(select(vec!["card", "card dec", "declined", "declined tw", "ard"]))] contains: Option<&'static str>,
     #[strategy = option::of(1..3_u8)] trace: Option<u8>,
@@ -214,7 +214,7 @@ fn pages_hold_every_record_a_filter_matches_once(
     let (since, until) = (period.0.min(period.1), period.0.max(period.1));
     let identified = |batch: usize, index: usize| format!("{batch}.{index}");
     let read = ran(async {
-        let store = emptied().await?;
+        let store = empty_store().await?;
         for (batch, (service, held)) in sent.iter().enumerate() {
             let records = held.iter().enumerate().map(|(index, held)| LogRecord {
                 severity_number: held.severity as i32,
@@ -246,7 +246,7 @@ fn pages_hold_every_record_a_filter_matches_once(
             }
         }
     })?;
-    let matches = |service: &str, held: &Line| {
+    let matches = |service: &str, held: &LogFixture| {
         (since..=until).contains(&held.second)
             && owned.0.is_none_or(|asked| asked == service)
             && owned.1.is_none_or(|least| held.severity as i32 >= least as i32)
@@ -264,7 +264,7 @@ fn pages_hold_every_record_a_filter_matches_once(
 #[case::step_of_nothing(Query { step: Some(SignedDuration::ZERO), ..everything() })]
 #[tokio::test]
 async fn a_filter_a_report_cannot_apply_is_refused(#[case] query: Query) -> Result<(), Failure> {
-    let (_folder, store) = history()?;
+    let (_folder, store) = temporary_store()?;
     core::assert_matches!(store.series(&query, at(END)).await, Err(StoreError::Query(_)));
     Ok(())
 }

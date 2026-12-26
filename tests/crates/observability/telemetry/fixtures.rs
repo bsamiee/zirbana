@@ -1,5 +1,4 @@
-use core::cell::OnceCell;
-use core::error::Error;
+use core::{cell::OnceCell, error::Error};
 use std::io;
 
 use jiff::{SignedDuration, Timestamp};
@@ -34,42 +33,44 @@ pub(crate) const RECEIVERS: [&str; 2] = ["collector", "archive"];
 
 pub(crate) const INSTRUMENTS: [Instrument; 5] = [Instrument::Counter, Instrument::UpDownCounter, Instrument::Gauge, Instrument::Delta, Instrument::UpDownDelta];
 
-pub(crate) fn history() -> io::Result<(TempDir, TelemetryStore)> {
+pub(crate) fn temporary_store() -> io::Result<(TempDir, TelemetryStore)> {
     let folder = unflushed()?;
     let store = TelemetryStore::new(&folder.path().join("history.sqlite"));
     Ok((folder, store))
 }
 
-pub(crate) async fn emptied() -> Result<TelemetryStore, Failure> {
+pub(crate) async fn empty_store() -> Result<TelemetryStore, Failure> {
     thread_local! { static OPEN: OnceCell<(TempDir, TelemetryStore)> = const { OnceCell::new() } }
-    let store = OPEN.with(|open| open.get_or_try_init(history).map(|(_, store)| store.clone()))?;
+    let store = OPEN.with(|open| open.get_or_try_init(temporary_store).map(|(_, store)| store.clone()))?;
     for destination in RECEIVERS {
         store.abandon(destination, Timestamp::MAX).await?;
     }
     Ok(store)
 }
 
-pub(crate) fn over(endpoint: &str, protocol: Protocol) -> Result<Destinations, Failure> { Ok(Destination { endpoint: endpoint.parse()?, protocol: Some(protocol) }.into()) }
+pub(crate) fn destinations(endpoint: &str, protocol: Protocol) -> Result<Destinations, Failure> { Ok(Destination { endpoint: endpoint.parse()?, protocol: Some(protocol) }.into()) }
 
 pub(crate) fn exporter(endpoint: &str, protocol: Protocol, variables: &[(&str, &str)]) -> Result<OtlpExporter, Failure> {
-    Ok(OtlpExporter::new(&over(endpoint, protocol)?, variables.iter().map(|(name, value)| (name.into(), value.into())))?)
+    Ok(OtlpExporter::new(&destinations(endpoint, protocol)?, variables.iter().map(|(name, value)| (name.into(), value.into())))?)
 }
 
 pub(crate) fn at(second: u64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second.cast_signed()) }
 
-pub(crate) fn attributes(pairs: &[(&'static str, &str)]) -> Vec<opentelemetry_proto::tonic::common::v1::KeyValue> {
-    Attributes::from(pairs.iter().map(|(key, value)| KeyValue::new(*key, (*value).to_owned()))).0
+pub(crate) fn attributes(pairs: &[(&'static str, &str)]) -> Vec<opentelemetry_proto::tonic::common::v1::KeyValue> { Attributes::from(resource_attributes(pairs)).0 }
+
+fn resource_attributes(pairs: &[(&'static str, &str)]) -> impl Iterator<Item = KeyValue> { pairs.iter().map(|(key, value)| KeyValue::new(*key, (*value).to_owned())) }
+
+pub(crate) fn metrics(labels: &[(&'static str, &str)], records: Vec<Metric>) -> Batch {
+    Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: vec![resource_metrics(resource_attributes(labels), records)] })
 }
 
-fn resource(pairs: &[(&'static str, &str)]) -> Vec<KeyValue> { pairs.iter().map(|(key, value)| KeyValue::new(*key, (*value).to_owned())).collect() }
-
-pub(crate) fn metrics(described: &[(&'static str, &str)], held: Vec<Metric>) -> Batch {
-    Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: vec![resource_metrics(resource(described), held)] })
+pub(crate) fn logs(labels: &[(&'static str, &str)], records: Vec<LogRecord>) -> Batch {
+    Batch::Logs(ExportLogsServiceRequest { resource_logs: vec![resource_logs(resource_attributes(labels), records)] })
 }
 
-pub(crate) fn logs(described: &[(&'static str, &str)], held: Vec<LogRecord>) -> Batch { Batch::Logs(ExportLogsServiceRequest { resource_logs: vec![resource_logs(resource(described), held)] }) }
-
-pub(crate) fn traces(described: &[(&'static str, &str)], held: Vec<Span>) -> Batch { Batch::Traces(ExportTraceServiceRequest { resource_spans: vec![resource_spans(resource(described), held)] }) }
+pub(crate) fn traces(labels: &[(&'static str, &str)], records: Vec<Span>) -> Batch {
+    Batch::Traces(ExportTraceServiceRequest { resource_spans: vec![resource_spans(resource_attributes(labels), records)] })
+}
 
 pub(crate) fn line(second: u64, text: &str) -> LogRecord {
     LogRecord { time_unix_nano: second * SECOND, body: Some(AnyValue { value: Some(Value::StringValue(text.to_owned())) }), ..LogRecord::default() }

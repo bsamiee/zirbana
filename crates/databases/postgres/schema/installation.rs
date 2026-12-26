@@ -3,16 +3,11 @@ use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::PgArguments;
-use sqlx::query::QueryScalar;
-use sqlx::{Connection, PgConnection, Postgres};
+use sqlx::{Connection, PgConnection, Postgres, postgres::PgArguments, query::QueryScalar};
 
-use super::changes::Catalog;
-use super::digest;
+use super::{changes::Catalog, digest};
 use crate::connection::{execute, execute_formatted, identifier, literal, milliseconds};
-use crate::errors::PostgresError;
-use crate::hazards::HazardKind;
-use crate::installation::LOCK_TIMEOUT;
+use crate::{errors::PostgresError, hazards::HazardKind, installation::LOCK_TIMEOUT};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,19 +48,6 @@ struct Observed {
     live: Catalog,
     is_current: bool,
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub async fn is_current(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<Option<bool>, PostgresError> {
-    let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY").await?;
-    let observed = declared.observed(&mut transaction).await?;
-    transaction.commit().await?;
-    Ok(observed.map(|observed| observed.is_current))
-}
-
-pub async fn install(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<bool, PostgresError> { Ok(declared.settle(connection, false).await? == SchemaChange::Created) }
-
-pub async fn reconcile(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<SchemaChange, PostgresError> { declared.settle(connection, true).await }
 
 impl SchemaObjects<'_> {
     async fn settle(&self, connection: &mut PgConnection, repairs: bool) -> Result<SchemaChange, PostgresError> {
@@ -166,3 +148,16 @@ impl SchemaObjects<'_> {
 
     fn replaced(object: impl core::fmt::Display) -> PostgresError { PostgresError::refused(object, "cannot change to its declaration without being replaced") }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub async fn is_current(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<Option<bool>, PostgresError> {
+    let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY").await?;
+    let observed = declared.observed(&mut transaction).await?;
+    transaction.commit().await?;
+    Ok(observed.map(|observed| observed.is_current))
+}
+
+pub async fn install(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<bool, PostgresError> { Ok(declared.settle(connection, false).await? == SchemaChange::Created) }
+
+pub async fn reconcile(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<SchemaChange, PostgresError> { declared.settle(connection, true).await }

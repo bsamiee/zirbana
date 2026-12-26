@@ -1,11 +1,7 @@
 use core::iter;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::NonZero;
-use core::pin::pin;
-use core::time::Duration;
-use std::collections::BTreeSet;
-use std::error::Report;
-use std::io;
+use core::{num::NonZero, pin::pin, time::Duration};
+use std::{collections::BTreeSet, error::Report, io};
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, ExecConfig, HealthConfig, HealthStatusEnum, HealthcheckResult, PortSummaryTypeEnum};
@@ -17,12 +13,11 @@ use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
-pub use zirbana_service_manager::supervision::Check;
 use zirbana_terminal::process::line;
 
 use crate::client::{Docker, Host};
 use crate::containers::connections::{dial, seconds};
-use crate::containers::exec::{Attached, Exit, Limits, code, printed};
+use crate::containers::exec::{Attached, Exit, Limits, collect_logs, exit_code};
 use crate::containers::helpers::{HelperContainer, IMAGES};
 use crate::containers::ports::{ContainerPort, served};
 use crate::containers::{ContainerSpec, id_of, is_running, labels, name_of};
@@ -50,12 +45,12 @@ impl Probe {
             Some(Check::Http { .. } | Check::Tcp(_)) if stated.test.is_none() => return unchecked(),
             Some(Check::Http { .. } | Check::Tcp(_)) | None => stated.test,
         };
-        let start_period = stated.start_period.or_else(|| Some(nanoseconds(self.within)));
-        let start_interval = stated.start_interval.or_else(|| Some(nanoseconds(Self::RETRY)));
+        let start_period = Some(stated.start_period.unwrap_or_else(|| nanoseconds(self.within)));
+        let start_interval = Some(stated.start_interval.unwrap_or_else(|| nanoseconds(Self::RETRY)));
         HealthConfig { test, start_period, start_interval, ..stated }
     }
 
-    pub(super) fn asked<'stated>(&self, health: impl IntoIterator<Item = &'stated HealthConfig>, shell: Option<&[String]>) -> Option<Check> {
+    pub(super) fn selected_check<'stated>(&self, health: impl IntoIterator<Item = &'stated HealthConfig>, shell: Option<&[String]>) -> Option<Check> {
         let test = health.into_iter().find_map(|health| health.test.as_deref().filter(|test| !test.is_empty()));
         let repeated = || repeated_check(test?, shell).map(Check::Command);
         self.check.clone().or_else(repeated).or_else(|| self.port.map(Check::Tcp))
@@ -82,7 +77,7 @@ pub enum NotReady {
     Abandoned,
 }
 
-struct Waiting<'spec> {
+struct ReadinessWait<'spec> {
     docker: &'spec Docker,
     project: &'spec Project,
     name: &'spec str,
@@ -94,9 +89,78 @@ struct Waiting<'spec> {
     last: NotReady,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+impl ReadinessWait<'_> {
+    async fn until_ready(&mut self, first: ContainerInspectResponse) -> Result<(), DockerError> {
+        let mut pauses = pin!(pauses(self.probe.longest_pause()));
+        let mut held = first;
+        while let Some(refusal) = self.probe_failure(&held).await? {
+            match refusal {
+                NotReady::Unprobed => sleep(Probe::RETRY).await,
+                refusal => {
+                    self.last = refusal;
+                    pauses.next().await.unwrap_or_default();
+                }
+            }
+            let now = self.docker.container(self.id).await?.ok_or_else(|| self.failed(NotReady::Exited))?;
+            self.helper = self.helper.take().filter(|_| started(&now) == started(&held));
+            held = now;
+        }
+        Ok(())
+    }
 
-// --- [WAITS]
+    fn failed(&self, reason: NotReady) -> DockerError { DockerError::NotReady { name: self.name.to_owned(), reason } }
+
+    async fn probe_failure(&mut self, held: &ContainerInspectResponse) -> Result<Option<NotReady>, DockerError> {
+        match held.state.as_ref().and_then(|state| state.status) {
+            Some(ContainerStateStatusEnum::PAUSED) => Err(self.failed(NotReady::Paused)),
+            Some(ContainerStateStatusEnum::RESTARTING) => Ok(Some(ended(held))),
+            Some(ContainerStateStatusEnum::RUNNING) => match self.probe_container(held).await {
+                Ok(None) if matches!(self.docker.host(), Host::VirtualMachine(_)) => unpublished(held, self.probe.longest_answer()).await,
+                Err(error) if matches!(error.status(), Some(404 | 409)) || matches!(error, DockerError::TimedOut { .. }) || self.has_ended(held).await? => {
+                    tracing::debug!(container = self.name, error = %Report::new(&error), "a probe got no answer");
+                    self.helper = None;
+                    Ok(Some(NotReady::Unprobed))
+                }
+                probed => probed,
+            },
+            _ => Err(self.failed(ended(held))),
+        }
+    }
+
+    async fn has_ended(&self, held: &ContainerInspectResponse) -> Result<bool, DockerError> {
+        Ok(self.docker.container(self.id).await?.filter(is_running).is_none_or(|now| started(&now) != started(held)))
+    }
+
+    async fn probe_container(&mut self, held: &ContainerInspectResponse) -> Result<Option<NotReady>, DockerError> {
+        let (docker, limit) = (self.docker, self.probe.longest_answer());
+        let command = match self.check {
+            None => return Ok(None),
+            Some(Check::Command(words)) => return self.command_readiness(held, words).await,
+            Some(Check::Http { port, path }) => fetch(SocketAddr::new(docker.probe_address(self.project, held).await?, port.get()), path, limit),
+            Some(Check::Tcp(port)) => dial(docker.probe_address(self.project, held).await?, port.get(), limit),
+        };
+        let helper = match self.helper.take() {
+            Some(helper) => helper,
+            None => HelperContainer::in_network(docker, &self.project.namespace, format!("container:{}", self.id)).await?,
+        };
+        docker.run_probe_command(self.helper.insert(helper).id(), command).await
+    }
+
+    async fn command_readiness(&mut self, held: &ContainerInspectResponse, words: &NEVec<String>) -> Result<Option<NotReady>, DockerError> {
+        match (held.state.as_ref().and_then(|state| state.health.as_ref()?.status), last_check(held)) {
+            (Some(HealthStatusEnum::STARTING), last) => {
+                if let Some(HealthcheckResult { exit_code: Some(status), output, .. }) = last {
+                    self.last = NotReady::Failed { command: line(words), status: exit_code(*status), output: output.as_deref().map(|output| output.trim_end().to_owned()) };
+                }
+                Ok(Some(NotReady::Unprobed))
+            }
+            (_, Some(last)) if last.exit_code == Some(0) && last.start != self.checked_before => Ok(None),
+            _ => self.docker.run_probe_command(self.id, words.iter().cloned().collect()).await,
+        }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
     pub async fn wait_ready(&self, spec: &ContainerSpec, container: &str) -> Result<(), DockerError> { self.wait_probe(&spec.project, &spec.name, container, &spec.probe).await }
@@ -117,13 +181,13 @@ impl Docker {
     async fn wait_probe(&self, project: &Project, name: &str, container: &str, probe: &Probe) -> Result<(), DockerError> {
         let first = self.container(container).await?.ok_or_else(|| DockerError::NotReady { name: name.to_owned(), reason: NotReady::Exited })?;
         let config = first.config.as_ref();
-        let check = probe.asked(config.and_then(|config| config.healthcheck.as_ref()), config.and_then(|config| config.shell.as_deref()));
+        let check = probe.selected_check(config.and_then(|config| config.healthcheck.as_ref()), config.and_then(|config| config.shell.as_deref()));
         self.acquire_probe(check.as_ref()).await?;
         let id = id_of(&first)?.to_owned();
         let checked_before = last_check(&first).and_then(|last| last.start.clone());
-        let mut waiting = Waiting { docker: self, project, name, id: &id, probe, check: check.as_ref(), checked_before, helper: None, last: NotReady::Unprobed };
-        let settled = timeout(probe.within, Box::pin(waiting.settled(first))).await;
-        let Waiting { helper, last, .. } = waiting;
+        let mut waiting = ReadinessWait { docker: self, project, name, id: &id, probe, check: check.as_ref(), checked_before, helper: None, last: NotReady::Unprobed };
+        let settled = timeout(probe.within, Box::pin(waiting.until_ready(first))).await;
+        let ReadinessWait { helper, last, .. } = waiting;
         if let Some(Err(error)) = OptionFuture::from(helper.map(HelperContainer::close)).await {
             tracing::warn!(container = name, error = %Report::new(&error), "could not remove a probe's helper container, which ends with its connection");
         }
@@ -135,100 +199,21 @@ impl Docker {
             outcome => outcome,
         }
     }
-}
 
-impl Waiting<'_> {
-    async fn settled(&mut self, first: ContainerInspectResponse) -> Result<(), DockerError> {
-        let mut pauses = pin!(pauses(self.probe.longest_pause()));
-        let mut held = first;
-        while let Some(refusal) = self.refusal(&held).await? {
-            match refusal {
-                NotReady::Unprobed => sleep(Probe::RETRY).await,
-                refusal => {
-                    self.last = refusal;
-                    pauses.next().await.unwrap_or_default();
-                }
-            }
-            let now = self.docker.container(self.id).await?.ok_or_else(|| self.failed(NotReady::Exited))?;
-            self.helper = self.helper.take().filter(|_| started(&now) == started(&held));
-            held = now;
-        }
-        Ok(())
-    }
-
-    fn failed(&self, reason: NotReady) -> DockerError { DockerError::NotReady { name: self.name.to_owned(), reason } }
-}
-
-// --- [OBSERVATIONS]
-
-impl Waiting<'_> {
-    async fn refusal(&mut self, held: &ContainerInspectResponse) -> Result<Option<NotReady>, DockerError> {
-        match held.state.as_ref().and_then(|state| state.status) {
-            Some(ContainerStateStatusEnum::PAUSED) => Err(self.failed(NotReady::Paused)),
-            Some(ContainerStateStatusEnum::RESTARTING) => Ok(Some(ended(held))),
-            Some(ContainerStateStatusEnum::RUNNING) => match self.probed(held).await {
-                Ok(None) if matches!(self.docker.host(), Host::VirtualMachine(_)) => unpublished(held, self.probe.longest_answer()).await,
-                Err(error) if matches!(error.status(), Some(404 | 409)) || matches!(error, DockerError::TimedOut { .. }) || self.has_ended(held).await? => {
-                    tracing::debug!(container = self.name, error = %Report::new(&error), "a probe got no answer");
-                    self.helper = None;
-                    Ok(Some(NotReady::Unprobed))
-                }
-                probed => probed,
-            },
-            _ => Err(self.failed(ended(held))),
-        }
-    }
-
-    async fn has_ended(&self, held: &ContainerInspectResponse) -> Result<bool, DockerError> {
-        Ok(self.docker.container(self.id).await?.filter(is_running).is_none_or(|now| started(&now) != started(held)))
-    }
-
-    async fn probed(&mut self, held: &ContainerInspectResponse) -> Result<Option<NotReady>, DockerError> {
-        let (docker, limit) = (self.docker, self.probe.longest_answer());
-        let words = match self.check {
-            None => return Ok(None),
-            Some(Check::Command(words)) => return self.checked(held, words).await,
-            Some(Check::Http { port, path }) => fetch(SocketAddr::new(docker.address(self.project, held).await?, port.get()), path, limit),
-            Some(Check::Tcp(port)) => dial(docker.address(self.project, held).await?, port.get(), limit),
-        };
-        let helper = match self.helper.take() {
-            Some(helper) => helper,
-            None => HelperContainer::in_network(docker, &self.project.namespace, format!("container:{}", self.id)).await?,
-        };
-        docker.answer(self.helper.insert(helper).id(), words).await
-    }
-
-    async fn checked(&mut self, held: &ContainerInspectResponse, words: &NEVec<String>) -> Result<Option<NotReady>, DockerError> {
-        match (held.state.as_ref().and_then(|state| state.health.as_ref()?.status), last_check(held)) {
-            (Some(HealthStatusEnum::STARTING), last) => {
-                if let Some(HealthcheckResult { exit_code: Some(status), output, .. }) = last {
-                    self.last = NotReady::Failed { command: line(words), status: code(*status), output: output.as_deref().map(|output| output.trim_end().to_owned()) };
-                }
-                Ok(Some(NotReady::Unprobed))
-            }
-            (_, Some(last)) if last.exit_code == Some(0) && last.start != self.checked_before => Ok(None),
-            _ => self.docker.answer(self.id, words.iter().cloned().collect()).await,
-        }
-    }
-}
-
-// --- [ANSWERS]
-
-impl Docker {
-    async fn answer(&self, container: &str, words: Vec<String>) -> Result<Option<NotReady>, DockerError> {
+    async fn run_probe_command(&self, container: &str, words: Vec<String>) -> Result<Option<NotReady>, DockerError> {
         let command = line(&words);
         let Attached { id, output, .. } = self.attach_exec(container, ExecConfig { cmd: Some(words), ..ExecConfig::default() }).await?;
-        let output = printed(output, 4096).await?;
+        let output = collect_logs(output, 4096).await?;
         let status = self.exit_status(&id).await?;
         Ok((status != 0).then_some(NotReady::Failed { command, status, output: Some(output) }))
     }
 
-    async fn address(&self, project: &Project, held: &ContainerInspectResponse) -> Result<IpAddr, DockerError> {
+    async fn probe_address(&self, project: &Project, held: &ContainerInspectResponse) -> Result<IpAddr, DockerError> {
         let owner = held.host_config.as_ref().and_then(|host| host.network_mode.as_deref()?.strip_prefix("container:"));
         if let Some(owner) = owner
             && let Some(owner) = self.container(owner).await?
         {
-            return Box::pin(self.address(project, &owner)).await;
+            return Box::pin(self.probe_address(project, &owner)).await;
         }
         let networks = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
         let endpoint = networks.and_then(|networks| networks.get(&project.network().name).or_else(|| networks.iter().min_by_key(|(name, _)| *name).map(|(_, endpoint)| endpoint)));
@@ -270,8 +255,6 @@ async fn accepts(published: SocketAddr, limit: Duration) -> Result<bool, DockerE
     }
 }
 
-// --- [RECORDS]
-
 fn repeated_check(test: &[String], shell: Option<&[String]>) -> Option<NEVec<String>> {
     match test {
         [kind, command @ ..] if kind == "CMD" => NEVec::try_from_slice(command),
@@ -298,3 +281,7 @@ fn ended(held: &ContainerInspectResponse) -> NotReady {
         NotReady::Failed { command, status, output: cause.map(|cause| cause.to_string()) }
     })
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use zirbana_service_manager::supervision::Check;

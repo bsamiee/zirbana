@@ -1,16 +1,19 @@
+#[cfg(feature = "ssh")]
 use core::error::Error;
 use core::iter;
+#[cfg(feature = "ssh")]
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::process::Command;
+use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt, process::Command};
 
 use rstest::rstest;
 use semver::Version;
+#[cfg(feature = "ssh")]
 use zirbana_machine::Machine;
 use zirbana_machine::docker::Daemon::{Answering, Running, Stopped};
-use zirbana_machine::docker::{Change, Daemon, GROUP, Installation, Membership, Registries, with_group};
+#[cfg(feature = "ssh")]
+use zirbana_machine::docker::Registries;
+use zirbana_machine::docker::{Change, Daemon, GROUP, Installation, Membership, with_group};
+#[cfg(feature = "ssh")]
 use zirbana_ssh_tests::with_host;
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -34,6 +37,7 @@ fn docker_preparation_orders_the_missing_prerequisites(
     Ok(())
 }
 
+#[cfg(feature = "ssh")]
 #[rstest]
 #[case::calendar_release(["1000", "trial docker", "trial docker", "Docker version 19.03.15, build 99e3ed8", "", "Docker version 19.03.15, build 99e3ed8", "active\nactive"], Version::new(19, 3, 15),
     Running, Membership::Effective)]
@@ -58,6 +62,7 @@ async fn an_installation_is_read_from_every_form_docker_states_itself_in(
     .await
 }
 
+#[cfg(feature = "ssh")]
 #[rstest]
 #[case::neither(r#"{"docker.io":{"Secure":true}}"#, "", &["registry.internal:5000"], &["images.acme.test"])]
 #[case::http_alone(r#"{"docker.io":{"Secure":true},"registry.internal:5000":{"Secure":false}}"#, "", &[], &["images.acme.test"])]

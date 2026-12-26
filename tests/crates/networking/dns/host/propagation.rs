@@ -1,8 +1,5 @@
-use core::assert_matches;
-use core::time::Duration;
-use std::env;
-use std::path::Path;
-use std::process::Stdio;
+use core::{assert_matches, time::Duration};
+use std::{env, path::Path, process::Stdio};
 
 use itertools::Itertools;
 use tempfile::TempDir;
@@ -20,11 +17,11 @@ use zirbana_docker_tests::{docker, named};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const IMAGE: &str = "registry.k8s.io/coredns/coredns:v1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26";
-const HOME: &str = "NAME_SERVERS";
-const ENTER: &str = r#"mount --bind "$NAME_SERVERS/resolv.conf" /etc/resolv.conf && ip link set lo up && exec "$0" --exact "$1" --nocapture"#;
+const NAME_SERVER_DIRECTORY: &str = "NAME_SERVERS";
+const ENTER_NAMESPACE: &str = r#"mount --bind "$NAME_SERVERS/resolv.conf" /etc/resolv.conf && ip link set lo up && exec "$0" --exact "$1" --nocapture"#;
 const WITHIN: Duration = Duration::from_secs(30);
 
-const SERVERS: &str = "
+const COREDNS_CONFIG: &str = "
 test {
     bind 127.0.0.1 127.0.0.2
     file parent
@@ -58,7 +55,7 @@ live.test deaf.test mute.test {
 }
 ";
 
-const PARENT: &str = "
+const PARENT_ZONE_RECORDS: &str = "
 ns       A  127.0.0.2
 held.ns  A  127.0.0.3
 cdn      A  104.16.0.1
@@ -78,7 +75,7 @@ ns.live  A  127.0.0.3
 ns.live  A  127.0.0.4
 ";
 
-const HELD: &str = "
+const AUTHORITATIVE_RECORDS: &str = "
 www          A     203.0.113.9
 late    3600 A     203.0.113.9
 alias   3600 CNAME www.example.net.
@@ -117,31 +114,31 @@ const DELEGATIONS: [(&str, bool, fn([bool; 2]) -> [bool; 2]); 7] = [
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn zone(server: &str, serial: u32, records: &str) -> String { format!("$TTL 300\n@ SOA {server} hostmaster {serial} 3600 600 86400 60\n@ NS {server}\n{records}\n") }
+fn zone_file(server: &str, serial: u32, records: &str) -> String { format!("$TTL 300\n@ SOA {server} hostmaster {serial} 3600 600 86400 60\n@ NS {server}\n{records}\n") }
 
-async fn among_name_servers(case: &str, work: impl AsyncFnOnce(&Path) -> Outcome) -> Outcome {
-    if let Some(home) = env::var_os(HOME) {
+async fn with_name_servers(case: &str, run: impl AsyncFnOnce(&Path) -> Outcome) -> Outcome {
+    if let Some(home) = env::var_os(NAME_SERVER_DIRECTORY) {
         let home = Path::new(&home);
         let mut server = Command::new(home.join("coredns")).current_dir(home).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
         let mut lines = BufReader::new(server.stdout.take().ok_or("the name servers opened no output")?).lines();
         while !lines.next_line().await?.ok_or("the name servers ended before they served")?.starts_with("CoreDNS-") {}
-        return work(home).await;
+        return run(home).await;
     }
     let (home, name) = (TempDir::new()?, named("zirbana-name-servers")?);
     docker(&["create", "--name", &name, IMAGE], "")?;
     docker(&["cp", &format!("{name}:/coredns"), &home.path().display().to_string()], "")?;
     let files = [
-        ("Corefile", SERVERS.to_owned()),
+        ("Corefile", COREDNS_CONFIG.to_owned()),
         ("resolv.conf", "nameserver 127.0.0.1\noptions timeout:2\n".to_owned()),
-        ("parent", zone("ns.test.", 1, PARENT)),
-        ("held", zone("held.ns.test.", 1, &format!("{HELD}sub 3600 NS ns.example.net."))),
-        ("lame", zone("held.ns.test.", 1, HELD)),
-        ("empty", zone("other.ns.test.", 1, "")),
-        ("live", zone("held.ns.test.", 1, "www A 203.0.113.7")),
+        ("parent", zone_file("ns.test.", 1, PARENT_ZONE_RECORDS)),
+        ("held", zone_file("held.ns.test.", 1, &format!("{AUTHORITATIVE_RECORDS}sub 3600 NS ns.example.net."))),
+        ("lame", zone_file("held.ns.test.", 1, AUTHORITATIVE_RECORDS)),
+        ("empty", zone_file("other.ns.test.", 1, "")),
+        ("live", zone_file("held.ns.test.", 1, "www A 203.0.113.7")),
     ];
     files.iter().try_for_each(|(file, text)| fs_err::write(home.path().join(file), text))?;
     let mut entered = Command::new("unshare");
-    entered.args(["--user", "--map-root-user", "--net", "--mount", "sh", "-c", ENTER]).arg(env::current_exe()?).arg(case).env(HOME, home.path());
+    entered.args(["--user", "--map-root-user", "--net", "--mount", "sh", "-c", ENTER_NAMESPACE]).arg(env::current_exe()?).arg(case).env(NAME_SERVER_DIRECTORY, home.path());
     entered.status().await?.success().ok_or_else(|| format!("{case} failed among its name servers").into())
 }
 
@@ -149,7 +146,7 @@ async fn among_name_servers(case: &str, work: impl AsyncFnOnce(&Path) -> Outcome
 
 #[tokio::test]
 async fn the_answers_of_the_delegated_servers_alone_prove_a_set_published_or_withdrawn() -> Outcome {
-    among_name_servers("propagation::the_answers_of_the_delegated_servers_alone_prove_a_set_published_or_withdrawn", async |_| {
+    with_name_servers("propagation::the_answers_of_the_delegated_servers_alone_prove_a_set_published_or_withdrawn", async |_| {
         for (label, is_delegated, proven) in DELEGATIONS {
             let domain = format!("{label}.test");
             let sets = ANSWERS.map(|(name, kind, ttl, values, _)| {
@@ -172,7 +169,7 @@ async fn the_answers_of_the_delegated_servers_alone_prove_a_set_published_or_wit
 
 #[tokio::test]
 async fn a_change_settles_once_the_address_that_answers_serves_it() -> Outcome {
-    among_name_servers("propagation::a_change_settles_once_the_address_that_answers_serves_it", async |home| {
+    with_name_servers("propagation::a_change_settles_once_the_address_that_answers_serves_it", async |home| {
         let client = ZoneClient::external("live.test").await?;
         let direct = |address: &str| Ok::<_, DnsError>(vec![RecordSet::parse("www.live.test", "A", Ttl::Seconds(300), [address])?]);
         let proxied = vec![RecordSet::parse("www.live.test", "CNAME", Ttl::Automatic, ["origin.example.net."])?.proxied()?];
@@ -182,7 +179,7 @@ async fn a_change_settles_once_the_address_that_answers_serves_it() -> Outcome {
             let early = client.confirm(&publication, &[], WITHIN).await;
             assert_matches!(early, Err(DnsError::Unconfirmed { .. }), "{:?} is still served beside a silent address", publication.previous);
             let records = served.map_or_default(|address| format!("www A {address}"));
-            fs_err::write(home.join("live"), zone("held.ns.test.", serial, &records))?;
+            fs_err::write(home.join("live"), zone_file("held.ns.test.", serial, &records))?;
             client.settle(&client.plan(&publication, false).await?, WITHIN).await?;
         }
         Ok(())

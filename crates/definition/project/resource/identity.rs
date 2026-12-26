@@ -1,5 +1,4 @@
-use crate::app::process::RoutePath;
-use crate::schema::record;
+use crate::{route::RoutePath, schema::record};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

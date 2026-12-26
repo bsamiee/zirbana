@@ -1,9 +1,5 @@
-use core::future::ready;
-use core::num::NonZero;
-use core::pin::pin;
-use core::time::Duration;
-use std::collections::BTreeMap;
-use std::error::Report;
+use core::{future::ready, num::NonZero, pin::pin, time::Duration};
+use std::{collections::BTreeMap, error::Report};
 
 use futures::{FutureExt, StreamExt};
 use jsonrpsee_types::ErrorCode;
@@ -13,18 +9,17 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use super::connections::{Call, Requests};
-use crate::client::{Handle, Lease, LeaseRequest, Return};
-use crate::protocol::{self, Method};
-use crate::{LeaseError, LeaseKey};
+use super::connection::{Connection, Responder};
+use crate::protocol::{self, Method, ReleaseExclusive};
+use crate::{Handle, Lease, LeaseError, LeaseKey, LeaseRequest};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 pub struct Exclusive {
     pub concurrency: NonZero<usize>,
-    pub frame_limit: NonZero<usize> = protocol::FRAME_LIMIT,
-    pub max_pending: NonZero<usize> = protocol::PENDING,
+    pub frame_limit: NonZero<usize> = protocol::DEFAULT_FRAME_LIMIT,
+    pub max_pending: NonZero<usize> = protocol::DEFAULT_MAX_PENDING,
 }
 
 impl Exclusive {
@@ -42,9 +37,9 @@ impl Exclusive {
         V: Serialize,
         E: core::error::Error,
     {
-        let requests = Requests::new(self.frame_limit, self.max_pending);
+        let connection = Connection::new(self.frame_limit, self.max_pending);
         let (acquiring, releasing) = (Semaphore::new(self.concurrency.get()), Semaphore::new(self.concurrency.get()));
-        let keep = async |handle: Handle, request: LeaseRequest<R>, call: Call, mut returns: mpsc::UnboundedReceiver<Call>| {
+        let serve_lease = async |handle: Handle, request: LeaseRequest<R>, call: Responder, mut returns: mpsc::UnboundedReceiver<Responder>| {
             let (cancelled, ttl) = (call.cancelled.clone(), request.ttl_ms.map_or(Duration::MAX, |ttl| Duration::from_millis(ttl.get())));
             let acquired = async {
                 let _slot = acquiring.acquire().await;
@@ -65,7 +60,7 @@ impl Exclusive {
                 let returned = tokio::select! {
                     biased;
                     returned @ Some(_) = returns.recv() => returned,
-                    () = requests.closed.cancelled() => None,
+                    () = connection.closed.cancelled() => None,
                     _ = &mut ended => None,
                 };
                 let released = {
@@ -77,24 +72,24 @@ impl Exclusive {
                 }
                 match released {
                     Ok(()) => break None,
-                    Err(error) if requests.closed.is_cancelled() => break Some((resource, error)),
+                    Err(error) if connection.closed.is_cancelled() => break Some((resource, error)),
                     Err(_) => (),
                 }
             }
         };
-        let (accepted, accepting) = mpsc::unbounded_channel();
-        let (mut held, mut next) = (BTreeMap::<Handle, mpsc::UnboundedSender<Call>>::new(), NonZero::<u64>::MIN);
-        let answers = requests.serve(stream, Some(key), |method, params, call| match method {
-            Method::Fixture => {
+        let (schedule_lease, scheduled_leases) = mpsc::unbounded_channel();
+        let (mut held, mut next) = (BTreeMap::<Handle, mpsc::UnboundedSender<Responder>>::new(), NonZero::<u64>::MIN);
+        let answers = connection.serve(stream, Some(key), |method, params, call| match method {
+            Method::Acquire => {
                 let (handle, request, (returning, returns)) = (Handle(next), protocol::params(params, &decode)?, mpsc::unbounded_channel());
-                accepted.send(keep(handle, request, call, returns)).unwrap_or_default();
+                schedule_lease.send(serve_lease(handle, request, call, returns)).unwrap_or_default();
                 next = next.saturating_add(1);
                 held.retain(|_, lease| !lease.is_closed());
                 held.insert(handle, returning);
                 Ok(())
             }
             Method::Release => {
-                let Return { handle } = protocol::fields(params)?;
+                let ReleaseExclusive { handle } = protocol::fields(params)?;
                 held.get(&handle).and_then(|lease| lease.send(call).ok()).ok_or_else(|| protocol::invalid("handle"))
             }
             _ => Err(ErrorCode::MethodNotFound.into()),
@@ -105,10 +100,10 @@ impl Exclusive {
                 served = answers => served,
                 error = lost => Err(LeaseError::LeaseLost(Box::new(error))),
             };
-            requests.closed.cancel();
+            connection.closed.cancel();
             served
         };
-        let keeping = UnboundedReceiverStream::new(accepting).take_until(requests.closed.cancelled()).buffer_unordered(usize::MAX).filter_map(ready).collect::<Vec<_>>();
-        tokio::join!(serving, keeping)
+        let serve_leases = UnboundedReceiverStream::new(scheduled_leases).take_until(connection.closed.cancelled()).buffer_unordered(usize::MAX).filter_map(ready).collect::<Vec<_>>();
+        tokio::join!(serving, serve_leases)
     }
 }

@@ -1,7 +1,6 @@
 use core::iter;
 
-use futures::StreamExt;
-use futures::future::join_all;
+use futures::{StreamExt, future::join_all};
 use itertools::Itertools;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -15,13 +14,14 @@ use super::{Charge, Listing, Period, Price, Product};
 
 #[derive(Deserialize)]
 struct Page {
-    skus: Vec<Listed>,
+    skus: Vec<Sku>,
     next_page_token: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Listed {
-    sku: String,
+struct Sku {
+    #[serde(rename = "sku")]
+    id: String,
     #[serde(default)]
     attributes: Vec<Attribute>,
     prices: Vec<Rate>,
@@ -47,22 +47,22 @@ struct Rate {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn skus(client: &Client, groups: &[&str]) -> Listing {
-    let reads = groups.iter().copied().map(|group| gather(pages(Provider::Digitalocean, None, move |token| page(client, group, token)).boxed()));
-    let (rows, failures): (Vec<_>, Vec<_>) = join_all(reads).await.into_iter().unzip();
-    let products = rows.into_iter().flatten().unique_by(|listed| listed.sku.clone()).map(product);
+    let reads = groups.iter().copied().map(|group| gather(pages(Provider::Digitalocean, String::new(), move |token| page(client, group, token)).boxed()));
+    let (entries, failures): (Vec<_>, Vec<_>) = join_all(reads).await.into_iter().unzip();
+    let products = entries.into_iter().flatten().unique_by(|sku| sku.id.clone()).map(product);
     Listing { products: products.collect(), failure: failures.into_iter().flatten().next() }
 }
 
-async fn page(client: &Client, group: &str, token: Option<String>) -> Result<(Vec<Listed>, Result<Option<Option<String>>, ProviderError>), ProviderError> {
-    let query = iter::once(("page_size", "100")).chain(token.as_deref().map(|token| ("page_token", token))).collect::<Vec<_>>();
+async fn page(client: &Client, group: &str, token: String) -> Result<(Vec<Sku>, Result<Option<String>, ProviderError>), ProviderError> {
+    let query = iter::once(("page_size", "100")).chain((!token.is_empty()).then_some(("page_token", token.as_str()))).collect::<Vec<_>>();
     let page = client.get::<Page>(["catalog", "product-groups", group, "skus"], &query).await?;
-    Ok((page.skus, Ok(page.next_page_token.filter(|next| !next.is_empty()).map(Some))))
+    Ok((page.skus, Ok(page.next_page_token.filter(|next| !next.is_empty()))))
 }
 
-fn product(Listed { sku, attributes, prices }: Listed) -> Product {
+fn product(Sku { id, attributes, prices }: Sku) -> Product {
     let rates = prices.into_iter().flat_map(|Rate { currency, amount, unit, monthly_cap, conditions }| {
         let limits = conditions.iter().format_with("", |limit, write| write(&format_args!(", {} {}", limit.name, limit.value))).to_string();
-        let usage = Price::read(Provider::Digitalocean, sku.clone(), (amount, currency), &unit, &limits);
+        let usage = Price::from_rate(Provider::Digitalocean, id.clone(), (amount, currency), &unit, &limits);
         let cap = usage.as_ref().ok().zip(monthly_cap.filter(|cap| *cap > Decimal::ZERO)).map(|(usage, cap)| Price { amount: cap, charge: Charge::Cap, period: Period::Month, ..usage.clone() });
         iter::once(usage).chain(cap.map(Ok))
     });

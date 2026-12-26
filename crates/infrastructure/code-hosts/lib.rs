@@ -1,4 +1,9 @@
+// --- [MODULES] -------------------------------------------------------------------------
+
 mod checkout;
 mod github;
 
-pub use github::{Commit, GitHub, GitHubError, Origin, PullRequest, Revision, origin};
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use checkout::origin;
+pub use github::{Commit, GitHub, GitHubError, Origin, PullRequest, Revision};

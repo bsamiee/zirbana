@@ -1,5 +1,4 @@
-use core::num::NonZero;
-use core::slice;
+use core::{num::NonZero, slice};
 
 use async_trait::async_trait;
 use bytesize::GIB;
@@ -8,20 +7,18 @@ use jiff::Timestamp;
 use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use zirbana_accounts::ProviderError;
-use zirbana_accounts::digitalocean::Team;
+use zirbana_accounts::{ProviderError, digitalocean::Team};
 use zirbana_costs::prices::digitalocean::skus;
 use zirbana_costs::prices::{Charge, Period, Price};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage, notes};
-use crate::hardware::Hardware;
-use crate::machines;
 use crate::machines::digitalocean::{Gpus, PROVIDER};
+use crate::{hardware::Hardware, machines::Size};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct Size {
+struct DropletSize {
     slug: String,
     available: bool,
     regions: Vec<String>,
@@ -33,13 +30,23 @@ struct Size {
     price_monthly: f32,
 }
 
+impl DropletSize {
+    fn prices(&self) -> Vec<Price> {
+        let dollars = |amount: f32| amount.to_string().parse::<Decimal>().ok().filter(|amount| *amount > Decimal::ZERO);
+        let usage = dollars(self.price_hourly).map(|amount| Price { product: self.slug.clone(), currency: "USD".to_owned(), amount, period: Period::Hour, .. });
+        let cap = usage.as_ref().zip(dollars(self.price_monthly)).filter(|(hourly, monthly)| (*monthly / hourly.amount).round() < Decimal::from(31 * 24));
+        let cap = cap.map(|(hourly, amount)| Price { amount, charge: Charge::Cap, period: Period::Month, ..hourly.clone() });
+        usage.into_iter().chain(cap).collect()
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Catalog for Team {
-    async fn offers(&self, size: Option<&machines::Size>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
+    async fn offers(&self, size: Option<&Size>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
         let name = size.map(|size| size.name(PROVIDER)).transpose()?;
-        let (sizes, account) = future::join(self.client.list::<Size>(["sizes"], []), self.client.account()).await;
+        let (sizes, account) = future::join(self.client.list::<DropletSize>(["sizes"], []), self.client.account()).await;
         let is_locked = account.as_ref().is_ok_and(|account| account.status == "locked");
         let notes = notes([account.as_ref().err()]);
         let selected = self.location.region.as_ref();
@@ -68,16 +75,5 @@ impl Catalog for Team {
             None | Some("b1") => skus(&self.client, &["volume-volumes"]).await.prices(),
             Some(_) => Ok(Vec::new()),
         }
-    }
-}
-
-impl Size {
-    fn prices(&self) -> Vec<Price> {
-        let dollars = |amount: f32| amount.to_string().parse::<Decimal>().ok().filter(|amount| *amount > Decimal::ZERO);
-        let usage = dollars(self.price_hourly).map(|amount| Price { product: self.slug.clone(), currency: "USD".to_owned(), amount, period: Period::Hour, .. });
-        let within_a_month = |hours: Decimal| hours.round() < Decimal::from(31 * 24);
-        let cap = usage.as_ref().zip(dollars(self.price_monthly)).filter(|(hourly, monthly)| within_a_month(*monthly / hourly.amount));
-        let cap = cap.map(|(hourly, amount)| Price { amount, charge: Charge::Cap, period: Period::Month, ..hourly.clone() });
-        usage.into_iter().chain(cap).collect()
     }
 }

@@ -1,13 +1,9 @@
-use core::error::Error;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{error::Error, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Report;
 
 use jiff::Timestamp;
-use opentelemetry::Context;
-use opentelemetry::global::get_text_map_propagator;
-use opentelemetry::trace::TraceContextExt;
+use opentelemetry::{Context, global::get_text_map_propagator, trace::TraceContextExt};
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use serde_with::As;
@@ -16,11 +12,11 @@ use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
 use uuid::Uuid;
 
 use crate::errors::JobsError;
-use crate::schedule::{FixedLength, PositiveDuration};
+use crate::schedule::{NonnegativeDuration, PositiveDuration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SENDS]
+// --- [ENQUEUEING]
 
 #[derive(Debug, Clone)]
 pub struct NewJob {
@@ -49,16 +45,6 @@ impl NewJob {
         self.headers.insert(name, value);
         self
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-#[serde(rename_all = "lowercase")]
-pub enum InitialPosition {
-    #[default]
-    Start,
-    End,
-    At(u64),
 }
 
 // --- [DELIVERIES]
@@ -113,7 +99,7 @@ impl Envelope {
 pub enum Outcome {
     Completed,
     Retry {
-        #[serde(default, deserialize_with = "As::<Option<FixedLength>>::deserialize")]
+        #[serde(default, deserialize_with = "As::<Option<NonnegativeDuration>>::deserialize")]
         #[cfg_attr(feature = "bindings", schemars(with = "Option<String>"))]
         delay: Option<Duration>,
         reason: Option<String>,
@@ -160,7 +146,7 @@ pub enum CancellationReason {
     Suspended,
 }
 
-// --- [RESULTS]
+// --- [JOB_STATUS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -210,12 +196,6 @@ pub enum DeadLetterCause {
     Diverged,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StreamOrigin {
-    pub group: String,
-    pub position: i64,
-}
-
 #[derive(Debug, Clone)]
 pub struct DeadLetterFilter {
     pub limit: NonZero<u16>,
@@ -234,6 +214,24 @@ pub enum Replay {
     Queued,
     Unavailable,
     KeyInUse,
+}
+
+// --- [STREAMS]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum InitialPosition {
+    #[default]
+    Start,
+    End,
+    At(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamOrigin {
+    pub group: String,
+    pub position: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

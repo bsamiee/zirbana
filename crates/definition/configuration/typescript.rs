@@ -8,7 +8,9 @@ use zirbana::resource::connection::{Encoding, Interface};
 use zirbana::resource::postgres::Setting;
 
 use crate::messages::{Body, Messages, Syntax};
-use crate::variables::{Entry, Record, Typed, Variables, WHOLE, formatted};
+use crate::variables::{Entry, Record, VariableType, Variables, WHOLE, format_source};
+
+// --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "postgres")]
 pub(crate) mod queries;
@@ -39,7 +41,7 @@ impl Syntax for JavaScript {
                 $(for field in fields =>
                     $(let key = if field.is_identifier() { field.key.to_owned() } else { Value::from(field.key).to_string() })
                     $(comment(field.description))
-                    readonly $key$(if !field.is_required { ? }): $(field.typed);
+                    readonly $key$(if !field.is_required { ? }): $(field.annotation);
                     $['\r']
                 )
             }),
@@ -53,22 +55,22 @@ impl Syntax for JavaScript {
 
 fn camel(name: &impl ToString) -> String { AsLowerCamelCase(name.to_string()).to_string() }
 
-fn form(typed: Typed) -> js::Tokens {
+fn form(typed: VariableType) -> js::Tokens {
     match typed {
-        Typed::Value(encoding) => quote!($(quoted(camel(&encoding)))),
-        Typed::Record(record) => quote!($(camel(&record.interface))Fields),
+        VariableType::Value(encoding) => quote!($(quoted(camel(&encoding)))),
+        VariableType::Record(record) => quote!($(camel(&record.interface))Fields),
     }
 }
 
 fn held(entry: &Entry<'_>, messages: &mut Messages<JavaScript>) -> js::Tokens {
-    let message = entry.message.as_ref().map(|message| messages.annotate(message));
-    let carried: &[_] = match entry.typed {
-        Typed::Record(Record { interface: Interface::Queue, .. }) => &["QueueProducer", "QueueReceiver"],
-        Typed::Record(Record { interface: Interface::QueueSender, .. }) => &["QueueProducer"],
-        Typed::Record(Record { interface: Interface::QueueReceiver, .. }) => &["QueueReceiver"],
+    let message = entry.message.as_ref().map(|message| messages.reference(message));
+    let carried: &[_] = match entry.value_type {
+        VariableType::Record(Record { interface: Interface::Queue, .. }) => &["QueueProducer", "QueueReceiver"],
+        VariableType::Record(Record { interface: Interface::QueueSender, .. }) => &["QueueProducer"],
+        VariableType::Record(Record { interface: Interface::QueueReceiver, .. }) => &["QueueReceiver"],
         _ => &["Stream"],
     };
-    quote!($(entry.typed.name(JavaScript::scalar))$(if let Some(message) = &message => $(for name in carried => $[' ']& jobs.$(*name)<$message>)))
+    quote!($(entry.value_type.name(JavaScript::scalar))$(if let Some(message) = &message => $(for name in carried => $[' ']& jobs.$(*name)<$message>)))
 }
 
 pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js::Tokens>) -> String {
@@ -89,11 +91,11 @@ pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js:
         $(if typed && !messages.definitions.is_empty() => import type * as jobs from "zirbana/jobs";$['\n'])
         $(for record in records =>
             $(format!("/** {} */", record.interface.description()))
-            $(if typed => export type $(record.interface.to_string()) = Parsed<typeof $(form(Typed::Record(*record)))>;$['\n'])
-            const $(form(Typed::Record(*record))) = {
+            $(if typed => export type $(record.interface.to_string()) = Parsed<typeof $(form(VariableType::Record(*record)))>;$['\n'])
+            const $(form(VariableType::Record(*record))) = {
                 $(for field in record.fields() =>
-                    $(field.doc.map(|doc| format!("/** {doc} */")))
-                    $(camel(&field.property)): [$(quoted(field.property.to_string())), $(form(Typed::Value(field.encoding)))],
+                    $(field.description.map(|doc| format!("/** {doc} */")))
+                    $(camel(&field.property)): [$(quoted(field.property.to_string())), $(form(VariableType::Value(field.encoding)))],
                     $['\r']
                 )
                 $(if let Some(role) = record.interface.role() => role: $(quoted(role)),)
@@ -107,7 +109,7 @@ pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js:
             };$['\n']
         )
         const entries = {
-            $(for (entry, _) in entries => $(entry.key.as_ref()): [$(quoted(entry.variable.as_ref())), $(form(entry.typed))],$['\r'])
+            $(for (entry, _) in entries => $(entry.key.as_ref()): [$(quoted(entry.variable.as_ref())), $(form(entry.value_type))],$['\r'])
         }$constant;$['\n']
         $(format!("/** {WHOLE} */"))
         export const resources = ($values)$(of("Resources")) => read($app, values, ["", entries]);$['\n']
@@ -131,7 +133,7 @@ pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js:
                 $(for (entry, request) in fixtures =>
                     $(entry.key.as_ref()): {
                         request: $(for line in request.lines() join ($['\r']) => $line),
-                        read: (values$(of("Values")))$(of(&entry.typed.name(JavaScript::scalar))) => read($app, values, ["", $(form(entry.typed))]),
+                        read: (values$(of("Values")))$(of(&entry.value_type.name(JavaScript::scalar))) => read($app, values, ["", $(form(entry.value_type))]),
                     },
                     $['\r']
                 )
@@ -140,5 +142,5 @@ pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js:
         $queries$['\n']
         $(untyped.as_deref().unwrap_or(reading))
     };
-    formatted(&tokens)
+    format_source(&tokens)
 }

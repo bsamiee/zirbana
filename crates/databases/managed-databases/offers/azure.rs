@@ -1,13 +1,12 @@
 use async_trait::async_trait;
 use bytesize::MIB;
-use futures::TryStreamExt;
-use futures::future::join;
+use futures::{TryStreamExt, future::join};
 use serde::Deserialize;
 use zirbana_accounts::azure::{ResourceType, Subscription};
 use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
 use zirbana_costs::prices::azure::on_demand;
 
-use super::{Catalog, Doubt, Offer, Terms};
+use super::{Catalog, Offer, Restriction, Terms};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -36,7 +35,7 @@ struct Capability {
 
 #[async_trait]
 impl Catalog for Subscription {
-    async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
+    async fn lookup(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
         let (region, size) = (self.region()?, terms.size);
         let (locations, listing) = join(capabilities(self, region), on_demand("Azure Database for PostgreSQL", region, None, terms.at)).await;
         let locations = locations?;
@@ -60,7 +59,7 @@ impl Catalog for Subscription {
                 vcpus: sku.v_cores,
                 prices,
                 notes: unpriced,
-                doubts: restriction.map(|reason| Doubt::Restricted { reason }).into_iter().collect(),
+                restrictions: restriction.map(|reason| Restriction::Restricted { reason }).into_iter().collect(),
                 ..
             }
         }))
@@ -74,12 +73,12 @@ async fn capabilities(subscription: &Subscription, region: &str) -> Result<Vec<C
     subscription.client.list(url).try_collect().await
 }
 
-pub(crate) async fn compute(subscription: &Subscription, region: &str, size: &str) -> Result<(String, &'static str), ProviderError> {
+pub(crate) async fn sku_settings(subscription: &Subscription, region: &str, size: &str) -> Result<(String, &'static str), ProviderError> {
     let locations = capabilities(subscription, region).await?;
     let found = locations.into_iter().flat_map(|location| location.supported_server_editions).find_map(|edition| {
         let sku = edition.supported_server_skus.iter().find(|sku| sku.name.eq_ignore_ascii_case(size))?;
-        let is_zoned = sku.supported_ha_mode.iter().flatten().any(|mode| mode == "ZoneRedundant");
-        Some((edition.name, if is_zoned { "ZoneRedundant" } else { "SameZone" }))
+        let supports_zone_redundancy = sku.supported_ha_mode.iter().flatten().any(|mode| mode == "ZoneRedundant");
+        Some((edition.name, if supports_zone_redundancy { "ZoneRedundant" } else { "SameZone" }))
     });
     found.ok_or_else(|| Provider::Azure.refuse(size, Refusal::Unsupported("the region lists no such server size")))
 }

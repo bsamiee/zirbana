@@ -1,8 +1,10 @@
+// --- [MODULES] -------------------------------------------------------------------------
+
 pub mod dotnet;
 pub mod evaluation;
 mod node;
 mod python;
-pub(crate) mod rust;
+mod rust;
 
 use core::fmt;
 use core::str::FromStr;
@@ -22,8 +24,7 @@ use zirbana_registry::PinnedImage;
 
 use self::dotnet::RollForward;
 use self::evaluation::Evaluation;
-pub use self::node::PackageManager;
-use crate::definition::{Steps, exec_form};
+use crate::image::dockerfile::{Steps, exec_form};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -45,7 +46,7 @@ pub enum Ecosystem {
 }
 
 impl Ecosystem {
-    pub(crate) fn compiler_input(&self, path: &Path) -> bool {
+    pub(crate) fn is_compiler_input(&self, path: &Path) -> bool {
         match self {
             Self::Node { .. } => node::is_source(path),
             Self::Rust { .. } => rust::is_input(path),
@@ -230,7 +231,7 @@ impl<'held> Workspace<'held> {
 
 // --- [PATHS]
 
-pub(crate) fn is_manifest(path: &Path) -> bool { node::is_input(path) || python::is_input(path) || rust::is_input(path) || dotnet::is_input(path) }
+pub(crate) fn is_manifest(path: &Path) -> bool { !rust::is_source(path) && (node::is_input(path) || python::is_input(path) || rust::is_input(path) || dotnet::is_input(path)) }
 
 fn uncontested<T>(folder: &Path, found: impl IntoIterator<Item = (&'static str, T)>) -> Result<Option<T>, EcosystemError> {
     let only = found.into_iter().at_most_one();
@@ -276,3 +277,7 @@ fn reachable_from<N: Ord + Clone, E>(start: impl IntoIterator<Item = N>, mut edg
     }
     Ok(seen)
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use self::node::lockfile::PackageManager;

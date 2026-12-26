@@ -1,5 +1,4 @@
-use core::mem::discriminant;
-use core::num::NonZero;
+use core::{mem::discriminant, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -117,9 +116,9 @@ impl Accelerators {
         }
         let (containers, reports) = future::join(active(docker, bound), machine.batch([SPECIFICATION, PROCESSES], [""; 0])).await;
         let (containers, [specification, processes]) = (containers?, reports?);
-        let gpus = specified(machine, &machine.require_success(specification, || SPECIFICATION.to_owned())?)?;
+        let gpus = parse_cdi_devices(machine, &machine.require_success(specification, || SPECIFICATION.to_owned())?)?;
         let processes = machine.require_success(processes, || "nvidia-smi --query-compute-apps".to_owned())?;
-        let devices = distinct(&offered, &gpus);
+        let devices = individual_devices(&offered, &gpus);
         (!devices.is_empty()).ok_or_else(|| DeviceError::Inventory { host: machine.host().into_owned() })?;
         let assigned = containers.iter().map(|(id, container)| {
             let holder = workload(container).map_or_else(|| Holder::Container(name_of(container).unwrap_or_default().to_owned()), |name| Holder::Workload(name.to_owned()));
@@ -172,14 +171,14 @@ fn assigned<'gpu>(
     Ok(named.into_iter().chain(reached).flatten().collect())
 }
 
-fn distinct<'gpu>(offered: &[&'gpu str], gpus: &'gpu BTreeMap<String, BTreeSet<String>>) -> BTreeMap<&'gpu BTreeSet<String>, &'gpu str> {
+fn individual_devices<'gpu>(offered: &[&'gpu str], gpus: &'gpu BTreeMap<String, BTreeSet<String>>) -> BTreeMap<&'gpu BTreeSet<String>, &'gpu str> {
     let single = offered.iter().filter(|name| !name.ends_with("=all"));
     let named = single.filter_map(|&name| Some((gpus.get(name)?, name))).into_grouping_map().min_by_key(|_, &name| Identity::of(name).ok_or(name));
     let is_whole = |nodes: &BTreeSet<String>| gpus.values().any(|part| part != nodes && part.is_subset(nodes));
     named.into_iter().filter(|(nodes, _)| !is_whole(nodes)).collect()
 }
 
-fn specified(machine: &Machine, report: &[u8]) -> Result<BTreeMap<String, BTreeSet<String>>, MachineError> {
+fn parse_cdi_devices(machine: &Machine, report: &[u8]) -> Result<BTreeMap<String, BTreeSet<String>>, MachineError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Specification {

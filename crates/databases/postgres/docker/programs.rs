@@ -1,18 +1,13 @@
-use core::iter;
-use core::time::Duration;
+use core::{iter, time::Duration};
 use std::collections::BTreeMap;
 
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use itertools::Itertools;
 use rand::distr::{Alphanumeric, SampleString};
-use rand::rand_core::UnwrapErr;
-use rand::rngs::SysRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
-use zirbana_docker::containers::exec::Limits;
-use zirbana_docker::containers::helpers::HelperContainer;
-use zirbana_docker::projects::Namespace;
-use zirbana_docker::{Docker, DockerError};
+use zirbana_docker::{Docker, DockerError, containers::exec::Limits, containers::helpers::HelperContainer, projects::Namespace};
 use zirbana_terminal::process::{CommandError, CommandOutput};
 
 use super::containers::{READY, server, storage};
@@ -36,18 +31,6 @@ pub(super) struct Session<'run> {
     pub(super) settings: &'run [&'run [(&'run str, &'run str)]] = &[MAINTENANCE_SETTINGS, &[("event_triggers", "off"), ("session_preload_libraries", "")]],
     pub(super) limits: Limits = Limits { .. },
 }
-
-pub(super) struct Disposable<'request> {
-    pub(super) image: &'request str,
-    pub(super) settings: &'request BTreeMap<String, String>,
-    pub(super) in_memory: bool,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) fn draw() -> SecretString { Alphanumeric.sample_string(&mut UnwrapErr(SysRng), 32).into() }
-
-// --- [PROGRAMS]
 
 impl Session<'_> {
     pub(super) async fn run(self, program: &str, arguments: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, PostgresError> {
@@ -75,20 +58,15 @@ impl Session<'_> {
     }
 }
 
-// --- [CONTAINERS]
-
-impl Server<'_> {
-    pub(super) async fn with_client<T>(&self, run: impl AsyncFnOnce(Session<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        let container = self.container()?;
-        let host = HostConfig { network_mode: Some(format!("container:{}", container.unit())), ..HostConfig::default() };
-        let body = ContainerCreateBody { image: Some(container.docker.image_of(&container.unit()).await?.id.to_string()), host_config: Some(host), ..ContainerCreateBody::default() };
-        with_container(container.docker, &container.project.namespace, body, self.endpoints.password, run).await
-    }
+pub(super) struct TemporaryServer<'request> {
+    pub(super) image: &'request str,
+    pub(super) settings: &'request BTreeMap<String, String>,
+    pub(super) in_memory: bool,
 }
 
-impl Disposable<'_> {
+impl TemporaryServer<'_> {
     pub(super) async fn with_server<T>(self, docker: &Docker, namespace: &Namespace, run: impl AsyncFnOnce(Session<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        let password = draw();
+        let password = random_password();
         let isolated = ["listen_addresses=127.0.0.1", "archive_mode=off", "ssl=off", "cron.launch_active_jobs=off"];
         let (stated, uploads) = server(&password, self.settings, Some(&isolated));
         let host = HostConfig { network_mode: Some("none".to_owned()), mounts: self.in_memory.then(|| vec![storage(None)]), ..HostConfig::default() };
@@ -113,6 +91,19 @@ impl Disposable<'_> {
             }
         };
         with_container(docker, namespace, body, &password, running).await
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn random_password() -> SecretString { Alphanumeric.sample_string(&mut UnwrapErr(SysRng), 32).into() }
+
+impl Server<'_> {
+    pub(super) async fn with_client<T>(&self, run: impl AsyncFnOnce(Session<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+        let container = self.container()?;
+        let host = HostConfig { network_mode: Some(format!("container:{}", container.primary_name())), ..HostConfig::default() };
+        let body = ContainerCreateBody { image: Some(container.docker.image_of(&container.primary_name()).await?.id.to_string()), host_config: Some(host), ..ContainerCreateBody::default() };
+        with_container(container.docker, &container.project.namespace, body, self.endpoints.password, run).await
     }
 }
 

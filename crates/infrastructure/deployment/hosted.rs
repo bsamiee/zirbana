@@ -1,19 +1,15 @@
 use core::future::ready;
 use core::net::{IpAddr, Ipv4Addr};
-use core::num::NonZero;
-use core::time::Duration;
-use core::{iter, mem};
+use core::{iter, mem, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::sync::nonpoison::Mutex;
+use std::{sync::Arc, sync::nonpoison::Mutex};
 
 use backon::{ConstantBuilder, Retryable};
 use futures::TryStreamExt;
 use futures::future::{OptionFuture, join_all};
 use ipnet::IpNet;
 use itertools::Itertools;
-use rand::rand_core::UnwrapErr;
-use rand::rngs::SysRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -26,9 +22,8 @@ use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site};
 use zirbana::hosting::{self, HostedService};
-use zirbana::machine;
-use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
+use zirbana::{machine, names::Name};
 use zirbana_accounts::{Declaration, Identity, Lookup, Observation, Owner, Provider, ProviderError, Recorded, Records, Supplier, Survey, http};
 use zirbana_managed_databases::pools::{self, Pool};
 use zirbana_managed_databases::servers::{self, Capacity, Connection, Endpoint, Engine, Login, Server, Source};
@@ -43,15 +38,9 @@ use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::{Action, DataEffect, Interruption};
 use zirbana_provisioning::record::Record;
 
-use crate::DeploymentError;
-use crate::accounts::Accounts;
 use crate::accounts::providers::{Cloud, Place};
 use crate::application::task::{data_shares, intend_seeds};
-use crate::changes::{Live, Standing, acquisition};
-use crate::errors::both;
-use crate::machines::connections::Connections;
-use crate::operator::Operator;
-use crate::plan::Planner;
+use crate::changes::{ObservedState, ResourceObservation, acquisition_action};
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, draw_credentials, draw_secrets};
 use crate::release::Running;
 use crate::services::postgres::{self, DatabaseRequest, Reconciled};
@@ -60,6 +49,8 @@ use crate::state::{Claim, Snapshot, object};
 use crate::storage::refused;
 use crate::suppliers::{Identities, Suppliers, obtain, unsupported_by};
 use crate::worker::Transfers;
+use crate::{DeploymentError, accounts::Accounts};
+use crate::{errors::both, machines::connections::Connections, operator::Operator, plan::Planner};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -75,7 +66,7 @@ pub(crate) struct Configuration {
 }
 
 impl Configuration {
-    fn is_sized(&self, server: &Observation<Server>) -> bool { server.observed.capacity.as_ref().is_some_and(|held| held.holds(&capacity(&self.provider))) }
+    fn is_sized(&self, server: &Observation<Server>) -> bool { server.observed.capacity.as_ref().is_some_and(|held| held.satisfies(&capacity(&self.provider))) }
 
     pub(crate) fn is_at(&self, place: &HostedService) -> bool { Place::of_service(&self.provider) == Place::of_service(place) }
 
@@ -193,12 +184,12 @@ impl Change {
                 return Err(refused(&address, "shuts out a range in its `admits`, and `existing` never changes that. Admit it at the supplier, or take the server over with `adopt`")),
             (Some(server), _) if held.is_some() && configuration.is_sized(server) && admission.as_ref().is_none_or(|admission| admission.is_reached(server)) => Action::Keep,
             (Some(_), _) if held.is_some() => Action::Update,
-            _ => acquisition(origin),
+            _ => acquisition_action(origin),
         };
         Ok(Self { configuration, held, observed, admission, action })
     }
 
-    pub(crate) fn shown(&self) -> (Option<Live>, impl Iterator<Item = String>) {
+    pub(crate) fn shown(&self) -> (Option<ResourceObservation>, impl Iterator<Item = String>) {
         let Self { configuration, held, observed, admission, .. } = self;
         let (is_taken, former) = (observed.is_some() && held.is_none(), observed.as_ref().and_then(|server| server.observed.sources.as_ref()));
         let changed = admission.as_ref().filter(|admission| observed.as_ref().is_none_or(|server| !admission.is_reached(server))).map(|Admission { sources, .. }| {
@@ -210,8 +201,8 @@ impl Change {
             let shown = if closes.is_empty() { json!({ "accepts": accepts }) } else { json!({ "accepts": accepts, "closes": closes }) };
             let is_resized = observed.as_ref().is_some_and(|server| !configuration.is_sized(server));
             let effects = if is_resized { (Interruption::Connections, DataEffect::Retained) } else { (Interruption::None, DataEffect::None) };
-            let standing = if observed.is_none() { Standing::Absent } else { Standing::Differs(["admits".to_owned()].into()) };
-            Live { standing, effects, shown }
+            let status = if observed.is_none() { ObservedState::Absent } else { ObservedState::Differs(["admits".to_owned()].into()) };
+            ResourceObservation { status, effects, shown }
         });
         let taken = changed.filter(|(_, closes)| is_taken && !closes.is_empty());
         let taken = taken.map(|(accepts, closes)| format!("accepts {accepts} alone once `adopt` takes it over, and shuts out {closes}. State in `admits` what still connects"));

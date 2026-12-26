@@ -1,11 +1,9 @@
-use core::future::ready;
-use core::num::NonZero;
+use core::{future::ready, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::ffi::{OsStr, OsString};
-use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::{io, os::unix::fs::MetadataExt};
 
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, TryFutureExt, stream};
@@ -13,12 +11,9 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
-use zirbana::app::process::Ready;
-use zirbana::literal;
-use zirbana::reference::LOCAL;
+use zirbana::{app::process::Ready, literal, reference::LOCAL};
 use zirbana_docker::containers::{labels, name_of};
-use zirbana_docker::projects::plan::Plan;
-use zirbana_docker::{Docker, DockerError, Host as Endpoint, Label, Project};
+use zirbana_docker::{Docker, DockerError, Label, Project, projects::plan::Plan};
 use zirbana_filesystem::existing;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_filesystem::replacement::{Content, Placement, place};
@@ -26,13 +21,12 @@ use zirbana_state::{Holder, Scope, StateFailure};
 
 use super::cleanup::{entries, services, vacant};
 use super::guest;
-use crate::DeploymentError;
-use crate::application::image::discard_unneeded;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};
 use crate::machines::daemons::service_prefix;
 use crate::ownership::{NAMESPACE, labelled};
 use crate::state::{Claim, ClaimStore, Snapshot};
+use crate::{DeploymentError, application::image::discard_unneeded};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -84,7 +78,7 @@ pub enum CheckoutError {
 impl CheckoutDocker {
     fn reached(docker: &Docker, id: Option<&str>, root: &Path) -> Result<Self, CheckoutError> {
         match (docker.host(), id.filter(|text| !text.is_empty())) {
-            (Endpoint::Socket(socket) | Endpoint::VirtualMachine(socket), Some(daemon)) => Ok(Self { daemon: daemon.to_owned(), socket: socket.to_path_buf() }),
+            (zirbana_docker::Host::Socket(socket) | zirbana_docker::Host::VirtualMachine(socket), Some(daemon)) => Ok(Self { daemon: daemon.to_owned(), socket: socket.to_path_buf() }),
             _ => Err(CheckoutError::Identity { root: root.to_owned() }),
         }
     }
@@ -197,7 +191,7 @@ pub(super) async fn engines(home: EngineHome<'_>, selected: Option<Docker>) -> R
     let held = recorded(home).await?.into_iter().filter_map(|(_, held)| held.docker);
     let elsewhere = held.filter(|held| selected.as_ref().is_none_or(|(daemon, _)| *daemon != held.daemon)).map(|held| held.socket).collect::<BTreeSet<_>>();
     let reaching = elsewhere.iter().map(async |socket| {
-        let reached = ready(Docker::connect(Endpoint::socket(socket))).and_then(identified).await;
+        let reached = ready(Docker::connect(zirbana_docker::Host::socket(socket))).and_then(identified).await;
         reached.inspect_err(|failure| tracing::debug!(error = %Report::new(failure), socket = %socket.display(), "the engine of a checkout does not answer")).ok()
     });
     Ok(join_all(reaching).await.into_iter().flatten().chain(selected).collect())
@@ -232,7 +226,7 @@ pub(crate) async fn rebind(host: &Host, folder: &Path, former: &str, bound: NonZ
 
 async fn give_up(answering: Option<&Docker>, former: CheckoutDocker, project: &Project, root: &Path, records: PathBuf, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     match answering {
-        None => match ready(Docker::connect(Endpoint::socket(&former.socket))).and_then(identified).await {
+        None => match ready(Docker::connect(zirbana_docker::Host::socket(&former.socket))).and_then(identified).await {
             Err(unread) if !unread.is_stopped() => Err(DeploymentError::from(unread).during(format!("learn whether Docker engine `{}` still answers at `{}`", former.daemon, former.socket.display()))),
             Ok(_) | Err(_) => Ok(()),
         },

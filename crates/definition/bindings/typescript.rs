@@ -1,16 +1,12 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
-use genco::lang::js;
-use genco::quote;
-use genco::tokens::quoted;
+use genco::{lang::js, quote, tokens::quoted};
 use heck::{ToLowerCamelCase, ToUpperCamelCase};
 use itertools::{Either, Itertools};
 use serde_json::{Value, json};
-use zirbana::names::javascript_identifier;
-use zirbana::schema::Annotation;
+use zirbana::{names::javascript_identifier, schema::Annotation};
 
-use crate::builders::{Builder, Conversion, Language, Parameter, Site, formatted, function_name, homed, is_identifier};
+use crate::bindings::{Builder, Conversion, Language, Parameter, RenderContext, formatted, function_name, is_identifier, split_qualified};
 use crate::schema::{SchemaNode, SchemaType};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -29,13 +25,14 @@ impl Language {
     };
 }
 
-// --- [MODULES]
+// --- [FILES]
 
-fn files(site: Site<'_, '_>) -> Vec<(PathBuf, String)> {
-    let builders = &site.builders().collect::<Vec<_>>();
-    let stated = site.read.shapes.iter().filter(|(name, node)| homed(name).0 == site.module && !matches!(node.role, Some(Annotation::Kind { .. })));
-    let handles = site.children().filter_map(|child| Some((homed(&child.handle).1.to_owned(), child.row, site.read.shapes.get(child.row)?, Some(child.kind.to_owned()))));
-    let shapes = stated.map(|(&name, node)| (homed(name).1.to_owned(), name, node, declared(site, name))).chain(handles).collect::<Vec<_>>();
+fn files(context: RenderContext<'_, '_>) -> Vec<(PathBuf, String)> {
+    let builders = &context.builders().collect::<Vec<_>>();
+    let stated = context.bindings.definitions.iter().filter(|(name, node)| split_qualified(name).0 == context.module && !matches!(node.annotation, Some(Annotation::Kind { .. })));
+    let handles =
+        context.children().filter_map(|child| Some((split_qualified(&child.handle).1.to_owned(), child.definition, context.bindings.definitions.get(child.definition)?, Some(child.kind.to_owned()))));
+    let shapes = stated.map(|(&name, node)| (split_qualified(name).1.to_owned(), name, node, declared(context, name))).chain(handles).collect::<Vec<_>>();
     let is_declaring = shapes.iter().any(|(.., builder)| builder.is_some());
     let tokens: js::Tokens = quote! {
         import { build$(if is_declaring { , declaration, type Keyed, type Undeclared }) } from $(quoted("#values"));
@@ -48,24 +45,24 @@ fn files(site: Site<'_, '_>) -> Vec<(PathBuf, String)> {
             export type { Declared };
             $['\n']
         )
-        $(for (local, name, node, builder) in &shapes join ($['\n']) => $(shape(site, local, name, node, builder.as_deref())))
+        $(for (local, name, node, builder) in &shapes join ($['\n']) => $(type_declaration(context, local, name, node, builder.as_deref())))
         $['\n']
-        $(for built in builders join ($['\n']) => $(function(site, built)))
-        $(if let Some(provider) = site.module =>
+        $(for built in builders join ($['\n']) => $(builder_function(context, built)))
+        $(if let Some(provider) = context.module =>
             $['\n']
             export const $provider = { $(for built in builders join (, ) => $(function_identifier(built))) };
         )
     };
-    vec![(PathBuf::from(stem(site.module)).with_extension("ts"), formatted(&tokens))]
+    vec![(PathBuf::from(stem(context.module)).with_extension("ts"), formatted(&tokens))]
 }
 
 // --- [NAMES]
 
 fn stem(module: Option<&str>) -> String { module.map_or_else(|| "definition".to_owned(), |provider| format!("providers/{provider}")) }
 
-fn named(site: Site<'_, '_>, name: &str) -> js::Tokens {
-    match homed(name) {
-        (module, local) if module == site.module => quote!($local),
+fn named(context: RenderContext<'_, '_>, name: &str) -> js::Tokens {
+    match split_qualified(name) {
+        (module, local) if module == context.module => quote!($local),
         (module, local) => quote!(import($(quoted(format!("#{}", stem(module))))).$local),
     }
 }
@@ -76,26 +73,28 @@ fn identifier(word: &str) -> String { javascript_identifier(word.to_lower_camel_
 
 fn generic_identifier(key: &str) -> String { javascript_identifier(key.to_upper_camel_case()) }
 
-// --- [SHAPES]
+// --- [TYPE_DECLARATIONS]
 
-fn declared(site: Site<'_, '_>, shape: &str) -> Option<String> { site.builders().flat_map(|built| &built.declarations).any(|&(_, listed, _)| listed == shape).then(|| function_name(shape)) }
-
-fn kept<'description>(site: Site<'_, 'description>, name: &str) -> BTreeMap<&'description str, SchemaNode<'description>> {
-    let fields = site.read.expanded(name).into_iter().filter_map(|node| if let SchemaType::Record(fields) = node.shape { Some(fields) } else { None }).flatten();
-    let maps = fields.filter_map(|(key, field)| if let SchemaType::Map(row) = field.shape { Some((key, *row)) } else { None }).collect::<BTreeMap<_, _>>();
-    if maps.values().any(|row| matches!(row.shape, SchemaType::Handle(_))) { maps } else { BTreeMap::new() }
+fn declared(context: RenderContext<'_, '_>, shape: &str) -> Option<String> {
+    context.builders().flat_map(|built| &built.declarations).any(|&(_, listed, _)| listed == shape).then(|| function_name(shape))
 }
 
-fn bound(site: Site<'_, '_>, key: &str, kept: &SchemaNode<'_>) -> js::Tokens {
-    quote!($(generic_identifier(key)) extends $(if let SchemaType::Named(_) = kept.shape { { readonly [key: string]: $(annotated(site, kept)) } } else { string }))
+fn keyed_maps<'description>(context: RenderContext<'_, 'description>, name: &str) -> BTreeMap<&'description str, SchemaNode<'description>> {
+    let fields = context.bindings.resolve_definition(name).into_iter().filter_map(|node| if let SchemaType::Record(fields) = node.schema_type { Some(fields) } else { None }).flatten();
+    let maps = fields.filter_map(|(key, field)| if let SchemaType::Map(row) = field.schema_type { Some((key, *row)) } else { None }).collect::<BTreeMap<_, _>>();
+    if maps.values().any(|row| matches!(row.schema_type, SchemaType::Handle(_))) { maps } else { BTreeMap::new() }
+}
+
+fn bound(context: RenderContext<'_, '_>, key: &str, kept: &SchemaNode<'_>) -> js::Tokens {
+    quote!($(generic_identifier(key)) extends $(if let SchemaType::Reference(_) = kept.schema_type { { readonly [key: string]: $(annotated(context, kept)) } } else { string }))
 }
 
 fn keyed(key: &str, kept: &SchemaNode<'_>, row: &js::Tokens) -> js::Tokens {
-    if let SchemaType::Named(_) = kept.shape { quote!($(generic_identifier(key))) } else { quote!({ readonly [Key in $(generic_identifier(key))]: $row }) }
+    if let SchemaType::Reference(_) = kept.schema_type { quote!($(generic_identifier(key))) } else { quote!({ readonly [Key in $(generic_identifier(key))]: $row }) }
 }
 
-fn shape(site: Site<'_, '_>, local: &str, name: &str, node: &SchemaNode<'_>, builder: Option<&str>) -> js::Tokens {
-    let (described, body, kept) = (&comment(node.doc.unwrap_or_default()), site.read.expanded(name).map(|typed| annotated(site, &typed)), &kept(site, name));
+fn type_declaration(context: RenderContext<'_, '_>, local: &str, name: &str, node: &SchemaNode<'_>, builder: Option<&str>) -> js::Tokens {
+    let (described, body, kept) = (&comment(node.description.unwrap_or_default()), context.bindings.resolve_definition(name).map(|typed| annotated(context, &typed)), &keyed_maps(context, name));
     quote! {
         $described
         $(match builder {
@@ -105,8 +104,8 @@ fn shape(site: Site<'_, '_>, local: &str, name: &str, node: &SchemaNode<'_>, bui
         $(if !kept.is_empty() =>
             $['\n']
             $described
-            declare class $(local)With<$(for (key, row) in kept join (, ) => $(bound(site, key, row)))> extends $local {
-                $(for (key, row) in kept join ($['\r']) => readonly $(property(key)): $(keyed(key, row, &annotated(site, row)));)
+            declare class $(local)With<$(for (key, row) in kept join (, ) => $(bound(context, key, row)))> extends $local {
+                $(for (key, row) in kept join ($['\r']) => readonly $(property(key)): $(keyed(key, row, &annotated(context, row)));)
             }
             export type { $(local)With };
         )
@@ -127,21 +126,21 @@ fn comment(text: &str) -> js::Tokens {
     }
 }
 
-fn annotated(site: Site<'_, '_>, typed: &SchemaNode<'_>) -> js::Tokens {
-    match &typed.shape {
+fn annotated(context: RenderContext<'_, '_>, typed: &SchemaNode<'_>) -> js::Tokens {
+    match &typed.schema_type {
         SchemaType::String => quote!(string),
         SchemaType::Integer | SchemaType::Number => quote!(number),
         SchemaType::Boolean => quote!(boolean),
-        SchemaType::Word(word) => quote!($(quoted(*word))),
+        SchemaType::Literal(word) => quote!($(quoted(*word))),
         SchemaType::Identifier(kind) => quote!($(format!("`{kind}:${{string}}`"))),
-        SchemaType::Named(name) => named(site, name),
-        SchemaType::Handle(name) => named(site, name),
-        SchemaType::List { item, non_empty: false } => quote!(ReadonlyArray<$(annotated(site, item))>),
-        SchemaType::List { item, non_empty: true } => quote!(readonly [$(annotated(site, item)), ...ReadonlyArray<$(annotated(site, item))>]),
-        SchemaType::Map(item) => quote!({ readonly [key: string]: $(annotated(site, item)) }),
+        SchemaType::Reference(name) => named(context, name),
+        SchemaType::Handle(name) => named(context, name),
+        SchemaType::List { item, non_empty: false } => quote!(ReadonlyArray<$(annotated(context, item))>),
+        SchemaType::List { item, non_empty: true } => quote!(readonly [$(annotated(context, item)), ...ReadonlyArray<$(annotated(context, item))>]),
+        SchemaType::Map(item) => quote!({ readonly [key: string]: $(annotated(context, item)) }),
         SchemaType::Record(fields) if fields.is_empty() => quote!(Record<string, never>),
-        SchemaType::Record(fields) => record(fields.iter().map(|(&key, node)| (key, node, annotated(site, node)))),
-        SchemaType::Union(members) => quote!($(for member in members join ($[' ']|$[' ']) => $(annotated(site, member)))),
+        SchemaType::Record(fields) => record(fields.iter().map(|(&key, node)| (key, node, annotated(context, node)))),
+        SchemaType::Union(members) => quote!($(for member in members join ($[' ']|$[' ']) => $(annotated(context, member)))),
     }
 }
 
@@ -151,7 +150,7 @@ fn record<'key>(members: impl IntoIterator<Item = (&'key str, &'key SchemaNode<'
     quote! {
         {
             $(for (key, node, value) in members =>
-                $(comment(node.doc.unwrap_or_default()))
+                $(comment(node.description.unwrap_or_default()))
                 readonly $(property(key))$(if !node.required { ? }): $value;$['\r']
             )
         }
@@ -173,61 +172,61 @@ fn words(keys: &[impl AsRef<str>]) -> js::Tokens {
 
 // --- [SIGNATURES]
 
-fn returned(site: Site<'_, '_>, built: &Builder<'_>, is_named: bool) -> js::Tokens {
-    let shape = site.read.returned(built);
-    let payload = shape.shape.record().and_then(|fields| Some((built.leading().filter(|_| is_named)?, fields.first_key_value()?)));
-    payload.map_or_else(|| annotated(site, &shape), |(name, (tag, field))| quote!({ readonly $(property(tag)): $(annotated(site, field)) & { readonly $(property(name.key)): string } }))
+fn returned(context: RenderContext<'_, '_>, built: &Builder<'_>, is_named: bool) -> js::Tokens {
+    let shape = context.bindings.return_type(built);
+    let payload = shape.schema_type.record().and_then(|fields| Some((built.optional_positional_name().filter(|_| is_named)?, fields.first_key_value()?)));
+    payload.map_or_else(|| annotated(context, &shape), |(name, (tag, field))| quote!({ readonly $(property(tag)): $(annotated(context, field)) & { readonly $(property(name.key)): string } }))
 }
 
 fn documented(built: &Builder<'_>, arguments: &[Parameter<'_>], is_composed: bool) -> js::Tokens {
-    let described = arguments.iter().filter_map(|parameter| parameter.node.doc.map(|text| format!("@param {} {text}", identifier(parameter.argument))));
+    let described = arguments.iter().filter_map(|parameter| parameter.node.description.map(|text| format!("@param {} {text}", identifier(parameter.argument))));
     let described = described.chain(is_composed.then(|| "@param declarations What it holds, as the builders return it, and one object with its options.".to_owned())).join("\n");
-    comment(&built.node.doc.into_iter().chain((!described.is_empty()).then_some(described.as_str())).join("\n\n"))
+    comment(&built.node.description.into_iter().chain((!described.is_empty()).then_some(described.as_str())).join("\n\n"))
 }
 
-fn call(site: Site<'_, '_>, built: &Builder<'_>) -> Value {
-    let leading = built.leading().map(|parameter| parameter.key);
-    let converted = built.parameters().filter_map(|parameter| Some((parameter.key, json!(site.read.accepted(built, parameter).1?))));
+fn call_metadata(context: RenderContext<'_, '_>, built: &Builder<'_>) -> Value {
+    let leading = built.optional_positional_name().map(|parameter| parameter.key);
+    let converted = built.parameters().filter_map(|parameter| Some((parameter.key, json!(context.bindings.bind_parameter(built, parameter).1?))));
     let declarations = built.declarations.iter().map(|&(field, shape, single)| (function_name(shape), if single { json!(field) } else { json!([field]) }));
     let fields = [
         ("builder", json!(built.qualified(&function_identifier(built)))),
-        ("kind", json!(if built.node.name.is_some() { built.shape } else { &built.name })),
+        ("kind", json!(if built.node.name.is_some() { built.definition } else { &built.name })),
         ("tag", json!(built.tag)),
         ("arguments", built.arguments.iter().map(|parameter| parameter.key).filter(|key| leading != Some(*key)).collect()),
         ("leading", json!(leading)),
-        ("identity", json!(built.naming())),
-        ("shared", json!(built.shared())),
-        ("constants", built.constants.iter().map(|parameter| (parameter.key, site.version)).collect()),
+        ("identity", json!(built.identity())),
+        ("shared", json!(built.reference_name())),
+        ("constants", built.constants.iter().map(|parameter| (parameter.key, context.version)).collect()),
         ("declarations", declarations.collect()),
         ("converted", converted.collect()),
     ];
     fields.into_iter().filter(|(_, value)| ![json!(null), json!([]), json!({})].contains(value)).collect()
 }
 
-fn function<'description>(site: Site<'_, 'description>, built: &Builder<'description>) -> js::Tokens {
-    let (read, name, exported) = (site.read, &function_identifier(built), if site.module.is_none() { "export " } else { "" });
-    let (own, arguments) = (kept(site, &built.record), built.arguments.as_slice());
+fn builder_function<'description>(context: RenderContext<'_, 'description>, built: &Builder<'description>) -> js::Tokens {
+    let (bindings, name, exported) = (context.bindings, &function_identifier(built), if context.module.is_none() { "export " } else { "" });
+    let (own, arguments) = (keyed_maps(context, &built.record), built.arguments.as_slice());
     let given = &arguments.iter().find_map(|argument| {
-        let shape = read.accepted(built, argument).0.shape.named()?;
-        Some((argument.key, shape, kept(site, shape))).filter(|(.., kept)| !kept.is_empty())
+        let shape = bindings.bind_parameter(built, argument).0.schema_type.reference()?;
+        Some((argument.key, shape, keyed_maps(context, shape))).filter(|(.., kept)| !kept.is_empty())
     });
     let (stated, picked): (Vec<_>, Vec<_>) = built.options.iter().partition_map(|option| {
-        let accepted = read.accepted(built, option).0;
+        let accepted = bindings.bind_parameter(built, option).0;
         let index: js::Tokens = quote!(Given[$(quoted(option.key))]);
-        let value = match (&accepted.shape, own.get(option.key), given.as_ref().and_then(|(.., kept)| kept.get(option.key))) {
-            (SchemaType::Map(row), Some(kept), _) => Some(keyed(option.key, kept, &annotated(site, row))),
-            (SchemaType::Map(row), _, Some(SchemaNode { shape: SchemaType::Named(_), .. })) => Some(quote!(Keyed<$index, $(annotated(site, row))>)),
-            (SchemaType::Map(row), _, Some(_)) => Some(quote!({ readonly [Key in keyof NonNullable<$index>]?: $(annotated(site, row)) })),
-            _ => (!read.shapes.contains_key(built.record.as_str())).then(|| annotated(site, &accepted)),
+        let value = match (&accepted.schema_type, own.get(option.key), given.as_ref().and_then(|(.., kept)| kept.get(option.key))) {
+            (SchemaType::Map(row), Some(kept), _) => Some(keyed(option.key, kept, &annotated(context, row))),
+            (SchemaType::Map(row), _, Some(SchemaNode { schema_type: SchemaType::Reference(_), .. })) => Some(quote!(Keyed<$index, $(annotated(context, row))>)),
+            (SchemaType::Map(row), _, Some(_)) => Some(quote!({ readonly [Key in keyof NonNullable<$index>]?: $(annotated(context, row)) })),
+            _ => (!bindings.definitions.contains_key(built.record.as_str())).then(|| annotated(context, &accepted)),
         };
         value.map_or(Either::Right(option.key), |value| Either::Left((option.key, &option.node, value)))
     });
-    let picked = (!picked.is_empty()).then(|| match named(site, &built.record) {
-        whole if picked.len() == built.fields.len() && declared(site, &built.record).is_none() => whole,
+    let picked = (!picked.is_empty()).then(|| match named(context, &built.record) {
+        whole if picked.len() == built.fields.len() && declared(context, &built.record).is_none() => whole,
         owner => quote!(Pick<$owner, $(words(&picked))>),
     });
     let stated = picked.into_iter().chain((!stated.is_empty()).then(|| record(stated))).reduce(|picked, stated| quote!($picked & $stated));
-    let generics = own.iter().map(|(key, row)| quote!($(bound(site, key, row)) = never)).chain(given.iter().map(|(_, shape, _)| quote!(Given extends $(named(site, shape))))).collect::<Vec<_>>();
+    let generics = own.iter().map(|(key, row)| quote!($(bound(context, key, row)) = never)).chain(given.iter().map(|(_, shape, _)| quote!(Given extends $(named(context, shape))))).collect::<Vec<_>>();
     let composed = built.declarations.iter().map(|(_, shape, _)| function_name(shape)).sorted().collect::<Vec<_>>();
     let (is_composed, alias) = (!composed.is_empty(), &format!("{}Options", generic_identifier(&built.name)));
     let rest = if is_composed {
@@ -235,7 +234,7 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
     } else {
         stated.as_ref().map(|stated| quote!(options$(if built.options.iter().all(|option| !option.node.required) { ? }): $stated))
     };
-    let forms = match (built.leading(), arguments) {
+    let forms = match (built.optional_positional_name(), arguments) {
         (Some(_), [before @ .., _]) => vec![(arguments, true), (before, false)],
         _ => vec![(arguments, false)],
     };
@@ -243,15 +242,16 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
         let parameters = taken.iter().map(|argument| match given {
             Some((key, ..)) if *key == argument.key => quote!($(identifier(argument.argument)): Given),
             _ => {
-                let accepted = match read.accepted(built, argument) {
-                    (_, Some(Conversion::Copied { tag, .. })) if let Some(source) = read.tagged(tag) => returned(site, source, true),
-                    (accepted, _) => annotated(site, &accepted),
+                let accepted = match bindings.bind_parameter(built, argument) {
+                    (_, Some(Conversion::Copied { tag, .. })) if let Some(source) = bindings.builder_for_tag(tag) => returned(context, source, true),
+                    (accepted, _) => annotated(context, &accepted),
                 };
                 quote!($(identifier(argument.argument))$(if !argument.node.required && !is_named { ? }): $accepted)
             }
         });
         let generics = (!generics.is_empty()).then(|| quote!(<$(for generic in &generics join (, ) => $generic)>));
-        let result = if own.is_empty() { returned(site, built, is_named) } else { quote!($(homed(built.shape).1)With<$(for key in own.keys() join (, ) => $(generic_identifier(key)))>) };
+        let result =
+            if own.is_empty() { returned(context, built, is_named) } else { quote!($(split_qualified(built.definition).1)With<$(for key in own.keys() join (, ) => $(generic_identifier(key)))>) };
         quote! {
             $(documented(built, taken, is_composed))
             $(exported)function $name$generics($(for parameter in parameters.chain(rest.clone()) join (, ) => $parameter)): $result;
@@ -261,7 +261,7 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
         $(if let Some(stated) = stated.filter(|_| is_composed) => export type $alias = $stated & Undeclared;$['\n'])
         $(for signature in signatures => $signature$['\r'])
         $(exported)function $name(...stated: unknown[]): unknown {
-            return build($(call(site, built).to_string()), stated);
+            return build($(call_metadata(context, built).to_string()), stated);
         }
     }
 }

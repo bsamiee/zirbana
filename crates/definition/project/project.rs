@@ -1,13 +1,11 @@
-use core::str::FromStr;
-use core::{fmt, iter};
+use core::{fmt, iter, str::FromStr};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use petgraph::algo::tarjan_scc;
 use petgraph::graphmap::{DiGraphMap, NodeTrait};
-use schemars::generate::SchemaSettings;
-use schemars::transform::RecursiveTransform;
+use schemars::{generate::SchemaSettings, transform::RecursiveTransform};
 use serde_json::Value;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
@@ -16,17 +14,10 @@ use crate::app::source::{ImageRepository, RegistryConnection, RegistryHost};
 use crate::decoding::read;
 use crate::environment::{Environment, Scope};
 use crate::errors::{InvalidValue, Refusal, Site, Subject, grouped, repeated};
-use crate::hosting::HostedService;
-use crate::local::Local;
-use crate::names::Name;
-use crate::network::Mesh;
-use crate::provider::Store;
-use crate::provider::github::Delivery;
-use crate::quantities::Duration;
 use crate::reference::{Address, Kind, Origin, ResourceOptions, Segment};
 use crate::schema::{Annotation, builder, omit_null, record};
-use crate::telemetry::Telemetry;
-use crate::{app, environment, hosting, local};
+use crate::{app, environment, hosting, local, telemetry::Telemetry};
+use crate::{hosting::HostedService, local::Local, names::Name, network::Mesh, provider::Store, provider::github::Delivery, quantities::Duration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -116,21 +107,20 @@ impl Document {
 
     fn check(&self) -> Vec<Refusal> {
         let root = Site::from(Subject::Backend);
-        let apps = &Index::new(&self.apps, |app| &app.id);
+        let apps = &DeclarationIndex::new(&self.apps, |app| &app.id);
         let own = self.environments.iter().map(|environment| (Some(environment), environment.declarations()));
         let declared = iter::chain([(None, self.shared(None).collect()), (None, self.local.declarations().collect())], own).collect::<Vec<(_, Vec<_>)>>();
         let scopes = declared.iter().filter_map(|(environment, declarations)| Some(Scope::new(self, (*environment)?, apps, declarations))).collect_vec();
 
-        let unconditional = self.state.as_ref().filter(|state| !state.supports_conditional_writes());
-        let unconditional = unconditional.map(|_| root.key("state").refuse("Backblaze B2 lacks the conditional `PutObject` that remote state needs. It can hold backups"));
-        let environments = Index::new(&self.environments, |environment| &environment.id);
+        let unconditional = self.state.as_ref().is_some_and(|state| !state.supports_conditional_writes());
+        let environments = DeclarationIndex::new(&self.environments, |environment| &environment.id);
         let targets = self.delivery.iter().flat_map(Delivery::targets);
         let undeclared = targets.filter_map(|(target, path)| Some(root.key("delivery").keys(path).refuse(environments.find(target).err()?)));
         local::check(self, apps)
             .into_iter()
             .chain(hosting::check_hosted(&root, &self.hosted))
             .chain(app::check(self, apps))
-            .chain(unconditional)
+            .chain(unconditional.then(|| root.key("state").refuse("Backblaze B2 lacks the conditional `PutObject` that remote state needs. It can hold backups")))
             .chain(undeclared)
             .chain(environment::check(&scopes))
             .chain(check_names(&declared))
@@ -185,11 +175,12 @@ pub struct Renames(BTreeMap<Address, Address>);
 impl Renames {
     fn new(declarations: &[Declaration<'_>]) -> Self {
         let aliases = declarations.iter().flat_map(|declaration| declaration.aliases().iter().map(|former| (former, &declaration.address)));
-        aliases.sorted_by_key(|(former, _)| former.segments().len()).fold(Self::default(), |mut renames, (former, current)| {
-            let former = renames.beneath(former);
+        let mut renames = Self::default();
+        for (former, current) in aliases.sorted_by_key(|(former, _)| former.segments().len()) {
+            let former = renames.rewrite_ancestors(former);
             renames.0.extend((former != *current).then(|| (former, current.clone())));
-            renames
-        })
+        }
+        renames
     }
 
     #[must_use]
@@ -197,41 +188,53 @@ impl Renames {
 
     #[must_use]
     pub fn current(&self, recorded: &Address) -> Address {
-        let held = self.beneath(recorded);
-        self.0.get(&held).cloned().unwrap_or(held)
+        let relocated = self.rewrite_ancestors(recorded);
+        self.0.get(&relocated).cloned().unwrap_or(relocated)
     }
 
     pub fn moves(&self, recorded: &Address) -> impl Iterator<Item = (Address, Address)> {
         iter::successors(Some(recorded.clone()), Address::parent).filter_map(|part| {
-            let current = self.0.get(&self.beneath(&part))?.clone();
+            let current = self.0.get(&self.rewrite_ancestors(&part))?.clone();
             Some((part, current))
         })
     }
 
     #[must_use]
     pub fn rewritten(&self, recorded: Value) -> Value {
-        let moved = |text: String| {
+        let rewrite_address = |text: String| {
             let current = text.parse().ok().and_then(|address: Address| Some(self.current(&address)).filter(|current| *current != address));
             current.map_or(text, |current| current.to_string())
         };
         match recorded {
-            Value::String(text) => Value::String(moved(text)),
+            Value::String(text) => Value::String(rewrite_address(text)),
             Value::Array(items) => items.into_iter().map(|item| self.rewritten(item)).collect(),
-            Value::Object(fields) => fields.into_iter().map(|(field, held)| (moved(field.clone()), if field == "aliases" { held } else { self.rewritten(held) })).collect(),
+            Value::Object(fields) => fields
+                .into_iter()
+                .map(|(field, value)| {
+                    let rewritten = match field.as_str() {
+                        "aliases" => value,
+                        _ => self.rewritten(value),
+                    };
+                    (rewrite_address(field), rewritten)
+                })
+                .collect(),
             value => value,
         }
     }
 
-    fn beneath(&self, address: &Address) -> Address { address.parent().and_then(|above| address.moved(&above, &self.current(&above))).unwrap_or_else(|| address.clone()) }
+    fn rewrite_ancestors(&self, address: &Address) -> Address { address.parent().and_then(|parent| address.moved(&parent, &self.current(&parent))).unwrap_or_else(|| address.clone()) }
 }
 
 #[derive(Debug)]
-pub(crate) struct Index<'document, K, T>(BTreeMap<&'document K, Option<&'document T>>);
+pub(crate) struct DeclarationIndex<'document, K, T>(BTreeMap<&'document K, Option<&'document T>>);
 
-impl<'document, K: Ord + fmt::Display, T> Index<'document, K, T> {
+impl<'document, K: Ord + fmt::Display, T> DeclarationIndex<'document, K, T> {
     pub(crate) fn new(rows: &'document [T], identity: impl Fn(&'document T) -> &'document K) -> Self {
-        let held = grouped::<_, _, Vec<_>>(rows.iter().map(|row| (identity(row), [row])));
-        Self(held.into_iter().map(|(key, sharing)| (key, sharing.into_iter().exactly_one().ok())).collect())
+        let mut declarations = BTreeMap::new();
+        for row in rows {
+            declarations.entry(identity(row)).and_modify(|entry| *entry = None).or_insert(Some(row));
+        }
+        Self(declarations)
     }
 
     pub(crate) fn find(&self, key: &K) -> Result<Option<&'document T>, String> { self.0.get(key).copied().ok_or_else(|| format!("`{key}` is not declared")) }
@@ -269,9 +272,9 @@ fn check_aliases(declarations: &[Declaration<'_>]) -> Vec<Refusal> {
     let renames = Renames::new(declarations);
     let declared = declarations.iter().rev().map(|declaration| (&declaration.address, &declaration.at)).collect::<BTreeMap<_, _>>();
     let aliases = declarations.iter().flat_map(|declaration| declaration.at.rows("aliases", declaration.aliases()).map(move |(at, former)| (&declaration.address, former, at)));
-    let (impossible, claims): (Vec<_>, Vec<_>) = aliases.partition_map(|(address, former, at)| match misnamed(address, former) {
+    let (invalid, claims): (Vec<_>, Vec<_>) = aliases.partition_map(|(address, former, at)| match invalid_alias(address, former) {
         Some(reason) => Either::Left(at.refuse(reason)),
-        None => Either::Right((renames.beneath(former), [(address, at)])),
+        None => Either::Right((renames.rewrite_ancestors(former), [(address, at)])),
     });
     let refused = grouped::<_, _, BTreeMap<_, _>>(claims).into_iter().flat_map(|(former, claimants)| match declared.get(&former) {
         Some(&live) => {
@@ -284,10 +287,10 @@ fn check_aliases(declarations: &[Declaration<'_>]) -> Vec<Refusal> {
             Refusal::among(claimants.into_values(), |_| format!("`{former}` is the former address of {names}. One declaration alone can take its place")).into_iter().collect()
         }
     });
-    iter::chain(impossible, refused).collect()
+    iter::chain(invalid, refused).collect()
 }
 
-fn misnamed(address: &Address, former: &Address) -> Option<String> {
+fn invalid_alias(address: &Address, former: &Address) -> Option<String> {
     let form = |held: &Address| match held.segments() {
         [Segment::App(_), shared @ (Segment::Bucket(_) | Segment::Queue(_))] => vec![Kind::from(shared)],
         segments => segments.iter().map(Kind::from).collect(),

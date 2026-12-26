@@ -1,11 +1,15 @@
 #![feature(default_field_values)]
 
+// --- [MODULES] -------------------------------------------------------------------------
+
 pub mod claim;
 pub mod encryption;
 pub mod environment;
 pub mod errors;
 pub mod records;
 pub mod store;
+
+// --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use claim::{Claim, Holder, Scope};
 pub use encryption::{Readers, StateKey};
