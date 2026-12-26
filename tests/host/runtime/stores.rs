@@ -169,7 +169,7 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
     }
     let planned = [remove(&shop, unread, &["--out", "unread.json"]).await?, remove(&shop, kept, &["--out", "kept.json"]).await?];
     assert!(planned.iter().all(|(status, _)| *status == Some(0)), "{planned:?}");
-    let ids = async || Ok::<_, Box<dyn Error>>(bucket.list("").await?.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>());
+    let ids = async || Ok::<_, Box<dyn Error>>(zirbana_backup::Store::list(&bucket, "").await?.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>());
     let before = [(&shop, unread), (&shop, kept), (&shop, locked), (&web, kept), (&blog, kept), (&cart, kept)].map(|(subject, id)| archives.key(subject, id));
     assert_eq!(ids().await?, BTreeSet::from(before.clone()), "neither a refusal nor a plan deletes anything");
 
