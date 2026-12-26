@@ -27,7 +27,9 @@ Host suites use a real Docker Engine with API 1.57 or later. All other Cargo tes
 
 ## [02]-[SANDBOXES]
 
-On Ogden, Navgan runs linked commands such as `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `tsc` and `oxlint` in the checkout's sandbox and returns changed files. Macs run them locally. Edit `devSandbox` in [`flake.nix`](../../flake.nix) to change the sandbox. Forge generates the ignored `navgan.toml` link at shell entry.
+On Ogden, Navgan routes linked commands to the checkout's sandbox when a stream is a terminal or the caller sets `BOATPARTY_ROUTE`. Forge sets it for agents. Linked commands include `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `tsc` and `oxlint`. Navgan returns changed files. Macs run these commands locally.
+
+Edit `devSandbox` in [`flake.nix`](../../flake.nix) to change the sandbox. Forge generates the ignored `navgan.toml` link at shell entry.
 
 - Type each command as usual. `node`, `ruff` and `git` run on this machine, and so do calls that need sources alone, such as `cargo fmt`
 - Run the commands of a checkout in turn. A second one at the same time can take another sandbox and build from nothing there
