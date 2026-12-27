@@ -27,9 +27,9 @@ Host suites use a real Docker Engine with API 1.57 or later. All other Cargo tes
 
 ## [02]-[SANDBOXES]
 
-On Ogden, Navgan routes linked commands to the checkout's sandbox when a stream is a terminal or the caller sets `BOATPARTY_ROUTE`. Forge sets it for agents. Linked commands include `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `tsc` and `oxlint`. Navgan returns changed files. Macs run these commands locally.
+On Ogden, Navgan routes linked commands to the checkout's sandbox when a stream is a terminal or the caller sets `NAVGAN_ROUTE`. Forge sets it for agents. Linked commands include `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `tsc` and `oxlint`. Navgan returns changed files. Macs run these commands locally.
 
-Edit `devSandbox` in [`flake.nix`](../../flake.nix) to change the sandbox. Forge generates the ignored `navgan.toml` link at shell entry.
+Edit `devSandbox` in [`flake.nix`](../../flake.nix) to change the sandbox. Shell entry links the generated profile at `.cache/navgan/profile.toml`. A root `navgan.toml` can override individual settings.
 
 - Type each command as usual. `node`, `ruff` and `git` run on this machine, and so do calls that need sources alone, such as `cargo fmt`
 - Run the commands of a checkout in turn. A second one at the same time can take another sandbox and build from nothing there
@@ -40,4 +40,4 @@ Edit `devSandbox` in [`flake.nix`](../../flake.nix) to change the sandbox. Forge
 - After a change to `flake.nix` or `flake.lock`, use `flakenv exec --current -- <command>` to refresh the shell before running the command
 - Read the last line of a failed run. Above 30% CPU steal, repeat a case that failed on time before you look for a defect
 - Run `navgan release` when the work in a checkout is finished
-- Run a command on this machine with `BOATPARTY=1 flakenv exec -- <command>`
+- Run a command on this machine with `NAVGAN=1 flakenv exec -- <command>`

@@ -82,10 +82,12 @@
               "cargo test -p zirbana-cli --test host --no-run"
               "cargo clippy --workspace --all-targets --all-features"
             ];
-            definition = {
+            definition = rec {
               project.name = "zirbana";
+              sandbox.environment = project.name;
               run = {
                 env.CARGO_INCREMENTAL = "0";
+                github_token = true;
                 shards."cargo nextest run" = [ ];
               };
             };
