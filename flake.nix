@@ -85,6 +85,7 @@
             definition = rec {
               project.name = "zirbana";
               sandbox.environment = project.name;
+              base.environment = "bp-builder";
               run = {
                 env.CARGO_INCREMENTAL = "0";
                 github_token = true;
